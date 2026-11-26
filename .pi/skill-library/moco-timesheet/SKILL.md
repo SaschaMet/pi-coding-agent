@@ -78,7 +78,7 @@ If the script prints `Keychain item ... not found` or cannot reach MOCO, give th
 
 Use when the user says "log hours". `suggest` only writes files; booking still goes through the write rule.
 
-0. Ask once, in one message, before anything else: the range; the EON ticket numbers for the range; extra hours not in logs or calendar (for example meetings during workshops); end times of events cut off in the screenshot; whether to cap days at 8h (default: no).
+0. Ask once, in one message, before anything else: the range; extra hours not in logs or calendar (for example meetings during workshops); end times of events cut off in the screenshot. Do not ask for EON ticket numbers (see the EON rule) or about the day cap (never cap, except EON).
 
 1. Ask for a calendar screenshot or `.ics` export of the range (optional). For an `.ics`, read only the output of `grep -E '^(BEGIN:VEVENT|END:VEVENT|DTSTART|DTEND|SUMMARY|RRULE|EXDATE)' <file>`, never the file itself.
 2. Write the meetings to `$TMPDIR/moco-meetings-<timestamp>.json` as `[{ "date": "2026-11-03", "start": "10:00", "end": "11:00", "title": "GE Weekly" }]` (local time, no other keys; all-day entries are not meetings). Show them as a table, mark each one you worked out from a repeat rule, and wait for the user's OK. Skip steps 1 and 2 if the user has no calendar.
@@ -86,7 +86,7 @@ Use when the user says "log hours". `suggest` only writes files; booking still g
 3. Run `suggest [--from D --to D] [--meetings F] --out $TMPDIR/moco-<timestamp>`. Without dates the script picks the range and prints it.
 4. Show the report verbatim: range, unmapped folders and the minutes they took, meetings that removed log time, already booked days, agent-only flags, rows without a description, skipped lines.
    If a day is reported as already booked by a "TBD" entry (EON), use the placeholder flow below before step 5.
-   **Meetings no project claims: always ask, never book them silently and never leave them unmentioned.** Ask the user with `ask_user_question`, one question per meeting, in batches of at most 4 per call, with the options: a configured project, internal (No-Dev & Workshops), skip. Then show the config lines that make the answer permanent (a keyword on the project, or a `meetingRules` entry for a generic title such as "Abstimmung") for the user to add, rerun `suggest` with a new `--out`, and book the answered meetings. A meeting claimed by two projects is listed here too: ask which one.
+   **Meetings no project claims: always ask, never book them silently and never leave them unmentioned.** Ask the user with `ask_user_question`, one question per meeting, in batches of at most 4 per call, with the options: a configured project, internal (No-Dev & Workshops), skip. Never ask the user to save a one-off meeting in `~/.config/moco/projects.json`: book the answered meeting as a manual row in the final file and say so in the preview notes. Show config lines (a keyword on the project, or a `meetingRules` entry) only if the user asks for them. A meeting claimed by two projects is listed here too: ask which one.
    Known answers (2026-11-19) are already in the user's config as rules. If one of these meetings is listed as unclaimed again, the rule is missing: still ask. The answers were: Weekly: eCommerce is skipped; Taschenrechner is KI Gremium (Mate project); Nosto topics are Grüne Erde; a bare "Abstimmung" is internal (No-Dev & Workshops); Blocker: Mate CLI / Agentic Workflow is skipped.
 5. Descriptions are German (see the Teamwoche rules). `suggest` writes English titles, so write a new file with the same rows and only the `description` values translated to German, and run the Write rule on that file. Never edit the file `suggest` wrote. For any other change, fix the meetings file and run `suggest` again with a new `--out`.
 
@@ -94,7 +94,13 @@ Use when the user says "log hours". `suggest` only writes files; booking still g
 
 Source: the user's internal booking guide (section 4.2/4.3), confirmed 2026-11-19.
 
-- Teamwoche: the guide says max 8h/day counts, but the user books every real hour. Do not cap days.
+- Day cap: never cap days, except EON (see the EON rule).
+- EON rule (confirmed 2026-11-25): book EON as 4:00 per day, never 8:00. The description is only the EON ticket numbers (EDGWEB-xxxx), nothing else. Red EON calendar meetings are skipped, not booked. The 8h/day cap applies to EON only.
+- EON tickets: take them per day from the Pi and Claude Code session logs of the EON folders (~/Projects/UQ/EON*), propose them per day, and let the user confirm. Do not ask the user to type them.
+- `suggest` cannot do the fixed EON 4:00 rule. Write a new final file: replace the EON rows with 4:00 and ticket-only descriptions, keep the other rows, translate descriptions to German, and say which rows differ from `suggest`.
+- Meeting times in a screenshot only matter by day. A weekly such as "DevOps - Weekly" books 30 min when the user says so.
+- Only book days up to today. Say that future days are not booked.
+- One entry per project per day (confirmed 2026-11-25): merge the rows of a project-day from `suggest`, meetings, and manual rows into one row. Add the hours (as `h:mm`) and join the descriptions with ", ", without repeats. Do this in the final file, after the German translation.
 - NoDev / Schulungen / Web & Wine: prep time and the event itself go on project "No-Dev & Workshops" (P22028), task "[offsite] Umsetzung / Implementierung". Book the event with the same times as the Outlook appointment.
 - During an event, customer topics go on the customer's project; internal topics on "No-Dev & Workshops".
 - Booked on No-Dev & Workshops: kick-off, blockers, workshops, event travel, the Christmas party.
@@ -110,7 +116,7 @@ Source: the user's internal booking guide (section 4.2/4.3), confirmed 2026-11-1
 Applies to `add`, `update`, and `delete`.
 
 1. Run `add --file <path>` (or `update --file <path>`, or `delete --from D --to D`) without `--confirm`. It prints a preview and `confirm: <code>`. Nothing is written or deleted yet.
-2. Show the preview verbatim and ask the user with `ask_user_question`: book (or delete) these entries, yes or no. For `delete`, say that deleted entries cannot be restored.
+2. Print the full preview verbatim in the chat message that contains the question, as a code block with the total and the confirm code. The question dialog alone is not enough; the user must see every entry before answering. Then ask with `ask_user_question`: book (or delete) these entries, yes or no. For `delete`, say that deleted entries cannot be restored.
 3. Only on an explicit "yes" in this turn, rerun the identical command with `--confirm <code>`. Do not edit the file in between. If MOCO changed since the preview, the code no longer matches and nothing happens: preview again.
 4. Show the stored (or deleted) entries the script prints. One approval covers one preview.
 5. Spawned by another agent (no human in this session): never run `--confirm`. Return the preview and the code to the parent.
