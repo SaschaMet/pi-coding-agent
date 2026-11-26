@@ -88,7 +88,7 @@ function piSession(cwd: string, evs: PiEv[], opts: { title?: string; recapAt?: s
 type ClaudeKind = "prompt" | "assistant" | "tool" | "meta" | "side";
 type ClaudeEv = string | { at: string; kind: ClaudeKind };
 
-function claudeSession(cwd: string, evs: ClaudeEv[], opts: { title?: string; noise?: string[] } = {}): string {
+function claudeSession(cwd: string, evs: ClaudeEv[], opts: { title?: string; noise?: string[]; entrypoint?: string } = {}): string {
 	const lines: unknown[] = [];
 	for (const ev of evs) {
 		const e = typeof ev === "string" ? { at: ev, kind: "prompt" as const } : ev;
@@ -96,6 +96,7 @@ function claudeSession(cwd: string, evs: ClaudeEv[], opts: { title?: string; noi
 		lines.push({
 			type: user ? "user" : "assistant",
 			cwd,
+			...(opts.entrypoint !== undefined ? { entrypoint: opts.entrypoint } : {}),
 			sessionId: "c1",
 			timestamp: iso(e.at),
 			...(e.kind === "tool" ? { toolUseResult: { stdout: "x" } } : {}),
@@ -410,6 +411,25 @@ describe("suggest: parallel work adds up", () => {
 		projects: [...CONFIG.projects, { project: "Website Extra", task: "Extra work", folders: ["~/work/extra"] }],
 	};
 	const raw = (t: ReturnType<typeof setup>, project: string) => t.stdout().match(new RegExp(`${project}[^\\n]*raw (\\d+) min`))?.[1];
+
+	it("does not add claude-bridge SDK logs as a parallel session", async () => {
+		const pis = piSession(A, everyFifteen("10:00", "11:00"));
+		const sdk = claudeSession(A, everyFifteen("10:05", "10:50"), { entrypoint: "sdk-ts" });
+		const t = setup({ sessions: [pi("a", pis), claude("c", sdk)] });
+		expect(await t.suggest()).toBe(0);
+		expect(raw(t, "Website Relaunch")).toBe("60");
+	});
+
+	it("still adds an interactive claude session (entrypoint cli) in parallel", async () => {
+		const t = setup({
+			sessions: [
+				pi("a", piSession(A, everyFifteen("10:00", "11:00"))),
+				claude("c", claudeSession(A, everyFifteen("10:05", "10:50"), { entrypoint: "cli" })),
+			],
+		});
+		expect(await t.suggest()).toBe(0);
+		expect(Number(raw(t, "Website Relaunch"))).toBeGreaterThan(60);
+	});
 
 	it("[AC1] books the sum of three parallel primary sessions of one project", async () => {
 		// Offset by 5 minutes: files with identical timestamps count once (resumed-log dedupe).

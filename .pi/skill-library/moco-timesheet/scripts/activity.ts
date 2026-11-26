@@ -260,7 +260,9 @@ export function parseClaudeSession(text: string, session?: string): ParsedLog {
 				continue;
 			}
 			const typed = line.type === "user" && line.toolUseResult === undefined && line.isMeta !== true && line.isSidechain !== true;
-			events.push({ at, cwd: nfc(line.cwd), source: "claude", prompt: typed, ...(line.isSidechain === true || session === undefined ? {} : { session }) });
+			// SDK-driven logs (claude-bridge) mirror a Pi session already counted; they extend windows but are no parallel session.
+			const helper = line.isSidechain === true || (typeof line.entrypoint === "string" && line.entrypoint.startsWith("sdk"));
+			events.push({ at, cwd: nfc(line.cwd), source: "claude", prompt: typed, ...(helper || session === undefined ? {} : { session }) });
 		}
 	}
 	return { events: withTitle(events, title), skipped };
