@@ -137,6 +137,17 @@ Extraction and profile refreshes call `grunt` on iqRouter, the same link pi alre
 | `retainSessions` | `true` (each session's transcript is stored) | `false` |
 | mental model `min_refresh_interval_seconds` | `3600` | larger |
 
+The server side has its own limits in `hindsight-compose.yml`. Change them there, then run `npm run hindsight:down && npm run hindsight:up`:
+
+| Variable | Hindsight default | This setup | Why |
+| --- | --- | --- | --- |
+| `HINDSIGHT_API_WORKER_MAX_SLOTS` | `10` | `3` | at most 3 background jobs at once |
+| `HINDSIGHT_API_WORKER_CONSOLIDATION_RESERVED_SLOTS` | `2` | `1` | leaves memory saving 2 of the 3 slots |
+| `HINDSIGHT_API_LLM_MAX_CONCURRENT` | `32` | `3` | caps parallel `grunt` calls; one job can fan out several |
+| `HINDSIGHT_API_LLM_REASONING_EFFORT` | not sent (full reasoning) | `low` | shorter calls; may extract fewer facts |
+
+Set on 2026-11-26. iqRouter answered `503 busy` ("llm backends oversubscribed"), and calls ran past Hindsight's 120 s per-call timeout: 598 timeouts in one hour, with 10 jobs and 19 open connections. On a 3000-char chunk, `grunt` took 62 s at full reasoning and 25-29 s at `low`.
+
 ## Upgrades
 
 - **Server:** check the newest release, change the `image:` tag in `hindsight-compose.yml` (never `:latest`), then `npm run hindsight:down && npm run hindsight:up`. Re-run the health and auth checks. The image tag is `1.2.3` for GitHub release `v1.2.3`.
