@@ -619,7 +619,7 @@ async function readEvents(deps: Deps, from: string): Promise<{ events: ActivityE
 	for (const { dir, parse } of SESSION_DIRS) {
 		for (const file of await deps.listFiles(`${deps.home}/${dir}`, ".jsonl")) {
 			if (file.mtimeMs < since) continue;
-			const parsed = parse(await deps.readFile(file.path));
+			const parsed = parse(await deps.readFile(file.path), file.path);
 			for (const e of parsed.events) events.push(e);
 			skipped += parsed.skipped;
 		}
@@ -637,13 +637,6 @@ function suggestReport(report: DayReport, from: string, to: string, skipped: num
 	section("Work:", report.rows.map((r) => `${who(r)}  raw ${mins(r.rawMinutes)} min  booked ${hm(r.bookedMinutes * 60)}`));
 	section("Skipped, MOCO already has an own entry that day:", booked);
 	section("Left out (rounds to 0):", report.dropped.map((r) => `${who(r)}  raw ${mins(r.rawMinutes)} min  dropped`));
-	section(
-		"Shared with unmapped folders:",
-		report.rows
-			.concat(report.dropped)
-			.filter((r) => r.lostToUnmappedMinutes > 0)
-			.map((r) => `${r.date}  ${r.entry.project}  ${mins(r.lostToUnmappedMinutes)} min went to unmapped activity`),
-	);
 	section(
 		"Meeting time removed from log time:",
 		report.cuts.map((c) => `${c.date}  ${c.title}  ${c.entry.project}  ${mins(c.minutes)} min`),

@@ -38,6 +38,15 @@ const PROJECTS = [
 		customer: { id: 2, name: "Beta" },
 		tasks: [{ id: 2001, name: "Support", active: true, billable: false }],
 	},
+	{
+		id: 300,
+		identifier: "P003",
+		name: "Website Extra",
+		active: true,
+		billable: true,
+		customer: { id: 3, name: "Gamma" },
+		tasks: [{ id: 3001, name: "Extra work", active: true, billable: true }],
+	},
 ];
 
 const CONFIG = {
@@ -50,6 +59,7 @@ const CONFIG = {
 
 const A = `${HOME}/work/relaunch`;
 const B = `${HOME}/work/support`;
+const C = `${HOME}/work/extra`;
 const UNMAPPED = `${HOME}/private/other`;
 const UNMAPPED2 = `${HOME}/private/other2`;
 
@@ -78,7 +88,7 @@ function piSession(cwd: string, evs: PiEv[], opts: { title?: string; recapAt?: s
 type ClaudeKind = "prompt" | "assistant" | "tool" | "meta" | "side";
 type ClaudeEv = string | { at: string; kind: ClaudeKind };
 
-function claudeSession(cwd: string, evs: ClaudeEv[], opts: { title?: string; noise?: string[] } = {}): string {
+function claudeSession(cwd: string, evs: ClaudeEv[], opts: { title?: string; noise?: string[]; entrypoint?: string } = {}): string {
 	const lines: unknown[] = [];
 	for (const ev of evs) {
 		const e = typeof ev === "string" ? { at: ev, kind: "prompt" as const } : ev;
@@ -86,6 +96,7 @@ function claudeSession(cwd: string, evs: ClaudeEv[], opts: { title?: string; noi
 		lines.push({
 			type: user ? "user" : "assistant",
 			cwd,
+			...(opts.entrypoint !== undefined ? { entrypoint: opts.entrypoint } : {}),
 			sessionId: "c1",
 			timestamp: iso(e.at),
 			...(e.kind === "tool" ? { toolUseResult: { stdout: "x" } } : {}),
@@ -275,7 +286,7 @@ describe("suggest: time windows and rounding", () => {
 		expect(t.stdout()).toMatch(/Website Relaunch[^\n]*\b30\b/);
 	});
 
-	it("counts overlapping sessions of Pi and Claude Code once", async () => {
+	it("adds up overlapping sessions of Pi and Claude Code", async () => {
 		const t = setup({
 			sessions: [
 				pi("a", piSession(A, [at("09:00"), at("09:10")])),
@@ -284,11 +295,9 @@ describe("suggest: time windows and rounding", () => {
 			],
 		});
 		expect(await t.suggest()).toBe(0);
-		// 30 minutes of wall clock; adding the sessions separately would give 40 and round to 30 as well,
-		// so the report's raw figure is the check.
+		// Merged 30 + sessions 10 + 15 + 15 - union 30 = 40 raw; 40 rounds to 30.
 		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 30`]);
-		expect(t.stdout()).toMatch(/Website Relaunch[^\n]*\b30\b/);
-		expect(t.stdout()).not.toMatch(/Website Relaunch[^\n]*\b40\b/);
+		expect(t.stdout()).toMatch(/Website Relaunch[^\n]*raw 40 min/);
 	});
 
 	it("rounds each row to the nearest 30 minutes, half up, and lists a zero row as dropped", async () => {
@@ -396,67 +405,103 @@ describe("suggest: mapping folders to projects", () => {
 	});
 });
 
-describe("suggest: sharing minutes between parties", () => {
-	it("splits overlapping minutes of two mapped projects equally", async () => {
+describe("suggest: parallel work adds up", () => {
+	const CONFIG3 = {
+		...CONFIG,
+		projects: [...CONFIG.projects, { project: "Website Extra", task: "Extra work", folders: ["~/work/extra"] }],
+	};
+	const raw = (t: ReturnType<typeof setup>, project: string) => t.stdout().match(new RegExp(`${project}[^\\n]*raw (\\d+) min`))?.[1];
+
+	it("does not add claude-bridge SDK logs as a parallel session", async () => {
+		const pis = piSession(A, everyFifteen("10:00", "11:00"));
+		const sdk = claudeSession(A, everyFifteen("10:05", "10:50"), { entrypoint: "sdk-ts" });
+		const t = setup({ sessions: [pi("a", pis), claude("c", sdk)] });
+		expect(await t.suggest()).toBe(0);
+		expect(raw(t, "Website Relaunch")).toBe("60");
+	});
+
+	it("still adds an interactive claude session (entrypoint cli) in parallel", async () => {
 		const t = setup({
 			sessions: [
 				pi("a", piSession(A, everyFifteen("10:00", "11:00"))),
-				pi("b", piSession(B, everyFifteen("10:30", "11:30"))),
+				claude("c", claudeSession(A, everyFifteen("10:05", "10:50"), { entrypoint: "cli" })),
 			],
 		});
 		expect(await t.suggest()).toBe(0);
-		expect(t.stdout()).toMatch(/Website Relaunch[^\n]*\b45\b/);
-		expect(t.stdout()).toMatch(/Website Support[^\n]*\b45\b/);
+		expect(Number(raw(t, "Website Relaunch"))).toBeGreaterThan(60);
+	});
+
+	it("[AC1] books the sum of three parallel primary sessions of one project", async () => {
+		// Offset by 5 minutes: files with identical timestamps count once (resumed-log dedupe).
+		const t = setup({
+			sessions: [
+				pi("a", piSession(A, everyFifteen("10:00", "12:00"))),
+				pi("b", piSession(A, everyFifteen("10:05", "12:05"))),
+				claude("c", claudeSession(A, everyFifteen("10:10", "12:10"))),
+			],
+		});
+		expect(await t.suggest()).toBe(0);
+		expect(t.rows()).toHaveLength(1);
+		expect(t.rows().map(minutes)).toEqual([360]);
+		expect(raw(t, "Website Relaunch")).toBe("360");
+	});
+
+	it("[AC2] does not split overlapping minutes of two mapped projects", async () => {
+		const t = setup({
+			sessions: [pi("a", piSession(A, everyFifteen("10:00", "11:00"))), pi("b", piSession(B, everyFifteen("10:30", "11:30")))],
+		});
+		expect(await t.suggest()).toBe(0);
+		expect(raw(t, "Website Relaunch")).toBe("60");
+		expect(raw(t, "Website Support")).toBe("60");
 		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 60`, `${D} Website Support 60`]);
 	});
 
-	it("gives a share of overlapping time to unmapped activity and reports the dropped minutes", async () => {
-		const t = setup({
-			sessions: [
-				pi("a", piSession(A, everyFifteen("10:00", "11:00"))),
-				pi("u", piSession(UNMAPPED, everyFifteen("10:30", "11:30"))),
-			],
-		});
+	it("[AC2] books the full time of three fully parallel projects", async () => {
+		const span = everyFifteen("10:00", "12:00");
+		const t = setup({ config: CONFIG3, sessions: [pi("a", piSession(A, span)), pi("b", piSession(B, span)), pi("c", piSession(C, span))] });
 		expect(await t.suggest()).toBe(0);
-		expect(t.stdout()).toMatch(/Website Relaunch[^\n]*\b45\b/);
-		const dropped = t
-			.stdout()
-			.split("\n")
-			.find((l) => /unmapped/i.test(l) && l.includes("Website Relaunch") && l.includes(D) && /\b15\b/.test(l));
-		expect(dropped).toBeDefined();
-		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 60`]);
+		expect(summary(t.rows())).toEqual([`${D} Website Extra 120`, `${D} Website Relaunch 120`, `${D} Website Support 120`]);
 	});
 
-	it("reports only the minutes a project lost to unmapped activity when two mapped projects share too", async () => {
-		// 30 minutes, three parties: 10 each. Without the unmapped party each project would get 15, so it lost 5.
+	it("[AC3] keeps the full time next to an unmapped folder and still lists the folder with its minutes", async () => {
+		const t = setup({
+			sessions: [pi("a", piSession(A, everyFifteen("10:00", "11:00"))), pi("u", piSession(UNMAPPED, everyFifteen("10:30", "11:30")))],
+		});
+		expect(await t.suggest()).toBe(0);
+		expect(raw(t, "Website Relaunch")).toBe("60");
+		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 60`]);
+		const line = t.stdout().split("\n").find((l) => l.includes(UNMAPPED));
+		expect(line).toBeDefined();
+		expect(line).toMatch(/\b60\b/);
+		expect(t.stdout()).not.toMatch(/unmapped activity|Shared with unmapped/i);
+	});
+
+	it("keeps each project's full time next to another project and an unmapped folder, with no lost line", async () => {
 		const span = everyFifteen("10:00", "10:30");
 		const t = setup({ sessions: [pi("a", piSession(A, span)), pi("b", piSession(B, span)), pi("u", piSession(UNMAPPED, span))] });
 		expect(await t.suggest()).toBe(0);
-		const lostLines = t
-			.stdout()
-			.split("\n")
-			.filter((l) => /unmapped/i.test(l) && l.includes(D) && /Website (Relaunch|Support)/.test(l));
-		expect(lostLines.length).toBeGreaterThan(0);
-		for (const line of lostLines) {
-			expect(line).toMatch(/\b5 min/);
-			expect(line).not.toMatch(/\b10 min/);
-		}
+		expect(raw(t, "Website Relaunch")).toBe("30");
+		expect(raw(t, "Website Support")).toBe("30");
+		expect(t.stdout()).not.toMatch(/unmapped activity|Shared with unmapped|lost/i);
 	});
 
-	it("counts all unmapped folders together as one party", async () => {
-		// 135 minutes: three parties give 45 each (books 1:00); four parties would give 33.75 (books 0:30).
+	it("two unmapped folders take nothing from two mapped projects", async () => {
 		const span = everyFifteen("10:00", "12:15");
 		const t = setup({
-			sessions: [
-				pi("a", piSession(A, span)),
-				pi("b", piSession(B, span)),
-				pi("u1", piSession(UNMAPPED, span)),
-				pi("u2", piSession(UNMAPPED2, span)),
-			],
+			sessions: [pi("a", piSession(A, span)), pi("b", piSession(B, span)), pi("u1", piSession(UNMAPPED, span)), pi("u2", piSession(UNMAPPED2, span))],
 		});
 		expect(await t.suggest()).toBe(0);
-		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 60`, `${D} Website Support 60`]);
-		expect(t.stdout()).toMatch(/Website Relaunch[^\n]*\b45\b/);
+		expect(raw(t, "Website Relaunch")).toBe("135");
+		expect(raw(t, "Website Support")).toBe("135");
+		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 150`, `${D} Website Support 150`]);
+	});
+
+	it("counts two primary files that carry the same timestamps once", async () => {
+		const span = everyFifteen("10:00", "11:00");
+		const t = setup({ sessions: [pi("a", piSession(A, span)), pi("b", piSession(A, span))] });
+		expect(await t.suggest()).toBe(0);
+		expect(raw(t, "Website Relaunch")).toBe("60");
+		expect(t.rows().map(minutes)).toEqual([60]);
 	});
 });
 
@@ -674,6 +719,32 @@ describe("suggest: git commits", () => {
 		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 30`]);
 	});
 
+	it("[AC4] spawned sessions and commits add no parallel time to one primary session", async () => {
+		const span = everyFifteen("10:00", "11:00");
+		const t = setup({
+			sessions: [pi("a", piSession(A, span)), pi("s", piSession(A, everyFifteen("10:05", "10:50"), { parent: true }))],
+			repos: [REPO_A],
+			commits: [
+				{ repo: REPO_A, email: ME, line: commitLine("10:20", "One") },
+				{ repo: REPO_A, email: ME, line: commitLine("10:40", "Two") },
+			],
+		});
+		expect(await t.suggest()).toBe(0);
+		expect(t.stdout()).toMatch(/Website Relaunch[^\n]*raw 60 min/);
+		expect(t.rows().map(minutes)).toEqual([60]);
+	});
+
+	it("[AC4] a commit after the last event of the session still extends the window", async () => {
+		const span = everyFifteen("10:00", "11:00");
+		const t = setup({
+			sessions: [pi("a", piSession(A, span)), pi("s", piSession(A, everyFifteen("10:05", "10:50"), { parent: true }))],
+			repos: [REPO_A],
+			commits: [{ repo: REPO_A, email: ME, line: commitLine("11:15", "Late") }],
+		});
+		expect(await t.suggest()).toBe(0);
+		expect(t.stdout()).toMatch(/Website Relaunch[^\n]*raw 75 min/);
+	});
+
 	it("takes subjects of the user's commits only, and puts them in the description", async () => {
 		const t = setup({
 			sessions: [pi("a", piSession(A, [at("09:00"), at("09:15"), at("09:30")], { title: "Fix cart bug" }))],
@@ -815,17 +886,33 @@ describe("suggest: meetings file", () => {
 		expect(line).toMatch(/\b60\b/);
 	});
 
-	it("removes each project's own overlapped time before the rest is shared", async () => {
-		// Meeting 10:00-11:00 takes 60 of A (10:00-11:30) and 30 of B (10:30-11:30); 11:00-11:30 is shared 15/15.
+	it("removes each project's own overlapped time and does not split the rest", async () => {
+		// Meeting 10:00-11:00 takes 60 of A (10:00-11:30) and 30 of B (10:30-11:30); each keeps its own 30.
 		const t = setupM(
 			[meet("10:00", "11:00", "Dentist")],
 			[pi("a", piSession(A, everyFifteen("10:00", "11:30"))), pi("b", piSession(B, everyFifteen("10:30", "11:30")))],
 		);
 		expect(await t.suggest()).toBe(0);
 		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 30`, `${D} Website Support 30`]);
+		expect(t.stdout()).toMatch(/Website Relaunch[^\n]*raw 30\b/);
+		expect(t.stdout()).toMatch(/Website Support[^\n]*raw 30\b/);
 		const removed = t.stdout().split("\n").filter((l) => l.includes("Dentist"));
 		expect(removed.some((l) => l.includes("Website Relaunch") && /\b60\b/.test(l))).toBe(true);
 		expect(removed.some((l) => l.includes("Website Support") && /\b30\b/.test(l))).toBe(true);
+	});
+
+	it("[AC5] cuts a meeting out of three parallel sessions: work row 3:00 and its own meeting row 1:00", async () => {
+		const t = setupM(
+			[meet("10:30", "11:30", "Relaunch sync")],
+			[
+				pi("a", piSession(A, everyFifteen("10:00", "12:00"))),
+				pi("b", piSession(A, everyFifteen("10:05", "12:05"))),
+				claude("c", claudeSession(A, everyFifteen("10:10", "12:10"))),
+			],
+		);
+		expect(await t.suggest()).toBe(0);
+		expect(t.rows().map((r) => `${r.task}/${minutes(r)}`).sort()).toEqual(["Development/180", "Meetings/60"]);
+		expect(t.stdout()).toMatch(/Website Relaunch[^\n]*raw 180 min/);
 	});
 
 	it("merges overlapping meetings of one project and rounds the meeting row on its own", async () => {
