@@ -12,6 +12,9 @@ export interface ActivityEvent {
 	source: "pi" | "claude" | "git";
 	// True only for a message the user typed; tool output, meta lines and spawned-session input are not.
 	prompt: boolean;
+	// Log file of a primary session (one the user drives). Absent for git commits, spawned sessions and
+	// sidechain lines: those extend work windows but never add parallel time.
+	session?: string;
 	// Session title: the only text from a log that may reach a description.
 	note?: string;
 }
@@ -48,7 +51,6 @@ export interface DayRow {
 	rawMinutes: number;
 	bookedMinutes: number;
 	description: string;
-	lostToUnmappedMinutes: number;
 	agentOnlyMinutes: number;
 	kind: "work" | "meeting";
 	// meetingTask for a meeting row when the project has one, else the normal task.
@@ -214,7 +216,7 @@ function withTitle(events: ActivityEvent[], title: string | undefined): Activity
 
 const cleanTitle = (value: unknown): string | undefined => (isText(value) ? value.replace(/\s+/g, " ").trim() : undefined);
 
-export function parsePiSession(text: string): ParsedLog {
+export function parsePiSession(text: string, session?: string): ParsedLog {
 	const { lines, skipped: bad } = jsonLines(text);
 	let skipped = bad;
 	let cwd: string | undefined;
@@ -237,13 +239,13 @@ export function parsePiSession(text: string): ParsedLog {
 			}
 			if (cwd === undefined) continue;
 			// A session another session started carries that session's task text as "user" input.
-			events.push({ at, cwd, source: "pi", prompt: role === "user" && !spawned });
+			events.push({ at, cwd, source: "pi", prompt: role === "user" && !spawned, ...(spawned || session === undefined ? {} : { session }) });
 		}
 	}
 	return { events: withTitle(events, title), skipped };
 }
 
-export function parseClaudeSession(text: string): ParsedLog {
+export function parseClaudeSession(text: string, session?: string): ParsedLog {
 	const { lines, skipped: bad } = jsonLines(text);
 	let skipped = bad;
 	let title: string | undefined;
@@ -258,7 +260,7 @@ export function parseClaudeSession(text: string): ParsedLog {
 				continue;
 			}
 			const typed = line.type === "user" && line.toolUseResult === undefined && line.isMeta !== true && line.isSidechain !== true;
-			events.push({ at, cwd: nfc(line.cwd), source: "claude", prompt: typed });
+			events.push({ at, cwd: nfc(line.cwd), source: "claude", prompt: typed, ...(line.isSidechain === true || session === undefined ? {} : { session }) });
 		}
 	}
 	return { events: withTitle(events, title), skipped };
@@ -324,16 +326,14 @@ function midnightAfter(ms: number): number {
 	return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
 }
 
-const UNMAPPED = -1;
-
 interface Point {
 	at: number;
 	party: number;
 	delta: 1 | -1;
 }
 
-// Wall-clock time is handed out once: each stretch where several parties are active is split equally.
-function share(parties: Map<number, [number, number][]>): { raw: Map<string, number>; lost: Map<string, number> } {
+// Used for meeting rows only: where meetings of several projects overlap, the stretch is split equally.
+function share(parties: Map<number, [number, number][]>): Map<string, number> {
 	const points: Point[] = [];
 	for (const [party, spans] of parties) {
 		for (const [start, end] of spans) {
@@ -342,11 +342,10 @@ function share(parties: Map<number, [number, number][]>): { raw: Map<string, num
 	}
 	points.sort((a, b) => a.at - b.at);
 	const raw = new Map<string, number>();
-	const lost = new Map<string, number>();
 	const active = new Set<number>();
-	const add = (map: Map<string, number>, party: number, day: string, ms: number) => {
+	const add = (party: number, day: string, ms: number) => {
 		const key = `${party}|${day}`;
-		map.set(key, (map.get(key) ?? 0) + ms);
+		raw.set(key, (raw.get(key) ?? 0) + ms);
 	};
 	let i = 0;
 	let cursor = points.length > 0 ? points[0].at : 0;
@@ -357,11 +356,7 @@ function share(parties: Map<number, [number, number][]>): { raw: Map<string, num
 			const end = Math.min(now, midnightAfter(cursor));
 			const each = (end - cursor) / active.size;
 			const day = dayKey(cursor);
-			for (const party of active) {
-				add(raw, party, day, each);
-				// Loss is the gap to the share the party would have had without the unmapped party: T/(n-1) - T/n.
-				if (party !== UNMAPPED && active.has(UNMAPPED)) add(lost, party, day, each / (active.size - 1));
-			}
+			for (const party of active) add(party, day, each);
 			cursor = end;
 		}
 		cursor = now;
@@ -371,7 +366,7 @@ function share(parties: Map<number, [number, number][]>): { raw: Map<string, num
 			else active.delete(p.party);
 		}
 	}
-	return { raw, lost };
+	return raw;
 }
 
 // Longest stretch, per window, between a typed prompt and the next one (or the window's end).
@@ -504,17 +499,66 @@ function cutOut(spans: Span[], a: number, b: number): Span[] {
 	return out.filter(([s, e]) => e > s);
 }
 
-// A meeting beats log time: it is cut from every party's windows before the rest is shared.
-function cutMeetings(spans: Map<number, Span[]>, meetings: Meeting[], map: ProjectMap): MeetingCut[] {
+// Work windows of one project: everything it logged merged, plus each primary session on its own.
+interface ProjectSpans {
+	merged: Span[];
+	sessions: Span[][];
+}
+
+const unionOfSessions = (p: ProjectSpans) => union(p.sessions.flat());
+
+// A meeting beats log time: it is cut from the merged windows and every session's windows before measuring.
+// Minutes removed = what the project no longer books: merged + sessions - union of sessions.
+function cutMeetings(spans: Map<number, ProjectSpans>, meetings: Meeting[], map: ProjectMap): MeetingCut[] {
 	const cuts: MeetingCut[] = [];
 	for (const m of meetings) {
-		for (const [party, list] of spans) {
-			const removed = overlap(list, m.start, m.end) / 60_000;
-			if (removed > 0 && party !== UNMAPPED) cuts.push({ date: m.date, title: m.title, entry: map.projects[party], minutes: removed });
-			spans.set(party, cutOut(list, m.start, m.end));
+		for (const [party, p] of spans) {
+			const sessions = p.sessions.reduce((sum, list) => sum + overlap(list, m.start, m.end), 0);
+			const removed = (overlap(p.merged, m.start, m.end) + sessions - overlap(unionOfSessions(p), m.start, m.end)) / 60_000;
+			if (removed > 0) cuts.push({ date: m.date, title: m.title, entry: map.projects[party], minutes: removed });
+			p.merged = cutOut(p.merged, m.start, m.end);
+			p.sessions = p.sessions.map((list) => cutOut(list, m.start, m.end));
 		}
 	}
 	return cuts;
+}
+
+// Milliseconds of the spans per local date, split at midnight; added to `into` with the given sign.
+function perDay(spans: Span[], sign: 1 | -1, into: Map<string, number>): void {
+	for (const [start, end] of spans) {
+		for (let cursor = start; cursor < end; ) {
+			const stop = Math.min(end, midnightAfter(cursor));
+			const day = dayKey(cursor);
+			into.set(day, (into.get(day) ?? 0) + sign * (stop - cursor));
+			cursor = stop;
+		}
+	}
+}
+
+// Merged windows + parallel extra, where extra = sum of the session windows - their union.
+function workMs(p: ProjectSpans): Map<string, number> {
+	const out = new Map<string, number>();
+	perDay(p.merged, 1, out);
+	for (const list of p.sessions) perDay(list, 1, out);
+	perDay(unionOfSessions(p), -1, out);
+	return out;
+}
+
+// An event already seen in an earlier primary session (a resumed or copied log) is a helper: it counts once.
+function sessionWindows(events: ActivityEvent[]): Span[][] {
+	const owner = new Map<string, string>();
+	const bySession = new Map<string, number[]>();
+	for (const e of events) {
+		if (e.session === undefined) continue;
+		const key = `${e.source}|${e.at}`;
+		const first = owner.get(key) ?? e.session;
+		owner.set(key, first);
+		if (first !== e.session) continue;
+		const list = bySession.get(e.session);
+		if (list) list.push(e.at);
+		else bySession.set(e.session, [e.at]);
+	}
+	return [...bySession.values()].map((times) => windows(times));
 }
 
 function meetingRows(meetings: Meeting[], map: ProjectMap, unassigned: Meeting[]): DayRow[] {
@@ -538,7 +582,7 @@ function meetingRows(meetings: Meeting[], map: ProjectMap, unassigned: Meeting[]
 		partyOf.set(key, party);
 		parties.set(party, union(groups.get(key)!.list.map((m): Span => [m.start, m.end])));
 	});
-	const { raw } = share(parties);
+	const raw = share(parties);
 	return [...groups.entries()].map(([key, { entry, date, list }]): DayRow => {
 		const rawMinutes = (raw.get(`${partyOf.get(key)}|${date}`) ?? 0) / 60_000;
 		return {
@@ -547,7 +591,6 @@ function meetingRows(meetings: Meeting[], map: ProjectMap, unassigned: Meeting[]
 			rawMinutes,
 			bookedMinutes: roundMinutes(rawMinutes),
 			description: joinTitles(list.map((m) => m.title)),
-			lostToUnmappedMinutes: 0,
 			agentOnlyMinutes: 0,
 			kind: "meeting",
 			task: entry.meetingTask ?? entry.task,
@@ -562,39 +605,37 @@ export function buildDays(input: BuildInput): DayReport {
 	const folderEvents = new Map<string, ActivityEvent[]>();
 	for (const e of input.events) {
 		const entry = projectFor(e.cwd, map);
-		const party = entry ? map.projects.indexOf(entry) : UNMAPPED;
-		const list = byParty.get(party);
-		if (list) list.push(e);
-		else byParty.set(party, [e]);
-		if (!entry && inRange(dayKey(e.at))) {
+		if (entry) {
+			const party = map.projects.indexOf(entry);
+			const list = byParty.get(party);
+			if (list) list.push(e);
+			else byParty.set(party, [e]);
+		} else if (inRange(dayKey(e.at))) {
 			const f = folderEvents.get(e.cwd);
 			if (f) f.push(e);
 			else folderEvents.set(e.cwd, [e]);
 		}
 	}
 
-	const spans = new Map<number, [number, number][]>();
-	for (const [party, events] of byParty) spans.set(party, windows(events.map((e) => e.at)));
+	const spans = new Map<number, ProjectSpans>();
+	for (const [party, events] of byParty) spans.set(party, { merged: windows(events.map((e) => e.at)), sessions: sessionWindows(events) });
 	// A skipped meeting is ignored whole: it books nothing, is not reported, and takes no log time away.
 	const meetings = (input.meetings ?? []).filter((m) => inRange(m.date) && !meetingSkipped(m.title, map)).sort((a, b) => a.start - b.start);
 	const cuts = cutMeetings(spans, meetings, map);
-	const { raw, lost } = share(spans);
 
 	const rows: DayRow[] = [];
 	const dropped: DayRow[] = [];
 	for (const [party, events] of byParty) {
-		if (party === UNMAPPED) continue;
 		const flags = agentOnly(events);
-		const days = new Set([...raw.keys()].filter((k) => k.startsWith(`${party}|`)).map((k) => k.slice(String(party).length + 1)));
-		for (const day of [...days].filter(inRange)) {
-			const rawMinutes = (raw.get(`${party}|${day}`) ?? 0) / 60_000;
+		const work = workMs(spans.get(party)!);
+		for (const day of [...work.keys()].filter(inRange)) {
+			const rawMinutes = (work.get(day) ?? 0) / 60_000;
 			const row: DayRow = {
 				date: day,
 				entry: map.projects[party],
 				rawMinutes,
 				bookedMinutes: roundMinutes(rawMinutes),
 				description: describe(events.filter((e) => dayKey(e.at) === day)),
-				lostToUnmappedMinutes: (lost.get(`${party}|${day}`) ?? 0) / 60_000,
 				agentOnlyMinutes: (flags.get(day) ?? 0) / 60_000,
 				kind: "work",
 				task: map.projects[party].task,
