@@ -20,7 +20,7 @@ Structural overview of the system. Read before any change to understand componen
 | Secrets Management | `src/secrets.ts` | Scoped secret resolution: checks `process.env` first, then falls back to cached `.env` parsing |
 | Session Events | `src/session-established-event.ts` | Type augmentation for `session_established` events (new/resume) emitted by the extension runner |
 | PI Configuration | `.pi/` | Project-local PI settings, skills, agents, extensions, and documentation |
-| Subagent Roles | `.pi/agents/` | Role definitions for `@tintinweb/pi-subagents` (generic-readonly, generic-worker, etc.) |
+| Subagent Roles | `.pi/agents/` | Role definitions for `@tintinweb/pi-subagents` (generic-readonly, generic-worker, copywriter, etc.) |
 | Skills | `.pi/skills/` | Project-local agent skills (`create-spec`, `code-review`, `create-plan`, `graphify`, `init-project`, `add-coding-standard`, …) |
 | Quality-Gate Extensions | `.pi/extensions/` | Tool-layer guardrail extensions: `gates` (workflow gates), `read/write-boundary-guard` (path boundaries), `model-whitelist`, `subagent-delegation-policy`, `rtk` (token-saving bash rewrite), `tools`, `debug`; shared helpers in `lib/` |
 | Config Sync | `scripts/sync-pi-config.ts` | Bidirectional sync of `.pi/` ↔ `~/.pi/agent/` with exclusions, managed-extension pruning, and `SYSTEM.md → CLAUDE.md` copy |
