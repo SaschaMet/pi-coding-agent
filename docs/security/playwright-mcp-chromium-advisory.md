@@ -6,7 +6,7 @@
 
 - Do not point `MCP_DOCKER_PLAYWRIGHT` at untrusted sites until `mcp/playwright:latest` ships `chromium-1255` or higher.
 - Why: the image's Chromium predates the Chrome 156 security fixes, and Playwright launches Chromium without its sandbox by default. A renderer exploit would then run as the container user, with no sandbox to escape.
-- Limit the blast radius: the server runs in a Docker container, is lazy-loaded (`lifecycle: "lazy"` in `.pi/mcp-adapter.json`), and gets no host mounts or secrets from this repo. Keep it that way.
+- Limit the blast radius: the server runs in a Docker container, is off by default (`enabled: false` in `.pi/mcp.json`; turn it on with `/mcp`), and gets no host mounts or secrets from this repo. Keep it that way.
 
 ## What was found (2026-11-21)
 

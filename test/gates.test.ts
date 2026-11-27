@@ -452,6 +452,41 @@ describe("gates extension", () => {
         expect(corrections(pi)).toHaveLength(0);
     });
 
+    it("asks git for up to 8 MiB of status output", async () => {
+        const pi = withGit(createFakePi(), { status: ["", ""] });
+        gatesExtension(pi as any);
+
+        await runAgent(pi, { assistantText: "Nothing." });
+
+        const statusCalls = (pi.exec as any).mock.calls.filter(
+            (call: any[]) => call[0] === "git" && call[1]?.includes("status"),
+        );
+        expect(statusCalls.length).toBeGreaterThan(0);
+        for (const call of statusCalls) {
+            expect(call[2]?.maxBuffer).toBe(8 * 1024 * 1024);
+        }
+    });
+
+    it("fails open when git status output was truncated", async () => {
+        const pi = createFakePi();
+        let statusCalls = 0;
+        pi.exec = vi.fn(async (command: string, args: string[] = []) => {
+            if (command === "git" && args.includes("rev-parse")) {
+                return { stdout: "true\n", stderr: "", code: 0, killed: false };
+            }
+            statusCalls += 1;
+            // Baseline is clean; the end-of-run listing would name a change but was cut off.
+            return statusCalls === 1
+                ? { stdout: "", stderr: "", code: 0, killed: false }
+                : { stdout: " M src/env.ts\n", stderr: "", code: 0, killed: false, truncated: true };
+        });
+        gatesExtension(pi as any);
+
+        await runAgent(pi, { assistantText: "Done." });
+
+        expect(corrections(pi)).toHaveLength(0);
+    });
+
     it("fails open when git errors out", async () => {
         const pi = createFakePi();
         pi.exec = vi.fn(async () => {

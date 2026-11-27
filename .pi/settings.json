@@ -1,11 +1,11 @@
 {
+    "$schema": "https://pi.dev/schemas/settings.schema.json",
     "defaultProvider": "iqRouter",
     "defaultModel": "grunt",
     "packages": [
         "npm:@tintinweb/pi-subagents",
         "./local-packages/pii-redaction.ts",
         "npm:@raquezha/noheadroom@latest",
-        "npm:pi-mcp-adapter",
         "npm:pi-spark",
         "npm:@juicesharp/rpiv-ask-user-question",
         "npm:@juicesharp/rpiv-todo",
@@ -16,9 +16,9 @@
         "npm:pi-compact-tools",
         "npm:pi-zentui"
     ],
-    "extensions": [
-        "-builtin:mcp"
-    ],
+    "extensions": [],
     "theme": "my-dark",
-    "hideThinkingBlock": true
+    "hideThinkingBlock": true,
+    "collapseChangelog": true,
+    "notices": { "cacheMisses": true, "cacheWarming": true, "compactionCosts": true, "reasoningDrops": true }
 }

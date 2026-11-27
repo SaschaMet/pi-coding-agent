@@ -1558,4 +1558,17 @@ describe("sync-pi-config", () => {
 			expect(result.stderr).toContain("Usage: tsx scripts/sync-pi-config.ts <pull|push> [--dry-run] [--allow-delete]");
 		});
 	});
+
+	it("does not delete target-only built-in MCP state files on push", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-mcp-state-");
+		fs.writeFileSync(path.join(globalAgentDir, "mcp-auth.json"), "{}");
+		fs.writeFileSync(path.join(globalAgentDir, "mcp.log"), "log");
+
+		const pushResult = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(pushResult.deleted).not.toContain("mcp-auth.json");
+		expect(pushResult.deleted).not.toContain("mcp.log");
+		expect(fs.existsSync(path.join(globalAgentDir, "mcp-auth.json"))).toBe(true);
+		expect(fs.existsSync(path.join(globalAgentDir, "mcp.log"))).toBe(true);
+	});
+
 });

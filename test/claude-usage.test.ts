@@ -170,6 +170,65 @@ describe("claude-usage extension", () => {
         expect(fs.statSync(path.dirname(snapshotFile)).mode & 0o777).toBe(0o700);
     });
 
+    it("shows a rate-limited footer with the retry delay on a 429 from a Claude provider", async () => {
+        const { pi, ui, ctx } = setup();
+        await fire(pi, "after_provider_response", { status: 429, headers: { "retry-after": "30" } }, {
+            ...ctx,
+            model: { provider: "anthropic" },
+        });
+        expect(ui.setStatus).toHaveBeenCalledWith(STATUS_KEY, "Claude rate-limited · retry 30s");
+    });
+
+    it("omits the retry part when a 429 carries no retry-after header", async () => {
+        const { pi, ui, ctx } = setup();
+        await fire(pi, "after_provider_response", { status: 429, headers: {} }, {
+            ...ctx,
+            model: { provider: "claude-bridge" },
+        });
+        expect(ui.setStatus).toHaveBeenCalledWith(STATUS_KEY, "Claude rate-limited");
+    });
+
+    it("keeps the rate-limit warning when the 429 also carries usage headers", async () => {
+        vi.setSystemTime(BEFORE_RESET);
+        const { pi, ui, ctx } = setup();
+        await fire(pi, "after_provider_response", { status: 429, headers: { ...CAPTURED_HEADERS, "retry-after": "30" } }, {
+            ...ctx,
+            model: { provider: "anthropic" },
+        });
+        expect(ui.setStatus).toHaveBeenLastCalledWith(STATUS_KEY, "Claude rate-limited · retry 30s · 5h 13% · 7d 57%");
+    });
+
+    it("treats a rejected unified status as rate-limited even on HTTP 200", async () => {
+        vi.setSystemTime(BEFORE_RESET);
+        const { pi, ui, ctx } = setup();
+        await fire(
+            pi,
+            "after_provider_response",
+            { status: 200, headers: { ...CAPTURED_HEADERS, "anthropic-ratelimit-unified-status": "rejected" } },
+            { ...ctx, model: { provider: "claude-bridge" } },
+        );
+        expect(ui.setStatus).toHaveBeenLastCalledWith(STATUS_KEY, "Claude rate-limited · 5h 13% · 7d 57%");
+    });
+
+    it("restores the usage footer on the next response that is not rate-limited", async () => {
+        vi.setSystemTime(BEFORE_RESET);
+        const { pi, ui, ctx } = setup();
+        const claude = { ...ctx, model: { provider: "anthropic" } };
+        await fire(pi, "after_provider_response", { status: 200, headers: CAPTURED_HEADERS }, claude);
+        await fire(pi, "after_provider_response", { status: 429, headers: {} }, claude);
+        await fire(pi, "after_provider_response", { status: 200, headers: {} }, claude);
+        expect(ui.setStatus).toHaveBeenLastCalledWith(STATUS_KEY, "Claude 5h 13% · 7d 57%");
+    });
+
+    it("leaves the footer alone on a 429 from a non-Claude provider", async () => {
+        const { pi, ui, ctx } = setup();
+        await fire(pi, "after_provider_response", { status: 429, headers: { "retry-after": "30" } }, {
+            ...ctx,
+            model: { provider: "openai" },
+        });
+        expect(ui.setStatus).not.toHaveBeenCalled();
+    });
+
     it("ignores responses without usage headers", async () => {
         const { pi, ui, ctx } = setup();
         await fire(pi, "after_provider_response", { status: 200, headers: { "content-type": "x" } }, ctx);

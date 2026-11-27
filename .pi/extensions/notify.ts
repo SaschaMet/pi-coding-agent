@@ -113,12 +113,24 @@ export default function notifyExtension(pi: ExtensionAPI): void {
     if (guardPi[NOTIFY_REGISTERED]) return;
     guardPi[NOTIFY_REGISTERED] = true;
 
-    pi.on("agent_end", async (event, ctx) => {
+    // Retries end the agent several times before it settles; remember the
+    // latest body and notify once, on settle.
+    let lastText: string | null = null;
+
+    pi.on("agent_end", async (event) => {
+        lastText = extractLastAssistantText(event.messages ?? []);
+    });
+
+    pi.on("agent_settled", async (event, ctx) => {
+        const text = lastText;
+        lastText = null;
+        if (event.aborted) return;
         // Subagent sessions bind extensions in "print" mode; only the
         // interactive session should notify.
         if (ctx.mode !== "tui") return;
-        const lastText = extractLastAssistantText(event.messages ?? []);
-        const { title, body } = formatNotification(lastText);
+        // cmux workers run in a tui pane but must not ring the bell.
+        if (process.env.CMUX_PI_HOOKS_DISABLED === "1") return;
+        const { title, body } = formatNotification(text);
         notify(title, body);
     });
 }

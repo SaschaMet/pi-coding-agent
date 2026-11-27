@@ -1,6 +1,7 @@
 ---
 description: Mutating delegated agent for implementation and file-update tasks.
 tools: write, edit, bash, read, grep, find, ls
+exclude_extensions: builtin:mcp
 prompt_mode: append
 ---
 

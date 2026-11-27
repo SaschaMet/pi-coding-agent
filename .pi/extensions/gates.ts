@@ -70,6 +70,8 @@ function extractMessageText(message: MessageEndEvent["message"]): string {
         .join("\n");
 }
 
+const STATUS_MAX_BUFFER = 8 * 1024 * 1024;
+
 async function isGitWorkTree(pi: ExtensionAPI, state: GatesState, cwd: string): Promise<boolean> {
     if (state.workTreeChecked) return state.isWorkTree;
     state.workTreeChecked = true;
@@ -97,9 +99,10 @@ async function gitChangedPaths(
         const result = await pi.exec(
             "git",
             ["-c", "core.quotePath=false", "status", "--porcelain", "-uall"],
-            { cwd },
+            { cwd, maxBuffer: STATUS_MAX_BUFFER },
         );
-        if (result.code !== 0) return null;
+        // A cut-off listing could hide changes; treat it as unverifiable.
+        if (result.code !== 0 || result.truncated) return null;
         return parsePorcelain(result.stdout);
     } catch {
         return null;

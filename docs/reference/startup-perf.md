@@ -15,7 +15,7 @@ biggest costs live outside this repo — see "Where the costs actually are" belo
    requires enumerating all installed versions to resolve. Pinned it to a
    concrete version instead (`nvm alias default 24.18.0`). Cost of
    `nvm use default`: 3.5s → ~0.3-0.5s.
-   - Global npm packages (`pi`, `pi-mcp-adapter`, etc.) don't carry over
+   - Global npm packages (`pi`, etc.) don't carry over
      between nvm-managed node versions. After pinning to a new version, they
      had to be copied over with `nvm reinstall-packages <old-version>`.
 3. **The lazy nvm loader (`_nvm_ensure_default`) still called the full
@@ -76,7 +76,6 @@ Measured breakdown for this project, one real invocation:
 
 | Extension | Import cost | Configured in |
 |---|---|---|
-| `pi-mcp-adapter` | 159ms | `~/.pi/agent/settings.json` (global) |
 | `@tintinweb/pi-subagents` | 128ms | global + `.pi/settings.json` (project) |
 | `pi-lens` | 105ms | global |
 | `@juicesharp/rpiv-todo` | 80ms | global |
@@ -99,3 +98,5 @@ the `spawn-pi-agent` skill; others may not be). Disable unused ones via
 `pi config -l` or by trimming the array directly. This isn't something to
 apply blindly — each entry provides real functionality and only the user can
 judge which are worth ~60-160ms of startup cost per session.
+
+Note: the `pi-mcp-adapter` row was removed when MCP moved to Pi's built-in support. Built-in MCP starts enabled servers eagerly at session start instead of lazily. Re-measure pending: no new numbers yet.

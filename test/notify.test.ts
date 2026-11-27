@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import notifyExtension from "../.pi/extensions/notify.ts";
 import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
@@ -12,15 +12,29 @@ async function runAgentEnd(
     mode: string,
     messages: unknown[],
 ): Promise<string[]> {
+    return runRuns(mode, [messages]);
+}
+
+/** One agent_end per entry, then a single agent_settled (retries end several times before settling). */
+async function runRuns(
+    mode: string,
+    runs: unknown[][],
+    settled: { aborted: boolean } = { aborted: false },
+): Promise<string[]> {
     const pi = createFakePi();
     notifyExtension(asExtensionAPI(pi));
-    const handlers = pi.handlers.get("agent_end") ?? [];
-    expect(handlers.length).toBeGreaterThan(0);
+    const ends = pi.handlers.get("agent_end") ?? [];
+    const settles = pi.handlers.get("agent_settled") ?? [];
+    expect(settles.length).toBeGreaterThan(0);
     const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(
         () => true,
     );
+    const ctx = { mode, hasUI: false };
     try {
-        await handlers[0]({ type: "agent_end", messages }, { mode, hasUI: false });
+        for (const messages of runs) {
+            for (const end of ends) await end({ type: "agent_end", messages }, ctx);
+        }
+        await settles[0]({ type: "agent_settled", ...settled }, ctx);
         return writeSpy.mock.calls.map((call) => String(call[0]));
     } finally {
         writeSpy.mockRestore();
@@ -28,6 +42,14 @@ async function runAgentEnd(
 }
 
 describe("notify extension", () => {
+    // Run hermetically even when the suite itself runs inside a cmux worker.
+    beforeEach(() => {
+        vi.stubEnv("CMUX_PI_HOOKS_DISABLED", "");
+    });
+    afterEach(() => {
+        vi.unstubAllEnvs();
+    });
+
     it("writes an OSC 777 notification with the last assistant text in tui mode", async () => {
         const writes = await runAgentEnd("tui", [
             { role: "user", content: "do the thing" },
@@ -89,10 +111,33 @@ describe("notify extension", () => {
         expect(body).toContain("text");
     });
 
+    it("notifies once with the last assistant text when a retry ends the agent twice", async () => {
+        const writes = await runRuns("tui", [
+            [assistantText("first attempt failed")],
+            [assistantText("second attempt worked")],
+        ]);
+        expect(writes).toHaveLength(1);
+        expect(writes[0]).toContain("second attempt worked");
+        expect(writes[0]).not.toContain("first attempt");
+    });
+
+    it("stays silent when the run was aborted", async () => {
+        const writes = await runRuns("tui", [[assistantText("partial")]], {
+            aborted: true,
+        });
+        expect(writes).toHaveLength(0);
+    });
+
+    it("stays silent in a worker session", async () => {
+        vi.stubEnv("CMUX_PI_HOOKS_DISABLED", "1");
+        const writes = await runRuns("tui", [[assistantText("worker done")]]);
+        expect(writes).toHaveLength(0);
+    });
+
     it("registers the handler only once per pi instance", () => {
         const pi = createFakePi();
         notifyExtension(asExtensionAPI(pi));
         notifyExtension(asExtensionAPI(pi));
-        expect(pi.handlers.get("agent_end")?.length).toBe(1);
+        expect(pi.handlers.get("agent_settled")?.length).toBe(1);
     });
 });

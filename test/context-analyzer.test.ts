@@ -254,7 +254,7 @@ describe("toolsSection", () => {
       sourceInfo: { source: "builtin" },
     },
     {
-      name: "mcp_x",
+      name: "ext_x",
       description: "d2",
       parameters: {},
       sourceInfo: { source: "extension" },
@@ -266,6 +266,12 @@ describe("toolsSection", () => {
       sourceInfo: { source: "sdk" },
     },
     { name: "no_source", description: "d4", parameters: {} },
+    {
+      name: "mcp__MCP_DOCKER_X__run",
+      description: "d5",
+      parameters: {},
+      sourceInfo: { source: "extension" },
+    },
   ];
 
   it("groups tools by source with counts and token totals", () => {
@@ -273,7 +279,8 @@ describe("toolsSection", () => {
     expect(s.title).toBe("Tools");
     const labels = s.lines.map((l) => l.label);
     expect(labels).toEqual([
-      "extension (incl. MCP) (2)",
+      "extension (2)",
+      "MCP (1)",
       "sdk (1)",
       "builtin (1)",
     ]);
@@ -294,7 +301,7 @@ describe("toolsSection", () => {
   it("falls back to the extension group when sourceInfo is missing", () => {
     const s = toolsSection(makePi([tools[3]]));
     expect(s.lines).toHaveLength(1);
-    expect(s.lines[0].label).toBe("extension (incl. MCP) (1)");
+    expect(s.lines[0].label).toBe("extension (1)");
   });
 
   it("returns an empty section when there are no tools", () => {

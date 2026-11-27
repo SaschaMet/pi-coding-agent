@@ -16,7 +16,6 @@ test/.fixtures/
 .pi/models-store.json
 .pi/pi-cache-optimizer-stats.json
 .pi/settings.json
-.pi/mcp.json
 .pi/trust.json
 graphify-out/*
 .pi/mcp-adapter.json

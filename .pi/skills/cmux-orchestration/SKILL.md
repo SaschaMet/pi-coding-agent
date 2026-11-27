@@ -31,7 +31,7 @@ cmux close-surface --surface surface:3      # stop / tear down one agent
 
 ### Boot verification (run once per worker)
 
-First answer the project MCP prompts. A fresh worktree carries the repo's `.pi/mcp.json`, so the new pi asks `Allow project MCP server "<name>"?` once per server. The default `Don't allow` is the safe answer: workers and leads use the main session's tools only, and the task must name any MCP server it needs. Report every answered prompt to the user in one line. The loop waits until pi shows either a prompt or its model line, so a slow boot does not end it early.
+First answer any project MCP prompts. Pi's built-in MCP reads the project `.pi/mcp.json` only in trusted projects, so the prompt `Allow project MCP server "<name>"?` may not appear at all; the loop below is harmless then. The default `Don't allow` is the safe answer: workers and leads use the main session's tools only, and the task must name any MCP server it needs. Report every answered prompt to the user in one line. The loop waits until pi shows either a prompt or its model line, so a slow boot does not end it early.
 
 ```bash
 for i in 1 2 3 4 5 6 7 8 9 10; do

@@ -72,6 +72,27 @@ export function mergeUsage(previous: Usage, incoming: Usage, now: number): Usage
     return { ...(fiveHour && { fiveHour }), ...(sevenDay && { sevenDay }) };
 }
 
+/**
+ * Rate-limit notice for one response, or undefined when it was served.
+ * claude-bridge always answers 200 (overage can still serve a request), so a
+ * "rejected" unified status counts as rate-limited too.
+ */
+export function rateLimit(status: number, headers: Record<string, string>): string | undefined {
+    const lowered = Object.fromEntries(
+        Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]),
+    );
+    if (status !== 429 && lowered[`${HEADER_PREFIX}status`] !== "rejected") return undefined;
+    const seconds = finiteNumber(lowered["retry-after"]);
+    return seconds === undefined ? "rate-limited" : `rate-limited · retry ${Math.ceil(seconds)}s`;
+}
+
+/** Footer with an optional rate-limit notice ahead of the usage windows. */
+export function footerText(usage: Usage, limit: string | undefined): string | undefined {
+    const windows = formatUsage(usage);
+    if (!limit) return windows;
+    return windows ? `Claude ${limit} · ${windows.slice("Claude ".length)}` : `Claude ${limit}`;
+}
+
 /** Footer text, or undefined when no window is known. */
 export function formatUsage(usage: Usage): string | undefined {
     const parts = [
@@ -159,13 +180,20 @@ export default function claudeUsageExtension(pi: ExtensionAPI): void {
 
     pi.on("after_provider_response", (event, ctx) => {
         const incoming = parseUsageHeaders(event.headers);
-        if (!incoming) return;
-        const now = Date.now();
-        latest = mergeUsage(latest, incoming, now);
-        // Every session writes: subagent sessions spend the same quota.
-        writeSnapshot(latest, now);
+        if (incoming) {
+            const now = Date.now();
+            latest = mergeUsage(latest, incoming, now);
+            // Every session writes: subagent sessions spend the same quota.
+            writeSnapshot(latest, now);
+        }
         // Subagent sessions bind extensions in "print" mode; only the
         // interactive session owns the footer.
-        if (ctx.mode === "tui") ctx.ui.setStatus(STATUS_KEY, formatUsage(latest));
+        if (ctx.mode !== "tui") return;
+        if (ctx.model !== undefined && CLAUDE_PROVIDERS.has(ctx.model.provider)) {
+            // Recomputed on every response, so a later normal response clears the warning.
+            ctx.ui.setStatus(STATUS_KEY, footerText(latest, rateLimit(event.status, event.headers)));
+        } else if (incoming) {
+            ctx.ui.setStatus(STATUS_KEY, formatUsage(latest));
+        }
     });
 }

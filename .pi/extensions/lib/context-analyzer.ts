@@ -345,18 +345,18 @@ export const toolsSection = (pi: PiLike): Section => {
 
 	for (const tool of tools) {
 		let group: string;
-		switch (tool.sourceInfo?.source) {
-			case "builtin":
-				group = "builtin";
-				break;
-			case "sdk":
-				group = "sdk";
-				break;
-			default:
-				// Extensions — incl. any MCP tools registered via an extension
-				// (pi has no built-in MCP support).
-				group = "extension (incl. MCP)";
-		}
+		if (tool.name.startsWith("mcp__")) group = "MCP";
+		else
+			switch (tool.sourceInfo?.source) {
+				case "builtin":
+					group = "builtin";
+					break;
+				case "sdk":
+					group = "sdk";
+					break;
+				default:
+					group = "extension";
+			}
 		const serialized = JSON.stringify({
 			name: tool.name,
 			description: tool.description,

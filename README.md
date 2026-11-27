@@ -63,7 +63,6 @@ Sync never copies these files. Create them yourself:
 
 - `auth.json`, `sessions/`, `trust.json`: per-machine state
 - `models.json`: your model providers (see step 5)
-- `mcp-adapter.json`: MCP servers (see step 8)
 - the top-level `.pi/AGENTS.md`
 
 Details: [`scripts/sync-pi-config.md`](scripts/sync-pi-config.md).
@@ -109,7 +108,6 @@ Sync does not install packages. Install each one:
 ```bash
 pi install npm:@tintinweb/pi-subagents
 pi install npm:@raquezha/noheadroom
-pi install npm:pi-mcp-adapter
 pi install npm:pi-spark
 pi install npm:@juicesharp/rpiv-ask-user-question
 pi install npm:@juicesharp/rpiv-todo
@@ -125,7 +123,6 @@ What they do:
 | --- | --- |
 | `@tintinweb/pi-subagents` | `Agent`, `get_subagent_result`, `steer_subagent` |
 | `@raquezha/noheadroom` | Headroom integration |
-| `pi-mcp-adapter` | MCP servers (step 8) |
 | `pi-spark` | PI helpers |
 | `@juicesharp/rpiv-ask-user-question` | Ask-the-user tool |
 | `@juicesharp/rpiv-todo` | Todo tool |
@@ -163,7 +160,14 @@ Check: `curl -fsS http://127.0.0.1:5002/health`, then `/pii status` in a new PI 
 
 ### 8. MCP servers
 
-Set up MCP servers through the `pi-mcp-adapter` extension. No MCP config is stored in this repo.
+Pi's built-in MCP support runs the servers. This repo stores them in `.pi/mcp.json`, and sync copies that file to `~/.pi/agent/mcp.json`.
+
+- Manage servers with `pi mcp add` and `pi mcp list`, or open `/mcp` in a session.
+- Every server uses `exposure: "codemode"`.
+- `MCP_DOCKER_PLAYWRIGHT` ships with `enabled: false`. Turn it on with `/mcp` when you need a browser.
+- Built-in MCP starts enabled servers eagerly at session start.
+- Sync merges servers by name and keeps the global entry when both define the same server. A later edit to an existing server in `.pi/mcp.json` does not reach `~/.pi/agent/mcp.json`; change it there with `/mcp` or by hand.
+- Coming from `pi-mcp-adapter`: sync keeps global packages the repo dropped, so remove it by hand: `$(npm prefix -g)/bin/pi remove npm:pi-mcp-adapter`. While it is installed, it replaces the built-in MCP and Pi does not read `mcp.json`.
 
 ### 9. Claude models (optional)
 
