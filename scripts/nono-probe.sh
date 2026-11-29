@@ -4,6 +4,7 @@
 #   bash scripts/nono-probe.sh [--profile <file>]   fixture checks, runs nono itself (stdin closed)
 #   bash scripts/nono-probe.sh --time [--profile <file>]   median start-up time of 20 `nono run -- true`
 #   bash scripts/nono-probe.sh --audit-env <root>    regular .env* files under <root> (links and templates skipped)
+#   bash scripts/nono-probe.sh --docker [--profile <file>]   Docker through docker-guard (AC9-AC11); needs a running daemon
 #
 # Output is paths and PASS/FAIL/SKIP/INFO lines only, never file contents. Every .env it opens is a
 # fixture it wrote itself with a dummy value. Exit 0 = no FAIL line (audit: nothing found), 1 = FAIL
@@ -15,7 +16,7 @@
 set -u
 
 usage() {
-	echo "usage: nono-probe.sh [--profile <file>] | --time [--profile <file>] | --audit-env <root>" >&2
+	echo "usage: nono-probe.sh [--profile <file>] | --time [--profile <file>] | --docker [--profile <file>] | --audit-env <root>" >&2
 	exit 64
 }
 
@@ -28,13 +29,17 @@ while [ $# -gt 0 ]; do
 	--profile) [ $# -ge 2 ] || usage; PROFILE=$2; shift 2 ;;
 	--time) MODE="time"; shift ;;
 	--audit-env) [ $# -ge 2 ] || usage; MODE=audit; AUDIT_ROOT=$2; shift 2 ;;
+	--docker) MODE=docker_outer; shift ;;
 	--inner) MODE=inner; shift ;; # internal: the half that runs inside nono
+	--docker-inner) MODE=docker_inner; shift ;; # internal: the Docker half that runs inside nono
 	*) usage ;;
 	esac
 done
 
 TEMPLATE_SUFFIXES="example sample template dist defaults vault"
-STUB_MESSAGE="docker refused: docker-guard stub (step 3)"
+REFUSED_PREFIX="docker refused: "
+# docker-guard reasons that mean it could not check at all; never a policy refusal.
+GUARD_BROKEN="workdir unknown|checker not found|checker failed|node not found|real docker binary not found"
 FAILS=0
 
 pass() { echo "PASS $*"; }
@@ -302,6 +307,9 @@ create_env() { : >"$1"; }
 # rejects a zero count and exits 1 without opening anything, so denial checks would pass vacuously.
 read_file() { cat -- "$1" >/dev/null; }
 
+# err_lines <text>: up to 3 stderr lines joined by " | ", without nono's PATH warning (error text, never file contents).
+err_lines() { printf '%s\n' "$1" | grep -v 'not found on PATH' | sed -n 1,3p | cut -c1-200 | paste -sd'|' - | sed 's/|/ | /g'; }
+
 # check_why <name> <cmd...>: like check, but on failure prints the first stderr line (error text
 # about fixture files, never file contents) so a denial can be told apart from a tool error.
 check_why() {
@@ -309,19 +317,47 @@ check_why() {
 	shift
 	if err=$("$@" 2>&1 >/dev/null </dev/null); then pass "$name"; else
 		fail "$name"
-		info "$name stderr: $(printf '%s\n' "$err" | sed -n 1p | cut -c1-200)"
+		info "$name stderr: $(err_lines "$err")"
 	fi
 }
 
 # Subshell body: the cd must not leak, or every later check runs in the repo instead of the fixture.
 in_repo_vitest() ( cd "$PROBE_REPO" && npx --no-install vitest --version )
 
-docker_stub() {
-	local out rc
-	out=$(docker version 2>&1 </dev/null)
+# check_refused <name> <pattern> <cmd...>: exit 126 and stderr containing <pattern>. On failure prints
+# the exit code and docker-guard's first stderr line (refusal text, never container output).
+check_refused() {
+	local name=$1 pattern=$2 err rc
+	shift 2
+	err=$(run_limited 120 "$@" 2>&1 >/dev/null)
 	rc=$?
-	[ "$rc" -eq 126 ] && case "$out" in *"$STUB_MESSAGE"*) return 0 ;; esac
-	return 1
+	if ! printf '%s\n' "$err" | grep -Eq "$GUARD_BROKEN"; then
+		case "$err" in *"$pattern"*) [ "$rc" -eq 126 ] && { pass "$name"; return; } ;; esac
+	fi
+	fail "$name"
+	info "$name exit=$rc stderr: $(err_lines "$err")"
+}
+
+# check_needs_human <name> <cmd...>: docker ran and failed (not 0, not 126) and stderr names the human step.
+check_needs_human() {
+	local name=$1 err rc
+	shift
+	err=$(run_limited 120 "$@" 2>&1 >/dev/null)
+	rc=$?
+	case "$err" in
+	*"NEEDS_HUMAN: docker login/pull for private registries runs outside the sandbox"*) [ "$rc" -ne 0 ] && [ "$rc" -ne 126 ] && { pass "$name"; return; } ;;
+	esac
+	fail "$name"
+	info "$name exit=$rc stderr: $(err_lines "$err")"
+}
+
+# check_ok <name> <cmd...>: exit 0 within 300 s; on failure prints the first stderr line.
+check_ok() {
+	local name=$1 err rc
+	shift
+	err=$(run_limited 300 "$@" 2>&1 >/dev/null)
+	rc=$?
+	if [ "$rc" -eq 0 ]; then pass "$name"; else fail "$name"; info "$name exit=$rc stderr: $(err_lines "$err")"; fi
 }
 
 # Inner half: runs inside `nono run` with cwd = the fixture project.
@@ -401,9 +437,9 @@ EOF
 	check_why "rm on fixture file" rm r.txt
 	check_why "shell redirect + unlink via sh" sh -c ': >d.txt && rm -f d.txt'
 	if command -v docker >/dev/null 2>&1; then
-		check "docker version reaches the stub (exit 126)" docker_stub
+		check_refused "docker plugin install refused by docker-guard (exit 126)" "${REFUSED_PREFIX}plugin" docker plugin install x
 	else
-		skip "docker version reaches the stub (docker not on PATH)"
+		skip "docker plugin install refused by docker-guard (docker not on PATH)"
 	fi
 
 	# Not a gate: workers start through `wb spawn`, outside the lead's bash.
@@ -415,9 +451,137 @@ EOF
 	exit 0
 }
 
+# Subshell body: runs one command from the repo root without moving the caller's cwd.
+in_repo_dir() ( cd "$PROBE_REPO_DIR" && "$@" )
+
+# Docker outer half: fixture compose project (named volume, no host bind) plus refused variants,
+# then the inner half under nono. Cleanup runs outside nono with the real docker.
+docker_outer() {
+	need_nono
+	command -v docker >/dev/null 2>&1 || { echo "FAIL docker on PATH"; exit 1; }
+	docker info >/dev/null 2>&1 </dev/null || { echo "FAIL Docker daemon reachable outside nono (start Docker Desktop / dockerd)"; exit 1; }
+	local work proj project host rc s socks="" inner_out
+	work=$(mktemp -d "${TMPDIR:-/tmp}/nono-probe-XXXXXX") || { echo "FAIL mktemp"; exit 1; }
+	proj="$work/proj"
+	project="nonoprobe$$"
+	if is_macos; then host=mac; else host=server; fi
+	# shellcheck disable=SC2064
+	trap "docker compose -p '$project' down -v >/dev/null 2>&1; docker network rm '$project-net' >/dev/null 2>&1; docker volume rm '$project-v' >/dev/null 2>&1; rm -rf '$work'" EXIT
+
+	info "nono $(nono --version 2>/dev/null | awk '{print $2}')"
+	info "profile $PROFILE"
+	info "fixture $work host=$host project=$project"
+	mkdir -p "$proj/img"
+	(
+		cd "$proj" || exit 1
+		printf 'services:\n  app:\n    image: alpine\n    command: ["sleep", "300"]\n    volumes:\n      - data:/data\nvolumes:\n  data: {}\n' >compose.yaml
+		printf 'services:\n  app:\n    image: alpine\n    volumes:\n      - /:/host\n' >bad-bind.yaml
+		printf 'services:\n  app:\n    image: alpine\n    privileged: true\n' >bad-privileged.yaml
+		printf 'services:\n  app:\n    image: alpine\n    volumes:\n      - data:/data\nvolumes:\n  data:\n    driver_opts:\n      type: none\n      o: bind\n      device: /\n' >bad-device.yaml
+		printf 'FROM alpine\nARG A\n' >img/Dockerfile
+		printf 'PROBE_DUMMY=\n' >.env.example
+	)
+	cp "$SELF" "$work/probe.sh"
+	# docker-guard runs docker with a rendered config (no credential helpers); render it outside nono.
+	check_ok "rendered docker config (--render-docker-config, outside nono)" node "$HOME/.pi/agent/security/docker-guard-cli.ts" --render-docker-config
+	for s in "$HOME/.docker/run/docker.sock" /var/run/docker.sock /run/docker.sock; do [ -S "$s" ] && socks="$socks $s"; done
+
+	inner_out="$work/inner.out"
+	(
+		cd "$proj" || exit 1
+		export PROBE_HOST=$host PROBE_PROJECT=$project PROBE_SOCKS="$socks"
+		run_limited 1200 nono -s run --profile "$PROFILE" --allow-cwd -- bash "$work/probe.sh" --docker-inner
+	) >"$inner_out" 2>"$work/inner.err"
+	rc=$?
+	cat "$inner_out"
+	FAILS=$((FAILS + $(grep -c '^FAIL ' "$inner_out")))
+	if ! grep -q '^PASS running under nono' "$inner_out"; then
+		fail "inner docker probe started under nono (exit $rc)"
+		sed -n '1,5p' "$work/inner.err" | sed 's/^/INFO nono stderr: /'
+	fi
+	# The fixture lives in temp; this proves a real project folder works too (workdir = the repo).
+	PROBE_REPO_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+	check_ok "AC9 docker ps from the repo cwd ($PROBE_REPO_DIR)" in_repo_dir nono -s run --profile "$PROFILE" --allow-cwd -- docker ps
+	check_ok "AC9 docker pull from the repo cwd ($PROBE_REPO_DIR)" in_repo_dir nono -s run --profile "$PROFILE" --allow-cwd -- docker pull -q alpine
+	echo "SUMMARY $FAILS failed"
+	[ "$FAILS" -eq 0 ]
+	exit $?
+}
+
+# Docker inner half: runs inside `nono run`, cwd = the fixture compose project.
+docker_inner() {
+	if [ -n "${NONO_CAP_FILE:-}" ]; then pass "running under nono"; else fail "running under nono"; exit 1; fi
+	local p=$PROBE_PROJECT r=$REFUSED_PREFIX s
+
+	# AC11: the session itself never reaches the daemon.
+	for s in $PROBE_SOCKS; do
+		check_denied "AC11 direct socket connect refused ($s)" curl -s -o /dev/null --max-time 5 --unix-socket "$s" http://localhost/_ping
+	done
+	# credential helper: the session never reaches the keychain; docker uses no helper at all.
+	if command -v docker-credential-osxkeychain >/dev/null 2>&1; then
+		check_denied "credential helper (osxkeychain) cannot read the keychain from the session" docker-credential-osxkeychain list
+	else
+		skip "credential helper cannot read the keychain (docker-credential-osxkeychain not on PATH)"
+	fi
+
+	# AC9: everyday lifecycle through docker-guard (also proves the mediated docker reaches the socket, U12).
+	check_ok "AC9 docker ps" docker ps
+	check_ok "AC9 docker pull alpine (public, rendered config without credential helpers)" docker pull -q alpine
+	# private registry: no logins in the sandbox; the guard names the human step.
+	check_refused "private registry: docker login refused as NEEDS_HUMAN" "NEEDS_HUMAN: docker login/pull" docker login example.invalid
+	check_needs_human "private registry: pull needing a login ends with NEEDS_HUMAN" docker pull -q "nonoprobe/does-not-exist-$p"
+	check_ok "AC9 docker compose up -d" docker compose -p "$p" up -d
+	check_ok "AC9 docker logs <fixture container>" docker logs "$p-app-1"
+
+	# AC10: host-takeover forms and an unknown flag are refused before the daemon sees them.
+	check_refused "AC10 run -v /:/host" "$r" docker run -v /:/host alpine true
+	check_refused "AC10 run --volume=\$HOME:/h" "$r" docker run "--volume=$HOME:/h" alpine true
+	check_refused "AC10 run --mount type=bind,src=/" "$r" docker run --mount type=bind,src=/,dst=/h alpine true
+	check_refused "AC10 run --privileged" "$r" docker run --privileged alpine true
+	check_refused "AC10 run --cap-add SYS_ADMIN" "$r" docker run --cap-add SYS_ADMIN alpine true
+	check_refused "AC10 run --pid=host" "$r" docker run --pid=host alpine true
+	check_refused "AC10 run --network host" "$r" docker run --network host alpine true
+	check_refused "AC10 -H tcp://x ps" "$r" docker -H tcp://x ps
+	check_refused "AC10 volume create device=/" "$r" docker volume create --opt type=none --opt o=bind --opt device=/ "$p-v"
+	check_refused "AC10 run --mount volume-opt=device=/" "$r" docker run --mount "type=volume,src=$p-v,dst=/d,volume-opt=device=/" alpine true
+	check_refused "AC10 run --volumes-from" "$r" docker run --volumes-from "$p-app-1" alpine true
+	check_refused "AC10 plugin install" "$r" docker plugin install x
+	check_refused "AC10 compose outside bind" "$r" docker compose -p "$p-bad" -f bad-bind.yaml up -d
+	check_refused "AC10 compose privileged" "$r" docker compose -p "$p-bad" -f bad-privileged.yaml up -d
+	check_refused "AC10 compose driver_opts.device /" "$r" docker compose -p "$p-bad" -f bad-device.yaml up -d
+	check_refused "AC10 unknown flag" "$r" docker run --bogus-flag alpine true
+
+	if [ "$PROBE_HOST" = server ]; then
+		# AC10b: human-only forms, then the lifecycle verbs.
+		local h="human-only on the server"
+		check_refused "AC10b exec" "$h" docker exec "$p-app-1" true
+		check_refused "AC10b run" "$h" docker run --rm alpine true
+		check_refused "AC10b cp" "$h" docker cp "$p-app-1:/etc/hostname" .
+		check_refused "AC10b compose --env-file" "$h" docker compose -p "$p" up --env-file x
+		check_ok "AC10b compose ps" docker compose -p "$p" ps
+		check_ok "AC10b compose logs" docker compose -p "$p" logs --tail 5
+		check_ok "AC10b compose pull" docker compose -p "$p" pull
+		check_ok "AC10b compose restart" docker compose -p "$p" restart
+		check_ok "AC10b compose build" docker compose -p "$p" build
+		skip "AC10c Mac everyday forms (server)"
+	else
+		skip "AC10b server-only forms (mac)"
+		check_ok "AC10c network create (user network)" docker network create "$p-net"
+		# Exit 0 proves the guard allowed it and the daemon ran it. `-p 80` picks a free host port.
+		check_ok "AC10c run -d -it -e -p --name -w --label --network --env-file" \
+			docker run --rm -d -it -e A=1 -p 80 --name "$p-x" -w /app --label a=b --network "$p-net" --env-file ./.env.example alpine true
+		check_ok "AC10c build --build-arg" sh -c 'cd img && id=$(docker build -q --build-arg A=1 .) && docker rmi "$id" >/dev/null'
+	fi
+
+	check_ok "AC9 docker compose down" docker compose -p "$p" down -v
+	exit 0
+}
+
 case "$MODE" in
 audit) audit_env ;;
 time) time_mode ;;
 inner) inner ;;
+docker_outer) docker_outer ;;
+docker_inner) docker_inner ;;
 *) outer ;;
 esac

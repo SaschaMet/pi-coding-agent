@@ -61,10 +61,64 @@
       "su": { "from": { "session": "deny" } },
       "doas": { "from": { "session": "deny" } },
       "docker": {
-        "from": { "session": { "sandbox": {} } },
+        "from": {
+          "session": {
+            "sandbox": {
+              "fs_read": ["$HOME/.docker", "$WORKDIR", "$HOME/.pi/agent/bin", "$HOME/.pi/agent/security", "$HOME/.pi/agent/sandbox-run/docker-config"],
+              "fs_write": ["$WORKDIR"],
+              "network": { "allow_all": true },
+              "environment": {
+                "allow_vars": ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_*", "TERM", "TMPDIR"]
+              }
+            }
+          }
+        },
         "intercept": [
           { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/docker-guard"] } }
         ]
+      }
+    }
+  },
+  "platform_overrides": {
+    "macos": {
+      "command_policies": {
+        "commands": {
+          "docker": {
+            "from": {
+              "session": {
+                "sandbox": {
+                  "fs_read": ["/Applications/Docker.app", "$HOME/.nvm", "/opt/homebrew"],
+                  "fs_write": ["$HOME/.docker/buildx"],
+                  "unix_socket_bind": ["$HOME/.docker/run/docker.sock"],
+                  "unsafe_macos_seatbelt_rules": [
+                    "(allow process-exec* (literal \"/bin/bash\"))",
+                    "(allow process-exec* (subpath \"/Applications/Docker.app/Contents/Resources\"))",
+                    "(allow process-exec* (regex #\"^/Users/[^/]+/\\.nvm/versions/node/[^/]+/bin/node$\"))",
+                    "(allow process-exec* (literal \"/opt/homebrew/bin/node\"))",
+                    "(allow process-exec* (regex #\"^/opt/homebrew/Cellar/node(@[0-9]+)?/[^/]+/bin/node$\"))"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "linux": {
+      "command_policies": {
+        "commands": {
+          "docker": {
+            "from": {
+              "session": {
+                "sandbox": {
+                  "fs_read": ["/usr/libexec/docker", "/usr/lib/docker", "$HOME/.nvm"],
+                  "exec_paths": ["/usr/bin/docker", "/usr/libexec/docker/cli-plugins", "/usr/lib/docker/cli-plugins", "/usr/bin/node", "/usr/local/bin/node", "$HOME/.nvm"],
+                  "unix_socket_bind": ["/var/run/docker.sock"]
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
