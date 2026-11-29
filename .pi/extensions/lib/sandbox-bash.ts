@@ -963,6 +963,8 @@ export interface SessionProfileInput {
 	gitRules: readonly string[];
 	/** Linux: the project's own ~/.secrets/env/<project>, readable by the docker command sandbox only. */
 	secretsEnvDir?: string;
+	/** When given, deny-only command policies for commands it reports absent are left out. */
+	commandPresent?: (name: string) => boolean;
 }
 
 type Json = Record<string, unknown>;
@@ -992,10 +994,39 @@ function dropWorkdirEntries(value: unknown): void {
 	}
 }
 
+function isDenyOnly(policy: unknown): boolean {
+	if (!isPlainObject(policy) || Object.keys(policy).join() !== "from") return false;
+	const from = policy.from;
+	return isPlainObject(from) && Object.keys(from).join() === "session" && from.session === "deny";
+}
+
+/**
+ * True when PATH holds a copy of `name` that nono can resolve: a regular file this user may read
+ * and run. macOS ships /usr/bin/sudo without read permission, so nono reports it as not found.
+ */
+export function commandOnPath(name: string, pathVar: string): boolean {
+	return pathVar.split(path.delimiter).some((dir) => {
+		if (!dir) return false;
+		const candidate = path.join(dir, name);
+		try {
+			fs.accessSync(candidate, fs.constants.R_OK | fs.constants.X_OK);
+			return fs.statSync(candidate).isFile();
+		} catch {
+			return false;
+		}
+	});
+}
+
 /** The profile one session runs with: pi-bash.json plus this session's grants. Returns a new object. */
 export function buildSessionProfile(base: Json, input: SessionProfileInput): Json {
 	const profile = structuredClone(base);
 	if (input.access === "none") dropWorkdirEntries(profile);
+	// nono skips a deny-only policy it cannot resolve and warns on every run; leaving it out is the
+	// same policy without that line in every tool result.
+	const commands = isPlainObject(profile.command_policies) && isPlainObject(profile.command_policies.commands) ? profile.command_policies.commands : {};
+	if (input.commandPresent) {
+		for (const [name, policy] of Object.entries(commands)) if (isDenyOnly(policy) && !input.commandPresent(name)) delete commands[name];
+	}
 	profile.meta = { ...(isPlainObject(profile.meta) ? profile.meta : {}), name: "pi-bash-session" };
 	profile.workdir = { access: input.access };
 	const filesystem = child(profile, "filesystem");

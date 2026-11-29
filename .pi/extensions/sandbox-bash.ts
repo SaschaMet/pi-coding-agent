@@ -19,6 +19,7 @@ import { runGitWorktree } from "./lib/git-worktree.ts";
 import {
 	buildSessionProfile,
 	canonicalPath,
+	commandOnPath,
 	findBinary,
 	findNono,
 	gitMaintenanceOff,
@@ -359,6 +360,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			extraAllow,
 			gitRules,
 			secretsEnvDir: process.platform === "linux" ? path.join(home, ".secrets", "env", path.basename(ctx.cwd)) : undefined,
+			commandPresent: (name) => commandOnPath(name, process.env.PATH ?? ""),
 		};
 
 		const roots = profileWritableRoots(buildSessionProfile(base, input), { cwd: ctx.cwd, home, tmpdir: os.tmpdir() }, access);

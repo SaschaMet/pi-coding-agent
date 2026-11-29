@@ -287,6 +287,21 @@ describe("buildSessionProfile", () => {
 		expect(JSON.stringify(mac)).not.toContain(".secrets");
 	});
 
+	// nono skips a deny-only policy whose command it cannot resolve and warns on every run;
+	// dropping it at render time is the same policy without the warning.
+	it("drops deny-only command policies whose command is absent, and keeps the rest", () => {
+		const withDenies = structuredClone(base) as any;
+		Object.assign(withDenies.command_policies.commands, {
+			sudo: { from: { session: "deny" } },
+			su: { from: { session: "deny" } },
+			doas: { from: { session: "deny" } },
+		});
+		const out = buildSessionProfile(withDenies, { ...input, commandPresent: (name) => name === "su" }) as any;
+		expect(Object.keys(out.command_policies.commands).sort()).toEqual(["docker", "su"]);
+		// Without a presence check nothing is dropped.
+		expect(Object.keys((buildSessionProfile(withDenies, input) as any).command_policies.commands).sort()).toEqual(["doas", "docker", "su", "sudo"]);
+	});
+
 	it("adds no SSH agent socket and no domain rules", () => {
 		const text = JSON.stringify(buildSessionProfile(base, { ...input, sockets: ["/tmp/cmux.sock"] }));
 		expect(text).not.toMatch(/SSH_AUTH_SOCK|allow_domain|deny_domain/);
@@ -1445,6 +1460,25 @@ describe("sandbox-bash extension (nono)", () => {
 		expect(profile.command_policies.commands.docker.intercept).toBeDefined();
 		await s.shutdown();
 		expect(fs.existsSync(file)).toBe(false);
+	});
+
+	it("leaves out deny-only policies for commands nono cannot resolve, so it prints no warning", async () => {
+		installFakeNono();
+		const s = setup();
+		await s.start();
+		const commands = s.profile().command_policies.commands;
+		// doas is not installed here; a readable su stays denied.
+		expect(commands.doas).toBeUndefined();
+		expect(commands.docker).toBeDefined();
+		const readableSu = ["/usr/bin/su", "/bin/su"].some((su) => {
+			try {
+				fs.accessSync(su, fs.constants.R_OK | fs.constants.X_OK);
+				return true;
+			} catch {
+				return false;
+			}
+		});
+		if (readableSu) expect(commands.su).toEqual({ from: { session: "deny" } });
 	});
 
 	it("adds the cmux socket for a lead and a worker, and never the SSH agent", async () => {
