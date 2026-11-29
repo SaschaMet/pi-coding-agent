@@ -12,14 +12,15 @@
       "node_runtime",
       "python_runtime",
       "rust_runtime",
-      "git_config",
-      { "name": "user_caches_macos", "when": "macos" },
-      { "name": "user_caches_linux", "when": "linux" }
+      "git_config"
     ],
-    "exclude": ["dangerous_commands", "dangerous_commands_macos", "dangerous_commands_linux"]
+    "exclude": [
+      "dangerous_commands", "dangerous_commands_macos", "dangerous_commands_linux",
+      "user_caches_linux", "user_caches_macos"
+    ]
   },
   "filesystem": {
-    "allow": ["$TMPDIR", "/tmp", "/var/tmp", "$HOME/.npm", "$HOME/.cache", "$HOME/.cargo"],
+    "allow": ["$TMPDIR", "/tmp", "/var/tmp", "$HOME/.pi-sandbox"],
     "read": [
       "$HOME/.pi/agent/bin",
       "$HOME/.pi/agent/skills",
@@ -27,7 +28,8 @@
       "$HOME/.pi/agent/security",
       "$HOME/.pi/agent/nono",
       { "path": "$HOME/Projects", "when": "macos" },
-      { "path": "$HOME/Documents/Documents", "when": "macos" }
+      { "path": "$HOME/Documents/Documents", "when": "macos" },
+      { "path": "$HOME/Library/Preferences", "when": "macos" }
     ],
     "deny": [
       "$HOME/.pi/agent/auth.json",
@@ -45,7 +47,12 @@
   ],
   "environment": {
     "case_insensitive_vars": true,
-    "deny_vars": ["*TOKEN*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*API_KEY*", "*_KEY", "*CREDENTIAL*", "*AUTH*"]
+    "deny_vars": ["*TOKEN*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*API_KEY*", "*_KEY", "*CREDENTIAL*", "*AUTH*"],
+    "set_vars": {
+      "npm_config_cache": "$HOME/.pi-sandbox/npm-cache",
+      "NPM_CONFIG_CACHE": "$HOME/.pi-sandbox/npm-cache",
+      "PLAYWRIGHT_BROWSERS_PATH": "$HOME/.pi-sandbox/ms-playwright"
+    }
   },
   "network": { "block": false },
   "command_policies": {

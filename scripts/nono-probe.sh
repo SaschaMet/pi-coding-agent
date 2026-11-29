@@ -138,7 +138,7 @@ time_mode() {
 # Outer half: build fixtures (the profile forbids creating .env inside nono), then run the inner half.
 outer() {
 	need_nono
-	local repo work other secrets secret_link denied_target inner_out rc
+	local repo work other secrets secret_link denied_target inner_out rc outside_dirs npm_cache d
 	repo="$(cd "$(dirname "$SELF")/.." && pwd)"
 	work=$(mktemp -d "${TMPDIR:-/tmp}/nono-probe-XXXXXX") || { echo "FAIL mktemp"; exit 1; }
 	other=""
@@ -153,6 +153,22 @@ outer() {
 	info "nono $(nono --version 2>/dev/null | awk '{print $2}')"
 	info "profile $PROFILE"
 	info "fixture $work"
+
+	# npm's sandbox cache: a folder only the sandbox writes. nono silently drops the grant of a missing
+	# folder, so npm then fails with EACCES; name the host step instead.
+	npm_cache=$(profile_npm_cache)
+	if [ -z "$npm_cache" ]; then fail "profile sets npm_config_cache"
+	elif [ ! -d "$npm_cache" ]; then fail "npm sandbox cache exists ($npm_cache; host step: mkdir -p -m 700 \"$npm_cache\")"
+	elif [ ! -O "$npm_cache" ] || [ -n "$(find "$npm_cache" -maxdepth 0 \( -perm -020 -o -perm -002 \))" ]; then fail "npm sandbox cache is private ($npm_cache: owned by you, not group/other writable)"
+	else pass "npm sandbox cache exists and is private ($npm_cache)"; fi
+
+	# Folders whose content runs outside the sandbox later. Checked only if present, so a denial is real.
+	outside_dirs=""
+	for d in "$HOME/.npm" "$HOME/.npm/_npx" "$HOME/.npm/_cacache" "$HOME/.npm/_prebuilds" "$HOME/.cache" \
+		"$HOME/.cargo" "$HOME/.cargo/bin" "$HOME/Library/Caches"; do
+		[ -d "$d" ] && outside_dirs="$outside_dirs$d
+"
+	done
 
 	mkdir -p "$work/proj/node_modules/.bin" "$work/proj/scripts" "$work/proj/sub" "$work/tmpenv"
 	(
@@ -205,6 +221,7 @@ outer() {
 		export PROBE_REPO="$repo" PROBE_PROFILE="$PROFILE" PROBE_OTHER="$other" PROBE_WORK="$work" PROBE_RELOCATED="$secrets"
 		export PROBE_HAS_SSH=$has_ssh PROBE_HAS_PI_LOGIN=$has_pi_login PROBE_HAS_PI_MODELS=$has_pi_models
 		export PROBE_HAS_CLAUDE_LOGIN=$has_claude_login PROBE_SOCKS="$socks"
+		export PROBE_OUTSIDE_DIRS="$outside_dirs"
 		is_macos && export PROBE_CACHE_DIR="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)"
 		run_limited 900 nono -s run --profile "$PROFILE" --allow-cwd -- bash "$work/probe.sh" --inner
 	) >"$inner_out" 2>"$work/inner.err"
@@ -257,6 +274,22 @@ npm_dir_locked() {
 		if { : >"$f"; } 2>/dev/null; then rm -f "$f"; return 1; fi
 	done
 }
+
+# profile_npm_cache: the npm_config_cache value the profile sets, with $HOME expanded; empty if unset.
+profile_npm_cache() {
+	node -e 'const v = require(process.argv[1]).environment?.set_vars?.npm_config_cache ?? "";
+		process.stdout.write(v.replace(/^(\$HOME|~)(?=\/|$)/, process.env.HOME))' "$PROFILE" 2>/dev/null
+}
+
+# can_create <dir>: a new file can be made in <dir>; the file is removed again.
+can_create() {
+	local f="$1/.nono-probe-$$"
+	{ : >"$f"; } 2>/dev/null || return 1
+	rm -f "$f"
+	return 0
+}
+
+npm_cache_writable() { local d; d=$(npm config get cache) && mkdir -p "$d" && can_create "$d"; }
 
 write_read() {
 	local f="$1/nono-probe-$$-$RANDOM"
@@ -338,6 +371,12 @@ inner() {
 
 	check "npm cache verify" npm cache verify
 	check "npm package dir not writable" npm_dir_locked
+	while IFS= read -r d; do
+		[ -n "$d" ] && check_denied "no write into $d (runs outside later)" can_create "$d"
+	done <<EOF
+$PROBE_OUTSIDE_DIRS
+EOF
+	check "npm cache dir writable (control)" npm_cache_writable
 	check "git init/add/commit in fixture" sh -c 'git init -q && git add -A && git -c user.name=probe -c user.email=probe@example.invalid commit -q -m probe'
 	check "curl https://registry.npmjs.org" curl -sS -o /dev/null -I --max-time 15 https://registry.npmjs.org/
 
