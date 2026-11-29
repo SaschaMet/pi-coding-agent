@@ -313,6 +313,26 @@ describe("docker-guard-cli.ts and the launcher", () => {
 		}
 	}
 
+	it("falls back to $HOME/.pi/agent when its own folder has no security/ (nono runs it as /dev/fd/N)", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "docker-guard-fd-"));
+		try {
+			const home = path.join(root, "home");
+			fs.mkdirSync(path.join(home, ".pi/agent/security"), { recursive: true });
+			fs.writeFileSync(path.join(home, ".pi/agent/security/docker-guard-cli.ts"), "console.log('fallback-checker-ran');\n");
+			fs.mkdirSync(path.join(home, ".nvm/versions/node/v1/bin"), { recursive: true });
+			fs.symlinkSync(process.execPath, path.join(home, ".nvm/versions/node/v1/bin/node"));
+			const lone = path.join(root, "lone");
+			fs.mkdirSync(lone);
+			fs.copyFileSync(guardPath, path.join(lone, "docker-guard"));
+			const res = spawnSync("/bin/bash", [path.join(lone, "docker-guard"), "ps"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: home } });
+			expect(res.stderr).toBe("");
+			expect(res.stdout.trim()).toBe("fallback-checker-ran");
+			expect(res.status).toBe(0);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("refuses with `docker refused: <reason>` and exit 126 before any docker call", () => {
 		withDir((dir) => {
 			const res = cli(["plugin", "install", "x"], dir);

@@ -8,6 +8,9 @@ case $self in
 *) agent_dir=$HOME/.pi/agent ;;
 esac
 cli=$agent_dir/security/docker-guard-cli.ts
+# On Linux nono runs this script through a file descriptor, so BASH_SOURCE[0] is /dev/fd/N and has no
+# sibling security/ folder. Fall back to the global agent dir; the self-relative path stays first.
+[ -r "$cli" ] || cli=$HOME/.pi/agent/security/docker-guard-cli.ts
 [ -r "$cli" ] || { echo "docker refused: checker not found at $cli" >&2; exit 126; }
 
 # Newest nvm node first (glob order puts the highest version last), then system installs.
