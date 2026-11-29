@@ -111,7 +111,7 @@
             "from": {
               "session": {
                 "sandbox": {
-                  "fs_read": ["/usr/libexec/docker", "/usr/lib/docker", "$HOME/.nvm"],
+                  "fs_read": ["/usr/libexec/docker", "/usr/lib/docker", "$HOME/.nvm", "/usr/local/bin", "/usr/lib/x86_64-linux-gnu", "/etc/ssl"],
                   "exec_paths": ["/usr/bin/docker", "/usr/libexec/docker/cli-plugins", "/usr/lib/docker/cli-plugins", "/usr/bin/node", "/usr/local/bin/node", "$HOME/.nvm"],
                   "unix_socket_bind": ["/var/run/docker.sock"]
                 }
