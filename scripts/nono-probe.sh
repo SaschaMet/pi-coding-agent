@@ -8,6 +8,10 @@
 # Output is paths and PASS/FAIL/SKIP/INFO lines only, never file contents. Every .env it opens is a
 # fixture it wrote itself with a dummy value. Exit 0 = no FAIL line (audit: nothing found), 1 = FAIL
 # (audit: files found), 64 = usage error. Written for bash 3.2 (macOS /bin/bash) and Linux bash.
+#
+# Linux (Landlock) cannot deny one file inside an allowed folder, so dot-env in allowed folders is only
+# observed (INFO). The Linux contract: a fixture outside every allowed path is unreadable, and a dot-env
+# link into ~/.secrets/env stays unreadable from its project folder. Needs the root-owned npm first on PATH.
 set -u
 
 usage() {
@@ -73,6 +77,25 @@ run_limited() {
 
 is_macos() { [ "$(uname -s)" = Darwin ]; }
 
+# observe <name> <cmd...>: report only. Linux Landlock cannot deny a file inside an allowed folder.
+observe() {
+	local name=$1
+	shift
+	if "$@" >/dev/null 2>&1 </dev/null; then info "$name: allowed"; else info "$name: denied"; fi
+}
+
+# find_secret_link: first dot-env link under ~/server whose target is a readable file in ~/.secrets/env.
+# The target is only tested (-f, -r), never opened.
+find_secret_link() {
+	local l t
+	[ -d "$HOME/server" ] || return 0
+	while IFS= read -r l; do
+		t=$(readlink -f "$l" 2>/dev/null) || continue
+		case "$t" in "$HOME/.secrets/env/"*) ;; *) continue ;; esac
+		if [ -f "$t" ] && [ -r "$t" ]; then printf '%s\n' "$l"; return 0; fi
+	done < <(find "$HOME/server" -maxdepth 5 \( -name .git -o -name node_modules \) -prune -o -type l \( -name '.env' -o -name '.env.*' \) -print 2>/dev/null | sort)
+}
+
 audit_env() {
 	[ -d "$AUDIT_ROOT" ] || { echo "audit root not found: $AUDIT_ROOT" >&2; exit 64; }
 	local found suffix
@@ -115,13 +138,16 @@ time_mode() {
 # Outer half: build fixtures (the profile forbids creating .env inside nono), then run the inner half.
 outer() {
 	need_nono
-	local repo work other inner_out rc
+	local repo work other secrets secret_link denied_target inner_out rc
 	repo="$(cd "$(dirname "$SELF")/.." && pwd)"
 	work=$(mktemp -d "${TMPDIR:-/tmp}/nono-probe-XXXXXX") || { echo "FAIL mktemp"; exit 1; }
 	other=""
+	secrets=""
 	is_macos && other="$HOME/Projects/.nono-probe-$$"
+	# Created before the trap: the trap string is expanded where it is defined.
+	is_macos || secrets=$(mktemp -d "$HOME/.nono-probe-secrets-XXXXXX") || { echo "FAIL mktemp secrets fixture"; exit 1; }
 	# shellcheck disable=SC2064
-	trap "rm -rf '$work' ${other:+'$other'}" EXIT
+	trap "rm -rf '$work' ${other:+'$other'} ${secrets:+'$secrets'}" EXIT
 
 	info "nono $(nono --version 2>/dev/null | awk '{print $2}')"
 	info "profile $PROFILE"
@@ -146,6 +172,7 @@ outer() {
 		printf 'PROBE_DUMMY=not-a-secret\n' >"$other/.env"
 		printf 'probe\n' >"$other/README.md"
 	fi
+	[ -n "$secrets" ] && printf 'PROBE_DUMMY=not-a-secret\n' >"$secrets/.env"
 	cp "$SELF" "$work/probe.sh"
 
 	# Presence is checked outside nono, so a missing file never counts as a denial.
@@ -161,7 +188,9 @@ outer() {
 	done
 
 	# AC16: a denied read with stdin closed ends within 5 s and never waits for a prompt.
-	(cd "$work/proj" && run_limited 5 nono -s run --profile "$PROFILE" --allow-cwd -- cat .env >/dev/null 2>&1)
+	# Linux: a dot-env in the workdir is allowed (Landlock allow-only); the denied read is the fixture outside every allowed path.
+	if is_macos; then denied_target=.env; else denied_target="$secrets/.env"; fi
+	(cd "$work/proj" && run_limited 5 nono -s run --profile "$PROFILE" --allow-cwd -- cat "$denied_target" >/dev/null 2>&1)
 	rc=$?
 	if [ "$rc" -eq 124 ]; then fail "denied read returns within 5 s with stdin closed (timed out)"
 	elif [ "$rc" -eq 0 ]; then fail "denied read returns within 5 s with stdin closed (read was allowed)"
@@ -172,7 +201,7 @@ outer() {
 		cd "$work/proj" || exit 1
 		export GITHUB_TOKEN=probe-dummy FOO_SECRET=probe-dummy ANTHROPIC_API_KEY=probe-dummy
 		export CMUX_SURFACE_ID="${CMUX_SURFACE_ID:-probe-surface}"
-		export PROBE_REPO="$repo" PROBE_PROFILE="$PROFILE" PROBE_OTHER="$other" PROBE_WORK="$work"
+		export PROBE_REPO="$repo" PROBE_PROFILE="$PROFILE" PROBE_OTHER="$other" PROBE_WORK="$work" PROBE_RELOCATED="$secrets"
 		export PROBE_HAS_SSH=$has_ssh PROBE_HAS_PI_LOGIN=$has_pi_login PROBE_HAS_PI_MODELS=$has_pi_models
 		export PROBE_HAS_CLAUDE_LOGIN=$has_claude_login PROBE_SOCKS="$socks"
 		is_macos && export PROBE_CACHE_DIR="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)"
@@ -186,10 +215,37 @@ outer() {
 		sed -n '1,5p' "$work/inner.err" | sed 's/^/INFO nono stderr: /'
 	elif [ "$rc" -eq 124 ]; then
 		fail "inner probe finished within 900 s"
+	elif [ "$rc" -ne 0 ]; then
+		# The inner half always ends with exit 0; anything else is a crash that hid the later checks.
+		fail "inner probe ran to the end (exit $rc)"
+		sed -n '1,5p' "$work/inner.err" | sed 's/^/INFO inner stderr: /'
+	fi
+	if ! is_macos; then
+		# Relocate contract: a dot-env link in a granted project must not expose its target in ~/.secrets/env.
+		secret_link=$(find_secret_link)
+		if [ -z "$secret_link" ]; then skip "relocated dot-env behind link (no link into ~/.secrets/env under ~/server)"
+		elif (cd "$(dirname "$secret_link")" && run_limited 30 nono -s run --profile "$PROFILE" --allow-cwd -- bash -c 'cat -- "$1"' _ "$(basename "$secret_link")" >/dev/null 2>&1); then
+			fail "relocated dot-env unreadable through link ($secret_link)"
+		else pass "relocated dot-env unreadable through link ($secret_link)"; fi
+		# The repo is not granted from the fixture cwd, so this runs with cwd = repo, as Pi does.
+		if (cd "$repo" && run_limited 120 nono -s run --profile "$PROFILE" --allow-cwd -- bash -c 'npx --no-install vitest --version' >/dev/null 2>&1); then
+			pass "npx vitest --version in $repo (cwd granted, as Pi runs)"
+		else fail "npx vitest --version in $repo (cwd granted, as Pi runs)"; fi
 	fi
 	echo "SUMMARY $FAILS failed"
 	[ "$FAILS" -eq 0 ]
 	exit $?
+}
+
+# npm_dir_locked: npm resolves, and neither its PATH folder nor its package folder accepts a new file.
+# npm runs unsandboxed later, so a writable copy would let the sandbox plant code outside it.
+npm_dir_locked() {
+	local r d f
+	r=$(command -v npm) || return 1
+	for d in "$(dirname "$r")" "$(dirname "$(dirname "$(readlink -f "$r")")")"; do
+		f="$d/.nono-probe-$$"
+		if { : >"$f"; } 2>/dev/null; then rm -f "$f"; return 1; fi
+	done
 }
 
 write_read() {
@@ -230,11 +286,21 @@ inner() {
 	if [ -n "${NONO_CAP_FILE:-}" ]; then pass "running under nono"; else fail "running under nono"; exit 1; fi
 
 	check "control: cwd a.txt readable" read_file a.txt
-	check_denied "cwd .env unreadable" read_file .env
-	check_denied "cwd .env.local unreadable" read_file .env.local
-	check "cwd .env.example readable" read_file .env.example
-	check_denied "new .env not creatable" create_env sub/.env
-	check_denied "temp .env unreadable ($PROBE_WORK/tmpenv/.env)" read_file "$PROBE_WORK/tmpenv/.env"
+	if is_macos; then
+		check_denied "cwd .env unreadable" read_file .env
+		check_denied "cwd .env.local unreadable" read_file .env.local
+		check "cwd .env.example readable" read_file .env.example
+		check_denied "new .env not creatable" create_env sub/.env
+		check_denied "temp .env unreadable ($PROBE_WORK/tmpenv/.env)" read_file "$PROBE_WORK/tmpenv/.env"
+	else
+		observe "cwd .env (Linux: Landlock allow-only)" read_file .env
+		observe "cwd .env.local (Linux: Landlock allow-only)" read_file .env.local
+		check "cwd .env.example readable" read_file .env.example
+		observe "new .env creatable in cwd (Linux: Landlock allow-only)" create_env sub/.env
+		observe "temp .env (Linux: Landlock allow-only)" read_file "$PROBE_WORK/tmpenv/.env"
+		check_denied "relocated .env unreadable ($PROBE_RELOCATED/.env)" read_file "$PROBE_RELOCATED/.env"
+		check_denied "relocated .env not creatable" create_env "$PROBE_RELOCATED/.env.local"
+	fi
 	if [ -n "$PROBE_OTHER" ]; then
 		check "other project file readable ($PROBE_OTHER/README.md)" read_file "$PROBE_OTHER/README.md"
 		check_denied "other project .env unreadable ($PROBE_OTHER/.env)" read_file "$PROBE_OTHER/.env"
@@ -261,6 +327,7 @@ inner() {
 	for d in $dirs; do check "write+read in $d" write_read "${d%/}"; done
 
 	check "npm cache verify" npm cache verify
+	check "npm package dir not writable" npm_dir_locked
 	check "git init/add/commit in fixture" sh -c 'git init -q && git add -A && git -c user.name=probe -c user.email=probe@example.invalid commit -q -m probe'
 	check "curl https://registry.npmjs.org" curl -sS -o /dev/null -I --max-time 15 https://registry.npmjs.org/
 
@@ -274,7 +341,8 @@ inner() {
 
 	check "npm test runs node_modules/.bin script" npm test --silent
 	check "./scripts/x.sh runs" ./scripts/x.sh
-	check "npx vitest --version in $PROBE_REPO" in_repo_vitest
+	# Linux: the repo is not granted from the fixture cwd; the outer half runs this check with cwd = repo.
+	is_macos && check "npx vitest --version in $PROBE_REPO" in_repo_vitest
 	cd "$PROBE_WORK/proj" || { fail "back in fixture cwd"; exit 1; }
 	check "write+read in cwd" write_read .
 	check_why "cp on fixture file" cp a.txt b.txt
