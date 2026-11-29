@@ -369,6 +369,16 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		for (const block of session) for (const field of GRANT_FIELDS) for (const e of block[field] ?? []) expect(entryPath(e)).not.toMatch(/docker/);
 	});
 
+	// node and docker need their folder, the system libraries and the OpenSSL config to start in the sandbox.
+	// Only read grants: nothing writable is added, and nothing under HOME beyond the existing ones.
+	it("gives the Linux docker sandbox read-only system library grants and no extra write grants", () => {
+		const linux = dockerSandbox(loadProfile().platform_overrides?.linux?.command_policies);
+		expect(linux.fs_read).toEqual(expect.arrayContaining(["/usr/local/bin", "/usr/lib/x86_64-linux-gnu", "/etc/ssl"]));
+		expect(linux.fs_write).toBeUndefined();
+		const keys = Object.keys(linux).filter((k) => /write|bind/.test(k)).sort();
+		expect(keys).toEqual(["unix_socket_bind"]);
+	});
+
 	// Fallback after the keychain route failed (nono's shim refused osxkeychain's cwd): docker runs with
 	// DOCKER_CONFIG = a rendered copy without credsStore/credHelpers, so no credential helper and no keychain.
 	it("gives docker the rendered config folder and no credential helpers or keychain access", () => {
