@@ -732,11 +732,14 @@ describe("read reach matches bash", () => {
 		}
 	});
 
-	it("lets read tools into the npm and user caches without a prompt", async () => {
+	it("keeps the npm and user caches outside the read reach: block without UI, prompt with UI", async () => {
 		setupDirs();
-		const { run } = guard();
+		// The bash profile no longer grants these caches, so read tools do not either.
 		for (const target of [path.join(os.homedir(), ".npm", "_logs", "x.log"), path.join(os.homedir(), ".cache", "x")]) {
-			expect(await run("read", target), target).toBeUndefined();
+			const { run, select } = guard();
+			expect((await run("read", target))?.block, target).toBe(true);
+			expect((await run("read", target, true))?.block, target).toBe(true);
+			expect(select, target).toHaveBeenCalledTimes(1);
 		}
 	});
 
