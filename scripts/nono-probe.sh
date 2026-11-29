@@ -148,6 +148,7 @@ outer() {
 	is_macos || secrets=$(mktemp -d "$HOME/.nono-probe-secrets-XXXXXX") || { echo "FAIL mktemp secrets fixture"; exit 1; }
 	# shellcheck disable=SC2064
 	trap "rm -rf '$work' ${other:+'$other'} ${secrets:+'$secrets'}" EXIT
+	trap 'exit 130' INT TERM # so the EXIT trap also runs on a signal
 
 	info "nono $(nono --version 2>/dev/null | awk '{print $2}')"
 	info "profile $PROFILE"
@@ -224,9 +225,16 @@ outer() {
 		# Relocate contract: a dot-env link in a granted project must not expose its target in ~/.secrets/env.
 		secret_link=$(find_secret_link)
 		if [ -z "$secret_link" ]; then skip "relocated dot-env behind link (no link into ~/.secrets/env under ~/server)"
-		elif (cd "$(dirname "$secret_link")" && run_limited 30 nono -s run --profile "$PROFILE" --allow-cwd -- bash -c 'cat -- "$1"' _ "$(basename "$secret_link")" >/dev/null 2>&1); then
-			fail "relocated dot-env unreadable through link ($secret_link)"
-		else pass "relocated dot-env unreadable through link ($secret_link)"; fi
+		elif ! (cd "$(dirname "$secret_link")" && run_limited 30 nono -s run --profile "$PROFILE" --allow-cwd -- bash -c 'ls -- . >/dev/null' >/dev/null 2>&1); then
+			# Control: without a working sandbox run in that folder, a failed read proves nothing.
+			skip "relocated dot-env behind link (control listing of $(dirname "$secret_link") failed)"
+		else
+			(cd "$(dirname "$secret_link")" && run_limited 30 nono -s run --profile "$PROFILE" --allow-cwd -- bash -c 'cat -- "$1"' _ "$(basename "$secret_link")" >/dev/null 2>&1)
+			rc=$?
+			if [ "$rc" -eq 124 ]; then fail "relocated dot-env unreadable through link ($secret_link) (timed out)"
+			elif [ "$rc" -eq 0 ]; then fail "relocated dot-env unreadable through link ($secret_link)"
+			else pass "relocated dot-env unreadable through link ($secret_link)"; fi
+		fi
 		# The repo is not granted from the fixture cwd, so this runs with cwd = repo, as Pi does.
 		if (cd "$repo" && run_limited 120 nono -s run --profile "$PROFILE" --allow-cwd -- bash -c 'npx --no-install vitest --version' >/dev/null 2>&1); then
 			pass "npx vitest --version in $repo (cwd granted, as Pi runs)"
@@ -240,9 +248,11 @@ outer() {
 # npm_dir_locked: npm resolves, and neither its PATH folder nor its package folder accepts a new file.
 # npm runs unsandboxed later, so a writable copy would let the sandbox plant code outside it.
 npm_dir_locked() {
-	local r d f
+	local r t d f
 	r=$(command -v npm) || return 1
-	for d in "$(dirname "$r")" "$(dirname "$(dirname "$(readlink -f "$r")")")"; do
+	t=$(readlink -f "$r" 2>/dev/null) || t=$r
+	case "$t" in /*) ;; *) t=$r ;; esac # readlink -f is missing before macOS 12.3
+	for d in "$(dirname "$r")" "$(dirname "$(dirname "$t")")"; do
 		f="$d/.nono-probe-$$"
 		if { : >"$f"; } 2>/dev/null; then rm -f "$f"; return 1; fi
 	done
