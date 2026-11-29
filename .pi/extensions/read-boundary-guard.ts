@@ -6,15 +6,14 @@ import type {
 	ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import {
+	bashReadRoots,
 	firstNonEmptyString,
 	isOutsideWorkingDirectory,
 	isShadowedProjectCopy,
 	isWithinClaudeToolResults,
 	isWithinMainCheckout,
 	isWithinRoot,
-	isWithinSharedTmp,
 	isWithinTempDir,
-	isWithinTempReportsDir,
 	NO_ANSWER,
 	resolveInputPath,
 	resolvePathWithRealAncestor,
@@ -54,6 +53,12 @@ function getToolPathInput(
 	}
 
 	return undefined;
+}
+
+function isWithinBashReadReach(resolvedTarget: string, cwd: string): boolean {
+	return bashReadRoots({ cwd, home: os.homedir(), tmpdir: os.tmpdir() }).some((root) =>
+		isWithinRoot(resolvedTarget, resolvePathWithRealAncestor(root)),
+	);
 }
 
 function resolveGlobalPiReadOnlyRoot(): string {
@@ -112,25 +117,22 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 
 			if (!isOutsideWorkingDirectory(inputPath, currentCwd)) return undefined;
 
-			// The system temp directory and the shared /tmp are exempt for read-only tools:
-			// scratch space is outside the working directory by design, and the check runs on
-			// the resolved path, so a tmp path that symlinks out of the temp directory stays blocked.
+			// Temp is scratch space that sandboxed bash reads and writes anyway, so every file tool
+			// passes there, also from a cwd inside temp. The check runs on the resolved path, so a
+			// temp path that symlinks out of temp keeps the prompt.
+			if (isWithinTempDir(inputPath, currentCwd)) return undefined;
+
+			// Read tools pass wherever sandboxed bash may read: the nono profile's read grants
+			// (caches, Mac ~/Projects and vault) and pi-local.json read paths. `.env` and credential
+			// paths are refused by security-guard, which runs on its own.
 			// The current project's Claude Code tool results are exempt too: the model must
 			// read back output that Claude Code saved there.
 			// A worktree may read its main checkout (reads only); `.git/` keeps the prompt because remote URLs can hold tokens.
-			// Mutating tools keep the approval prompt (fail-safe), except inside
-			// <temp root>/pi-reports/, where agents are told to write their reports.
 			if (
 				READ_ONLY_TOOLS.has(event.toolName) &&
-				(isWithinTempDir(inputPath, currentCwd) ||
-					isWithinSharedTmp(inputPath, currentCwd) ||
+				(isWithinBashReadReach(resolvedTarget, currentCwd) ||
 					isWithinClaudeToolResults(inputPath, currentCwd) ||
 					isWithinMainCheckout(resolvedTarget, currentCwd))
-			)
-				return undefined;
-			if (
-				MUTATING_TOOLS.has(event.toolName) &&
-				isWithinTempReportsDir(inputPath, currentCwd)
 			)
 				return undefined;
 
@@ -166,6 +168,8 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 			const choice = await ctx.ui.select(
 				`Allow ${event.toolName} outside current directory?\n\nPath: ${inputPath}\nCWD: ${currentCwd}`,
 				options,
+				// Pi's native dialog timeout: an unanswered prompt closes as "No".
+				{ timeout: 120_000 },
 			);
 			if (choice === undefined) {
 				return { block: true, reason: NO_ANSWER };

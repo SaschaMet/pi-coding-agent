@@ -1,10 +1,18 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { isWithinMainCheckout } from "../.pi/extensions/lib/extension-helpers.ts";
 import readBoundaryGuardExtension from "../.pi/extensions/read-boundary-guard.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
+
+// The main-checkout suite needs fixtures in temp (a nested .git cannot be made in the repo under
+// srt) without the temp exemption hiding what it checks; temp itself is tested in its own file.
+const tempSwitch = vi.hoisted(() => ({ off: false }));
+vi.mock("../.pi/extensions/lib/extension-helpers.ts", async (importOriginal) => {
+	const original = await importOriginal<typeof import("../.pi/extensions/lib/extension-helpers.ts")>();
+	return { ...original, isWithinTempDir: (p: string, c: string) => !tempSwitch.off && original.isWithinTempDir(p, c) };
+});
 
 /**
  * Mirrors `resolveGlobalPiReadOnlyRoot` in `read-boundary-guard.ts`: when
@@ -12,6 +20,27 @@ import { createFakePi } from "./helpers/fake-pi.ts";
  * only the unset fallback nests under `~/.pi`. Fixtures below must agree with
  * whatever agent dir is active for the test run, real or isolated.
  */
+// Temp and the bash read reach (~/Projects on the Mac) now pass without a prompt, so the
+// outside-cwd fixtures live in a gitignored folder under the repo and run without a nono
+// profile (no extra read reach). The read-reach suite at the end sets the real profile.
+const FIXTURES = (() => {
+	const dir = path.join(process.cwd(), "test", ".fixtures");
+	fs.mkdirSync(dir, { recursive: true });
+	return fs.realpathSync(fs.mkdtempSync(path.join(dir, "pi-rbg-run-")));
+})();
+const savedNono = { profile: process.env.PI_NONO_PROFILE, local: process.env.PI_NONO_LOCAL };
+beforeAll(() => {
+	process.env.PI_NONO_PROFILE = path.join(FIXTURES, "no-profile.json");
+	process.env.PI_NONO_LOCAL = path.join(FIXTURES, "no-pi-local.json");
+});
+afterAll(() => {
+	for (const [key, value] of [["PI_NONO_PROFILE", savedNono.profile], ["PI_NONO_LOCAL", savedNono.local]] as const) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	fs.rmSync(FIXTURES, { recursive: true, force: true });
+});
+
 function globalAgentDirForTest(): string {
 	const configured = process.env.PI_CODING_AGENT_DIR?.trim();
 	return configured || path.join(os.homedir(), ".pi", "agent");
@@ -29,7 +58,7 @@ describe("read boundary guard", () => {
 
 	it("allows read inside current directory", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-inside-"),
+			path.join(FIXTURES, "pi-read-boundary-inside-"),
 		);
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -45,7 +74,7 @@ describe("read boundary guard", () => {
 
 	it("blocks read outside current directory in non-interactive mode", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-outside-"),
+			path.join(FIXTURES, "pi-read-boundary-outside-"),
 		);
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -62,7 +91,7 @@ describe("read boundary guard", () => {
 
 	it("blocks write and edit outside current directory in non-interactive mode", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-outside-mutate-"),
+			path.join(FIXTURES, "pi-read-boundary-outside-mutate-"),
 		);
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -83,7 +112,7 @@ describe("read boundary guard", () => {
 
 	it("fails closed when read/write/edit path arguments are missing", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-missing-path-"),
+			path.join(FIXTURES, "pi-read-boundary-missing-path-"),
 		);
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -111,7 +140,7 @@ describe("read boundary guard", () => {
 
 	it("blocks tilde paths outside current directory in non-interactive mode", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-tilde-"),
+			path.join(FIXTURES, "pi-read-boundary-tilde-"),
 		);
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -135,7 +164,7 @@ describe("read boundary guard", () => {
 
 	it("blocks $HOME paths outside current directory in non-interactive mode", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-home-env-"),
+			path.join(FIXTURES, "pi-read-boundary-home-env-"),
 		);
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -159,7 +188,7 @@ describe("read boundary guard", () => {
 
 	it("allows reads from global ~/.pi directory in non-interactive mode", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-global-pi-read-"),
+			path.join(FIXTURES, "pi-read-boundary-global-pi-read-"),
 		);
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -180,7 +209,7 @@ describe("read boundary guard", () => {
 
 	it("blocks writes and edits under global ~/.pi directory as read-only", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-global-pi-write-"),
+			path.join(FIXTURES, "pi-read-boundary-global-pi-write-"),
 		);
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -214,7 +243,7 @@ describe("read boundary guard", () => {
 
 	it("supports filePath aliases when guarding outside current directory", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-filepath-"),
+			path.join(FIXTURES, "pi-read-boundary-filepath-"),
 		);
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -238,10 +267,10 @@ describe("read boundary guard", () => {
 
 	it("blocks non-existent write targets that traverse symlinked outside directories", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-symlink-"),
+			path.join(FIXTURES, "pi-read-boundary-symlink-"),
 		);
 		const outside = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-outside-link-"),
+			path.join(FIXTURES, "pi-read-boundary-outside-link-"),
 		);
 		fs.symlinkSync(outside, path.join(tmp, "linked-outside"));
 
@@ -262,7 +291,7 @@ describe("read boundary guard", () => {
 	});
 
 	it("asks for approval for outside reads in interactive mode", async () => {
-		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-read-boundary-ui-"));
+		const tmp = fs.mkdtempSync(path.join(FIXTURES, "pi-read-boundary-ui-"));
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
 		const handlers = pi.handlers.get("tool_call") ?? [];
@@ -294,7 +323,7 @@ describe("read boundary guard", () => {
 
 	it("asks for approval for outside writes in interactive mode", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-ui-write-"),
+			path.join(FIXTURES, "pi-read-boundary-ui-write-"),
 		);
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -327,7 +356,7 @@ describe("read boundary guard", () => {
 
 	it("allows access to paths under trusted directories from trust.json", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-trust-"),
+			path.join(FIXTURES, "pi-read-boundary-trust-"),
 		);
 		const trustedDir = path.join(tmp, "trusted");
 		fs.mkdirSync(trustedDir, { recursive: true });
@@ -359,7 +388,7 @@ describe("read boundary guard", () => {
 
 	it("allows access to paths deeply nested under trusted directories", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-trust-nested-"),
+			path.join(FIXTURES, "pi-read-boundary-trust-nested-"),
 		);
 		const trustedDir = path.join(tmp, "trusted");
 		fs.mkdirSync(path.join(trustedDir, "deep", "nested"), { recursive: true });
@@ -382,7 +411,7 @@ describe("read boundary guard", () => {
 
 	it("blocks access when path is outside trusted directory", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-trust-outside-"),
+			path.join(FIXTURES, "pi-read-boundary-trust-outside-"),
 		);
 		const trustedDir = path.join(tmp, "trusted");
 		fs.mkdirSync(trustedDir, { recursive: true });
@@ -406,7 +435,7 @@ describe("read boundary guard", () => {
 
 	it("blocks access when trust.json is missing", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-no-trust-"),
+			path.join(FIXTURES, "pi-read-boundary-no-trust-"),
 		);
 		fs.mkdirSync(path.join(tmp, ".pi"), { recursive: true });
 
@@ -424,7 +453,7 @@ describe("read boundary guard", () => {
 
 	it("still blocks global PI directory writes even with trust.json", async () => {
 		const tmp = fs.mkdtempSync(
-			path.join(os.tmpdir(), "pi-read-boundary-trust-pi-"),
+			path.join(FIXTURES, "pi-read-boundary-trust-pi-"),
 		);
 		// Trust an ancestor of the global agent dir (not the agent dir itself) —
 		// the same "trust is broader than the readonly root" shape as trusting
@@ -456,12 +485,16 @@ describe("read boundary guard", () => {
 });
 
 /**
- * Fixtures live under os.tmpdir(): the temp exemption is off when the cwd is itself
- * inside the temp root, so the prompt appears today for every path below.
+ * Fixtures live in temp with the temp exemption switched off and no read reach, so the
+ * prompt appears for every path below that is not exempt.
  */
 describe("read boundary guard: main checkout from a worktree", () => {
 	const roots: string[] = [];
+	beforeEach(() => {
+		tempSwitch.off = true;
+	});
 	afterEach(() => {
+		tempSwitch.off = false;
 		for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 	});
 
@@ -651,5 +684,106 @@ describe("isWithinMainCheckout: review fixes", () => {
 		const { main, cwd } = makeMain();
 		vi.spyOn(os, "homedir").mockReturnValue(main);
 		expect(isWithinMainCheckout(path.join(main, "docs", "x.md"), cwd)).toBe(false);
+	});
+});
+
+// Read tools pass wherever sandboxed bash may read: the nono profile's read and allow grants
+// (project, temp, caches, Mac ~/Projects and vault) plus pi-local.json read paths (AC6b).
+describe("read reach matches bash", () => {
+	const savedLocal = process.env.PI_NONO_LOCAL;
+	let base: string;
+	let cwd: string;
+
+	function guard() {
+		const pi = createFakePi();
+		readBoundaryGuardExtension(pi as any);
+		const select = vi.fn(async (_title: string, _options: string[], _opts?: { timeout?: number }) => "No");
+		const run = (toolName: string, target: string, hasUI = false) =>
+			(pi.handlers.get("tool_call") ?? [])[0]({ toolName, input: { path: target } }, { hasUI, cwd, ui: { select } });
+		return { run, select };
+	}
+
+	function setupDirs() {
+		const fixtures = path.join(process.cwd(), "test", ".fixtures");
+		fs.mkdirSync(fixtures, { recursive: true });
+		base = fs.mkdtempSync(path.join(fixtures, "pi-read-reach-"));
+		cwd = path.join(base, "repo");
+		fs.mkdirSync(cwd);
+		process.env.PI_NONO_LOCAL = path.join(base, "pi-local.json");
+		process.env.PI_NONO_PROFILE = path.join(process.cwd(), ".pi", "nono", "pi-bash.json");
+	}
+
+	afterEach(() => {
+		process.env.PI_NONO_PROFILE = path.join(FIXTURES, "no-profile.json");
+		if (savedLocal === undefined) delete process.env.PI_NONO_LOCAL;
+		else process.env.PI_NONO_LOCAL = savedLocal;
+		if (base) fs.rmSync(base, { recursive: true, force: true });
+	});
+
+	const mac = process.platform === "darwin";
+
+	it.each(["read", "grep", "find", "ls"])("lets %s read another project and the vault without a prompt on the Mac", async (tool) => {
+		setupDirs();
+		const { run } = guard();
+		for (const target of [path.join(os.homedir(), "Projects", "other", "README.md"), path.join(os.homedir(), "Documents", "Documents", "note.md")]) {
+			const result = await run(tool, target);
+			if (mac) expect(result, target).toBeUndefined();
+			else expect(result?.block, target).toBe(true);
+		}
+	});
+
+	it("lets read tools into the npm and user caches without a prompt", async () => {
+		setupDirs();
+		const { run } = guard();
+		for (const target of [path.join(os.homedir(), ".npm", "_logs", "x.log"), path.join(os.homedir(), ".cache", "x")]) {
+			expect(await run("read", target), target).toBeUndefined();
+		}
+	});
+
+	it("lets read tools into a pi-local.json read path, and only read tools", async () => {
+		setupDirs();
+		const extra = "/opt/pi-read-reach-extra";
+		fs.writeFileSync(process.env.PI_NONO_LOCAL!, JSON.stringify({ filesystem: { read: [extra] } }));
+		const { run } = guard();
+		expect(await run("read", path.join(extra, "a.txt"))).toBeUndefined();
+		expect((await run("write", path.join(extra, "a.txt")))?.block).toBe(true);
+	});
+
+	it("ignores an invalid pi-local.json: its paths keep the prompt", async () => {
+		setupDirs();
+		const extra = "/opt/pi-read-reach-extra";
+		fs.writeFileSync(process.env.PI_NONO_LOCAL!, JSON.stringify({ filesystem: { read: [extra], deny: ["/x"] } }));
+		const { run } = guard();
+		expect((await run("read", path.join(extra, "a.txt")))?.block).toBe(true);
+	});
+
+	it("keeps the block (no UI) and the prompt (UI) outside the bash read reach", async () => {
+		setupDirs();
+		const { run, select } = guard();
+		// Outside every profile grant (the fixture folder itself is under ~/Projects, a read grant on the Mac).
+		const outside = "/opt/pi-read-reach-outside/x.txt";
+		expect((await run("read", outside))?.block).toBe(true);
+		expect((await run("read", outside, true))?.block).toBe(true);
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
+	it("never lets write or edit into the read-only reach (another project)", async () => {
+		setupDirs();
+		const { run } = guard();
+		expect((await run("write", path.join(os.homedir(), "Projects", "other", "x.txt")))?.block).toBe(true);
+	});
+
+	// AC15b: an unanswered prompt closes as "No" through Pi's native dialog timeout.
+	it("asks with Pi's native 120 s timeout and blocks when it runs out", async () => {
+		setupDirs();
+		const pi = createFakePi();
+		readBoundaryGuardExtension(pi as any);
+		const select = vi.fn(async (_title: string, _options: string[], _opts?: { timeout?: number }) => undefined);
+		const result = await (pi.handlers.get("tool_call") ?? [])[0](
+			{ toolName: "read", input: { path: "/opt/pi-read-reach-outside/x.txt" } },
+			{ hasUI: true, cwd, ui: { select } },
+		);
+		expect(select.mock.calls[0][2]).toEqual({ timeout: 120_000 });
+		expect(result?.block).toBe(true);
 	});
 });

@@ -34,8 +34,9 @@ export interface Policy {
 
 export const policy: Policy = {
 	envAllowedSuffixes: ["example", "sample", "template", "dist", "defaults", "vault"],
-	credentialHomeDirs: [".ssh", ".aws", ".gnupg", ".kube"],
-	credentialHomeFiles: [".npmrc"],
+	// .secrets holds the server's relocated .env files; credentialDirNames matches only `secrets`.
+	credentialHomeDirs: [".ssh", ".aws", ".gnupg", ".kube", ".secrets"],
+	credentialHomeFiles: [".npmrc", ".pi/agent/auth.json", ".pi/agent/models.json", ".claude/.credentials.json"],
 	credentialExtensions: [".pem", ".key"],
 	credentialDirNames: ["secrets"],
 	protectedBranches: ["main", "master", "production", "release/*"],

@@ -20,6 +20,8 @@ import {
 	buildSessionProfile,
 	canonicalPath,
 	commandOnPath,
+	defaultBaseProfilePath,
+	defaultPiLocalPath,
 	findBinary,
 	findNono,
 	gitMaintenanceOff,
@@ -80,15 +82,8 @@ type State =
 	  };
 type Active = Extract<State, { kind: "active" }>;
 
-// The base profile sits next to the extensions folder, in the repo and in ~/.pi/agent alike.
-// The environment overrides exist for tests and for a machine that keeps the files elsewhere.
-function baseProfilePath(): string {
-	return process.env.PI_NONO_PROFILE || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "nono", "pi-bash.json");
-}
-
-function piLocalPath(): string {
-	return process.env.PI_NONO_LOCAL || path.join(os.homedir(), ".config", "nono", "pi-local.json");
-}
+const baseProfilePath = defaultBaseProfilePath;
+const piLocalPath = defaultPiLocalPath;
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);

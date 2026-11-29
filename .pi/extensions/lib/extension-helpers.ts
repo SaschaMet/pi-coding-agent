@@ -206,41 +206,38 @@ export function isInsideCmux(): boolean {
 }
 
 /**
- * The system temp root: the resolved `os.tmpdir()` only, never the shared `/tmp`
- * or `/var/tmp`. Resolved once at import: `TMPDIR` is stable for a process lifetime.
+ * The temp roots, through real paths: `os.tmpdir()`, `/tmp`, `/var/tmp`, and on macOS the
+ * per-user folder above `T/` (`/private/var/folders/<x>/<y>/`, which also holds the cache
+ * folder `C/`). Sandboxed bash reads and writes all of them, so a guard prompt there adds no
+ * protection. The parent is taken only in that macOS layout: elsewhere `os.tmpdir()`'s parent
+ * may be `/`. Resolved once at import: `TMPDIR` is stable for a process lifetime.
  */
-const SYSTEM_TEMP_ROOTS: readonly string[] = [
-   resolvePathWithRealAncestor(os.tmpdir()),
-];
+const MACOS_PER_USER_TEMP = /^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/;
+const SYSTEM_TEMP_ROOTS: readonly string[] = (() => {
+   const tmp = resolvePathWithRealAncestor(os.tmpdir());
+   const roots = [tmp, resolvePathWithRealAncestor("/tmp"), resolvePathWithRealAncestor("/var/tmp")];
+   if (MACOS_PER_USER_TEMP.test(tmp)) roots.unshift(path.dirname(tmp));
+   return [...new Set(roots)];
+})();
 
 export function systemTempRoots(): string[] {
    return [...SYSTEM_TEMP_ROOTS];
 }
 
 /**
- * Whether the resolved target sits inside the system temp root (`os.tmpdir()`,
- * resolved through real ancestors so symlinks cannot smuggle a path in). The
- * exemption is inactive when the working directory is itself inside the temp
- * root: nearby paths are then indistinguishable from scratch space, so guards
- * keep their normal behavior (fail-safe).
+ * Whether the resolved target sits inside a temp root. Real-ancestor resolution means a
+ * temp path that symlinks out of temp resolves outside and keeps its normal rule. This holds
+ * also when the cwd is itself inside temp (a scratch repo or worktree there).
  */
 export function isWithinTempDir(inputPath: string, cwd: string): boolean {
-   const tmpRoots = systemTempRoots();
-   const resolvedCwd = resolvePathWithRealAncestor(cwd);
-   if (tmpRoots.some((root) => isWithinRoot(resolvedCwd, root))) return false;
    const resolvedInput = resolveInputPath(inputPath, cwd);
-   return tmpRoots.some((root) => isWithinRoot(resolvedInput, root));
+   return systemTempRoots().some((root) => isWithinRoot(resolvedInput, root));
 }
 
 const SHARED_TMP_ROOT = resolvePathWithRealAncestor("/tmp");
 
-/**
- * Whether the resolved target sits inside the shared `/tmp`. Only for read-only
- * tools: sandboxed bash already reads and writes there, so a read prompt adds no
- * protection. Same fail-safe rules as `isWithinTempDir`.
- */
+/** Whether the resolved target sits inside the shared `/tmp` (a temp root too). */
 export function isWithinSharedTmp(inputPath: string, cwd: string): boolean {
-   if (isWithinRoot(resolvePathWithRealAncestor(cwd), SHARED_TMP_ROOT)) return false;
    return isWithinRoot(resolveInputPath(inputPath, cwd), SHARED_TMP_ROOT);
 }
 
@@ -249,9 +246,8 @@ const TEMP_REPORTS_DIRNAME = "pi-reports";
 
 /**
  * Whether the resolved target sits inside `<temp root>/pi-reports`, the one temp
- * folder where mutating tools may write without approval. Same fail-safe rules
- * as `isWithinTempDir`: real-ancestor resolution (a symlink out of the folder
- * stays blocked) and inactive when the working directory is inside the temp root.
+ * folder agents write their reports to. Real-ancestor resolution: a symlink out of
+ * the folder stays blocked.
  */
 export function isWithinTempReportsDir(inputPath: string, cwd: string): boolean {
    if (!isWithinTempDir(inputPath, cwd)) return false;
@@ -315,3 +311,147 @@ export function readLastCustomEntry<T>(
 /** Block reason for a guard dialog that closed without a choice (`select` resolved `undefined`). */
 export const NO_ANSWER =
    "No answer to the approval question (dismissed, timed out, or it could not reach a human). Treat it as not approved: do not retry the same call right away; stay inside the allowed area, or ask the user in chat.";
+
+// ---- the nono profile's read reach, shared by the sandbox and the read guard ----
+// Here, not in lib/sandbox-bash.ts: that file is project-only, and the read guard is global.
+
+export interface ProfilePathVars {
+   cwd: string;
+   home: string;
+   tmpdir: string;
+}
+
+export type ProfilePathEntry = string | { path: string; when?: string | string[] };
+const LOCAL_GRANT_FIELDS = ["allow", "read", "write", "allow_file", "read_file", "write_file"] as const;
+type LocalGrantField = (typeof LOCAL_GRANT_FIELDS)[number];
+export interface PiLocalGrants {
+   filesystem: Partial<Record<LocalGrantField, ProfilePathEntry[]>>;
+}
+const LOCAL_TOP_KEYS = new Set(["meta", "filesystem"]);
+const TOO_BROAD = new Set(["/", "~", "~/", "$HOME", "$HOME/"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function checkLocalEntry(entry: unknown, where: string): ProfilePathEntry {
+   if (typeof entry === "string") {
+      if (!entry) throw new Error(`${where}: empty path`);
+      if (TOO_BROAD.has(entry)) throw new Error(`${where}: ${entry} grants the filesystem root or the home folder`);
+      return entry;
+   }
+   if (isPlainObject(entry) && typeof entry.path === "string" && Object.keys(entry).every((k) => k === "path" || k === "when")) {
+      const when = entry.when;
+      if (when !== undefined && typeof when !== "string" && !(Array.isArray(when) && when.every((w) => typeof w === "string"))) {
+         throw new Error(`${where}: "when" must be a string or a list of strings`);
+      }
+      checkLocalEntry(entry.path, where);
+      return when === undefined ? { path: entry.path } : { path: entry.path, when: when as string | string[] };
+   }
+   throw new Error(`${where}: each entry must be a path string or {"path", "when"}`);
+}
+
+/** ~/.config/nono/pi-local.json holds grants only: a deny, socket, command policy or group throws. */
+export function validatePiLocal(raw: unknown, file: string): PiLocalGrants {
+   if (!isPlainObject(raw)) throw new Error(`${file}: must be a JSON object`);
+   for (const key of Object.keys(raw)) {
+      if (!LOCAL_TOP_KEYS.has(key)) throw new Error(`${file}: "${key}" is not allowed; pi-local.json holds filesystem grants only`);
+   }
+   const filesystem: PiLocalGrants["filesystem"] = {};
+   if (raw.filesystem === undefined) return { filesystem };
+   if (!isPlainObject(raw.filesystem)) throw new Error(`${file}: "filesystem" must be an object`);
+   for (const [key, value] of Object.entries(raw.filesystem)) {
+      if (!(LOCAL_GRANT_FIELDS as readonly string[]).includes(key)) {
+         throw new Error(`${file}: filesystem.${key} is not allowed; only ${LOCAL_GRANT_FIELDS.join(", ")} grants`);
+      }
+      if (!Array.isArray(value)) throw new Error(`${file}: filesystem.${key} must be a list`);
+      filesystem[key as LocalGrantField] = value.map((entry) => checkLocalEntry(entry, `${file}: filesystem.${key}`));
+   }
+   return { filesystem };
+}
+
+/** Undefined when the file is absent; throws when it is unreadable, not JSON, or not grants only. */
+export function loadPiLocal(file: string): PiLocalGrants | undefined {
+   let text: string;
+   try {
+      text = fs.readFileSync(file, "utf8");
+   } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw new Error(`${file}: cannot read (${error instanceof Error ? error.message : String(error)})`);
+   }
+   let raw: unknown;
+   try {
+      raw = JSON.parse(text);
+   } catch {
+      throw new Error(`${file}: not valid JSON`);
+   }
+   return validatePiLocal(raw, file);
+}
+
+export function piLocalPaths(local: PiLocalGrants | undefined): string[] {
+   if (!local) return [];
+   return Object.entries(local.filesystem).flatMap(([field, entries]) =>
+      (entries ?? []).map((e) => `${field}: ${typeof e === "string" ? e : `${e.path}${e.when ? ` (${[e.when].flat().join(", ")})` : ""}`}`),
+   );
+}
+
+// Expands the variables pi-bash.json uses; an unknown one stays, so it never matches a real path.
+export function expandProfilePath(entry: string, vars: ProfilePathVars): string {
+   return entry
+      .replace(/^~(?=\/|$)/, vars.home)
+      .replace(/\$HOME(?=\/|$)/g, vars.home)
+      .replace(/\$TMPDIR(?=\/|$)/g, vars.tmpdir.replace(/\/+$/, ""))
+      .replace(/\$WORKDIR(?=\/|$)/g, vars.cwd);
+}
+
+// The base profile sits next to the extensions folder, in the repo and in ~/.pi/agent alike.
+// The environment overrides exist for tests and for a machine that keeps the files elsewhere.
+export function defaultBaseProfilePath(): string {
+   return process.env.PI_NONO_PROFILE || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "nono", "pi-bash.json");
+}
+
+export function defaultPiLocalPath(): string {
+   return process.env.PI_NONO_LOCAL || path.join(os.homedir(), ".config", "nono", "pi-local.json");
+}
+
+// nono platform predicates: "macos", "linux", "macos:>=15", "!linux", or a list of any of them.
+function whenApplies(when: unknown, platform: NodeJS.Platform): boolean {
+   if (when === undefined) return true;
+   const name = platform === "darwin" ? "macos" : platform;
+   const one = (w: string): boolean => (w.startsWith("!") ? !one(w.slice(1)) : w === name || w.startsWith(`${name}:`));
+   return (Array.isArray(when) ? when : [when]).some((w) => typeof w === "string" && one(w));
+}
+
+const READ_GRANT_FIELDS = ["allow", "read", "allow_file", "read_file"];
+
+function grantPaths(filesystem: unknown, platform: NodeJS.Platform): string[] {
+   if (!isPlainObject(filesystem)) return [];
+   return READ_GRANT_FIELDS.flatMap((field) =>
+      (Array.isArray(filesystem[field]) ? (filesystem[field] as unknown[]) : []).flatMap((entry) => {
+         if (typeof entry === "string") return [entry];
+         if (isPlainObject(entry) && typeof entry.path === "string" && whenApplies(entry.when, platform)) return [entry.path];
+         return [];
+      }),
+   );
+}
+
+/**
+ * Folders sandboxed bash may read by profile grant: the base profile's read and allow entries for
+ * this platform (temp, caches, Mac ~/Projects and vault) plus pi-local.json read paths. The file
+ * tools pass there without a prompt. A missing or broken file adds nothing (the prompt stays).
+ */
+export function bashReadRoots(vars: ProfilePathVars, platform: NodeJS.Platform = process.platform): string[] {
+   const raw: string[] = [];
+   try {
+      raw.push(...grantPaths((JSON.parse(fs.readFileSync(defaultBaseProfilePath(), "utf8")) as Record<string, unknown>).filesystem, platform));
+   } catch {
+      // no base profile: no extra reach
+   }
+   try {
+      const local = loadPiLocal(defaultPiLocalPath());
+      if (local) raw.push(...grantPaths(local.filesystem, platform));
+   } catch {
+      // an invalid pi-local.json blocks bash; here its paths simply keep the prompt
+   }
+   return [...new Set(raw.map((entry) => expandProfilePath(entry, vars)).filter((p) => !p.includes("$") && path.isAbsolute(p)))];
+}
