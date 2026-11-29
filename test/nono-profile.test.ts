@@ -27,7 +27,7 @@ type Profile = {
 	filesystem?: Record<string, PathEntry[] | undefined>;
 	platform_overrides?: Record<string, { filesystem?: Record<string, PathEntry[] | undefined> }>;
 	unsafe_macos_seatbelt_rules?: string[];
-	environment?: { deny_vars?: string[]; case_insensitive_vars?: boolean };
+	environment?: { deny_vars?: string[]; case_insensitive_vars?: boolean; set_vars?: Record<string, string> };
 	network?: Record<string, unknown>;
 	command_policies?: { commands?: Record<string, CommandPolicy>; credentials?: unknown };
 };
@@ -137,25 +137,29 @@ function nonoVersion(): string | undefined {
 	}
 }
 
-type GroupInfo = { platform: string; grants: string[] };
+type GroupInfo = { platform: string; grants: string[]; writeGrants: string[] };
 
 // `nono profile groups <name>` prints "  allow.read:" headings with one path per indented line.
 function parseGroup(text: string): GroupInfo {
 	let platform = "";
 	let inGrant = false;
+	let inWrite = false;
 	const grants: string[] = [];
+	const writeGrants: string[] = [];
 	for (const line of text.split("\n")) {
 		const plat = line.match(/^\s+Platform:\s+(\S+)/);
 		if (plat) platform = plat[1];
 		const heading = line.match(/^ {2}([a-z_]+\.[a-z_]+):\s*$/);
 		if (heading) {
 			inGrant = heading[1].startsWith("allow.");
+			inWrite = heading[1] === "allow.write" || heading[1] === "allow.readwrite";
 			continue;
 		}
 		const item = line.match(/^ {4}(\S+)/);
 		if (inGrant && item) grants.push(item[1]);
+		if (inWrite && item) writeGrants.push(item[1]);
 	}
-	return { platform, grants };
+	return { platform, grants, writeGrants };
 }
 
 function groupInfo(name: string): GroupInfo {
@@ -168,13 +172,18 @@ function defaultIncludes(): string[] {
 	return (JSON.parse(raw) as { groups: { include: string[] } }).groups.include;
 }
 
-function linuxGroups(profile: Profile): string[] {
+// Groups the profile ends up with; no target = both platforms (macOS groups are readable on Linux).
+function includedGroups(profile: Profile, target?: Os): string[] {
 	const own = (profile.groups?.include ?? [])
-		.filter((g) => applies(typeof g === "string" ? undefined : g.when, "linux"))
+		.filter((g) => target === undefined || applies(typeof g === "string" ? undefined : g.when, target))
 		.map((g) => (typeof g === "string" ? g : g.name));
 	const base = profile.extends === "default" ? defaultIncludes() : [];
 	const excluded = new Set(profile.groups?.exclude ?? []);
 	return [...new Set([...base, ...own])].filter((g) => !excluded.has(g));
+}
+
+function linuxGroups(profile: Profile): string[] {
+	return includedGroups(profile, "linux");
 }
 
 // nono env patterns: `*` anywhere, anchored to the whole name; case-insensitive here.
@@ -205,7 +214,19 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 	});
 
 	// Code here runs outside the sandbox later (Pi, npm, PATH tools): no write grant may overlap it.
-	const OUTSIDE_CODE = [`${HOME}/.npm-global`, `${HOME}/.local/bin`, `${HOME}/.pi/agent/bin`, "/usr/local"];
+	// ~/.npm: npx runs _npx, prebuild-install unpacks _prebuilds, the host trusts _cacache. ~/.cargo: host cargo
+	// builds registry sources (build.rs runs). ~/.cache and ~/Library/Caches: host tools keep binaries there.
+	const OUTSIDE_CODE = [
+		`${HOME}/.npm-global`,
+		`${HOME}/.local/bin`,
+		`${HOME}/.pi/agent/bin`,
+		"/usr/local",
+		`${HOME}/.npm`,
+		`${HOME}/.cache`,
+		`${HOME}/.cargo`,
+		`${HOME}/Library/Caches`,
+	];
+	const SANDBOX_ONLY = `${HOME}/.pi-sandbox`;
 	const WRITE_FIELDS = ["allow", "write", "allow_file", "write_file"];
 
 	it("never grants write access over code that runs outside the sandbox", () => {
@@ -217,6 +238,20 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 			OUTSIDE_CODE.filter((c) => isParentOrSame(w, c) || isParentOrSame(c, w)).map((c) => `${w} -> ${c}`),
 		);
 		expect(offending).toEqual([]);
+	});
+
+	// An inherited upper-case NPM_CONFIG_CACHE beats a lower-case-only set_vars entry, so pin both.
+	it("keeps npm's cache in the sandbox-only folder, in both env spellings", () => {
+		const vars = loadProfile().environment?.set_vars ?? {};
+		for (const key of ["npm_config_cache", "NPM_CONFIG_CACHE"]) {
+			const value = vars[key];
+			expect(value, `${key}: expected ${value} to be defined`).toBeDefined();
+			const dir = expand(value as string);
+			expect(isParentOrSame(SANDBOX_ONLY, dir), `${key}=${value}`).toBe(true);
+			for (const c of OUTSIDE_CODE) expect(isParentOrSame(c, dir), `${key} under ${c}`).toBe(false);
+		}
+		const allow = (loadProfile().filesystem?.allow ?? []).map((e) => expand(entryPath(e)));
+		expect(allow).toContain(SANDBOX_ONLY);
 	});
 
 	const version = nonoVersion();
@@ -234,6 +269,18 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 			if (info.platform === "macos") continue;
 			for (const g of info.grants) {
 				for (const s of SECRETS) if (isParentOrSame(expand(g), s)) offending.push(`${name}: ${g} -> ${s}`);
+			}
+		}
+		expect(offending).toEqual([]);
+	});
+
+	it.skipIf(!version)("no included group grants write access over code that runs outside the sandbox", () => {
+		const offending: string[] = [];
+		for (const name of includedGroups(loadProfile())) {
+			for (const g of groupInfo(name).writeGrants) {
+				const w = expand(g);
+				for (const c of OUTSIDE_CODE)
+					if (isParentOrSame(w, c) || isParentOrSame(c, w)) offending.push(`${name}: ${g} -> ${c}`);
 			}
 		}
 		expect(offending).toEqual([]);
