@@ -37,6 +37,10 @@ import {
 	plainEnvFiles,
 	profileWritableRoots,
 	sessionSockets,
+	ORCA_REINJECT_ENV_NAMES,
+	orcaLeadSession,
+	orcaRuntimeAccess,
+	orcaUserDataDir,
 	startFolderAccess,
 	validatePiLocal,
 	versionAtLeast,
@@ -1269,7 +1273,14 @@ const saved = {
 	PI_NONO_LOCAL: process.env.PI_NONO_LOCAL,
 	PI_NONO_PROFILE: process.env.PI_NONO_PROFILE,
 	SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+	TERM_PROGRAM: process.env.TERM_PROGRAM,
+	ORCA_PANE_KEY: process.env.ORCA_PANE_KEY,
+	ORCA_CHAT_SCRATCH_DIR: process.env.ORCA_CHAT_SCRATCH_DIR,
+	ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH,
+	ORCA_TERMINAL_HANDLE: process.env.ORCA_TERMINAL_HANDLE,
 };
+// A test run from an Orca terminal or chat must not pick up the real Orca runtime.
+const ORCA_SIGNALS = ["TERM_PROGRAM", "ORCA_PANE_KEY", "ORCA_CHAT_SCRATCH_DIR", "ORCA_USER_DATA_PATH", "ORCA_TERMINAL_HANDLE"];
 
 beforeEach(() => {
 	binDir = path.join(scratch, "bin");
@@ -1285,6 +1296,7 @@ beforeEach(() => {
 	delete process.env.PI_NONO_PROFILE;
 	delete process.env.CMUX_SOCKET_PATH;
 	delete process.env.WB_WORKER;
+	for (const name of ORCA_SIGNALS) delete process.env[name];
 });
 
 afterEach(() => {
@@ -1717,5 +1729,253 @@ describe("sandbox-bash extension (nono)", () => {
 			expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/docker config not rendered.*NEEDS_HUMAN/), "warning");
 			expect(await s.sandboxReport()).toMatch(/Docker config: not rendered/);
 		});
+	});
+});
+
+describe("orcaUserDataDir", () => {
+	it("honors ORCA_USER_DATA_PATH when absolute", () => {
+		expect(orcaUserDataDir({ ORCA_USER_DATA_PATH: "/x/orca-data" }, "/home/a", "darwin")).toBe("/x/orca-data");
+	});
+
+	it("ignores a relative ORCA_USER_DATA_PATH", () => {
+		expect(orcaUserDataDir({ ORCA_USER_DATA_PATH: "rel" }, "/home/a", "linux")).toBe("/home/a/.config/orca");
+	});
+
+	it("uses Application Support on darwin", () => {
+		expect(orcaUserDataDir({}, "/Users/a", "darwin")).toBe("/Users/a/Library/Application Support/orca");
+	});
+
+	it("uses XDG_CONFIG_HOME on linux when absolute, else ~/.config", () => {
+		expect(orcaUserDataDir({ XDG_CONFIG_HOME: "/xdg" }, "/home/a", "linux")).toBe("/xdg/orca");
+		expect(orcaUserDataDir({}, "/home/a", "linux")).toBe("/home/a/.config/orca");
+	});
+});
+
+describe("orcaLeadSession", () => {
+	let home: string;
+	let plain: string;
+	beforeEach(() => {
+		home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orca-home-")));
+		plain = path.join(home, "proj");
+		fs.mkdirSync(plain, { recursive: true });
+	});
+	afterEach(() => {
+		fs.rmSync(home, { recursive: true, force: true });
+	});
+
+	it("is a lead for the Orca terminal, a pane key or a chat scratch dir", () => {
+		expect(orcaLeadSession({ TERM_PROGRAM: "Orca" }, plain, home)).toBe(true);
+		expect(orcaLeadSession({ ORCA_PANE_KEY: "p" }, plain, home)).toBe(true);
+		expect(orcaLeadSession({ ORCA_CHAT_SCRATCH_DIR: "/tmp/s" }, plain, home)).toBe(true);
+	});
+
+	it("is a lead inside a bot home, also through a symlink", () => {
+		const bot = path.join(home, ".orca", "bots", "x");
+		fs.mkdirSync(bot, { recursive: true });
+		expect(orcaLeadSession({}, bot, home)).toBe(true);
+		const link = path.join(home, "link");
+		fs.symlinkSync(bot, link);
+		expect(orcaLeadSession({}, link, home)).toBe(true);
+	});
+
+	it("treats a bot home under the user-data dir as a lead", () => {
+		const data = path.join(home, "udata");
+		const bot = path.join(data, "bots", "x");
+		fs.mkdirSync(bot, { recursive: true });
+		expect(orcaLeadSession({ ORCA_USER_DATA_PATH: data }, bot, home)).toBe(true);
+	});
+
+	it("seals workers and unknown terminal handles", () => {
+		expect(orcaLeadSession({ ORCA_TERMINAL_HANDLE: "structworker_abc", ORCA_PANE_KEY: "p" }, plain, home)).toBe(false);
+		expect(orcaLeadSession({ WB_WORKER: "1", TERM_PROGRAM: "Orca" }, plain, home)).toBe(false);
+		expect(orcaLeadSession({ ORCA_TERMINAL_HANDLE: "foo_x", ORCA_PANE_KEY: "p" }, plain, home)).toBe(false);
+		expect(orcaLeadSession({ ORCA_TERMINAL_HANDLE: "term_1", ORCA_PANE_KEY: "p" }, plain, home)).toBe(true);
+	});
+
+	it("is not a lead without a signal, nor for marker-only structured sessions", () => {
+		expect(orcaLeadSession({}, plain, home)).toBe(false);
+		expect(orcaLeadSession({ ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "s" }, plain, home)).toBe(false);
+	});
+});
+
+describe("orcaRuntimeAccess", () => {
+	const home = "/home/a";
+	const meta = "/home/a/.config/orca/orca-runtime.json";
+	const sock = "/run/orca.sock";
+	const leadEnv = { ORCA_PANE_KEY: "pane1", XDG_CONFIG_HOME: "" } as NodeJS.ProcessEnv;
+	const fakeIo = (files: Record<string, unknown>) => ({
+		readText: (p: string) => {
+			if (!(p in files)) throw new Error("ENOENT");
+			const v = files[p];
+			if (v instanceof Error) return "{not json";
+			return JSON.stringify(v);
+		},
+		exists: (p: string) => p in files,
+	});
+	// Not a real dir: platform default applies, so pin it for a stable path.
+	const run = (env: NodeJS.ProcessEnv, io: ReturnType<typeof fakeIo>) =>
+		orcaRuntimeAccess({ ORCA_USER_DATA_PATH: "/home/a/.config/orca", ...env }, "/nonexistent-cwd", home, io);
+
+	it("reads a unix transport from the transports array", () => {
+		const out = run(leadEnv, fakeIo({ [meta]: { authToken: "SECRET", transports: [{ kind: "websocket", endpoint: "ws://x" }, { kind: "unix", endpoint: sock }] }, [sock]: {} }));
+		expect(out).toEqual({ metadataFile: meta, socket: sock, setVars: { ORCA_PANE_KEY: "pane1" } });
+		expect(JSON.stringify(out)).not.toContain("SECRET");
+	});
+
+	it("falls back to the legacy singular transport", () => {
+		const out = run(leadEnv, fakeIo({ [meta]: { transport: { kind: "unix", endpoint: sock } }, [sock]: {} }));
+		expect(out?.socket).toBe(sock);
+	});
+
+	it("relocates the metadata file with ORCA_USER_DATA_PATH", () => {
+		const out = orcaRuntimeAccess({ ...leadEnv, ORCA_USER_DATA_PATH: "/data/o" }, "/c", home, fakeIo({ "/data/o/orca-runtime.json": { transports: [] } }));
+		expect(out?.metadataFile).toBe("/data/o/orca-runtime.json");
+	});
+
+	it("is undefined for a non-lead or without metadata", () => {
+		expect(run({ ORCA_PANE_KEY: "", ORCA_USER_DATA_PATH: "/home/a/.config/orca" }, fakeIo({ [meta]: {} }))).toBeUndefined();
+		expect(run(leadEnv, fakeIo({}))).toBeUndefined();
+	});
+
+	it("gives an empty socket for a websocket-only or missing socket", () => {
+		expect(run(leadEnv, fakeIo({ [meta]: { transports: [{ kind: "websocket", endpoint: "ws://x" }] } }))?.socket).toBe("");
+		expect(run(leadEnv, fakeIo({ [meta]: { transports: [{ kind: "unix", endpoint: sock }] } }))?.socket).toBe("");
+		expect(run(leadEnv, fakeIo({ [meta]: { transports: [{ kind: "unix", endpoint: "rel.sock" }] } }))?.socket).toBe("");
+	});
+
+	it("never throws: bad JSON or a non-object gives undefined", () => {
+		expect(run(leadEnv, fakeIo({ [meta]: new SyntaxError("bad") }))).toBeUndefined();
+		expect(run(leadEnv, fakeIo({ [meta]: ["x"] }))).toBeUndefined();
+		expect(run(leadEnv, fakeIo({ [meta]: "str" }))).toBeUndefined();
+		expect(run(leadEnv, fakeIo({ [meta]: null }))).toBeUndefined();
+	});
+
+	it("re-injects only the listed names and skips values nono would expand", () => {
+		const env = {
+			...leadEnv,
+			ORCA_TAB_ID: "t1",
+			ORCA_WORKTREE_ID: "$HOME",
+			ORCA_BOT_TOOLS_TOKEN: "~/x",
+			ORCA_MCP_TOKEN: "m",
+			ORCA_AGENT_LAUNCH_TOKEN: "L",
+			ORCA_AGENT_HOOK_TOKEN: "H",
+			OTHER_TOKEN: "O",
+		};
+		const out = run(env, fakeIo({ [meta]: {} }));
+		expect(out?.setVars).toEqual({ ORCA_PANE_KEY: "pane1", ORCA_TAB_ID: "t1", ORCA_MCP_TOKEN: "m" });
+		for (const key of Object.keys(out?.setVars ?? {})) expect(ORCA_REINJECT_ENV_NAMES as readonly string[]).toContain(key);
+	});
+});
+
+describe("buildSessionProfile with Orca access", () => {
+	const base = {
+		extends: "default",
+		filesystem: { allow: ["$TMPDIR"] },
+		environment: {
+			deny_vars: ["*TOKEN*"],
+			set_vars: { npm_config_cache: "$TMPDIR/npm", NPM_CONFIG_CACHE: "$TMPDIR/npm", PLAYWRIGHT_BROWSERS_PATH: "$HOME/pw" },
+		},
+	};
+	const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, sockets: ["/tmp/cmux.sock"], extraAllow: [], gitRules: [] };
+	const orca = { metadataFile: "/o/orca-runtime.json", socket: "/o/orca.sock", setVars: { ORCA_PANE_KEY: "p1" } };
+
+	it("adds the metadata file, the socket after the base sockets, and keeps base set_vars", () => {
+		const before = JSON.stringify(base);
+		const out = buildSessionProfile(base, { ...input, orca }) as any;
+		expect(out.filesystem.read_file).toEqual(["/o/orca-runtime.json"]);
+		expect(out.filesystem.unix_socket).toEqual(["/tmp/cmux.sock", "/o/orca.sock"]);
+		expect(out.environment.set_vars).toEqual({ ...base.environment.set_vars, ORCA_PANE_KEY: "p1" });
+		expect(out.environment.deny_vars).toEqual(["*TOKEN*"]);
+		expect(JSON.stringify(base)).toBe(before);
+	});
+
+	it("changes nothing without orca", () => {
+		const out = buildSessionProfile(base, input) as any;
+		expect(out.filesystem.read_file).toBeUndefined();
+		expect(out.filesystem.unix_socket).toEqual(["/tmp/cmux.sock"]);
+		expect(out.environment.set_vars).toEqual(base.environment.set_vars);
+	});
+
+	it("adds no socket entry for an empty socket", () => {
+		const out = buildSessionProfile(base, { ...input, orca: { ...orca, socket: "" } }) as any;
+		expect(out.filesystem.unix_socket).toEqual(["/tmp/cmux.sock"]);
+		expect(out.filesystem.read_file).toEqual(["/o/orca-runtime.json"]);
+	});
+
+	it("never carries launch or hook tokens", () => {
+		const out = orcaRuntimeAccess({ ORCA_PANE_KEY: "p", ORCA_AGENT_LAUNCH_TOKEN: "LAUNCHSECRET", ORCA_AGENT_HOOK_TOKEN: "HOOKSECRET" }, "/c", "/h", {
+			readText: () => JSON.stringify({ authToken: "AUTHSECRET" }),
+			exists: () => true,
+		});
+		const json = JSON.stringify(buildSessionProfile(base, { ...input, orca: out }));
+		expect(json).not.toMatch(/LAUNCHSECRET|HOOKSECRET|AUTHSECRET/);
+	});
+
+	it("works when the base has no environment block", () => {
+		const out = buildSessionProfile({ extends: "default" }, { ...input, orca }) as any;
+		expect(out.environment.set_vars).toEqual({ ORCA_PANE_KEY: "p1" });
+	});
+});
+
+describe("orcaRuntimeAccess for sealed workers (AC7)", () => {
+	const io = { readText: () => JSON.stringify({ authToken: "T", transports: [{ kind: "unix", endpoint: "/o.sock" }] }), exists: () => true };
+	it("gives a dispatch worker nothing, even with valid metadata and a lead signal", () => {
+		expect(orcaRuntimeAccess({ ORCA_TERMINAL_HANDLE: "structworker_x", ORCA_CHAT_SCRATCH_DIR: "/s" }, "/c", "/h", io)).toBeUndefined();
+		expect(orcaRuntimeAccess({ WB_WORKER: "1", ORCA_PANE_KEY: "p" }, "/c", "/h", io)).toBeUndefined();
+	});
+});
+
+describe("sandbox-bash extension: Orca runtime grant", () => {
+	function orcaRuntime() {
+		const data = path.join(scratch, "orca-data");
+		fs.mkdirSync(data, { recursive: true });
+		const sock = path.join(scratch, "o.sock");
+		fs.writeFileSync(sock, "");
+		const meta = path.join(data, "orca-runtime.json");
+		fs.writeFileSync(meta, JSON.stringify({ authToken: "AUTHSECRET", transports: [{ kind: "unix", endpoint: sock }] }));
+		process.env.ORCA_USER_DATA_PATH = data;
+		process.env.ORCA_CHAT_SCRATCH_DIR = path.join(scratch, "chat");
+		return { sock, meta };
+	}
+
+	it("grants a lead outside a git checkout and drops a dead socket before the next command", async () => {
+		installFakeNono();
+		const { sock, meta } = orcaRuntime();
+		const s = setup();
+		await s.start();
+		expect(s.profile().filesystem.read_file).toContain(meta);
+		expect(s.profile().filesystem.unix_socket).toContain(sock);
+		expect(JSON.stringify(s.profile())).not.toContain("AUTHSECRET");
+		expect(await s.sandboxReport()).toContain(`Orca runtime: lead (${meta} + ${sock})`);
+		fs.rmSync(sock);
+		expect(s.text(await s.run("echo hi"))).toContain("hi");
+		expect(s.profile().filesystem.unix_socket ?? []).not.toContain(sock);
+		expect(s.profile().filesystem.read_file).toContain(meta);
+	});
+
+	it("keeps a worker sealed", async () => {
+		installFakeNono();
+		orcaRuntime();
+		process.env.ORCA_TERMINAL_HANDLE = "structworker_1";
+		const s = setup();
+		await s.start();
+		expect(JSON.stringify(s.profile())).not.toContain("orca");
+		expect(await s.sandboxReport()).toContain("Orca runtime: none");
+	});
+
+	it("retries the start probe once without the grant", async () => {
+		installFakeNono();
+		const { sock } = orcaRuntime();
+		const s = setup();
+		const original = s.fake.exec;
+		let probes = 0;
+		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
+			if (command === "/bin/bash" && ++probes === 1) return { stdout: "", stderr: "dead socket", code: 1, killed: false };
+			return original(command, args, opts);
+		});
+		await s.start();
+		expect(probes).toBe(2);
+		expect(s.lastStatus()).toBe("sandbox: nono");
+		expect(s.profile().filesystem.unix_socket ?? []).not.toContain(sock);
 	});
 });

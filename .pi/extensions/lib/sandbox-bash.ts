@@ -828,6 +828,108 @@ export function sessionSockets(
 	return cmux && path.isAbsolute(cmux) && exists(cmux) ? [cmux] : [];
 }
 
+// The base profile's deny_vars strips these (*TOKEN*, *_KEY); set_vars is applied after filtering,
+// so listing the exact names is the only way back in. Launch and hook tokens stay out on purpose.
+export const ORCA_REINJECT_ENV_NAMES = ["ORCA_PANE_KEY", "ORCA_TAB_ID", "ORCA_WORKTREE_ID", "ORCA_BOT_TOOLS_TOKEN", "ORCA_MCP_TOKEN"] as const;
+
+export interface OrcaRuntimeAccess {
+	/** orca-runtime.json: the CLI reads its auth token from here, so the profile only names the file. */
+	metadataFile: string;
+	/** Unix socket (or named pipe) the CLI connects to; "" when Orca is not listening on one. */
+	socket: string;
+	setVars: Record<string, string>;
+}
+
+export function orcaUserDataDir(env: NodeJS.ProcessEnv, home: string, platform: NodeJS.Platform = process.platform): string {
+	if (env.ORCA_USER_DATA_PATH && path.isAbsolute(env.ORCA_USER_DATA_PATH)) return env.ORCA_USER_DATA_PATH;
+	if (platform === "darwin") return path.join(home, "Library", "Application Support", "orca");
+	if (platform === "win32") return path.join(env.APPDATA || path.join(home, "AppData", "Roaming"), "orca");
+	const xdg = env.XDG_CONFIG_HOME;
+	return path.join(xdg && path.isAbsolute(xdg) ? xdg : path.join(home, ".config"), "orca");
+}
+
+function realOrNull(p: string): string | null {
+	try {
+		return fs.realpathSync(p);
+	} catch {
+		return null;
+	}
+}
+
+// Orca starts bot agents in a folder under a bots root; a subfolder counts, the root itself does not.
+function isBotHome(cwd: string, home: string, env: NodeJS.ProcessEnv): boolean {
+	const realCwd = realOrNull(cwd);
+	if (!realCwd) return false;
+	for (const root of [path.join(home, ".orca", "bots"), path.join(orcaUserDataDir(env, home), "bots")]) {
+		const realRoot = realOrNull(root);
+		if (realRoot && realCwd !== realRoot && isWithin(realCwd, realRoot)) return true;
+	}
+	return false;
+}
+
+/**
+ * True only for a session the human drives through Orca. Dispatch workers must stay sealed, so any
+ * unrecognized terminal handle fails closed.
+ */
+export function orcaLeadSession(env: NodeJS.ProcessEnv, cwd: string, home: string): boolean {
+	if (env.WB_WORKER === "1") return false;
+	const handle = env.ORCA_TERMINAL_HANDLE;
+	if (handle && !handle.startsWith("term_")) return false;
+	return env.TERM_PROGRAM === "Orca" || !!env.ORCA_PANE_KEY || !!env.ORCA_CHAT_SCRATCH_DIR || isBotHome(cwd, home, env);
+}
+
+function unixSocketEndpoint(meta: unknown): string {
+	if (!isPlainObject(meta)) return "";
+	const pick = (entry: unknown): string => {
+		if (!isPlainObject(entry) || (entry.kind !== "unix" && entry.kind !== "named-pipe")) return "";
+		const endpoint = entry.endpoint;
+		return typeof endpoint === "string" && endpoint !== "" && path.isAbsolute(endpoint) ? endpoint : "";
+	};
+	if (Array.isArray(meta.transports)) {
+		for (const entry of meta.transports) {
+			const found = pick(entry);
+			if (found) return found;
+		}
+	}
+	return pick(meta.transport);
+}
+
+const defaultOrcaIo = {
+	readText: (p: string): string => fs.readFileSync(p, "utf8"),
+	exists: (p: string): boolean => fs.existsSync(p),
+};
+
+/**
+ * What a lead session's bash needs to run the orca CLI. Undefined for any other session, when Orca
+ * has not written its metadata, or on any error: a missing grant only costs the CLI, never bash.
+ */
+export function orcaRuntimeAccess(
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	home: string,
+	io: { readText: (p: string) => string; exists: (p: string) => boolean } = defaultOrcaIo,
+): OrcaRuntimeAccess | undefined {
+	try {
+		if (!orcaLeadSession(env, cwd, home)) return undefined;
+		const metadataFile = path.join(orcaUserDataDir(env, home), "orca-runtime.json");
+		if (!io.exists(metadataFile)) return undefined;
+		const meta: unknown = JSON.parse(io.readText(metadataFile));
+		if (!isPlainObject(meta)) return undefined;
+		let socket = unixSocketEndpoint(meta);
+		// nono refuses a profile naming a socket that does not exist.
+		if (socket && !io.exists(socket)) socket = "";
+		const setVars: Record<string, string> = {};
+		for (const name of ORCA_REINJECT_ENV_NAMES) {
+			const value = env[name];
+			// nono expands $VAR and ~ in set_vars values; skipping is the fail-closed answer.
+			if (value && !value.includes("$") && !value.startsWith("~")) setVars[name] = value;
+		}
+		return { metadataFile, socket, setVars };
+	} catch {
+		return undefined;
+	}
+}
+
 const ENV_TEMPLATE_SUFFIXES = new Set(["example", "sample", "template", "dist", "defaults", "vault"]);
 
 // Linux cannot hide a file inside an allowed folder, so a plain .env in the start folder blocks bash.
@@ -907,6 +1009,8 @@ export interface SessionProfileInput {
 	secretsEnvDir?: string;
 	/** When given, deny-only command policies for commands it reports absent are left out. */
 	commandPresent?: (name: string) => boolean;
+	/** Lead sessions only: lets the orca CLI read its runtime metadata and reach Orca's socket. */
+	orca?: OrcaRuntimeAccess;
 }
 
 type Json = Record<string, unknown>;
@@ -975,6 +1079,12 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	for (const [field, entries] of Object.entries(input.local?.filesystem ?? {})) appendList(filesystem, field, entries ?? []);
 	appendList(filesystem, "allow", input.extraAllow);
 	appendList(filesystem, "unix_socket", input.sockets);
+	if (input.orca) {
+		appendList(filesystem, "read_file", [input.orca.metadataFile]);
+		if (input.orca.socket) appendList(filesystem, "unix_socket", [input.orca.socket]);
+		const environment = child(profile, "environment");
+		environment.set_vars = { ...(isPlainObject(environment.set_vars) ? environment.set_vars : {}), ...input.orca.setVars };
+	}
 	if (input.platform === "darwin") appendList(profile, "unsafe_macos_seatbelt_rules", input.gitRules);
 	if (input.platform === "linux" && input.access === "readwrite" && input.secretsEnvDir) {
 		const sandbox = child(child(child(child(child(child(child(child(profile, "platform_overrides"), "linux"), "command_policies"), "commands"), "docker"), "from"), "session"), "sandbox");
