@@ -1,7 +1,7 @@
 // Allow-list for the `docker` command that nono routes through docker-guard. Pure: no I/O.
 // The argv is the one after `docker`. A form is allowed only when every flag is known; anything
 // else is refused with a reason the agent can act on. Mac: everyday Docker minus host takeover.
-// Server: compose lifecycle in the project plus ps/logs; the rest is a human step (NEEDS_HUMAN).
+// Server: compose lifecycle in the project plus ps/logs/pull; the rest is a human step (NEEDS_HUMAN).
 // Env-reading forms (inspect, compose config, exec … env) are deliberately not refused: they are
 // easy to bypass, and the leak is accepted in the spec's risk table.
 import path from "node:path";
@@ -524,7 +524,7 @@ const MAC_ANY_ARGS = new Set([
 	"ps", "images", "logs", "inspect", "version", "info", "top", "port", "stats", "history", "diff", "events",
 	"start", "stop", "restart", "rm", "kill", "pause", "unpause", "wait", "rename", "rmi", "pull", "tag", "push",
 ]);
-const SERVER_ANY_ARGS = new Set(["ps", "logs", "version"]);
+const SERVER_ANY_ARGS = new Set(["ps", "logs", "version", "pull"]);
 
 function normalize(sub: string, args: string[]): [string, string[]] {
 	if (sub === "container" && args.length) return [CONTAINER_ALIASES[args[0]] ?? args[0], args.slice(1)];

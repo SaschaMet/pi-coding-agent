@@ -158,6 +158,7 @@ function exitWith(code: number | null, signal: NodeJS.Signals | null): number {
 
 async function main(policy: typeof Policy): Promise<number> {
 	const argv = process.argv.slice(2);
+	if (argv[0] === "--") argv.shift();
 	if (argv[0] === "--render-docker-config") return renderDockerConfig(policy, argv.slice(1));
 
 	const host = hostOf(process.platform);

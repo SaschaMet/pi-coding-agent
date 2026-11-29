@@ -373,7 +373,8 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 	// Only read grants: nothing writable is added, and nothing under HOME beyond the existing ones.
 	it("gives the Linux docker sandbox read-only system library grants and no extra write grants", () => {
 		const linux = dockerSandbox(loadProfile().platform_overrides?.linux?.command_policies);
-		expect(linux.fs_read).toEqual(expect.arrayContaining(["/usr/local/bin", "/usr/lib/x86_64-linux-gnu", "/etc/ssl"]));
+		expect(linux.fs_read).toEqual(expect.arrayContaining(["/usr/bin", "/usr/local/bin", "/usr/lib/x86_64-linux-gnu", "/etc/ssl"]));
+		expect(linux.exec_paths).toContain("/usr/bin/docker");
 		expect(linux.fs_write).toBeUndefined();
 		const keys = Object.keys(linux).filter((k) => /write|bind/.test(k)).sort();
 		expect(keys).toEqual(["unix_socket_bind"]);
