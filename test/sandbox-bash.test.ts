@@ -28,6 +28,18 @@ import {
 	shellQuote,
 	submoduleConfigNeeded,
 	wrapCommand,
+	NONO_MIN_VERSION,
+	buildSessionProfile,
+	findNono,
+	gitWriteDenyRules,
+	loadPiLocal,
+	parseNonoVersion,
+	plainEnvFiles,
+	profileWritableRoots,
+	sessionSockets,
+	startFolderAccess,
+	validatePiLocal,
+	versionAtLeast,
 } from "../.pi/extensions/lib/sandbox-bash.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
@@ -60,20 +72,233 @@ describe("shellQuote", () => {
 });
 
 describe("wrapCommand", () => {
-	it("execs srt with the settings file and passes the command as one literal argument", () => {
-		const wrapped = wrapCommand("echo 'hi' $(x)", "/s/settings.json", "/bin/srt");
+	it("execs nono run, silent, with the session profile and --allow-cwd, and passes the command as one literal", () => {
+		const wrapped = wrapCommand("echo 'hi' $(x)", "/s/session.json", "/bin/nono");
 		expect(wrapped).toBe(
-			`exec '/bin/srt' --settings '/s/settings.json' -- /bin/bash -c 'echo '\\''hi'\\'' $(x)'`,
+			`exec '/bin/nono' -s run --profile '/s/session.json' --allow-cwd -- /bin/bash -c 'echo '\\''hi'\\'' $(x)'`,
 		);
 	});
 
 	it("does not let the outer shell expand anything in the command", () => {
-		const fakeSrt = path.join(scratch, "fake-srt");
-		// Prints each argv element on its own line so the test sees what srt would receive.
-		fs.writeFileSync(fakeSrt, '#!/bin/bash\nfor a in "$@"; do printf "[%s]\\n" "$a"; done\n', { mode: 0o755 });
+		const fakeNono = path.join(scratch, "fake-nono");
+		// Prints each argv element on its own line so the test sees what nono would receive.
+		fs.writeFileSync(fakeNono, '#!/bin/bash\nfor a in "$@"; do printf "[%s]\\n" "$a"; done\n', { mode: 0o755 });
 		const command = "echo $HOME; it's\nnext `id`";
-		const out = execFileSync("/bin/bash", ["-c", wrapCommand(command, "/s.json", fakeSrt)], { encoding: "utf8" });
-		expect(out).toBe(`[--settings]\n[/s.json]\n[--]\n[/bin/bash]\n[-c]\n[${command}]\n`);
+		const out = execFileSync("/bin/bash", ["-c", wrapCommand(command, "/s.json", fakeNono)], { encoding: "utf8" });
+		expect(out).toBe(`[-s]\n[run]\n[--profile]\n[/s.json]\n[--allow-cwd]\n[--]\n[/bin/bash]\n[-c]\n[${command}]\n`);
+	});
+});
+
+describe("nono version", () => {
+	it("reads the version from `nono --version` output", () => {
+		expect(parseNonoVersion("nono 0.82.0\n")).toBe("0.82.0");
+		expect(parseNonoVersion("0.90.1")).toBe("0.90.1");
+		expect(parseNonoVersion("nono")).toBeUndefined();
+	});
+
+	it("compares versions numerically against the minimum", () => {
+		expect(NONO_MIN_VERSION).toBe("0.82.0");
+		for (const v of ["0.82.0", "0.82.1", "0.100.0", "1.0.0"]) expect(versionAtLeast(v, NONO_MIN_VERSION), v).toBe(true);
+		for (const v of ["0.81.9", "0.9.0", "0.8.20"]) expect(versionAtLeast(v, NONO_MIN_VERSION), v).toBe(false);
+	});
+});
+
+describe("findNono", () => {
+	it("skips a copy inside a folder the sandbox can write", () => {
+		const writable = path.join(scratch, "w");
+		const safe = path.join(scratch, "safe");
+		for (const dir of [writable, safe]) {
+			fs.mkdirSync(dir);
+			fs.writeFileSync(path.join(dir, "nono"), "#!/bin/sh\n", { mode: 0o755 });
+		}
+		expect(findNono(`${writable}:${safe}`, [writable])).toBe(path.join(safe, "nono"));
+		expect(findNono(writable, [writable])).toBeUndefined();
+	});
+});
+
+describe("startFolderAccess (AC17b)", () => {
+	const home = "/Users/h";
+	it("gives no project access in /, the home folder, a folder holding it, and ~/.pi, ~/Library, ~/.config", () => {
+		for (const cwd of ["/", home, "/Users", `${home}/.pi/agent`, `${home}/Library/x`, `${home}/.config`]) {
+			const r = startFolderAccess(cwd, home);
+			expect(r.access, cwd).toBe("none");
+			expect(r.reason, cwd).toBeTruthy();
+		}
+	});
+
+	it("gives read-write access to a project folder", () => {
+		expect(startFolderAccess(`${home}/Projects/x`, home)).toEqual({ access: "readwrite" });
+	});
+});
+
+describe("sessionSockets", () => {
+	const exists = (p: string) => p === "/tmp/cmux.sock";
+	it("grants only the cmux socket, for a lead and a worker alike", () => {
+		for (const role of ["lead", "worker"] as const) {
+			expect(sessionSockets(role, { CMUX_SOCKET_PATH: "/tmp/cmux.sock", SSH_AUTH_SOCK: "/tmp/ssh.sock" }, exists), role).toEqual(["/tmp/cmux.sock"]);
+		}
+	});
+
+	it("grants nothing outside cmux or when the socket is gone", () => {
+		expect(sessionSockets("lead", {}, exists)).toEqual([]);
+		expect(sessionSockets("worker", { CMUX_SOCKET_PATH: "/tmp/gone.sock" }, exists)).toEqual([]);
+	});
+});
+
+describe("plainEnvFiles (Linux start-folder scan)", () => {
+	it("lists regular .env files by name, skipping templates, links, folders and look-alikes", () => {
+		for (const name of [".env", ".env.local", ".env.example", ".env.vault", ".envrc", "x.env"]) fs.writeFileSync(path.join(scratch, name), "X=1\n");
+		fs.mkdirSync(path.join(scratch, ".env.d"));
+		fs.writeFileSync(path.join(scratch, "real"), "X=1\n");
+		fs.symlinkSync(path.join(scratch, "real"), path.join(scratch, ".env.production"));
+		expect(plainEnvFiles(scratch)).toEqual([".env", ".env.local"]);
+	});
+
+	it("returns nothing for a folder it cannot read", () => {
+		expect(plainEnvFiles(path.join(scratch, "missing"))).toEqual([]);
+	});
+});
+
+describe("pi-local.json (grants only, AC23)", () => {
+	const file = "/h/.config/nono/pi-local.json";
+	it("accepts read, write and allow grants as strings or {path, when}", () => {
+		const local = validatePiLocal({ meta: { note: "x" }, filesystem: { read: ["$HOME/data", { path: "/opt/x", when: "macos" }], allow: ["/srv/cache"] } }, file);
+		expect(local.filesystem.read).toEqual(["$HOME/data", { path: "/opt/x", when: "macos" }]);
+		expect(local.filesystem.allow).toEqual(["/srv/cache"]);
+	});
+
+	it.each([
+		["a deny removal or any deny", { filesystem: { deny: ["/x"] } }, /filesystem\.deny/],
+		["a command policy", { command_policies: { commands: {} } }, /command_policies/],
+		["a group exclude", { groups: { exclude: ["deny_credentials"] } }, /groups/],
+		["a socket grant", { filesystem: { unix_socket: ["/var/run/docker.sock"] } }, /filesystem\.unix_socket/],
+		["a bypass", { filesystem: { bypass_protection: ["~/.ssh"] } }, /bypass_protection/],
+		["a non-list", { filesystem: { read: "/x" } }, /filesystem\.read/],
+		["an entry with extra keys", { filesystem: { read: [{ path: "/x", mode: "rw" }] } }, /filesystem\.read/],
+		["the filesystem root", { filesystem: { read: ["/"] } }, /root or the home folder/],
+		["the home folder", { filesystem: { allow: ["$HOME"] } }, /root or the home folder/],
+		["a non-object", ["/x"], /object/],
+	])("rejects %s", (_name, raw, message) => {
+		expect(() => validatePiLocal(raw, file)).toThrow(message);
+	});
+
+	it("loads nothing when the file is absent and throws on invalid JSON", () => {
+		expect(loadPiLocal(path.join(scratch, "none.json"))).toBeUndefined();
+		const bad = path.join(scratch, "bad.json");
+		fs.writeFileSync(bad, "{ nope");
+		expect(() => loadPiLocal(bad)).toThrow(/not valid JSON/);
+	});
+});
+
+describe("gitWriteDenyRules (macOS)", () => {
+	function rx(rule: string): RegExp {
+		const m = rule.match(/^\(deny file-write\* \(regex #"(.*)"\)\)$/);
+		if (!m) throw new Error(`not a write-deny regex rule: ${rule}`);
+		return new RegExp(m[1]);
+	}
+	const denied = (rules: string[], p: string) => rules.some((r) => rx(r).test(p));
+	const top = "/Users/h/Projects/app";
+	const common = `${top}/.git`;
+
+	it("denies the repo config, hooks, modules, worktree pointers and nested .git, in any letter case", () => {
+		const rules = gitWriteDenyRules({ top, common, main: true, literals: [] })!;
+		for (const p of [
+			`${common}/config`, `${common}/CONFIG`, `${common}/hooks/pre-commit`, `${common}/hooks`, `${common}/commondir`,
+			`${common}/config.worktree`, `${common}/modules/x/config`, `${common}/worktrees/w1/gitdir`, `${common}/worktrees/w1/commondir`,
+			`${top}/sub/.git`, `${top}/a/b/.git/config`, common,
+		])
+			expect(denied(rules, p), p).toBe(true);
+		for (const p of [`${common}/index`, `${common}/objects/ab/cd`, `${common}/refs/heads/main`, `${top}/src/a.ts`, `${common}/configx`])
+			expect(denied(rules, p), p).toBe(false);
+	});
+
+	it("also denies the checkout's own .git file in a linked worktree, and every pointer literal", () => {
+		const rules = gitWriteDenyRules({ top, common: "/Users/h/Projects/main/.git", main: false, literals: ["/Users/h/wt2/.git"] })!;
+		expect(denied(rules, `${top}/.git`)).toBe(true);
+		expect(denied(rules, "/Users/h/wt2/.git")).toBe(true);
+	});
+
+	it("returns null for a path a Seatbelt string cannot hold", () => {
+		expect(gitWriteDenyRules({ top: '/x/a"b', common: '/x/a"b/.git', main: true, literals: [] })).toBeNull();
+	});
+});
+
+describe("buildSessionProfile", () => {
+	const base = {
+		extends: "default",
+		meta: { name: "pi-bash" },
+		workdir: { access: "readwrite" },
+		filesystem: { allow: ["$TMPDIR"], read: ["$HOME/x"] },
+		unsafe_macos_seatbelt_rules: ["(deny file-read-data (regex #\"/\\.env$\"))"],
+		command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["$WORKDIR"] } } } } } },
+		platform_overrides: { linux: { command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["/usr/lib/docker"] } } } } } } } },
+	};
+	const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [] };
+
+	it("keeps the base, names the session profile and never mutates the base", () => {
+		const before = JSON.stringify(base);
+		const out = buildSessionProfile(base, input) as any;
+		expect(out.extends).toBe("default");
+		expect(out.meta.name).toBe("pi-bash-session");
+		expect(out.workdir).toEqual({ access: "readwrite" });
+		expect(JSON.stringify(base)).toBe(before);
+	});
+
+	it("sets workdir none for an unsafe start folder", () => {
+		expect((buildSessionProfile(base, { ...input, access: "none" }) as any).workdir).toEqual({ access: "none" });
+	});
+
+	// $WORKDIR is the start folder even without project access (for example $HOME): docker must not get it.
+	it("drops $WORKDIR from every docker sandbox when there is no project access", () => {
+		const withWrite = structuredClone(base) as any;
+		withWrite.command_policies.commands.docker.from.session.sandbox.fs_write = ["$WORKDIR", "$HOME/.docker/buildx"];
+		withWrite.platform_overrides.macos = { command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["$WORKDIR", "/Applications/Docker.app"] } } } } } } };
+		const out = buildSessionProfile(withWrite, { ...input, access: "none" }) as any;
+		expect(JSON.stringify(out)).not.toContain("$WORKDIR");
+		expect(out.command_policies.commands.docker.from.session.sandbox.fs_write).toEqual(["$HOME/.docker/buildx"]);
+		expect(out.platform_overrides.macos.command_policies.commands.docker.from.session.sandbox.fs_read).toEqual(["/Applications/Docker.app"]);
+		const rw = buildSessionProfile(withWrite, input) as any;
+		expect(rw.command_policies.commands.docker.from.session.sandbox.fs_write).toContain("$WORKDIR");
+	});
+
+	it("appends pi-local grants, the cmux socket and linked-worktree git paths", () => {
+		const out = buildSessionProfile(base, {
+			...input,
+			local: { filesystem: { read: ["/data"], allow: ["/srv/c"] } },
+			sockets: ["/tmp/cmux.sock"],
+			extraAllow: ["/repo/.git/worktrees/w"],
+		}) as any;
+		expect(out.filesystem.read).toEqual(["$HOME/x", "/data"]);
+		expect(out.filesystem.allow).toEqual(["$TMPDIR", "/srv/c", "/repo/.git/worktrees/w"]);
+		expect(out.filesystem.unix_socket).toEqual(["/tmp/cmux.sock"]);
+	});
+
+	it("adds the git write-deny rules after the base rules on macOS only", () => {
+		const rules = ['(deny file-write* (regex #"^/r/\\.git/config$"))'];
+		expect((buildSessionProfile(base, { ...input, gitRules: rules }) as any).unsafe_macos_seatbelt_rules).toEqual([...base.unsafe_macos_seatbelt_rules, ...rules]);
+		expect((buildSessionProfile(base, { ...input, platform: "linux", gitRules: rules }) as any).unsafe_macos_seatbelt_rules).toEqual(base.unsafe_macos_seatbelt_rules);
+	});
+
+	it("on Linux gives the docker sandbox read on the project's own secrets folder only", () => {
+		const out = buildSessionProfile(base, { ...input, platform: "linux", secretsEnvDir: "/home/a/.secrets/env/app" }) as any;
+		expect(out.platform_overrides.linux.command_policies.commands.docker.from.session.sandbox.fs_read).toEqual(["/usr/lib/docker", "/home/a/.secrets/env/app"]);
+		expect(JSON.stringify(out.command_policies)).not.toContain(".secrets");
+		const mac = buildSessionProfile(base, { ...input, secretsEnvDir: "/home/a/.secrets/env/app" }) as any;
+		expect(JSON.stringify(mac)).not.toContain(".secrets");
+	});
+
+	it("adds no SSH agent socket and no domain rules", () => {
+		const text = JSON.stringify(buildSessionProfile(base, { ...input, sockets: ["/tmp/cmux.sock"] }));
+		expect(text).not.toMatch(/SSH_AUTH_SOCK|allow_domain|deny_domain/);
+	});
+});
+
+describe("profileWritableRoots", () => {
+	it("expands the profile's write grants and adds the workdir only with project access", () => {
+		const profile = { filesystem: { allow: ["$TMPDIR", "/tmp", "$HOME/.npm", { path: "$HOME/.cache", when: "macos" }], read: ["$HOME/Projects"], write_file: ["~/w.txt"] } };
+		const vars = { cwd: "/p", home: "/h", tmpdir: "/t" };
+		expect(profileWritableRoots(profile, vars, "readwrite")).toEqual(["/t", "/tmp", "/h/.npm", "/h/.cache", "/h/w.txt", "/p"]);
+		expect(profileWritableRoots(profile, vars, "none")).toEqual(["/t", "/tmp", "/h/.npm", "/h/.cache", "/h/w.txt"]);
 	});
 });
 
@@ -833,793 +1058,6 @@ describe("buildSrtSettings", () => {
 });
 
 
-let binDir: string;
-let projectDir: string;
-const saved = { PATH: process.env.PATH, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, TMPDIR: process.env.TMPDIR };
-
-beforeEach(() => {
-	binDir = path.join(scratch, "bin");
-	projectDir = path.join(scratch, "project");
-	fs.mkdirSync(binDir);
-	fs.mkdirSync(projectDir);
-	process.env.PI_CODING_AGENT_DIR = path.join(scratch, "agent");
-	process.env.PATH = `${binDir}:/usr/bin:/bin`;
-	// The fake srt must sit outside every writable root, and the system temp folder is one.
-	process.env.TMPDIR = path.join(scratch, "tmp");
-	fs.mkdirSync(process.env.TMPDIR);
-});
-
-afterEach(() => {
-	process.env.PATH = saved.PATH;
-	// Assigning undefined stores the string "undefined", which later breaks os.tmpdir().
-	if (saved.TMPDIR === undefined) delete process.env.TMPDIR;
-	else process.env.TMPDIR = saved.TMPDIR;
-	if (saved.PI_CODING_AGENT_DIR === undefined) delete process.env.PI_CODING_AGENT_DIR;
-	else process.env.PI_CODING_AGENT_DIR = saved.PI_CODING_AGENT_DIR;
-	delete process.env.SBX_TEST_TOKEN;
-	fs.rmSync(scratch, { recursive: true, force: true });
-});
-
-// Stands in for srt: drops "--settings <file> --" and runs the rest, marking the output.
-function installFakeSrt(): string {
-	const srt = path.join(binDir, "srt");
-	fs.writeFileSync(
-		srt,
-		'#!/bin/bash\necho "SRT-WRAPPED settings=$2 tmp=$CLAUDE_CODE_TMPDIR"\nshift 3\nexec "$@"\n',
-		{ mode: 0o755 },
-	);
-	return srt;
-}
-
-const extensionPath = path.resolve(import.meta.dirname, "../.pi/extensions/sandbox-bash.ts");
-
-function setup(
-	options: {
-		flags?: Record<string, boolean | string>;
-		version?: string;
-		probeCode?: number;
-		bashSource?: string;
-		git?: { stdout: string; code: number; killed?: boolean };
-	} = {},
-) {
-	const fake = createFakePi({ flags: options.flags });
-	const registerTool = vi.fn(fake.registerTool);
-	fake.registerTool = registerTool;
-	fake.exec = vi.fn(async (command: string, args: string[]) =>
-		command === "git"
-			? { stdout: options.git?.stdout ?? "", stderr: "", code: options.git?.code ?? 128, killed: options.git?.killed ?? false }
-			: args.includes("--version")
-			? { stdout: `${options.version ?? "0.0.79"}\n`, stderr: "", code: 0, killed: false }
-			: { stdout: "", stderr: "probe output", code: options.probeCode ?? 0, killed: false },
-	);
-	fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: options.bashSource ?? extensionPath } }];
-	sandboxBashExtension(asExtensionAPI(fake));
-	const ui = createFakeUi();
-	const sessionCtx = { cwd: projectDir, hasUI: true, ui };
-	const toolCtx = {
-		cwd: projectDir,
-		hasUI: true,
-		ui,
-		sessionManager: { getSessionId: () => "test", getSessionFile: () => undefined },
-	};
-	const start = () => Promise.all((fake.handlers.get("session_start") ?? []).map((h) => h({}, sessionCtx)));
-	const shutdown = () => Promise.all((fake.handlers.get("session_shutdown") ?? []).map((h) => h({}, sessionCtx)));
-	const userBash = (command: string) =>
-		(fake.handlers.get("user_bash") ?? [])[0]({ type: "user_bash", command, cwd: projectDir, excludeFromContext: false }, sessionCtx);
-	const run = (command: string) => fake.tools.get("bash")!.execute("call-1", { command }, undefined, undefined, toolCtx);
-	const text = (result: any) => result.content.map((part: any) => part.text).join("");
-	const lastStatus = () => ui.setStatus.mock.calls.at(-1)?.[1] as string | undefined;
-	return { fake, ui, registerTool, start, shutdown, userBash, run, text, lastStatus, toolCtx };
-}
-
-describe("sandbox-bash extension", () => {
-	it("registers the bash tool once, even when loaded twice on one pi", () => {
-		const fake = createFakePi();
-		const registerTool = vi.fn(fake.registerTool);
-		fake.registerTool = registerTool;
-		const bashCalls = () => registerTool.mock.calls.filter((call: any[]) => call[0]?.name === "bash").length;
-		sandboxBashExtension(asExtensionAPI(fake));
-		const totalAfterFirst = registerTool.mock.calls.length;
-		sandboxBashExtension(asExtensionAPI(fake));
-		expect(bashCalls()).toBe(1);
-		expect(registerTool).toHaveBeenCalledTimes(totalAfterFirst);
-		expect(fake.tools.get("bash")).toBeDefined();
-		expect(fake.registerFlag).toHaveBeenCalledWith("no-sandbox", expect.objectContaining({ type: "boolean" }));
-	});
-
-	it("tells the model which errors come from the sandbox and where the playbook is", () => {
-		const { fake } = setup();
-		const guidelines = (fake.tools.get("bash") as any).promptGuidelines.join("\n");
-		expect(guidelines).toMatch(/OS sandbox/);
-		expect(guidelines).toMatch(/permission error/);
-		// macOS srt blocks hosts through a proxy (403); other setups fail to resolve.
-		expect(guidelines).toMatch(/403/);
-		expect(guidelines).toMatch(/ENOTFOUND/);
-		expect(guidelines).toMatch(/bash blocked/);
-		expect(guidelines).toMatch(/`sandboxed-bash` skill/);
-	});
-
-	it("runs commands through srt once the sandbox is active", async () => {
-		installFakeSrt();
-		const s = setup();
-		await s.start();
-		const out = s.text(await s.run("echo hi"));
-		expect(out).toContain("SRT-WRAPPED");
-		expect(out).toContain(`tmp=${os.tmpdir()}`);
-		expect(out).toContain("hi");
-		expect(s.lastStatus()).toMatch(/sandbox/);
-	});
-
-	it("waits for the startup probe instead of running unsandboxed", async () => {
-		installFakeSrt();
-		const s = setup();
-		const pending = s.run("echo early");
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		await s.start();
-		expect(s.text(await pending)).toContain("SRT-WRAPPED");
-	});
-
-	it("blocks bash and runs nothing when srt is missing", async () => {
-		const s = setup();
-		await s.start();
-		const marker = path.join(projectDir, "ran");
-		await expect(s.run(`touch ${marker}`)).rejects.toThrow(/bash blocked: sandbox unavailable.*srt/);
-		expect(fs.existsSync(marker)).toBe(false);
-		expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/bash blocked: sandbox unavailable/), "error");
-	});
-
-	it("blocks bash when srt is not the pinned version", async () => {
-		installFakeSrt();
-		const s = setup({ version: "0.0.80" });
-		await s.start();
-		await expect(s.run("echo hi")).rejects.toThrow(/0\.0\.80.*0\.0\.79|0\.0\.79.*0\.0\.80/);
-	});
-
-	it("blocks bash when another extension's bash tool is the active one", async () => {
-		installFakeSrt();
-		const s = setup({ bashSource: "/elsewhere/other-bash.ts" });
-		await s.start();
-		await expect(s.run("echo hi")).rejects.toThrow(/other-bash\.ts/);
-	});
-
-	it("blocks bash when the probe command fails", async () => {
-		installFakeSrt();
-		const s = setup({ probeCode: 1 });
-		await s.start();
-		await expect(s.run("echo hi")).rejects.toThrow(/probe/);
-	});
-
-	it("blocks bash when pi starts in the home directory", async () => {
-		installFakeSrt();
-		const fake = createFakePi();
-		fake.exec = vi.fn(async () => ({ stdout: "0.0.79\n", stderr: "", code: 0, killed: false }));
-		sandboxBashExtension(asExtensionAPI(fake));
-		const ui = createFakeUi();
-		await Promise.all(fake.handlers.get("session_start")!.map((h) => h({}, { cwd: os.homedir(), hasUI: true, ui })));
-		await expect(
-			fake.tools.get("bash")!.execute("c", { command: "echo hi" }, undefined, undefined, { cwd: os.homedir() }),
-		).rejects.toThrow(/home directory/);
-	});
-
-	it("writes a private settings file outside the writable paths and removes it on shutdown", async () => {
-		installFakeSrt();
-		process.env.SBX_TEST_TOKEN = "secret-value";
-		const s = setup();
-		await s.start();
-		const settingsDir = path.join(scratch, "agent", "sandbox-run");
-		const [file] = fs.readdirSync(settingsDir);
-		const full = path.join(settingsDir, file);
-		expect(fs.statSync(full).mode & 0o777).toBe(0o600);
-		const settings = JSON.parse(fs.readFileSync(full, "utf8"));
-		expect(settings.filesystem.denyWrite).toContain(fs.realpathSync(settingsDir));
-		expect(settings.credentials.envVars).toContainEqual({ name: "SBX_TEST_TOKEN", mode: "deny" });
-		expect(JSON.stringify(settings)).not.toContain("secret-value");
-		await s.shutdown();
-		expect(fs.existsSync(full)).toBe(false);
-	});
-
-	it("shows removed env names, never values, in /sandbox", async () => {
-		installFakeSrt();
-		process.env.SBX_TEST_TOKEN = "secret-value";
-		const s = setup();
-		await s.start();
-		await s.fake.commands.get("sandbox")!.handler("", { cwd: projectDir, hasUI: true, ui: s.ui });
-		const message = s.ui.notify.mock.calls.at(-1)?.[0] as string;
-		expect(message).toContain("SBX_TEST_TOKEN");
-		expect(message).not.toContain("secret-value");
-		expect(message).toContain("registry.npmjs.org");
-	});
-
-	it("no grants key keeps settings unchanged", async () => {
-		installFakeSrt();
-		fs.mkdirSync(path.join(scratch, "agent"), { recursive: true });
-		fs.writeFileSync(path.join(scratch, "agent", "sandbox.json"), JSON.stringify({ network: { allowedDomains: ["github.com"] } }));
-		const s = setup();
-		await s.start();
-		const settingsDir = path.join(scratch, "agent", "sandbox-run");
-		const [file] = fs.readdirSync(settingsDir);
-		const settings = JSON.parse(fs.readFileSync(path.join(settingsDir, file), "utf8"));
-		expect(Object.keys(settings).sort()).toEqual(["credentials", "filesystem", "network"]);
-		for (const entry of settings.network.allowUnixSockets as string[]) {
-			expect(entry.endsWith("cmux.sock") || /tsx-\d+$/.test(entry)).toBe(true);
-		}
-		await s.fake.commands.get("sandbox")!.handler("", { cwd: projectDir, hasUI: true, ui: s.ui });
-		const shown = [
-			...s.ui.notify.mock.calls.map((c: unknown[]) => String(c[0])),
-			...s.ui.setStatus.mock.calls.map((c: unknown[]) => String(c[1])),
-		];
-		expect(shown.some((m) => m.includes("grants:"))).toBe(false);
-	});
-
-	it("/sandbox lists presets", async () => {
-		installFakeSrt();
-		fs.mkdirSync(path.join(scratch, "agent"), { recursive: true });
-		fs.writeFileSync(
-			path.join(scratch, "agent", "sandbox.json"),
-			JSON.stringify({ grants: { docker: { allowUnixSockets: ["~/.docker/run/docker.sock"] } } }),
-		);
-		const s = setup();
-		await s.start();
-		await s.fake.commands.get("sandbox")!.handler("", { cwd: projectDir, hasUI: true, ui: s.ui });
-		expect(s.ui.notify.mock.calls.at(-1)?.[0] as string).toContain("Grant presets: docker");
-		const settingsDir = path.join(scratch, "agent", "sandbox-run");
-		const [file] = fs.readdirSync(settingsDir);
-		const raw = fs.readFileSync(path.join(settingsDir, file), "utf8");
-		expect(raw).not.toContain("docker.sock");
-	});
-
-	it("an unrequested bad preset only shows as invalid", async () => {
-		installFakeSrt();
-		fs.mkdirSync(path.join(scratch, "agent"), { recursive: true });
-		fs.writeFileSync(
-			path.join(scratch, "agent", "sandbox.json"),
-			JSON.stringify({
-				grants: { docker: { allowUnixSockets: ["~/.docker/run/docker.sock"] }, bad: { allowedDomain: ["github.com"] } },
-			}),
-		);
-		const s = setup();
-		await s.start();
-		expect(s.text(await s.run("echo hi"))).toContain("SRT-WRAPPED");
-		await s.fake.commands.get("sandbox")!.handler("", { cwd: projectDir, hasUI: true, ui: s.ui });
-		const message = s.ui.notify.mock.calls.at(-1)?.[0] as string;
-		expect(message).toContain("invalid: bad:");
-		expect(message).toContain("docker");
-	});
-
-	it("runs unsandboxed only with --no-sandbox, and says so", async () => {
-		installFakeSrt();
-		const s = setup({ flags: { "no-sandbox": true } });
-		await s.start();
-		const out = s.text(await s.run("echo hi"));
-		expect(out).not.toContain("SRT-WRAPPED");
-		expect(out).toContain("hi");
-		expect(s.lastStatus()).toMatch(/sandbox OFF/);
-		expect(await s.userBash("echo hi")).toBeUndefined();
-	});
-
-	it("drops an inherited SANDBOX_GRANTS in a --no-sandbox session", async () => {
-		installFakeSrt();
-		vi.stubEnv("SANDBOX_GRANTS", "docker");
-		try {
-			const s = setup({ flags: { "no-sandbox": true } });
-			await s.start();
-			expect(s.text(await s.run("echo SG=[$SANDBOX_GRANTS]"))).toContain("SG=[]");
-		} finally {
-			vi.unstubAllEnvs();
-		}
-	});
-
-	// A --print run has no footer; the orchestrator verifies the one-shot pane by this line.
-	it("says sandbox OFF on stderr when there is no UI", async () => {
-		installFakeSrt();
-		const fake = createFakePi({ flags: { "no-sandbox": true } });
-		sandboxBashExtension(asExtensionAPI(fake));
-		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-		try {
-			await Promise.all(fake.handlers.get("session_start")!.map((h) => h({}, { cwd: projectDir, hasUI: false })));
-			expect(stderr).toHaveBeenCalledWith(expect.stringMatching(/^sandbox OFF/));
-		} finally {
-			stderr.mockRestore();
-		}
-	});
-
-	it("routes user ! commands through the same sandbox", async () => {
-		installFakeSrt();
-		const s = setup();
-		await s.start();
-		const result = await s.userBash("echo from-user");
-		const chunks: string[] = [];
-		const { exitCode } = await result.operations.exec("echo from-user", projectDir, {
-			onData: (data: Buffer) => chunks.push(data.toString()),
-		});
-		expect(exitCode).toBe(0);
-		expect(chunks.join("")).toMatch(/SRT-WRAPPED[\s\S]*from-user/);
-	});
-
-	describe("git_worktree tool and running bash commands", () => {
-		const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-		const params = () => ({ action: "add", path: path.join(projectDir, ".worktrees", "h", "p"), branch: "handsoff/t/p" });
-
-		it("is registered to run on its own, never in parallel with other tools", () => {
-			const { fake } = setup();
-			expect((fake.tools.get("git_worktree") as any).executionMode).toBe("sequential");
-		});
-
-		it("refuses while a sandboxed bash command of the same extension is still running", async () => {
-			installFakeSrt();
-			const s = setup();
-			await s.start();
-			const tool = s.fake.tools.get("git_worktree")!;
-			const started = path.join(projectDir, "started");
-			const running = s.run(`touch ${started}; sleep 2; echo finished`);
-			for (let i = 0; i < 100 && !fs.existsSync(started); i++) await sleep(50);
-			expect(fs.existsSync(started)).toBe(true);
-
-			await expect(tool.execute("wt", params(), undefined, undefined, s.toolCtx)).rejects.toThrow(/bash command is running/);
-			expect(s.text(await running)).toContain("finished");
-
-			// With nothing in flight, the tool gets as far as its own checks (the folder is no repo).
-			const after = await tool.execute("wt", params(), undefined, undefined, s.toolCtx).catch((error: Error) => error);
-			expect(String(after)).not.toMatch(/bash command is running/);
-		});
-
-		it("counts a bash command that fails as finished", async () => {
-			installFakeSrt();
-			const s = setup();
-			await s.start();
-			await s.run("exit 3").catch(() => undefined);
-			const tool = s.fake.tools.get("git_worktree")!;
-			const after = await tool.execute("wt", params(), undefined, undefined, s.toolCtx).catch((error: Error) => error);
-			expect(String(after)).not.toMatch(/bash command is running/);
-		});
-	});
-
-	describe("settings file lifecycle", () => {
-		const settingsFile = () => {
-			const dir = path.join(scratch, "agent", "sandbox-run");
-			return path.join(dir, fs.readdirSync(dir)[0]);
-		};
-
-		it("blocks bash with a clear message once the settings file is gone, and keeps blocking", async () => {
-			installFakeSrt();
-			const s = setup();
-			await s.start();
-			const file = settingsFile();
-			fs.rmSync(file);
-			const marker = path.join(projectDir, "ran");
-			const expected = `bash blocked: sandbox unavailable (settings file missing: ${file}; restart pi)`;
-
-			await expect(s.run(`touch ${marker}`)).rejects.toThrow(expected);
-			await expect(s.run(`touch ${marker}`)).rejects.toThrow(expected);
-			const user = await s.userBash(`touch ${marker}`);
-			expect(user.result.output).toBe(expected);
-			expect(fs.existsSync(marker)).toBe(false);
-			expect(fs.existsSync(file)).toBe(false);
-			expect(s.lastStatus()).toBe("bash blocked: sandbox unavailable");
-		});
-
-		it("blocks user ! commands first, too, when the file is gone", async () => {
-			installFakeSrt();
-			const s = setup();
-			await s.start();
-			fs.rmSync(settingsFile());
-			const user = await s.userBash("echo hi");
-			expect(user.result.output).toMatch(/settings file missing/);
-			expect(s.lastStatus()).toBe("bash blocked: sandbox unavailable");
-		});
-
-		it("rebuilds the sandbox with a new settings file on the next session start", async () => {
-			installFakeSrt();
-			const s = setup();
-			await s.start();
-			fs.rmSync(settingsFile());
-			await expect(s.run("echo hi")).rejects.toThrow(/settings file missing/);
-			await s.start();
-			expect(s.text(await s.run("echo again"))).toContain("SRT-WRAPPED");
-		});
-
-		// A call that read the old active state just as session_start reset it must not write
-		// "blocked" over the fresh pending state (the file is gone, but a restart is under way).
-		it("never marks a restarting session as blocked from a stale snapshot", async () => {
-			installFakeSrt();
-			for (let ticks = 0; ticks <= 8; ticks++) {
-				const s = setup();
-				await s.start();
-				s.ui.setStatus.mockClear();
-				let release: () => void = () => undefined;
-				const gate = new Promise<void>((resolve) => {
-					release = resolve;
-				});
-				const exec = s.fake.exec;
-				s.fake.exec = vi.fn(async (command: string, args: string[], options: unknown) => {
-					if (args.includes("--version")) await gate;
-					return exec(command, args, options);
-				});
-				const call = s.run("echo hi").catch((error: Error) => error);
-				for (let i = 0; i < ticks; i++) await Promise.resolve();
-				const restart = s.start();
-				release();
-				await Promise.all([call, restart]);
-				const statuses = s.ui.setStatus.mock.calls.map((c) => c[1]);
-				expect(statuses, `after ${ticks} microtasks`).not.toContain("bash blocked: sandbox unavailable");
-				expect(s.text(await s.run("echo again"))).toContain("SRT-WRAPPED");
-			}
-		});
-
-		it("blocks a bash call that arrives after session shutdown", async () => {
-			installFakeSrt();
-			const s = setup();
-			await s.start();
-			await s.shutdown();
-			await expect(s.run("echo late")).rejects.toThrow(/bash blocked: sandbox unavailable \(session ended\)/);
-		});
-	});
-
-	it("blocks user ! commands when the sandbox is unavailable", async () => {
-		const s = setup();
-		await s.start();
-		const result = await s.userBash("echo hi");
-		expect(result.result.exitCode).toBe(1);
-		expect(result.result.output).toMatch(/bash blocked: sandbox unavailable/);
-	});
-
-	describe("git paths at start", () => {
-		const settings = () => {
-			const dir = path.join(scratch, "agent", "sandbox-run");
-			return JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), "utf8"));
-		};
-		const defaults = () =>
-			resolvePaths(DEFAULT_CONFIG.filesystem.allowWrite, { cwd: projectDir, home: os.homedir(), tmpdir: os.tmpdir() });
-
-		it("opens the main repo's git paths for a session in a linked worktree", async () => {
-			installFakeSrt();
-			const common = path.join(scratch, "repo", ".git");
-			const gitDir = path.join(common, "worktrees", "lead");
-			fs.mkdirSync(gitDir, { recursive: true });
-			fs.mkdirSync(path.join(common, "objects"));
-			fs.writeFileSync(path.join(projectDir, ".git"), `gitdir: ${gitDir}\n`);
-			fs.writeFileSync(path.join(gitDir, "gitdir"), `${path.join(projectDir, ".git")}\n`);
-			const revParse = `${gitDir}\n${common}\n${projectDir}\n`;
-			const s = setup({ git: { stdout: revParse, code: 0 } });
-			await s.start();
-			const { allowWrite, denyWrite } = settings().filesystem;
-			const expected = linkedWorktreeGitWrites(revParse, { cwd: projectDir, home: os.homedir(), tmpdir: os.tmpdir() });
-			expect(expected.allowWrite).toHaveLength(6);
-			expect(allowWrite).toEqual([...defaults(), ...expected.allowWrite]);
-			expect(allowWrite).toContain(path.join(common, "refs", "heads", "handsoff"));
-			expect(denyWrite).toContain(path.join(common, "objects", "pack"));
-			expect(s.lastStatus()).toMatch(/sandbox: \d+ domains, 10 write paths/);
-		});
-
-		const linkedWorktreeRevParse = () => {
-			const common = path.join(scratch, "repo", ".git");
-			const gitDir = path.join(common, "worktrees", "lead");
-			fs.mkdirSync(gitDir, { recursive: true });
-			fs.mkdirSync(path.join(common, "objects"));
-			fs.writeFileSync(path.join(projectDir, ".git"), `gitdir: ${gitDir}\n`);
-			fs.writeFileSync(path.join(gitDir, "gitdir"), `${path.join(projectDir, ".git")}\n`);
-			return `${gitDir}\n${common}\n${projectDir}\n`;
-		};
-		const echoGitConfig =
-			'echo "count=$GIT_CONFIG_COUNT $GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0 $GIT_CONFIG_KEY_1=$GIT_CONFIG_VALUE_1"';
-		// The test process must not already carry git config pairs, or the asserted count would shift.
-		const gitConfigEnvKeys = () =>
-			Object.keys(process.env).filter((k) => k === "GIT_CONFIG_COUNT" || /^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(k));
-		let savedGitConfigEnv: Record<string, string | undefined> = {};
-		beforeEach(() => {
-			savedGitConfigEnv = {};
-			for (const k of gitConfigEnvKeys()) {
-				savedGitConfigEnv[k] = process.env[k];
-				delete process.env[k];
-			}
-		});
-		afterEach(() => {
-			for (const k of gitConfigEnvKeys()) delete process.env[k];
-			for (const [k, v] of Object.entries(savedGitConfigEnv)) if (v !== undefined) process.env[k] = v;
-		});
-
-		it("turns off git auto maintenance for sandboxed bash in a linked worktree", async () => {
-			installFakeSrt();
-			const s = setup({ git: { stdout: linkedWorktreeRevParse(), code: 0 } });
-			await s.start();
-			expect(s.text(await s.run(echoGitConfig))).toContain("count=2 maintenance.auto=false gc.auto=0");
-		});
-
-		it("leaves git config env alone in a main checkout", async () => {
-			installFakeSrt();
-			const common = path.join(projectDir, ".git");
-			const s = setup({ git: { stdout: `${common}\n${common}\n`, code: 0 } });
-			await s.start();
-			const out = s.text(await s.run(echoGitConfig));
-			expect(out).toContain("count= ");
-			expect(out).not.toContain("maintenance.auto");
-		});
-
-		it("turns off git auto maintenance for user ! commands in a linked worktree", async () => {
-			installFakeSrt();
-			const s = setup({ git: { stdout: linkedWorktreeRevParse(), code: 0 } });
-			await s.start();
-			const result = await s.userBash(echoGitConfig);
-			const chunks: string[] = [];
-			await result.operations.exec(echoGitConfig, projectDir, {
-				onData: (data: Buffer) => chunks.push(data.toString()),
-			});
-			expect(chunks.join("")).toContain("count=2 maintenance.auto=false gc.auto=0");
-		});
-
-		it("adds no git paths in a main checkout", async () => {
-			installFakeSrt();
-			const common = path.join(projectDir, ".git");
-			const s = setup({ git: { stdout: `${common}\n${common}\n`, code: 0 } });
-			await s.start();
-			expect(settings().filesystem.allowWrite).toEqual(defaults());
-			expect(s.lastStatus()).toMatch(/sandbox: \d+ domains, 4 write paths/);
-		});
-
-		it("adds no git paths when git rev-parse is killed by its timeout", async () => {
-			installFakeSrt();
-			const common = path.join(scratch, "repo", ".git");
-			const gitDir = path.join(common, "worktrees", "lead");
-			fs.mkdirSync(gitDir, { recursive: true });
-			fs.writeFileSync(path.join(projectDir, ".git"), `gitdir: ${gitDir}\n`);
-			fs.writeFileSync(path.join(gitDir, "gitdir"), `${path.join(projectDir, ".git")}\n`);
-			const s = setup({ git: { stdout: `${gitDir}\n${common}\n${projectDir}\n`, code: 0, killed: true } });
-			await s.start();
-			expect(settings().filesystem.allowWrite).toEqual(defaults());
-		});
-
-		it("denies tree entries and the global git config in a main checkout", async () => {
-			installFakeSrt();
-			const top = mainCheckout(projectDir);
-			const revParse = gitIn(top, ...REV_PARSE);
-			const s = setup({ git: { stdout: revParse, code: 0 } });
-			await s.start();
-			const { denyWrite } = settings().filesystem;
-			expect(denyWrite).toEqual(expect.arrayContaining(gitTreeDenies(revParse)!));
-			expect(denyWrite).toContain(path.join(os.homedir(), ".gitconfig"));
-			expect(s.lastStatus()).toMatch(/sandbox: \d+ domains, 4 write paths/);
-		});
-
-		it("blocks bash when the checkout path holds a glob character", async () => {
-			installFakeSrt();
-			projectDir = path.join(scratch, "pro[x]ject");
-			const top = mainCheckout(projectDir);
-			const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-			await s.start();
-			expect(s.lastStatus()).toBe("bash blocked: sandbox unavailable");
-			expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/glob/), "error");
-			await expect(s.run("echo hi")).rejects.toThrow(/glob/);
-		});
-
-		it("adds the pointer files of a new worktree before the next bash command", async () => {
-			installFakeSrt();
-			const top = mainCheckout(projectDir);
-			gitIn(top, "worktree", "add", "-q", "-b", "one", path.join(scratch, "wt-one"), "HEAD");
-			const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-			await s.start();
-			const newRecord = path.join(top, ".git", "worktrees", "wt-two", "commondir");
-			expect(settings().filesystem.denyWrite).not.toContain(newRecord);
-			// Created outside the sandbox, the way git_worktree does.
-			gitIn(top, "worktree", "add", "-q", "-b", "two", path.join(scratch, "wt-two"), "HEAD");
-			expect(s.text(await s.run("echo hi"))).toContain("SRT-WRAPPED");
-			expect(settings().filesystem.denyWrite).toContain(newRecord);
-			expect(settings().filesystem.denyWrite).toContain(path.join(top, ".git", "worktrees", "wt-one", "commondir"));
-		});
-
-		it("lets two parallel bash commands both run when the first one refreshed the pointer files", async () => {
-			installFakeSrt();
-			const top = mainCheckout(projectDir);
-			gitIn(top, "worktree", "add", "-q", "-b", "one", path.join(scratch, "wt-one"), "HEAD");
-			const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-			await s.start();
-			const newRecord = path.join(top, ".git", "worktrees", "wt-two", "commondir");
-			gitIn(top, "worktree", "add", "-q", "-b", "two", path.join(scratch, "wt-two"), "HEAD");
-			const results = await Promise.all([s.run("echo a"), s.run("echo b")]);
-			for (const result of results) expect(s.text(result)).toContain("SRT-WRAPPED");
-			expect(settings().filesystem.denyWrite).toContain(newRecord);
-		});
-
-		describe("pointer files that cannot be listed", () => {
-			const asUser = process.getuid?.() !== 0;
-			const withLocked = async (target: string, body: () => Promise<void>) => {
-				const original = fs.statSync(target).mode & 0o777;
-				fs.chmodSync(target, 0o000);
-				try {
-					await body();
-				} finally {
-					fs.chmodSync(target, original);
-				}
-			};
-
-			it.skipIf(!asUser)("blocks bash at start when the worktrees folder cannot be read", async () => {
-				installFakeSrt();
-				const top = mainCheckout(projectDir);
-				gitIn(top, "worktree", "add", "-q", "-b", "one", path.join(scratch, "wt-one"), "HEAD");
-				const revParse = gitIn(top, ...REV_PARSE);
-				await withLocked(path.join(top, ".git", "worktrees"), async () => {
-					const s = setup({ git: { stdout: revParse, code: 0 } });
-					await s.start();
-					expect(s.lastStatus()).toBe("bash blocked: sandbox unavailable");
-					expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/pointer/), "error");
-					await expect(s.run("echo hi")).rejects.toThrow(/pointer/);
-				});
-			});
-
-			it.skipIf(!asUser)("blocks the next bash command, and runs nothing, once the worktrees folder cannot be read", async () => {
-				installFakeSrt();
-				const top = mainCheckout(projectDir);
-				gitIn(top, "worktree", "add", "-q", "-b", "one", path.join(scratch, "wt-one"), "HEAD");
-				const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-				await s.start();
-				expect(s.text(await s.run("echo fine"))).toContain("SRT-WRAPPED");
-				const marker = path.join(projectDir, "ran");
-				await withLocked(path.join(top, ".git", "worktrees"), async () => {
-					await expect(s.run(`touch ${marker}`)).rejects.toThrow(/bash blocked: sandbox unavailable.*pointer/);
-					expect(fs.existsSync(marker)).toBe(false);
-					expect(s.lastStatus()).toBe("bash blocked: sandbox unavailable");
-					expect((await s.userBash("echo hi")).result.output).toMatch(/pointer/);
-				});
-				// Blocked stays blocked until the session restarts.
-				await expect(s.run("echo again")).rejects.toThrow(/bash blocked/);
-			});
-
-			it("keeps the literals of a worktree whose record was removed unsandboxed, and adds new ones", async () => {
-				installFakeSrt();
-				const top = mainCheckout(projectDir);
-				const wtOne = path.join(scratch, "wt-one");
-				gitIn(top, "worktree", "add", "-q", "-b", "one", wtOne, "HEAD");
-				const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-				await s.start();
-				const recordOne = path.join(top, ".git", "worktrees", "wt-one");
-				const oldLiterals = [path.join(recordOne, "commondir"), path.join(recordOne, "gitdir"), path.join(fs.realpathSync(wtOne), ".git")];
-				expect(settings().filesystem.denyWrite).toEqual(expect.arrayContaining(oldLiterals));
-
-				gitIn(top, "worktree", "remove", "--force", wtOne);
-				expect(fs.existsSync(recordOne)).toBe(false);
-				gitIn(top, "worktree", "add", "-q", "-b", "two", path.join(scratch, "wt-two"), "HEAD");
-
-				expect(s.text(await s.run("echo hi"))).toContain("SRT-WRAPPED");
-				const denyWrite = settings().filesystem.denyWrite;
-				expect(denyWrite).toEqual(expect.arrayContaining(oldLiterals));
-				expect(denyWrite).toContain(path.join(top, ".git", "worktrees", "wt-two", "commondir"));
-			});
-		});
-
-		describe("repo and global git config indirection", () => {
-			it("denies a repo-local relative hooks path inside the checkout", async () => {
-				installFakeSrt();
-				const top = mainCheckout(projectDir);
-				gitIn(top, "config", "core.hooksPath", ".husky/_");
-				const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-				await s.start();
-				expect(s.lastStatus()).toMatch(/^sandbox: /);
-				expect(settings().filesystem.denyWrite).toContain(path.join(top, ".husky", "_"));
-			});
-
-			it("blocks bash when GIT_CONFIG_GLOBAL is set", async () => {
-				installFakeSrt();
-				const top = mainCheckout(projectDir);
-				const revParse = gitIn(top, ...REV_PARSE);
-				process.env.GIT_CONFIG_GLOBAL = path.join(scratch, "other.cfg");
-				try {
-					const s = setup({ git: { stdout: revParse, code: 0 } });
-					await s.start();
-					expect(s.lastStatus()).toBe("bash blocked: sandbox unavailable");
-					expect(s.ui.notify).toHaveBeenCalledWith(expect.stringContaining("GIT_CONFIG_GLOBAL"), "error");
-				} finally {
-					delete process.env.GIT_CONFIG_GLOBAL;
-				}
-			});
-		});
-
-		it("blocks bash and leaves the target alone when the repo config is a symlink", async () => {
-			installFakeSrt();
-			const top = mainCheckout(projectDir);
-			const config = path.join(top, ".git", "config");
-			const victim = path.join(scratch, "victim");
-			fs.renameSync(config, victim);
-			fs.symlinkSync(victim, config);
-			const before = fs.readFileSync(victim, "utf8");
-			const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-			await s.start();
-			expect(s.lastStatus()).toBe("bash blocked: sandbox unavailable");
-			expect(s.ui.notify).toHaveBeenCalledWith(expect.stringContaining("not a regular file"), "error");
-			expect(fs.readFileSync(victim, "utf8")).toBe(before);
-			expect(fs.lstatSync(config).isSymbolicLink()).toBe(true);
-		});
-
-		describe("submodule status settings", () => {
-			const cfg = (dir: string, key: string) =>
-				execFileSync("git", ["config", "--file", path.join(dir, "config"), "--get", key], { encoding: "utf8" }).trim();
-
-			it("sets diff.ignoreSubmodules and status.submoduleSummary in a main checkout", async () => {
-				installFakeSrt();
-				const top = mainCheckout(projectDir);
-				const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-				await s.start();
-				const common = path.join(top, ".git");
-				expect(cfg(common, "diff.ignoreSubmodules")).toBe("all");
-				expect(cfg(common, "status.submoduleSummary")).toBe("false");
-			});
-
-			it("changes diff.ignoreSubmodules = none to all", async () => {
-				installFakeSrt();
-				const top = mainCheckout(projectDir);
-				gitIn(top, "config", "diff.ignoreSubmodules", "none");
-				const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-				await s.start();
-				expect(cfg(path.join(top, ".git"), "diff.ignoreSubmodules")).toBe("all");
-			});
-
-			it("announces each changed key with old and new value and the config path", async () => {
-				installFakeSrt();
-				const top = mainCheckout(projectDir);
-				gitIn(top, "config", "diff.ignoreSubmodules", "none");
-				const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-				await s.start();
-				expect(s.ui.notify).toHaveBeenCalledWith(
-					expect.stringContaining("diff.ignoreSubmodules none -> all"),
-					"info",
-				);
-				expect(s.ui.notify).toHaveBeenCalledWith(
-					expect.stringContaining("status.submoduleSummary unset -> false"),
-					"info",
-				);
-				expect(s.ui.notify).toHaveBeenCalledWith(
-					expect.stringContaining(path.join(top, ".git", "config")),
-					"info",
-				);
-			});
-
-			it("sends no notice when both keys already hold the right values", async () => {
-				installFakeSrt();
-				const top = mainCheckout(projectDir);
-				gitIn(top, "config", "diff.ignoreSubmodules", "all");
-				gitIn(top, "config", "status.submoduleSummary", "false");
-				const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-				await s.start();
-				const messages = s.ui.notify.mock.calls.map((c: unknown[]) => String(c[0]));
-				expect(messages.filter((m: string) => m.includes("diff.ignoreSubmodules"))).toEqual([]);
-			});
-
-			it("blocks bash and names diff.ignoreSubmodules when the config cannot be written", async () => {
-				installFakeSrt();
-				const top = mainCheckout(projectDir);
-				const config = path.join(top, ".git", "config");
-				fs.chmodSync(config, 0o444);
-				try {
-					const s = setup({ git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-					await s.start();
-					expect(s.lastStatus()).toBe("bash blocked: sandbox unavailable");
-					expect(s.ui.notify).toHaveBeenCalledWith(expect.stringContaining("diff.ignoreSubmodules"), "error");
-				} finally {
-					fs.chmodSync(config, 0o644);
-				}
-			});
-
-			it("writes the settings into the common config for a linked-worktree session", async () => {
-				installFakeSrt();
-				const top = mainCheckout(path.join(scratch, "repo"));
-				projectDir = path.join(scratch, "linked");
-				gitIn(top, "worktree", "add", "-q", "-b", "lead", projectDir, "HEAD");
-				const s = setup({ git: { stdout: gitIn(projectDir, ...REV_PARSE), code: 0 } });
-				await s.start();
-				const common = path.join(top, ".git");
-				expect(cfg(common, "diff.ignoreSubmodules")).toBe("all");
-				expect(cfg(common, "status.submoduleSummary")).toBe("false");
-			});
-		});
-
-		it("starts normally with no git paths when git fails", async () => {
-			installFakeSrt();
-			const s = setup({ git: { stdout: "", code: 128 } });
-			await s.start();
-			expect(settings().filesystem.allowWrite).toEqual(defaults());
-			expect(s.text(await s.run("echo hi"))).toContain("SRT-WRAPPED");
-		});
-	});
-});
-
 const REAL_TMPDIR = os.tmpdir();
 
 describe("grants", () => {
@@ -1803,162 +1241,447 @@ describe("grants", () => {
 		});
 	});
 
-	describe("extension", () => {
-		const writeJson = (grants: unknown, allowWrite: string[] = []) => {
-			fs.mkdirSync(path.join(scratch, "agent"), { recursive: true });
-			fs.writeFileSync(
-				path.join(scratch, "agent", "sandbox.json"),
-				JSON.stringify({ grants, filesystem: { allowWrite } }),
-			);
-		};
-		const readSettings = () => {
-			const dir = path.join(scratch, "agent", "sandbox-run");
-			return JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), "utf8"));
-		};
-		const notices = (s: ReturnType<typeof setup>) => s.ui.notify.mock.calls.map((c: unknown[]) => String(c[0]));
-		const liveSocket = async (name = "d.sock") => {
-			const sock = path.join(sockDir(), name);
-			await listen(sock);
-			return sock;
-		};
+});
 
-		it("applies a requested grant, reports it, and exports SANDBOX_GRANTS", async () => {
-			installFakeSrt();
-			const sock = await liveSocket();
-			writeJson({ docker: { allowUnixSockets: [sock] } });
-			const s = setup({ flags: { "sandbox-grant": "docker" } });
-			await s.start();
-			expect(readSettings().network.allowUnixSockets).toContain(fs.realpathSync(sock));
-			await s.fake.commands.get("sandbox")!.handler("", { cwd: projectDir, hasUI: true, ui: s.ui });
-			const message = s.ui.notify.mock.calls.at(-1)?.[0] as string;
-			expect(message).toMatch(new RegExp(`Unix sockets:.*${fs.realpathSync(sock).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
-			expect(s.lastStatus()).toMatch(/grants: docker$/);
-			const warning = s.ui.notify.mock.calls.find((c: unknown[]) => c[1] === "warning" && String(c[0]).includes("outside the sandbox"));
-			expect(warning?.[0]).toContain(fs.realpathSync(sock));
-			expect(s.text(await s.run("echo SG=$SANDBOX_GRANTS"))).toContain("SG=docker");
-		});
+let binDir: string;
+let projectDir: string;
+const saved = {
+	PATH: process.env.PATH,
+	PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+	TMPDIR: process.env.TMPDIR,
+	CMUX_SOCKET_PATH: process.env.CMUX_SOCKET_PATH,
+	WB_WORKER: process.env.WB_WORKER,
+	PI_NONO_LOCAL: process.env.PI_NONO_LOCAL,
+	PI_NONO_PROFILE: process.env.PI_NONO_PROFILE,
+	SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+};
 
-		it("applies a grant whose socket is not there yet and says so", async () => {
-			installFakeSrt();
-			const sock = path.join(sockDir(), "later.sock");
-			writeJson({ docker: { allowUnixSockets: [sock] } });
-			const s = setup({ flags: { "sandbox-grant": "docker" } });
-			await s.start();
-			expect(s.text(await s.run("echo hi"))).toContain("SRT-WRAPPED");
-			expect(readSettings().network.allowUnixSockets).toContain(sock);
-			expect(notices(s).some((m) => m.includes("socket not present yet; start Docker Desktop"))).toBe(true);
-		});
+beforeEach(() => {
+	binDir = path.join(scratch, "bin");
+	projectDir = path.join(scratch, "project");
+	fs.mkdirSync(binDir);
+	fs.mkdirSync(projectDir);
+	process.env.PI_CODING_AGENT_DIR = path.join(scratch, "agent");
+	process.env.PATH = `${binDir}:/usr/bin:/bin`;
+	// The fake nono must sit outside every writable root, and the system temp folder is one.
+	process.env.TMPDIR = path.join(scratch, "tmp");
+	fs.mkdirSync(process.env.TMPDIR);
+	process.env.PI_NONO_LOCAL = path.join(scratch, "pi-local.json");
+	delete process.env.PI_NONO_PROFILE;
+	delete process.env.CMUX_SOCKET_PATH;
+	delete process.env.WB_WORKER;
+});
 
-		describe("blocks bash", () => {
-			it("for a grant that is not defined", async () => {
-				installFakeSrt();
-				writeJson({ docker: { allowedDomains: ["a.com"] } });
-				const s = setup({ flags: { "sandbox-grant": "nope" } });
-				await s.start();
-				await expect(s.run("echo hi")).rejects.toThrow("grant nope is not defined in ~/.pi/agent/sandbox.json");
-			});
+afterEach(() => {
+	for (const [key, value] of Object.entries(saved)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	fs.rmSync(scratch, { recursive: true, force: true });
+});
 
-			it("for a socket path that is a regular file", async () => {
-				installFakeSrt();
-				const file = path.join(sockDir(), "plain.sock");
-				fs.writeFileSync(file, "x");
-				writeJson({ docker: { allowUnixSockets: [file] } });
-				const s = setup({ flags: { "sandbox-grant": "docker" } });
-				await s.start();
-				await expect(s.run("echo hi")).rejects.toThrow(file);
-			});
+// Stands in for nono: drops "-s run --profile <file> --allow-cwd --" and runs the rest, marking the output.
+function installFakeNono(): string {
+	const nono = path.join(binDir, "nono");
+	fs.writeFileSync(nono, '#!/bin/bash\necho "NONO-WRAPPED profile=$4 runtime=$SANDBOX_RUNTIME"\nshift 6\nexec "$@"\n', { mode: 0o755 });
+	return nono;
+}
 
-			it("for a socket whose parent is missing", async () => {
-				installFakeSrt();
-				const file = path.join(sockDir(), "nope", "x.sock");
-				writeJson({ docker: { allowUnixSockets: [file] } });
-				const s = setup({ flags: { "sandbox-grant": "docker" } });
-				await s.start();
-				await expect(s.run("echo hi")).rejects.toThrow("docker");
-				await expect(s.run("echo hi")).rejects.toThrow(file);
-			});
+const extensionPath = path.resolve(import.meta.dirname, "../.pi/extensions/sandbox-bash.ts");
 
-			it("for a socket inside a writable root", async () => {
-				installFakeSrt();
-				const sock = await liveSocket();
-				writeJson({ docker: { allowUnixSockets: [sock] } }, [path.dirname(sock)]);
-				const s = setup({ flags: { "sandbox-grant": "docker" } });
-				await s.start();
-				await expect(s.run("echo hi")).rejects.toThrow("docker");
-				await expect(s.run("echo hi")).rejects.toThrow(sock);
-			});
+function withPlatform<T>(platform: NodeJS.Platform, run: () => Promise<T>): Promise<T> {
+	const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+	Object.defineProperty(process, "platform", { ...original, value: platform });
+	return run().finally(() => Object.defineProperty(process, "platform", original));
+}
 
-			it("for a flag passed with an empty value", async () => {
-				installFakeSrt();
-				writeJson({ docker: { allowedDomains: ["a.com"] } });
-				const s = setup({ flags: { "sandbox-grant": "" } });
-				await s.start();
-				await expect(s.run("echo hi")).rejects.toThrow("needs preset names");
-			});
+function setup(
+	options: {
+		flags?: Record<string, boolean | string>;
+		version?: string;
+		probeCode?: number;
+		bashSource?: string;
+		cwd?: string;
+		git?: { stdout: string; code: number; killed?: boolean };
+	} = {},
+) {
+	const cwd = options.cwd ?? projectDir;
+	const fake = createFakePi({ flags: options.flags });
+	const registerTool = vi.fn(fake.registerTool);
+	fake.registerTool = registerTool;
+	fake.exec = vi.fn(async (command: string, args: string[]) =>
+		command === "git"
+			? { stdout: options.git?.stdout ?? "", stderr: "", code: options.git?.code ?? 128, killed: options.git?.killed ?? false }
+			: args.includes("--version")
+				? { stdout: `nono ${options.version ?? "0.82.0"}\n`, stderr: "", code: 0, killed: false }
+				: { stdout: "", stderr: "probe output", code: options.probeCode ?? 0, killed: false },
+	);
+	fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: options.bashSource ?? extensionPath } }];
+	sandboxBashExtension(asExtensionAPI(fake));
+	const ui = createFakeUi();
+	const sessionCtx = { cwd, hasUI: true, ui };
+	const toolCtx = { cwd, hasUI: true, ui, sessionManager: { getSessionId: () => "test", getSessionFile: () => undefined } };
+	const start = () => Promise.all((fake.handlers.get("session_start") ?? []).map((h) => h({}, sessionCtx)));
+	const shutdown = () => Promise.all((fake.handlers.get("session_shutdown") ?? []).map((h) => h({}, sessionCtx)));
+	const userBash = (command: string) =>
+		(fake.handlers.get("user_bash") ?? [])[0]({ type: "user_bash", command, cwd, excludeFromContext: false }, sessionCtx);
+	const run = (command: string) => fake.tools.get("bash")!.execute("call-1", { command }, undefined, undefined, toolCtx);
+	const text = (result: any) => result.content.map((part: any) => part.text).join("");
+	const lastStatus = () => ui.setStatus.mock.calls.at(-1)?.[1] as string | undefined;
+	const sandboxReport = async () => {
+		await fake.commands.get("sandbox")!.handler("", { cwd, hasUI: true, ui });
+		return ui.notify.mock.calls.at(-1)?.[0] as string;
+	};
+	const profileFiles = () => {
+		const dir = path.join(scratch, "agent", "sandbox-run");
+		return fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".json")).map((f) => path.join(dir, f)) : [];
+	};
+	const profile = () => JSON.parse(fs.readFileSync(profileFiles()[0], "utf8"));
+	return { fake, ui, registerTool, start, shutdown, userBash, run, text, lastStatus, toolCtx, sandboxReport, profileFiles, profile };
+}
 
-			it("for --no-sandbox together with an empty --sandbox-grant", async () => {
-				installFakeSrt();
-				const s = setup({ flags: { "no-sandbox": true, "sandbox-grant": "" } });
-				await s.start();
-				await expect(s.run("echo hi")).rejects.toThrow("--no-sandbox and --sandbox-grant conflict; pass one");
-			});
+describe("sandbox-bash extension (nono)", () => {
+	it("registers the bash tool once, even when loaded twice on one pi", () => {
+		const fake = createFakePi();
+		const registerTool = vi.fn(fake.registerTool);
+		fake.registerTool = registerTool;
+		const bashCalls = () => registerTool.mock.calls.filter((call: any[]) => call[0]?.name === "bash").length;
+		sandboxBashExtension(asExtensionAPI(fake));
+		const totalAfterFirst = registerTool.mock.calls.length;
+		sandboxBashExtension(asExtensionAPI(fake));
+		expect(bashCalls()).toBe(1);
+		expect(registerTool).toHaveBeenCalledTimes(totalAfterFirst);
+		expect(fake.registerFlag).toHaveBeenCalledWith("no-sandbox", expect.objectContaining({ type: "boolean" }));
+	});
 
-			it("for --no-sandbox together with --sandbox-grant", async () => {
-				installFakeSrt();
-				writeJson({ docker: { allowedDomains: ["a.com"] } });
-				const s = setup({ flags: { "no-sandbox": true, "sandbox-grant": "docker" } });
-				await s.start();
-				await expect(s.run("echo hi")).rejects.toThrow("--no-sandbox and --sandbox-grant conflict; pass one");
-			});
+	it("tells the model which errors come from the sandbox and where the playbook is", () => {
+		const { fake } = setup();
+		const guidelines = (fake.tools.get("bash") as any).promptGuidelines.join("\n");
+		expect(guidelines).toMatch(/nono sandbox/);
+		expect(guidelines).toMatch(/Operation not permitted/);
+		expect(guidelines).toMatch(/docker refused/);
+		expect(guidelines).toMatch(/bash blocked/);
+		expect(guidelines).toMatch(/`sandboxed-bash` skill/);
+	});
 
-			it("for a flag without a value", async () => {
-				installFakeSrt();
-				writeJson({ docker: { allowedDomains: ["a.com"] } });
-				const s = setup({ flags: { "sandbox-grant": true } });
-				await s.start();
-				await expect(s.run("echo hi")).rejects.toThrow("needs preset names");
-			});
-		});
+	it("runs commands through nono with SANDBOX_RUNTIME=1 once active", async () => {
+		installFakeNono();
+		const s = setup();
+		await s.start();
+		const out = s.text(await s.run("echo hi"));
+		expect(out).toContain(`NONO-WRAPPED profile=${s.profileFiles()[0]} runtime=1`);
+		expect(out).toContain("hi");
+		expect(s.lastStatus()).toBe("sandbox: nono");
+	});
 
-		it("merges two grants once and warns about stored credentials", async () => {
-			installFakeSrt();
-			const sock = await liveSocket();
-			writeJson({
-				docker: { allowUnixSockets: [sock] },
-				github: { allowedDomains: ["github.com", "registry.npmjs.org"] },
-			});
-			const s = setup({ flags: { "sandbox-grant": "docker,github" } });
-			await s.start();
-			const { network } = readSettings();
-			for (const list of [network.allowedDomains, network.allowUnixSockets] as string[][]) {
-				expect(new Set(list).size).toBe(list.length);
-			}
-			expect(network.allowedDomains).toEqual(expect.arrayContaining(["github.com", "registry.npmjs.org"]));
-			expect(network.allowUnixSockets).toContain(fs.realpathSync(sock));
-			expect(notices(s).some((m) => m.includes("stored credentials") && m.includes("github.com"))).toBe(true);
-		});
+	it("waits for the startup probe instead of running unsandboxed", async () => {
+		installFakeNono();
+		const s = setup();
+		const pending = s.run("echo early");
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		await s.start();
+		expect(s.text(await pending)).toContain("NONO-WRAPPED");
+	});
 
-		it("keeps the grant when the pointer files are refreshed", async () => {
-			installFakeSrt();
-			const sock = await liveSocket();
-			writeJson({ docker: { allowUnixSockets: [sock] } });
-			const top = mainCheckout(projectDir);
-			gitIn(top, "worktree", "add", "-q", "-b", "one", path.join(scratch, "wt-one"), "HEAD");
-			const s = setup({ flags: { "sandbox-grant": "docker" }, git: { stdout: gitIn(top, ...REV_PARSE), code: 0 } });
-			await s.start();
-			const newRecord = path.join(top, ".git", "worktrees", "wt-two", "commondir");
-			gitIn(top, "worktree", "add", "-q", "-b", "two", path.join(scratch, "wt-two"), "HEAD");
-			expect(s.text(await s.run("echo hi"))).toContain("SRT-WRAPPED");
-			const settings = readSettings();
-			expect(settings.filesystem.denyWrite).toContain(newRecord);
-			expect(settings.network.allowUnixSockets).toContain(fs.realpathSync(sock));
-		});
+	it("blocks bash and runs nothing when nono is missing (AC17)", async () => {
+		const s = setup();
+		await s.start();
+		const marker = path.join(projectDir, "ran");
+		await expect(s.run(`touch ${marker}`)).rejects.toThrow(/bash blocked: nono unavailable \(nono not found.*brew install nono/);
+		expect(fs.existsSync(marker)).toBe(false);
+		expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/bash blocked: nono unavailable/), "error");
+		expect(s.lastStatus()).toBe("bash blocked: nono unavailable");
+	});
 
-		it("has no switch for grants besides the flag", () => {
+	it("blocks bash when nono is older than the minimum version", async () => {
+		installFakeNono();
+		const s = setup({ version: "0.81.3" });
+		await s.start();
+		await expect(s.run("echo hi")).rejects.toThrow(/nono 0\.81\.3 is older than 0\.82\.0/);
+	});
+
+	it("blocks bash when another extension's bash tool is the active one", async () => {
+		installFakeNono();
+		const s = setup({ bashSource: "/elsewhere/other-bash.ts" });
+		await s.start();
+		await expect(s.run("echo hi")).rejects.toThrow(/other-bash\.ts/);
+	});
+
+	it("blocks bash when the nono probe fails", async () => {
+		installFakeNono();
+		const s = setup({ probeCode: 1 });
+		await s.start();
+		await expect(s.run("echo hi")).rejects.toThrow(/nono probe failed \(exit 1\)/);
+	});
+
+	it("blocks bash when the base profile is missing", async () => {
+		installFakeNono();
+		process.env.PI_NONO_PROFILE = path.join(scratch, "missing.json");
+		const s = setup();
+		await s.start();
+		await expect(s.run("echo hi")).rejects.toThrow(/base profile .*missing\.json/);
+	});
+
+	it("gives no project access, but keeps bash, when pi starts in the home folder (AC17b)", async () => {
+		installFakeNono();
+		const s = setup({ cwd: os.homedir() });
+		await s.start();
+		expect(s.text(await s.run("echo ok"))).toContain("ok");
+		expect(s.profile().workdir).toEqual({ access: "none" });
+		expect(s.lastStatus()).toBe("sandbox: nono, no project access");
+		expect(await s.sandboxReport()).toMatch(/no project access/);
+	});
+
+	it("writes a private session profile under sandbox-run from pi-bash.json, and removes it on shutdown", async () => {
+		installFakeNono();
+		const s = setup();
+		await s.start();
+		const [file] = s.profileFiles();
+		expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+		const profile = s.profile();
+		expect(profile.extends).toBe("default");
+		expect(profile.workdir).toEqual({ access: "readwrite" });
+		expect(profile.environment.deny_vars).toContain("*TOKEN*");
+		expect(profile.command_policies.commands.docker.intercept).toBeDefined();
+		await s.shutdown();
+		expect(fs.existsSync(file)).toBe(false);
+	});
+
+	it("adds the cmux socket for a lead and a worker, and never the SSH agent", async () => {
+		installFakeNono();
+		const sock = path.join(scratch, "cmux.sock");
+		fs.writeFileSync(sock, "");
+		process.env.CMUX_SOCKET_PATH = sock;
+		process.env.SSH_AUTH_SOCK = path.join(scratch, "ssh.sock");
+		for (const worker of [false, true]) {
+			if (worker) process.env.WB_WORKER = "1";
 			const s = setup();
-			expect(s.fake.registerFlag).toHaveBeenCalledWith("sandbox-grant", expect.objectContaining({ type: "string" }));
-			expect([...s.fake.commands.keys()].filter((name) => name.includes("grant"))).toEqual([]);
-			expect([...s.fake.tools.keys()].filter((name) => name.includes("grant"))).toEqual([]);
+			await s.start();
+			expect(s.profile().filesystem.unix_socket, `worker=${worker}`).toEqual([sock]);
+			expect(JSON.stringify(s.profile())).not.toContain("ssh.sock");
+			await s.shutdown();
+		}
+	});
+
+	describe("pi-local.json (AC23)", () => {
+		it("adds its grants and shows the file and paths in /sandbox", async () => {
+			installFakeNono();
+			fs.writeFileSync(process.env.PI_NONO_LOCAL!, JSON.stringify({ filesystem: { read: ["/opt/extra-data"] } }));
+			const s = setup();
+			await s.start();
+			expect(s.profile().filesystem.read).toContain("/opt/extra-data");
+			const report = await s.sandboxReport();
+			expect(report).toContain(`pi-local.json: loaded ${process.env.PI_NONO_LOCAL}`);
+			expect(report).toContain("read: /opt/extra-data");
+		});
+
+		it.each([
+			["a command policy", JSON.stringify({ command_policies: {} })],
+			["a deny", JSON.stringify({ filesystem: { deny: ["/x"] } })],
+			["invalid JSON", "{ nope"],
+		])("blocks bash when the file holds %s", async (_name, content) => {
+			installFakeNono();
+			fs.writeFileSync(process.env.PI_NONO_LOCAL!, content);
+			const s = setup();
+			await s.start();
+			await expect(s.run("echo hi")).rejects.toThrow(/bash blocked: nono unavailable \(.*pi-local\.json/);
+		});
+
+		it("says not present when there is no file", async () => {
+			installFakeNono();
+			const s = setup();
+			await s.start();
+			expect(await s.sandboxReport()).toContain("pi-local.json: not present");
+		});
+	});
+
+	it("runs unsandboxed only with --no-sandbox, and says so (AC19)", async () => {
+		const s = setup({ flags: { "no-sandbox": true } });
+		await s.start();
+		expect(s.text(await s.run("echo plain"))).toContain("plain");
+		expect(s.lastStatus()).toBe("sandbox OFF");
+		expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/^sandbox OFF/), "warning");
+	});
+
+	it("says sandbox OFF on stderr when there is no UI", async () => {
+		const fake = createFakePi({ flags: { "no-sandbox": true } });
+		sandboxBashExtension(asExtensionAPI(fake));
+		const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		try {
+			await Promise.all(fake.handlers.get("session_start")!.map((h) => h({}, { cwd: projectDir, hasUI: false })));
+			expect(write).toHaveBeenCalledWith(expect.stringMatching(/^sandbox OFF/));
+		} finally {
+			write.mockRestore();
+		}
+	});
+
+	it("ignores --sandbox-grant with a warning: grants are srt-only", async () => {
+		installFakeNono();
+		const s = setup({ flags: { "sandbox-grant": "docker" } });
+		await s.start();
+		expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
+		expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/--sandbox-grant is ignored.*pi-local\.json/), "warning");
+	});
+
+	it("routes user ! commands through the same sandbox", async () => {
+		installFakeNono();
+		const s = setup();
+		await s.start();
+		const result = await s.userBash("echo bang");
+		const out: string[] = [];
+		const exec = await result.operations.exec("echo bang", projectDir, { onData: (d: Buffer) => out.push(d.toString()) });
+		expect(exec.exitCode).toBe(0);
+		expect(out.join("")).toContain("NONO-WRAPPED");
+		expect(out.join("")).toContain("runtime=1");
+	});
+
+	it("blocks user ! commands when the sandbox is unavailable", async () => {
+		const s = setup();
+		await s.start();
+		const result = await s.userBash("echo hi");
+		expect(result.result.output).toMatch(/bash blocked: nono unavailable/);
+	});
+
+	describe("git_worktree tool and running bash commands", () => {
+		it("is registered to run on its own, never in parallel with other tools", () => {
+			const s = setup();
+			expect((s.fake.tools.get("git_worktree") as any).executionMode).toBe("sequential");
+		});
+
+		it("refuses while a sandboxed bash command of the same extension is still running", async () => {
+			installFakeNono();
+			const s = setup();
+			await s.start();
+			const running = s.run("sleep 0.3");
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			await expect(
+				s.fake.tools.get("git_worktree")!.execute("w", { action: "add", path: "x" }, undefined, undefined, s.toolCtx),
+			).rejects.toThrow(/a sandboxed bash command is running/);
+			await running;
+		});
+	});
+
+	describe("profile file lifecycle", () => {
+		it("blocks bash with a clear message once the profile file is gone, and keeps blocking", async () => {
+			installFakeNono();
+			const s = setup();
+			await s.start();
+			const [file] = s.profileFiles();
+			fs.rmSync(file);
+			await expect(s.run("echo hi")).rejects.toThrow(`bash blocked: nono unavailable (profile file missing: ${file}; restart pi)`);
+			await expect(s.run("echo again")).rejects.toThrow(/profile file missing/);
+			expect(s.lastStatus()).toBe("bash blocked: nono unavailable");
+		});
+
+		it("rebuilds the sandbox with a new profile file on the next session start", async () => {
+			installFakeNono();
+			const s = setup();
+			await s.start();
+			const [first] = s.profileFiles();
+			await s.start();
+			const files = s.profileFiles();
+			expect(files).toHaveLength(1);
+			expect(files[0]).not.toBe(first);
+			expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
+		});
+
+		it("blocks a bash call that arrives after session shutdown", async () => {
+			installFakeNono();
+			const s = setup();
+			await s.start();
+			await s.shutdown();
+			await expect(s.run("echo late")).rejects.toThrow(/bash blocked: nono unavailable \(session ended\)/);
+		});
+	});
+
+	describe("git paths at start", () => {
+		function repo() {
+			const top = path.join(projectDir, "repo");
+			fs.mkdirSync(path.join(top, ".git", "hooks"), { recursive: true });
+			return { top, common: path.join(top, ".git"), stdout: `${top}/.git\n${top}/.git\n${top}\n` };
+		}
+
+		it("adds macOS write-denies for the repo's config, hooks and nested .git", async () => {
+			installFakeNono();
+			const r = repo();
+			const s = setup({ cwd: r.top, git: { stdout: r.stdout, code: 0 } });
+			await withPlatform("darwin", () => s.start());
+			const rules: string[] = s.profile().unsafe_macos_seatbelt_rules;
+			const text = rules.join("\n");
+			expect(text).toContain("(deny file-write* (regex");
+			expect(text).toMatch(/\[cC\]\[oO\]\[nN\]\[fF\]\[iI\]\[gG\]/);
+			expect(text).toMatch(/\[hH\]\[oO\]\[oO\]\[kK\]\[sS\]/);
+		});
+
+		it("adds no git rules on Linux, where Landlock cannot deny inside the project", async () => {
+			installFakeNono();
+			const r = repo();
+			const s = setup({ cwd: r.top, git: { stdout: r.stdout, code: 0 } });
+			await withPlatform("linux", () => s.start());
+			// The base profile's own .env rule stays; only the git write-deny rules are macOS-only.
+			const rules: string[] = s.profile().unsafe_macos_seatbelt_rules;
+			expect(rules.filter((r) => r.startsWith("(deny file-write* "))).toEqual([]);
+		});
+
+		it("protects the pointer file of a worktree created mid-session before the next command", async () => {
+			installFakeNono();
+			const r = repo();
+			const s = setup({ cwd: r.top, git: { stdout: r.stdout, code: 0 } });
+			await withPlatform("darwin", () => s.start());
+			const wt = path.join(scratch, "wt1");
+			fs.mkdirSync(wt);
+			fs.mkdirSync(path.join(r.common, "worktrees", "wt1"), { recursive: true });
+			fs.writeFileSync(path.join(r.common, "worktrees", "wt1", "gitdir"), `${wt}/.git\n`);
+			await withPlatform("darwin", async () => s.run("true"));
+			const text = (s.profile().unsafe_macos_seatbelt_rules as string[]).join("\n");
+			expect(text).toMatch(/\[wW\]\[tT\]1\/\\\.\[gG\]\[iI\]\[tT\]\$/);
+		});
+	});
+
+	describe("Linux", () => {
+		it("blocks bash when the start folder holds a plain .env, naming the relocate command (AC17)", async () => {
+			installFakeNono();
+			fs.writeFileSync(path.join(projectDir, ".env"), "X=1\n");
+			const s = setup();
+			await withPlatform("linux", () => s.start());
+			await expect(s.run("echo hi")).rejects.toThrow(/NEEDS_HUMAN: .*\.env.*bash scripts\/server-env-relocate\.sh --apply/);
+		});
+
+		it("lets the docker sandbox read only the project's own secrets folder", async () => {
+			installFakeNono();
+			fs.writeFileSync(path.join(projectDir, ".env.example"), "X=\n");
+			const s = setup();
+			await withPlatform("linux", () => s.start());
+			const docker = s.profile().platform_overrides.linux.command_policies.commands.docker.from.session.sandbox;
+			expect(docker.fs_read).toContain(path.join(os.homedir(), ".secrets", "env", "project"));
+		});
+	});
+
+	describe("docker config at start", () => {
+		function fakeRenderCli(body: string) {
+			const dir = path.join(scratch, "agent", "security");
+			fs.mkdirSync(dir, { recursive: true });
+			fs.writeFileSync(path.join(dir, "docker-guard-cli.ts"), body);
+		}
+
+		it("renders it outside the sandbox and shows it in /sandbox", async () => {
+			installFakeNono();
+			const marker = path.join(scratch, "rendered");
+			fakeRenderCli(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(" ")); console.log("rendered /x");\n`);
+			const s = setup();
+			await s.start();
+			expect(fs.readFileSync(marker, "utf8")).toBe("--render-docker-config");
+			expect(await s.sandboxReport()).toContain("Docker config: rendered");
+		});
+
+		it("keeps bash when rendering fails, and says docker will report NEEDS_HUMAN", async () => {
+			installFakeNono();
+			fakeRenderCli(`process.stderr.write("boom\\n"); process.exit(1);\n`);
+			const s = setup();
+			await s.start();
+			expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
+			expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/docker config not rendered.*NEEDS_HUMAN/), "warning");
+			expect(await s.sandboxReport()).toMatch(/Docker config: not rendered/);
 		});
 	});
 });

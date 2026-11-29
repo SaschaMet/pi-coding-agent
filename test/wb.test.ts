@@ -469,6 +469,12 @@ describe("wait", () => {
         ).toBe(3);
     });
 
+    it("'bash blocked: nono unavailable' (the nono sandbox's message) → exit 3", () => {
+        const res = run(["wait", "T3", "surface:4"], { ...FAST_WAIT, FAKE_SCREEN: "  bash blocked: nono unavailable (nono not found)" });
+        expect(res.status).toBe(3);
+        expect(res.stdout).toContain("bash blocked: nono unavailable");
+    });
+
     it("a sandbox phrase quoted mid-line is not a stop", () => {
         const res = run(["wait", "T3", "surface:4", "--timeout", "1"], {
             ...FAST_WAIT,

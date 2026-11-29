@@ -17,30 +17,27 @@ import {
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { runGitWorktree } from "./lib/git-worktree.ts";
 import {
-	type ActiveGrant,
-	applyGrants,
-	buildSrtSettings,
+	buildSessionProfile,
 	canonicalPath,
-	checkCwd,
 	findBinary,
-	findSrt,
+	findNono,
 	gitMaintenanceOff,
 	gitPointerLiterals,
-	gitTreeDenies,
-	globalGitConfigDenies,
-	checkGrantPreset,
+	gitWriteDenyRules,
 	linkedWorktreeGitWrites,
-	loadSandboxConfig,
-	nonRepoDenies,
-	parseGrantNames,
-	resolveGrants,
-	resolvePaths,
-	SRT_VERSION,
+	loadPiLocal,
+	NONO_MIN_VERSION,
+	type PiLocalGrants,
+	parseNonoVersion,
+	piLocalPaths,
+	plainEnvFiles,
+	profileWritableRoots,
+	type SessionProfileInput,
 	sameRealPath,
-	type SrtSettings,
-	secretEnvNames,
-	currentConfigValue,
-	submoduleConfigNeeded,
+	sessionSockets,
+	startFolderAccess,
+	versionAtLeast,
+	type WorkdirAccess,
 	wrapCommand,
 } from "./lib/sandbox-bash.ts";
 
@@ -50,9 +47,12 @@ const PROBE_TIMEOUT_MS = 10_000;
 // A tool call that arrives before any session_start must not wait forever.
 const READY_TIMEOUT_MS = 30_000;
 const GUIDELINE =
-	"bash runs in an OS sandbox; a permission error, a blocked host (proxy 403 or ENOTFOUND), or a 'bash blocked' message is the sandbox — do not retry or work around it; follow the `sandboxed-bash` skill.";
+	"bash runs in the nono sandbox; a permission error (\"Operation not permitted\"), a 'docker refused' line, or a 'bash blocked' message is the sandbox — do not retry or work around it; follow the `sandboxed-bash` skill.";
 // The `sandbox OFF` prefix is a contract: the cmux one-shot recipe verifies a pane by it.
 const OFF_MESSAGE = "sandbox OFF: bash runs unsandboxed this session (--no-sandbox)";
+const RELOCATE_COMMAND = "bash scripts/server-env-relocate.sh --apply";
+
+type Json = Record<string, unknown>;
 
 type State =
 	| { kind: "pending" }
@@ -60,29 +60,33 @@ type State =
 	| { kind: "blocked"; reason: string }
 	| {
 			kind: "active";
-			srtPath: string;
-			settingsPath: string;
-			settings: SrtSettings;
-			envNames: string[];
-			common: string | undefined;
+			nonoPath: string;
+			version: string;
+			profilePath: string;
+			base: Json;
+			input: SessionProfileInput;
+			accessReason?: string;
+			cwd: string;
+			top?: string;
+			common?: string;
+			main: boolean;
 			literals: string[];
 			linkedWorktree: boolean;
-			presets: Record<string, Record<string, unknown>>;
-			grants: ActiveGrant[];
+			localFile: string;
+			local?: PiLocalGrants;
+			docker: { ok: boolean; detail: string };
+			warnings: string[];
 	  };
+type Active = Extract<State, { kind: "active" }>;
 
-// A preset nobody requested is only listed; a broken one shows its reason instead of blocking bash.
-function presetLines(presets: Record<string, Record<string, unknown>>): string[] {
-	const file = path.join(getAgentDir(), "sandbox.json");
-	const lines = [`Grant presets: ${Object.keys(presets).join(", ") || "(none)"}`];
-	for (const [name, raw] of Object.entries(presets)) {
-		try {
-			checkGrantPreset(name, raw, file);
-		} catch (error) {
-			lines.push(`invalid: ${name}: ${errorMessage(error)}`);
-		}
-	}
-	return lines;
+// The base profile sits next to the extensions folder, in the repo and in ~/.pi/agent alike.
+// The environment overrides exist for tests and for a machine that keeps the files elsewhere.
+function baseProfilePath(): string {
+	return process.env.PI_NONO_PROFILE || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "nono", "pi-bash.json");
+}
+
+function piLocalPath(): string {
+	return process.env.PI_NONO_LOCAL || path.join(os.homedir(), ".config", "nono", "pi-local.json");
 }
 
 function errorMessage(error: unknown): string {
@@ -90,60 +94,57 @@ function errorMessage(error: unknown): string {
 }
 
 function blockedMessage(reason: string): string {
-	return `bash blocked: sandbox unavailable (${reason})`;
+	return `bash blocked: nono unavailable (${reason})`;
 }
 
-type Report = {
-	status: string;
-	notice?: string;
-	level: "warning" | "error";
-	extraNotices?: string[];
-};
+function blocked(reason: string): State {
+	return { kind: "blocked", reason };
+}
 
-// Grants widen the sandbox, so each one is announced where the human sees it.
-function grantNotices(grants: readonly ActiveGrant[]): string[] {
-	const notices: string[] = [];
-	for (const grant of grants) {
-		for (const socket of grant.allowUnixSockets) {
-			notices.push(`Unix socket ${socket}: a process behind it can act outside the sandbox`);
-		}
-		for (const socket of grant.missingSockets) {
-			notices.push(`Unix socket ${socket}: socket not present yet; start Docker Desktop`);
-		}
-		if (grant.allowedDomains.length > 0) {
-			notices.push(`grant ${grant.name}: the session can use stored credentials for ${grant.allowedDomains.join(", ")}`);
-		}
+function readBaseProfile(file: string): Json {
+	const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("not a JSON object");
+	return raw as Json;
+}
+
+function isRealDirectory(target: string): boolean {
+	try {
+		return fs.lstatSync(target).isDirectory();
+	} catch {
+		return false;
 	}
-	return notices;
 }
+
+type Report = { status: string; notice?: string; level: "warning" | "error"; extraNotices?: string[] };
 
 function describeState(state: State): Report | undefined {
 	if (state.kind === "off") return { status: "sandbox OFF", notice: OFF_MESSAGE, level: "warning" };
-	if (state.kind === "blocked") {
-		return { status: "bash blocked: sandbox unavailable", notice: blockedMessage(state.reason), level: "error" };
-	}
+	if (state.kind === "blocked") return { status: "bash blocked: nono unavailable", notice: blockedMessage(state.reason), level: "error" };
 	if (state.kind !== "active") return undefined;
-	const { network, filesystem } = applyGrants(state.settings, state.grants);
-	const suffix = state.grants.length > 0 ? `, grants: ${state.grants.map((g) => g.name).join(", ")}` : "";
-	return {
-		status: `sandbox: ${network.allowedDomains.length} domains, ${filesystem.allowWrite.length} write paths, ${state.envNames.length} env removed${suffix}`,
-		level: "warning",
-		extraNotices: grantNotices(state.grants),
-	};
+	const noAccess = state.input.access === "none" ? ", no project access" : "";
+	return { status: `sandbox: nono${noAccess}`, level: "warning", extraNotices: state.warnings };
 }
 
-// CLAUDE_CODE_TMPDIR keeps $TMPDIR the same path inside and outside srt.
-// SANDBOX_GRANTS lets a sandboxed agent see what this session may do; srt enforces the real rules.
-// An inherited value is dropped so a child session never claims grants its own flag did not give.
-function sandboxEnv(
-	env: NodeJS.ProcessEnv | undefined,
-	linkedWorktree: boolean,
-	grants: readonly ActiveGrant[],
-): NodeJS.ProcessEnv {
-	const base: NodeJS.ProcessEnv = { ...(env ?? process.env), CLAUDE_CODE_TMPDIR: os.tmpdir() };
+// SANDBOX_RUNTIME=1 lets an agent's skill check see the sandbox; nono enforces the real rules.
+// An inherited SANDBOX_GRANTS (srt) is dropped so a child never claims grants it does not have.
+function sandboxEnv(env: NodeJS.ProcessEnv | undefined, linkedWorktree: boolean): NodeJS.ProcessEnv {
+	const base: NodeJS.ProcessEnv = { ...(env ?? process.env), SANDBOX_RUNTIME: "1" };
 	delete base.SANDBOX_GRANTS;
-	if (grants.length > 0) base.SANDBOX_GRANTS = grants.map((g) => g.name).join(",");
 	return linkedWorktree ? gitMaintenanceOff(base) : base;
+}
+
+// Runs outside the sandbox at session start; the CLI prints the output folder only, never the config.
+function renderDockerConfig(): { ok: boolean; detail: string } {
+	const cli = path.join(getAgentDir(), "security", "docker-guard-cli.ts");
+	if (!fs.existsSync(cli)) return { ok: false, detail: `${cli} missing` };
+	const result = spawnSync(process.execPath, [cli, "--render-docker-config"], {
+		encoding: "utf8",
+		timeout: PROBE_TIMEOUT_MS,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	if (result.error) return { ok: false, detail: result.error.message };
+	if (result.status !== 0) return { ok: false, detail: `exit ${result.status ?? "signal"}: ${(result.stderr ?? "").trim().slice(0, 200)}` };
+	return { ok: true, detail: (result.stdout ?? "").trim() };
 }
 
 export default function sandboxBashExtension(pi: ExtensionAPI): void {
@@ -153,12 +154,12 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	guardPi[SANDBOX_BASH_REGISTERED] = true;
 
 	pi.registerFlag("no-sandbox", {
-		description: "Run bash without the OS sandbox for this session",
+		description: "Run bash without the nono sandbox for this session",
 		type: "boolean",
 		default: false,
 	});
 	pi.registerFlag("sandbox-grant", {
-		description: "Comma-separated grant presets from ~/.pi/agent/sandbox.json for this session",
+		description: "Ignored: grant presets were srt-only; put per-machine paths in ~/.config/nono/pi-local.json",
 		// No default: "not passed" must stay distinguishable from "passed empty".
 		type: "string",
 	});
@@ -176,18 +177,16 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		});
 		await Promise.race([ready, timeout]);
 		clearTimeout(timer);
-		return state.kind === "pending" ? { kind: "blocked", reason: "sandbox did not start" } : state;
+		return state.kind === "pending" ? blocked("sandbox did not start") : state;
 	}
 
 	const spawnHook: BashSpawnHook = (context) => {
 		if (state.kind === "off") return context;
-		if (state.kind !== "active") {
-			throw new Error(blockedMessage(state.kind === "blocked" ? state.reason : "sandbox not ready"));
-		}
+		if (state.kind !== "active") throw new Error(blockedMessage(state.kind === "blocked" ? state.reason : "sandbox not ready"));
 		return {
 			...context,
-			command: wrapCommand(context.command, state.settingsPath, state.srtPath),
-			env: sandboxEnv(context.env, state.linkedWorktree, state.grants),
+			command: wrapCommand(context.command, state.profilePath, state.nonoPath),
+			env: sandboxEnv(context.env, state.linkedWorktree),
 		};
 	};
 
@@ -208,11 +207,21 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		label: "bash (sandboxed)",
 		promptGuidelines: [...(inner.promptGuidelines ?? []), GUIDELINE],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const current = refreshPointerLiterals(checkSettingsFile(await currentState(), ctx), ctx);
+			const current = refreshPointerLiterals(checkProfileFile(await currentState(), ctx), ctx);
 			if (current.kind === "blocked") throw new Error(blockedMessage(current.reason));
 			return counted(() => inner.execute(toolCallId, params, signal, onUpdate, ctx));
 		},
 	});
+
+	// Folders the session's bash may write; a git binary inside one could be swapped by the agent.
+	function writableRoots(cwd: string): string[] {
+		const vars = { cwd, home: os.homedir(), tmpdir: os.tmpdir() };
+		try {
+			return profileWritableRoots(readBaseProfile(baseProfilePath()), vars, "readwrite");
+		} catch {
+			return [cwd, os.tmpdir(), "/tmp", "/var/tmp"];
+		}
+	}
 
 	pi.registerTool({
 		name: "git_worktree",
@@ -231,12 +240,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (bashRunning > 0) throw new Error("git_worktree refused: a sandboxed bash command is running");
-			const writable = resolvePaths(loadSandboxConfig(getAgentDir()).filesystem.allowWrite, {
-				cwd: ctx.cwd,
-				home: os.homedir(),
-				tmpdir: os.tmpdir(),
-			});
-			const realGit = findBinary("git", process.env.PATH ?? "", writable);
+			const realGit = findBinary("git", process.env.PATH ?? "", writableRoots(ctx.cwd));
 			if (!realGit) throw new Error("git_worktree: git not found on PATH outside writable folders");
 			const result = runGitWorktree(params, { cwd: ctx.cwd, realGit });
 			if (result.refused) throw new Error(`git_worktree refused:\n${result.refused.join("\n")}`);
@@ -248,243 +252,207 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	function sandboxedOperations(active: Extract<State, { kind: "active" }>): BashOperations {
+	function sandboxedOperations(active: Active): BashOperations {
 		const local = createLocalBashOperations();
 		return {
 			exec: (command, cwd, options) =>
 				counted(() =>
-					local.exec(wrapCommand(command, active.settingsPath, active.srtPath), cwd, {
+					local.exec(wrapCommand(command, active.profilePath, active.nonoPath), cwd, {
 						...options,
-						env: sandboxEnv(options.env, active.linkedWorktree, active.grants),
+						env: sandboxEnv(options.env, active.linkedWorktree),
 					}),
 				),
 		};
 	}
 
 	pi.on("user_bash", async (_event, ctx) => {
-		const current = refreshPointerLiterals(checkSettingsFile(await currentState(), ctx), ctx);
+		const current = refreshPointerLiterals(checkProfileFile(await currentState(), ctx), ctx);
 		if (current.kind === "off") return undefined;
 		if (current.kind === "active") return { operations: sandboxedOperations(current) };
 		const reason = current.kind === "blocked" ? current.reason : "sandbox not ready";
-		return {
-			result: { output: blockedMessage(reason), exitCode: 1, cancelled: false, truncated: false },
-		};
+		return { result: { output: blockedMessage(reason), exitCode: 1, cancelled: false, truncated: false } };
 	});
 
+	function writeProfile(file: string, base: Json, input: SessionProfileInput): void {
+		const temp = `${file}.tmp`;
+		fs.writeFileSync(temp, JSON.stringify(buildSessionProfile(base, input), null, 2), { mode: 0o600 });
+		fs.renameSync(temp, file);
+	}
+
 	async function start(ctx: ExtensionContext): Promise<State> {
-		// Only this process's own flag may name grants; a value inherited from a parent pi must not leak into bash.
+		// Only srt read this; a value inherited from a parent pi must not reach bash.
 		delete process.env.SANDBOX_GRANTS;
-		const grantFlag = pi.getFlag("sandbox-grant");
-		if (pi.getFlag("no-sandbox") === true) {
-			if (grantFlag !== undefined) return { kind: "blocked", reason: "--no-sandbox and --sandbox-grant conflict; pass one" };
-			return { kind: "off" };
+		if (pi.getFlag("no-sandbox") === true) return { kind: "off" };
+		const warnings: string[] = [];
+		if (pi.getFlag("sandbox-grant") !== undefined) {
+			warnings.push("--sandbox-grant is ignored: grant presets were srt-only; add per-machine paths to ~/.config/nono/pi-local.json");
 		}
 		const home = os.homedir();
-		const cwdProblem = checkCwd(ctx.cwd, home);
-		if (cwdProblem) return { kind: "blocked", reason: cwdProblem };
 
 		// pi resolves a tool name to its last registration; another bash would bypass the sandbox.
 		const owner = pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo.path;
 		if (!owner || !sameRealPath(owner, fileURLToPath(import.meta.url))) {
-			return { kind: "blocked", reason: `the active bash tool comes from ${owner ?? "nowhere"}, not the sandbox` };
+			return blocked(`the active bash tool comes from ${owner ?? "nowhere"}, not the sandbox`);
 		}
 
-		const config = loadSandboxConfig(getAgentDir());
-		const revParse = await pi.exec(
-			"git",
-			["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"],
-			{ cwd: ctx.cwd, timeout: PROBE_TIMEOUT_MS },
-		);
-		// A killed rev-parse reports exit 0 with partial output.
-		const git =
-			revParse.code === 0 && !revParse.killed
-				? linkedWorktreeGitWrites(revParse.stdout, { cwd: ctx.cwd, home, tmpdir: os.tmpdir() })
-				: { allowWrite: [], denyWrite: [] };
-		const settingsDir = path.join(getAgentDir(), "sandbox-run");
-		fs.mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
-		const envNames = secretEnvNames(process.env);
-		const settings = buildSrtSettings(config, {
-			cwd: ctx.cwd,
-			home,
-			tmpdir: os.tmpdir(),
-			settingsDir: fs.realpathSync(settingsDir),
-			uid: process.getuid?.() ?? 0,
-			cmuxSocket: process.env.CMUX_SOCKET_PATH || undefined,
-			envNames,
-		});
-		// Already canonical: resolving them again would follow a symlink swapped in since the check.
-		settings.filesystem.allowWrite.push(...git.allowWrite);
-		settings.filesystem.denyWrite.push(...git.denyWrite);
+		const { access, reason: accessReason } = startFolderAccess(ctx.cwd, home);
+		// Linux cannot hide a file inside the granted project folder, so a plain .env blocks bash.
+		if (process.platform === "linux" && access === "readwrite") {
+			const plain = plainEnvFiles(ctx.cwd);
+			if (plain.length > 0) {
+				return blocked(`NEEDS_HUMAN: plain .env files in the start folder (${plain.join(", ")}) — run ${RELOCATE_COMMAND}`);
+			}
+		}
 
+		const baseFile = baseProfilePath();
+		let base: Json;
+		try {
+			base = readBaseProfile(baseFile);
+		} catch (error) {
+			return blocked(`base profile ${baseFile} missing or invalid (${errorMessage(error)})`);
+		}
+		const localFile = piLocalPath();
+		let local: PiLocalGrants | undefined;
+		try {
+			local = loadPiLocal(localFile);
+		} catch (error) {
+			return blocked(errorMessage(error));
+		}
+
+		let top: string | undefined;
 		let common: string | undefined;
-		let repoTop: string | undefined;
+		let main = false;
 		let literals: string[] = [];
-		if (revParse.code === 0 && !revParse.killed) {
-			const tree = gitTreeDenies(revParse.stdout);
-			if (!tree) {
-				return { kind: "blocked", reason: "a git path holds a glob character (*?[]{}), so srt cannot deny it by name; use a checkout path without one" };
-			}
-			if (tree.length > 0) {
-				const lines = revParse.stdout.trim().split("\n");
+		let extraAllow: string[] = [];
+		if (access === "readwrite") {
+			const revParse = await pi.exec(
+				"git",
+				["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"],
+				{ cwd: ctx.cwd, timeout: PROBE_TIMEOUT_MS },
+			);
+			// A killed rev-parse reports exit 0 with partial output.
+			const lines = revParse.code === 0 && !revParse.killed ? revParse.stdout.trim().split("\n") : [];
+			if (lines.length >= 3 && lines[1] && lines[2]) {
 				common = canonicalPath(lines[1]);
-				repoTop = canonicalPath(lines[2]);
+				top = canonicalPath(lines[2]);
+				main = isRealDirectory(path.join(top, ".git")) && canonicalPath(path.join(top, ".git")) === common;
 				const found = gitPointerLiterals(common);
-				if (!found) return { kind: "blocked", reason: `cannot list the git pointer files under ${common}` };
+				if (!found) return blocked(`cannot list the git pointer files under ${common}`);
 				literals = found;
-				settings.filesystem.denyWrite.push(...tree, ...literals);
+				// Already canonical: resolving them again would follow a symlink swapped in since the check.
+				extraAllow = linkedWorktreeGitWrites(revParse.stdout, { cwd: ctx.cwd, home, tmpdir: os.tmpdir() }).allowWrite;
 			}
-		} else {
-			const tmpRoots = resolvePaths(["$TMPDIR", "/tmp", "~/.npm"], { cwd: ctx.cwd, home, tmpdir: os.tmpdir() });
-			settings.filesystem.denyWrite.push(...nonRepoDenies(canonicalPath(ctx.cwd), settings.filesystem.allowWrite, tmpRoots));
+		}
+		let gitRules: string[] = [];
+		if (process.platform === "darwin" && top && common) {
+			const rules = gitWriteDenyRules({ top, common, main, literals });
+			if (!rules) return blocked(`a git path under ${top} holds a quote or line break, which a Seatbelt rule cannot carry`);
+			gitRules = rules;
 		}
 
-		const globalGit = globalGitConfigDenies({
-			home,
-			xdgConfigHome: process.env.XDG_CONFIG_HOME || undefined,
-			writableRoots: settings.filesystem.allowWrite,
-			repoTop,
-			gitConfigGlobal: process.env.GIT_CONFIG_GLOBAL || undefined,
-			extraFiles: common ? [path.join(common, "config")] : [],
-		});
-		if ("blocked" in globalGit) return { kind: "blocked", reason: globalGit.blocked };
-		settings.filesystem.denyWrite.push(...globalGit.denyWrite);
+		const input: SessionProfileInput = {
+			access,
+			platform: process.platform,
+			// One lead/worker switch; the Orca spec extends it. This spec grants only cmux's socket.
+			sockets: sessionSockets(process.env.WB_WORKER === "1" ? "worker" : "lead", process.env),
+			local,
+			extraAllow,
+			gitRules,
+			secretsEnvDir: process.platform === "linux" ? path.join(home, ".secrets", "env", path.basename(ctx.cwd)) : undefined,
+		};
 
-		if (common) {
-			// Git status then never enters a nested repo a session staged as a gitlink, whose config could run a command outside the sandbox.
-			const problem = setSubmoduleConfig(common, settings.filesystem.allowWrite, ctx);
-			if (problem) return { kind: "blocked", reason: problem };
-		}
+		const roots = profileWritableRoots(buildSessionProfile(base, input), { cwd: ctx.cwd, home, tmpdir: os.tmpdir() }, access);
+		const nonoPath = findNono(process.env.PATH ?? "", roots);
+		if (!nonoPath) return blocked(`nono not found on PATH outside writable folders; install nono >= ${NONO_MIN_VERSION} (brew install nono)`);
+		const versionRun = await pi.exec(nonoPath, ["--version"], { timeout: PROBE_TIMEOUT_MS });
+		const version = parseNonoVersion(versionRun.stdout);
+		if (versionRun.code !== 0 || !version) return blocked(`cannot read the nono version from ${nonoPath}`);
+		if (!versionAtLeast(version, NONO_MIN_VERSION)) return blocked(`nono ${version} is older than ${NONO_MIN_VERSION}; upgrade it (brew upgrade nono)`);
 
-		// allowWrite is final here, so a granted socket is checked against every writable root.
-		const names = parseGrantNames(grantFlag as boolean | string | undefined);
-		if ("blocked" in names) return { kind: "blocked", reason: names.blocked };
-		const grants = resolveGrants(names, config.grants, settings.filesystem.allowWrite, home, path.join(getAgentDir(), "sandbox.json"));
-		if ("blocked" in grants) return { kind: "blocked", reason: grants.blocked };
+		// Outside every grant, so the session cannot rewrite its own profile (or plant a default.json beside it).
+		const profileDir = path.join(getAgentDir(), "sandbox-run");
+		fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+		const profilePath = path.join(profileDir, `${process.pid}-${randomBytes(6).toString("hex")}.json`);
+		writeProfile(profilePath, base, input);
 
-		const srtPath = findSrt(process.env.PATH ?? "", settings.filesystem.allowWrite);
-		if (!srtPath) {
-			return {
-				kind: "blocked",
-				reason: `srt not found on PATH outside writable folders; install @anthropic-ai/sandbox-runtime@${SRT_VERSION}`,
-			};
-		}
-		const version = await pi.exec(srtPath, ["--version"], { timeout: PROBE_TIMEOUT_MS });
-		const found = version.stdout.trim();
-		if (version.code !== 0 || found !== SRT_VERSION) {
-			return { kind: "blocked", reason: `srt version ${found || "unknown"} is not the pinned ${SRT_VERSION}` };
-		}
-
-		const settingsPath = path.join(settingsDir, `${process.pid}-${randomBytes(6).toString("hex")}.json`);
-		fs.writeFileSync(settingsPath, JSON.stringify(applyGrants(settings, grants), null, 2), { mode: 0o600 });
-
-		const probe = await pi.exec("/bin/bash", ["-c", wrapCommand("true", settingsPath, srtPath)], {
-			cwd: ctx.cwd,
-			timeout: PROBE_TIMEOUT_MS,
-		});
+		const probe = await pi.exec("/bin/bash", ["-c", wrapCommand("true", profilePath, nonoPath)], { cwd: ctx.cwd, timeout: PROBE_TIMEOUT_MS });
 		if (probe.code !== 0) {
-			fs.rmSync(settingsPath, { force: true });
-			return { kind: "blocked", reason: `srt probe failed (exit ${probe.code}): ${probe.stderr.trim().slice(0, 200)}` };
+			fs.rmSync(profilePath, { force: true });
+			return blocked(`nono probe failed (exit ${probe.code}): ${probe.stderr.trim().slice(0, 200)}`);
 		}
-		return { kind: "active", srtPath, settingsPath, settings, envNames, common, literals, linkedWorktree: git.allowWrite.length > 0, presets: config.grants, grants };
+
+		const docker = renderDockerConfig();
+		if (!docker.ok) warnings.push(`docker config not rendered (${docker.detail}); docker calls report NEEDS_HUMAN until it is`);
+
+		return {
+			kind: "active",
+			nonoPath,
+			version,
+			profilePath,
+			base,
+			input,
+			accessReason,
+			cwd: ctx.cwd,
+			top,
+			common,
+			main,
+			literals,
+			linkedWorktree: extraAllow.length > 0,
+			localFile,
+			local,
+			docker,
+			warnings,
+		};
 	}
 
-	function setSubmoduleConfig(common: string, writableRoots: readonly string[], ctx: ExtensionContext): string | undefined {
-		const file = path.join(common, "config");
-		try {
-			if (!fs.lstatSync(file).isFile()) return `${file} is not a regular file`;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return `cannot inspect ${file}: ${errorMessage(error)}`;
-		}
-		let text = "";
-		try {
-			text = fs.readFileSync(file, "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return `cannot read ${file}: ${errorMessage(error)}`;
-		}
-		const needed = submoduleConfigNeeded(text);
-		if (needed.length === 0) return undefined;
-		// git swaps the file through a lock, so a read-only config would be replaced without error.
-		try {
-			fs.accessSync(file, fs.constants.W_OK);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return `cannot set ${needed[0][0]} in ${file}: not writable`;
-		}
-		const realGit = findBinary("git", process.env.PATH ?? "", writableRoots);
-		if (!realGit) return `git not found outside writable folders; cannot set ${needed[0][0]} in ${file}`;
-		for (const [key, value] of needed) {
-			const result = spawnSync(realGit, ["config", "--file", file, key, value], {
-				env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" },
-				encoding: "utf8",
-				timeout: PROBE_TIMEOUT_MS,
-			});
-			if (result.error || result.status !== 0) {
-				return `cannot set ${key} in ${file}: ${(result.error?.message ?? result.stderr ?? "").trim().slice(0, 200)}`;
-			}
-		}
-		const changes = needed.map(([key, value]) => `${key} ${currentConfigValue(text, key) ?? "unset"} -> ${value}`);
-		const notice = `sandbox: set git config in ${file}: ${changes.join(", ")} (git status then never enters a nested repo)`;
-		ctx.ui?.notify(notice, "info");
-		if (!ctx.hasUI) process.stderr.write(`${notice}\n`);
-		return undefined;
-	}
-
-	// A worktree created mid-session (by git_worktree or another session) gets the same rename
+	// A worktree created mid-session (by git_worktree or another session) gets the same write
 	// protection before the next command runs.
 	function refreshPointerLiterals(snapshot: State, ctx: ExtensionContext | undefined): State {
-		if (snapshot.kind !== "active" || !snapshot.common) return snapshot;
+		if (snapshot.kind !== "active" || !snapshot.common || !snapshot.top) return snapshot;
 		let current = snapshot;
-		let common = snapshot.common;
 		if (state !== snapshot) {
-			// A parallel command may already have refreshed the literals; only a different settings
+			// A parallel command may already have refreshed the literals; only a different profile
 			// file or a non-active state means a real restart.
-			if (state.kind !== "active" || state.settingsPath !== snapshot.settingsPath || !state.common) {
-				return { kind: "blocked", reason: "sandbox is restarting" };
-			}
+			if (state.kind !== "active" || state.profilePath !== snapshot.profilePath || !state.common) return blocked("sandbox is restarting");
 			current = state;
-			common = state.common;
 		}
-		try {
-			const found = gitPointerLiterals(common);
-			if (!found) {
-				state = { kind: "blocked", reason: `cannot list the git pointer files under ${common}` };
-				if (ctx) report(ctx);
-				return state;
-			}
-			// A removed worktree's folder may still hold its pointer file, so literals are never dropped.
-			const old = new Set(current.literals);
-			const next = [...new Set([...current.literals, ...found])].sort();
-			if (next.length === old.size) return current;
-			const settings: SrtSettings = {
-				...current.settings,
-				filesystem: {
-					...current.settings.filesystem,
-					denyWrite: [...current.settings.filesystem.denyWrite.filter((entry) => !old.has(entry)), ...next],
-				},
-			};
-			const temp = `${current.settingsPath}.tmp`;
-			fs.writeFileSync(temp, JSON.stringify(applyGrants(settings, current.grants), null, 2), { mode: 0o600 });
-			fs.renameSync(temp, current.settingsPath);
-			state = { ...current, settings, literals: next };
-			return state;
-		} catch (error) {
-			state = { kind: "blocked", reason: `cannot refresh git pointer protection: ${errorMessage(error)}` };
+		const fail = (reason: string): State => {
+			state = blocked(reason);
 			if (ctx) report(ctx);
 			return state;
+		};
+		try {
+			const found = gitPointerLiterals(current.common!);
+			if (!found) return fail(`cannot list the git pointer files under ${current.common}`);
+			// A removed worktree's folder may still hold its pointer file, so literals are never dropped.
+			const next = [...new Set([...current.literals, ...found])].sort();
+			if (next.length === current.literals.length) return current;
+			let gitRules: string[] = [];
+			if (process.platform === "darwin") {
+				const rules = gitWriteDenyRules({ top: current.top!, common: current.common!, main: current.main, literals: next });
+				if (!rules) return fail("a new git pointer path holds a quote or line break, which a Seatbelt rule cannot carry");
+				gitRules = rules;
+			}
+			const input = { ...current.input, gitRules };
+			writeProfile(current.profilePath, current.base, input);
+			state = { ...current, input, literals: next };
+			return state;
+		} catch (error) {
+			return fail(`cannot refresh git pointer protection: ${errorMessage(error)}`);
 		}
 	}
 
-	function removeSettingsFile(): void {
-		if (state.kind === "active") fs.rmSync(state.settingsPath, { force: true });
+	function removeProfileFile(): void {
+		if (state.kind === "active") fs.rmSync(state.profilePath, { force: true });
 	}
 
-	// The file can vanish under a live session (a manual delete or cleanup); srt would then
+	// The file can vanish under a live session (a manual delete or cleanup); nono would then
 	// fail with a cryptic error while the footer still says the sandbox is active.
-	function checkSettingsFile(current: State, ctx: ExtensionContext | undefined): State {
-		if (current.kind !== "active" || fs.existsSync(current.settingsPath)) return current;
-		// A restart may have replaced the state since the snapshot was taken; it owns the file then,
-		// and this call must not run srt against the deleted file.
-		if (state !== current) return { kind: "blocked", reason: "sandbox is restarting" };
-		state = { kind: "blocked", reason: `settings file missing: ${current.settingsPath}; restart pi` };
+	function checkProfileFile(current: State, ctx: ExtensionContext | undefined): State {
+		if (current.kind !== "active" || fs.existsSync(current.profilePath)) return current;
+		// A restart may have replaced the state since the snapshot was taken; it owns the file then.
+		if (state !== current) return blocked("sandbox is restarting");
+		state = blocked(`profile file missing: ${current.profilePath}; restart pi`);
 		if (ctx) report(ctx);
 		return state;
 	}
@@ -501,7 +469,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
-		removeSettingsFile();
+		removeProfileFile();
 		// Calls already waiting hold the pending promise, so only a settled one is replaced.
 		if (state.kind !== "pending") {
 			state = { kind: "pending" };
@@ -512,37 +480,38 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		try {
 			state = await start(ctx);
 		} catch (error) {
-			state = { kind: "blocked", reason: errorMessage(error) };
+			state = blocked(errorMessage(error));
 		}
 		markReady();
 		report(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
-		removeSettingsFile();
-		if (state.kind === "active") state = { kind: "blocked", reason: "session ended" };
+		removeProfileFile();
+		if (state.kind === "active") state = blocked("session ended");
 	});
 
 	pi.registerCommand("sandbox", {
-		description: "Show the bash sandbox state and effective config",
+		description: "Show the bash sandbox state and the session's nono profile",
 		handler: async (_args, ctx) => {
 			if (state.kind !== "active") {
-				const line =
-					state.kind === "off" ? "sandbox OFF (--no-sandbox)" : blockedMessage(state.kind === "blocked" ? state.reason : "starting");
+				const line = state.kind === "off" ? "sandbox OFF (--no-sandbox)" : blockedMessage(state.kind === "blocked" ? state.reason : "starting");
 				ctx.ui.notify(line, "info");
 				return;
 			}
-			const { network, filesystem } = applyGrants(state.settings, state.grants);
+			const s = state;
+			const access: WorkdirAccess = s.input.access;
+			const localPaths = piLocalPaths(s.local);
 			const lines = [
-				`Sandbox active (srt ${SRT_VERSION}: ${state.srtPath})`,
-				`Settings: ${state.settingsPath}`,
-				`Allowed domains: ${network.allowedDomains.join(", ") || "(none)"}`,
-				`Unix sockets: ${network.allowUnixSockets.join(", ") || "(none)"}`,
-				`Deny read: ${filesystem.denyRead.join(", ")}`,
-				`Allow write: ${filesystem.allowWrite.join(", ")}`,
-				`Deny write: ${filesystem.denyWrite.join(", ")}`,
-				`Env removed: ${state.envNames.join(", ") || "(none)"}`,
-				...presetLines(state.presets),
+				`Sandbox active (nono ${s.version}: ${s.nonoPath})`,
+				`Profile: ${s.profilePath}`,
+				access === "none" ? `Project access: no project access (${s.accessReason ?? s.cwd})` : `Project access: read-write (${s.cwd})`,
+				`Unix sockets: ${s.input.sockets.join(", ") || "(none)"}`,
+				s.local ? `pi-local.json: loaded ${s.localFile}` : `pi-local.json: not present (${s.localFile})`,
+				...localPaths.map((p) => `  ${p}`),
+				s.docker.ok ? `Docker config: rendered (${s.docker.detail})` : `Docker config: not rendered: ${s.docker.detail}`,
+				`Git write-protect: ${s.input.gitRules.length > 0 ? `${s.input.gitRules.length} rules (macOS)` : "none"}`,
+				"Denied path? nono why --self --path <path> --op read",
 			];
 			ctx.ui.notify(lines.join("\n"), "info");
 		},

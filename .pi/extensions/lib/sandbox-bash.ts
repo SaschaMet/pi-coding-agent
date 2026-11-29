@@ -66,9 +66,10 @@ export function shellQuote(value: string): string {
 }
 
 // The outer shell only ever sees fixed text plus single-quoted literals, so the
-// command cannot be expanded or split before srt receives it.
-export function wrapCommand(command: string, settingsPath: string, srtPath: string): string {
-	return `exec ${shellQuote(srtPath)} --settings ${shellQuote(settingsPath)} -- /bin/bash -c ${shellQuote(command)}`;
+// command cannot be expanded or split before nono receives it. `-s` keeps nono's banner and
+// summary out of the tool output; `--allow-cwd` grants the cwd at the profile's level without a prompt.
+export function wrapCommand(command: string, profilePath: string, nonoPath: string): string {
+	return `exec ${shellQuote(nonoPath)} -s run --profile ${shellQuote(profilePath)} --allow-cwd -- /bin/bash -c ${shellQuote(command)}`;
 }
 
 // git's auto maintenance needs the main repo's packed-refs, which a linked worktree may not write.
@@ -764,4 +765,270 @@ export function buildSrtSettings(config: SandboxConfig, input: SettingsInput): S
 			envVars: input.envNames.map((name) => ({ name, mode: "deny" as const })),
 		},
 	};
+}
+
+// ---- nono (the srt code above stays unused until it is removed) ----
+
+export const NONO_MIN_VERSION = "0.82.0";
+
+// A copy the sandbox can write could fake the version and the probe, then run commands unsandboxed.
+export function findNono(pathVar: string, writableRoots: readonly string[]): string | undefined {
+	return findBinary("nono", pathVar, writableRoots);
+}
+
+export function parseNonoVersion(stdout: string): string | undefined {
+	return stdout.match(/(\d+)\.(\d+)\.(\d+)/)?.[0];
+}
+
+export function versionAtLeast(found: string, min: string): boolean {
+	const a = found.split(".").map(Number);
+	const b = min.split(".").map(Number);
+	for (let i = 0; i < 3; i++) {
+		if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+	}
+	return true;
+}
+
+export type WorkdirAccess = "readwrite" | "none";
+
+// An unsafe start folder still gets bash, but no access to that folder (`workdir: none`):
+// files there are run or loaded later outside the sandbox, or it holds the whole home folder.
+export function startFolderAccess(cwd: string, home: string): { access: WorkdirAccess; reason?: string } {
+	const reason = checkCwd(cwd, home);
+	return reason ? { access: "none", reason } : { access: "readwrite" };
+}
+
+export type SessionRole = "lead" | "worker";
+
+/**
+ * Sockets the session's bash may connect to. One switch for a lead and a worker (WB_WORKER=1);
+ * the Orca spec extends it. This spec grants only cmux's socket, which both roles need to signal.
+ * Never the SSH agent: pushes stay with the human.
+ */
+export function sessionSockets(
+	_role: SessionRole,
+	env: NodeJS.ProcessEnv,
+	exists: (p: string) => boolean = fs.existsSync,
+): string[] {
+	const cmux = env.CMUX_SOCKET_PATH;
+	return cmux && path.isAbsolute(cmux) && exists(cmux) ? [cmux] : [];
+}
+
+const ENV_TEMPLATE_SUFFIXES = new Set(["example", "sample", "template", "dist", "defaults", "vault"]);
+
+// Linux cannot hide a file inside an allowed folder, so a plain .env in the start folder blocks bash.
+// Names only, never contents; a link is the relocated state and passes.
+export function plainEnvFiles(cwd: string): string[] {
+	let names: string[];
+	try {
+		names = fs.readdirSync(cwd);
+	} catch {
+		return [];
+	}
+	return names
+		.filter((name) => /^\.env(\..+)?$/.test(name) && !ENV_TEMPLATE_SUFFIXES.has(name.slice(5)))
+		.filter((name) => {
+			try {
+				return fs.lstatSync(path.join(cwd, name)).isFile();
+			} catch {
+				return false;
+			}
+		})
+		.sort();
+}
+
+// ---- ~/.config/nono/pi-local.json: per-machine grants, owned by the human ----
+
+export type ProfilePathEntry = string | { path: string; when?: string | string[] };
+const LOCAL_GRANT_FIELDS = ["allow", "read", "write", "allow_file", "read_file", "write_file"] as const;
+type LocalGrantField = (typeof LOCAL_GRANT_FIELDS)[number];
+export interface PiLocalGrants {
+	filesystem: Partial<Record<LocalGrantField, ProfilePathEntry[]>>;
+}
+const LOCAL_TOP_KEYS = new Set(["meta", "filesystem"]);
+const TOO_BROAD = new Set(["/", "~", "~/", "$HOME", "$HOME/"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function checkLocalEntry(entry: unknown, where: string): ProfilePathEntry {
+	if (typeof entry === "string") {
+		if (!entry) throw new Error(`${where}: empty path`);
+		if (TOO_BROAD.has(entry)) throw new Error(`${where}: ${entry} grants the filesystem root or the home folder`);
+		return entry;
+	}
+	if (isPlainObject(entry) && typeof entry.path === "string" && Object.keys(entry).every((k) => k === "path" || k === "when")) {
+		const when = entry.when;
+		if (when !== undefined && typeof when !== "string" && !(Array.isArray(when) && when.every((w) => typeof w === "string"))) {
+			throw new Error(`${where}: "when" must be a string or a list of strings`);
+		}
+		checkLocalEntry(entry.path, where);
+		return when === undefined ? { path: entry.path } : { path: entry.path, when: when as string | string[] };
+	}
+	throw new Error(`${where}: each entry must be a path string or {"path", "when"}`);
+}
+
+/** Grants only: anything that removes a deny, adds a socket, a command policy or a group throws. */
+export function validatePiLocal(raw: unknown, file: string): PiLocalGrants {
+	if (!isPlainObject(raw)) throw new Error(`${file}: must be a JSON object`);
+	for (const key of Object.keys(raw)) {
+		if (!LOCAL_TOP_KEYS.has(key)) throw new Error(`${file}: "${key}" is not allowed; pi-local.json holds filesystem grants only`);
+	}
+	const filesystem: PiLocalGrants["filesystem"] = {};
+	if (raw.filesystem === undefined) return { filesystem };
+	if (!isPlainObject(raw.filesystem)) throw new Error(`${file}: "filesystem" must be an object`);
+	for (const [key, value] of Object.entries(raw.filesystem)) {
+		if (!(LOCAL_GRANT_FIELDS as readonly string[]).includes(key)) {
+			throw new Error(`${file}: filesystem.${key} is not allowed; only ${LOCAL_GRANT_FIELDS.join(", ")} grants`);
+		}
+		if (!Array.isArray(value)) throw new Error(`${file}: filesystem.${key} must be a list`);
+		filesystem[key as LocalGrantField] = value.map((entry) => checkLocalEntry(entry, `${file}: filesystem.${key}`));
+	}
+	return { filesystem };
+}
+
+/** Undefined when the file is absent; throws when it is unreadable, not JSON, or not grants only. */
+export function loadPiLocal(file: string): PiLocalGrants | undefined {
+	let text: string;
+	try {
+		text = fs.readFileSync(file, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw new Error(`${file}: cannot read (${errorText(error)})`);
+	}
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text);
+	} catch {
+		throw new Error(`${file}: not valid JSON`);
+	}
+	return validatePiLocal(raw, file);
+}
+
+export function piLocalPaths(local: PiLocalGrants | undefined): string[] {
+	if (!local) return [];
+	return Object.entries(local.filesystem).flatMap(([field, entries]) =>
+		(entries ?? []).map((e) => `${field}: ${typeof e === "string" ? e : `${e.path}${e.when ? ` (${[e.when].flat().join(", ")})` : ""}`}`),
+	);
+}
+
+// ---- macOS git write protection ----
+
+// Seatbelt regex text for one literal path, matching any letter case (macOS disks ignore case).
+function pathRegex(p: string): string {
+	return anyCase(p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+}
+
+function writeDeny(regex: string): string {
+	return `(deny file-write* (regex #"^${regex}$"))`;
+}
+
+/**
+ * Write-deny rules for the checkout a session runs in: its git config, hooks, modules, worktree
+ * pointers and any nested .git, which tools outside the sandbox run or follow later. Reads stay
+ * allowed, so git keeps working. Null when a path holds a character a Seatbelt string cannot carry.
+ */
+export function gitWriteDenyRules(input: { top: string; common: string; main: boolean; literals: readonly string[] }): string[] | null {
+	const paths = [input.top, input.common, ...input.literals];
+	if (paths.some((p) => /["\n\r\0]/.test(p))) return null;
+	const c = pathRegex(input.common);
+	const t = pathRegex(input.top);
+	const subtree = "(/.*)?";
+	const rules = [
+		writeDeny(c),
+		writeDeny(`${c}/${anyCase("config")}`),
+		writeDeny(`${c}/${anyCase("hooks")}${subtree}`),
+		writeDeny(`${c}/${anyCase("commondir")}`),
+		writeDeny(`${c}/${pathRegex("config.worktree")}`),
+		writeDeny(`${c}/${anyCase("modules")}${subtree}`),
+		writeDeny(`${c}/${anyCase("worktrees")}/[^/]+/(${anyCase("commondir")}|${anyCase("gitdir")}|${pathRegex("config.worktree")})`),
+		// A nested .git could be a planted repo whose config runs commands; a linked worktree's own .git is a pointer file.
+		writeDeny(`${t}${input.main ? "/.+" : "(/.+)?"}/${pathRegex(".git")}${subtree}`),
+		...input.literals.map((lit) => writeDeny(pathRegex(lit))),
+	];
+	return [...new Set(rules)];
+}
+
+// ---- the per-session profile ----
+
+export interface SessionProfileInput {
+	access: WorkdirAccess;
+	platform: NodeJS.Platform;
+	sockets: readonly string[];
+	local?: PiLocalGrants;
+	/** Canonical git paths a linked worktree needs (its index and branch tips live in the main repo). */
+	extraAllow: readonly string[];
+	/** macOS Seatbelt write-deny rules from gitWriteDenyRules. */
+	gitRules: readonly string[];
+	/** Linux: the project's own ~/.secrets/env/<project>, readable by the docker command sandbox only. */
+	secretsEnvDir?: string;
+}
+
+type Json = Record<string, unknown>;
+
+function child(obj: Json, key: string): Json {
+	if (!isPlainObject(obj[key])) obj[key] = {};
+	return obj[key] as Json;
+}
+
+function appendList(obj: Json, key: string, items: readonly unknown[]): void {
+	if (items.length === 0) return;
+	obj[key] = [...(Array.isArray(obj[key]) ? (obj[key] as unknown[]) : []), ...items];
+}
+
+// Without project access $WORKDIR is still the start folder (for example $HOME), so every list
+// entry naming it goes; this mainly keeps the docker command sandbox off that folder.
+function dropWorkdirEntries(value: unknown): void {
+	if (Array.isArray(value)) {
+		for (let i = value.length - 1; i >= 0; i--) {
+			const entry = value[i];
+			const raw = typeof entry === "string" ? entry : isPlainObject(entry) && typeof entry.path === "string" ? entry.path : undefined;
+			if (raw !== undefined && /^\$WORKDIR(\/|$)/.test(raw)) value.splice(i, 1);
+			else dropWorkdirEntries(entry);
+		}
+	} else if (isPlainObject(value)) {
+		for (const v of Object.values(value)) dropWorkdirEntries(v);
+	}
+}
+
+/** The profile one session runs with: pi-bash.json plus this session's grants. Returns a new object. */
+export function buildSessionProfile(base: Json, input: SessionProfileInput): Json {
+	const profile = structuredClone(base);
+	if (input.access === "none") dropWorkdirEntries(profile);
+	profile.meta = { ...(isPlainObject(profile.meta) ? profile.meta : {}), name: "pi-bash-session" };
+	profile.workdir = { access: input.access };
+	const filesystem = child(profile, "filesystem");
+	for (const [field, entries] of Object.entries(input.local?.filesystem ?? {})) appendList(filesystem, field, entries ?? []);
+	appendList(filesystem, "allow", input.extraAllow);
+	appendList(filesystem, "unix_socket", input.sockets);
+	if (input.platform === "darwin") appendList(profile, "unsafe_macos_seatbelt_rules", input.gitRules);
+	if (input.platform === "linux" && input.access === "readwrite" && input.secretsEnvDir) {
+		const sandbox = child(child(child(child(child(child(child(child(profile, "platform_overrides"), "linux"), "command_policies"), "commands"), "docker"), "from"), "session"), "sandbox");
+		appendList(sandbox, "fs_read", [input.secretsEnvDir]);
+	}
+	return profile;
+}
+
+// Expands the variables pi-bash.json uses; an unknown one stays, so it never matches a real path.
+function expandProfilePath(entry: string, vars: PathVars): string {
+	return entry
+		.replace(/^~(?=\/|$)/, vars.home)
+		.replace(/\$HOME(?=\/|$)/g, vars.home)
+		.replace(/\$TMPDIR(?=\/|$)/g, vars.tmpdir.replace(/\/+$/, ""))
+		.replace(/\$WORKDIR(?=\/|$)/g, vars.cwd);
+}
+
+/** Every folder the session's bash may write, for refusing a nono binary that sits inside one. */
+export function profileWritableRoots(profile: Json, vars: PathVars, access: WorkdirAccess): string[] {
+	const filesystem = isPlainObject(profile.filesystem) ? profile.filesystem : {};
+	const roots: string[] = [];
+	for (const field of ["allow", "write", "allow_file", "write_file"]) {
+		for (const entry of Array.isArray(filesystem[field]) ? (filesystem[field] as unknown[]) : []) {
+			const raw = typeof entry === "string" ? entry : isPlainObject(entry) && typeof entry.path === "string" ? entry.path : undefined;
+			if (raw) roots.push(expandProfilePath(raw, vars));
+		}
+	}
+	if (access === "readwrite") roots.push(vars.cwd);
+	return roots;
 }
