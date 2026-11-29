@@ -204,6 +204,21 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(offending).toEqual([]);
 	});
 
+	// Code here runs outside the sandbox later (Pi, npm, PATH tools): no write grant may overlap it.
+	const OUTSIDE_CODE = [`${HOME}/.npm-global`, `${HOME}/.local/bin`, `${HOME}/.pi/agent/bin`, "/usr/local"];
+	const WRITE_FIELDS = ["allow", "write", "allow_file", "write_file"];
+
+	it("never grants write access over code that runs outside the sandbox", () => {
+		const profile = loadProfile();
+		const writable = [profile.filesystem ?? {}, profile.platform_overrides?.linux?.filesystem ?? {}].flatMap((b) =>
+			WRITE_FIELDS.flatMap((f) => (b[f] ?? []).map((e) => expand(entryPath(e)))),
+		);
+		const offending = writable.flatMap((w) =>
+			OUTSIDE_CODE.filter((c) => isParentOrSame(w, c) || isParentOrSame(c, w)).map((c) => `${w} -> ${c}`),
+		);
+		expect(offending).toEqual([]);
+	});
+
 	const version = nonoVersion();
 	const skipReason = version ? undefined : "nono not on PATH; inherited group grants not checked";
 	if (skipReason) console.warn(`[nono-profile.test] skipped: ${skipReason}`);
@@ -386,6 +401,13 @@ describe("scripts/nono-probe.sh", () => {
 		expect(src).toContain('check "write+read in cwd"');
 	});
 
+	it("pins the Linux contract wording", () => {
+		const src = fs.readFileSync(probePath, "utf8");
+		expect(src).toContain('observe "cwd .env (Linux: Landlock allow-only)"');
+		expect(src).toContain("relocated .env unreadable");
+		expect(src).toContain("npm package dir not writable");
+	});
+
 	it("--time gates on the 500 ms start-up limit", () => {
 		const src = fs.readFileSync(probePath, "utf8");
 		expect(src).toContain('if [ "$1" -le 500 ]');
@@ -396,4 +418,13 @@ describe("scripts/nono-probe.sh", () => {
 		expect(audit(path.join(os.tmpdir(), "nono-audit-missing-xyz")).status).toBe(64);
 		expect(spawnSync("bash", [probePath, "--bogus"], { encoding: "utf8" }).status).toBe(64);
 	});
+});
+
+// Needs the host step (root-owned npm first on PATH). Skipped inside nono: nested nono cannot run.
+describe.runIf(process.platform === "linux" && nonoVersion() !== undefined && !process.env.NONO_CAP_FILE)("probe on Linux", () => {
+	it("reports no FAIL", () => {
+		const r = spawnSync("bash", [probePath], { encoding: "utf8", input: "", timeout: 300_000 });
+		expect(r.stdout).not.toMatch(/^FAIL /m);
+		expect(r.stdout).toMatch(/^SUMMARY 0 failed$/m);
+	}, 320_000);
 });
