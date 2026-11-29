@@ -12,7 +12,7 @@ Hindsight stores facts from pi sessions on a local server and returns them in la
 
 On bank routing (bank names, which repos get memory), this skill wins over the vendor skill `hindsight-coding-agent`: the wrapper owns the bank id and the opt-in.
 
-Sandboxed bash cannot run Docker or reach `127.0.0.1`. Every `docker`, `curl`, `npx … install`, and sync command below is a human step: hand it over with the `wizard` skill, name the expected output, and record what the user pastes. Never print, ask for, or write the API token or the iqRouter key; commands read them from their files.
+Sandboxed bash runs Docker only through `docker-guard` (compose in the project, `ps`, `logs`) and has no secret variables, so the Hindsight server commands need the human. Every `docker`, `curl`, `npx … install`, and sync command below is a human step: hand it over with the `wizard` skill, name the expected output, and record what the user pastes. Never print, ask for, or write the API token or the iqRouter key; commands read them from their files.
 
 ## Setup order
 
@@ -67,6 +67,6 @@ The user deletes a single memory or a whole bank in the web UI, or with the `cur
 | No memory, no `hindsight_*` tools | Server down, repo not opted in, pi started outside the repo, or a non-interactive session | Check `piSettings.json`, have the user restart pi in the repo, run the status checks |
 | Memory gone after moving or renaming the repo folder | The bank name includes a hash of the folder path, so the moved repo has a new, empty bank | Expected. Offer deletion of the old bank in the web UI |
 | `hindsight_diagnose` names `api.hindsight.vectorize.io` | Config missing or wrong, or a stray environment variable | Stop. Have the user fix `apiUrl` in the config, then restart pi |
-| `Failed to connect to 127.0.0.1` from bash | The sandbox blocks local ports | Hand the command to the human (`sandboxed-bash` skill) |
+| `Failed to connect to 127.0.0.1` from bash | The server is down, or the sandbox blocked the call | Check with `nono why --self` first (`sandboxed-bash` skill); otherwise hand the command to the human |
 | Profile never changes | Automatic refresh paused after a failure | Human: `paused_mental_models` on `GET /v1/default/banks/personal/stats`, then `POST /v1/default/banks/personal/mental-models/user-profile/refresh` with the token |
 | Interactive `grunt` use stalls | Background extraction load on iqRouter | Lower the load knobs listed in the reference doc |

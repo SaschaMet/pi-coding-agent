@@ -1,41 +1,53 @@
 ---
 name: sandboxed-bash
-description: Explains what to do when bash runs inside the OS sandbox and a command is blocked — "Operation not permitted", a "bash blocked" message, a blocked host (proxy 403 or ENOTFOUND), or a task that needs Docker, gh, git push/fetch, npm publish, or a listening port. Use when echo $SANDBOX_RUNTIME prints 1 and a command fails for those reasons, or before starting such a task. Not for permission errors outside the sandbox or for changing the sandbox policy.
+description: Explains what to do when bash runs inside the nono sandbox and a command is blocked — "Operation not permitted", a "bash blocked" message, a "docker refused" line, or a task that needs gh, git push/fetch, npm publish, or a listening port. Use when echo $SANDBOX_RUNTIME prints 1 and a command fails for those reasons, or before starting such a task. Not for permission errors outside the sandbox or for changing the sandbox profile.
 ---
 
 # Sandboxed Bash
 
-Check first: `echo $SANDBOX_RUNTIME` prints `1` → your bash is sandboxed. Empty → this skill does not apply.
+Check first: `echo $SANDBOX_RUNTIME` prints `1` → your bash runs inside nono (the OS sandbox: Seatbelt on macOS, Landlock on Linux). Empty → this skill does not apply.
+
+What the sandbox allows, in short:
+
+- Read and write: the project folder, `/tmp`, `/var/tmp`, `$TMPDIR` (on macOS also `/private/var/folders/…`), and the sandbox's own cache folder `~/.pi-sandbox`.
+- Read only: your tools and skills under `~/.pi/agent`, plus on the Mac `~/Projects` and the Obsidian vault. The file tools (`read`, `grep`, `find`, `ls`) follow the same read rule, so a path bash may read, they may read without a prompt.
+- Network: open. There is no domain allow-list.
+- Never readable: `.env` and `.env.*` (not `.env.example`, `.sample`, `.template`, `.dist`, `.defaults`, `.vault`), `~/.ssh`, `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`, `~/.secrets`. Env vars named like `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*_KEY*`, `*CREDENTIAL*`, `*AUTH*` are removed.
+- Docker: only through `docker-guard`, which checks every `docker` call before the daemon sees it.
+- `sudo`, `su`, `doas`: denied.
 
 | Symptom | Cause | Do this |
 | --- | --- | --- |
-| `Operation not permitted` on `.pi/`, `.env*`, `.git/hooks`, `.git/config` | Protected inside the project | Edits to `.pi/` go through the edit tool inside the armed spec scope, never to get past a block. Ask the human for git config |
-| `Operation not permitted` on `<repo>/.git/...` from a linked worktree (`cannot lock ref`, `index.lock`) | A linked worktree may write only worktree records, new objects (not `objects/pack`, `objects/info`), and `handsoff/*` / `hill-climb/*` branches | Use one of those branch prefixes; other git writes (other branches, `config`, `gc`) run in the main checkout |
-| `git commit` in a linked worktree prints `error: Unable to create '<repo>/.git/packed-refs.lock': Operation not permitted`, alone or with `fatal: Unable to create '…/packed-refs.lock'` and `error: task 'pack-refs' failed` | git's cleanup after the commit (deleting `AUTO_MERGE`, auto `pack-refs`) needs `packed-refs`, which the sandbox denies on purpose | The commit succeeded: check `git log -1`. Do not retry |
-| `Operation not permitted` on a `.git` file or folder, `commondir`, `gitdir`, `config.worktree`, `.git/modules` | Git pointers and nested repos in the repo tree are read-only in the sandbox: a rewritten pointer would make git outside the sandbox run planted commands | Make or remove worktrees with the `git_worktree` tool; do not create nested repos or submodules in the repo tree |
-| `Operation not permitted` on `~/.gitconfig`, `~/.config/git/`, or a file a global git config includes | Global git settings are read-only in the sandbox | Ask the human |
-| `Operation not permitted` outside the project | Only the project, `$TMPDIR`, `/tmp`, and `~/.npm` are writable | Write inside the project or `$TMPDIR` |
-| `Failed to connect to 127.0.0.1 port …` | Local ports (e.g. the Headroom proxy on 8788, Docker services) are not reachable | Hand the `curl` / `docker exec` check to the human with the expected output |
-| `uv`/`pipx` fails on `~/.cache/uv` or `~/.local` | Tool installs write outside the writable paths | Hand `uv tool upgrade` / `pipx upgrade` to the human; a `!` shell inside PI is sandboxed too |
-| Host blocked: `CONNECT tunnel failed, response 403` (macOS proxy) or `ENOTFOUND` / "could not resolve host" | Only `registry.npmjs.org` is allowed | Ask the human to add the domain to `~/.pi/agent/sandbox.json`. Never edit it yourself, never go unsandboxed for it |
-| Docker, `git push/fetch/pull` | No Docker socket and no `github.com` unless a grant is active | `echo $SANDBOX_GRANTS`: a listed preset means go ahead. Otherwise ask the human to restart with `pi -c --sandbox-grant <preset>`, or use the unsandboxed one-shot (below) |
-| `gh`, `npm publish`, a listening port | No tokens, no binding — by design | Unsandboxed one-shot (below) |
-| `bash blocked: sandbox unavailable (<reason>)` | srt missing or wrong version, config, cwd, tool override, settings file | Stop. Tell the human the reason and the fix. Read and edit tools still work |
+| `Operation not permitted` or a permission error on a path | Outside the profile (nono denial) | Find the rule: `nono why --self --path <path> --op read` (or `--op write`). Move the work to the project or `$TMPDIR`. Never try another path or interpreter to get past it |
+| Permission error on a `.env*` file | Secrets are unreadable by design | Use `.env.example`, or ask the human for the value. Never copy a secret into the project |
+| A path that is not in the profile but the human wants it on one machine | Per-machine reach | Ask the human to add it to `~/.config/nono/pi-local.json` (grants only: extra `read`/`allow` paths). You never write that file. An invalid file blocks bash |
+| `Operation not permitted` on `<repo>/.git/config`, `.git/hooks`, a `.git` pointer file, `commondir`, `gitdir`, `.git/modules` (macOS) | Git config, hooks and pointers are write-denied: a planted one would run outside the sandbox | Do not create nested repos or submodules. Make or remove worktrees with the `git_worktree` tool. Git config changes go to the human |
+| `Operation not permitted` on `~/.gitconfig`, `~/.config/git/`, or a file a global git config includes | Global git settings are read-only | Ask the human |
+| `Operation not permitted` on `<repo>/.git/...` from a linked worktree (`cannot lock ref`, `index.lock`) | A linked worktree may write only worktree records, new objects, and `handsoff/*` / `hill-climb/*` branches | Use one of those branch prefixes; other git writes run in the main checkout |
+| `git commit` in a linked worktree prints `error: Unable to create '<repo>/.git/packed-refs.lock': Operation not permitted` | git's cleanup after the commit needs `packed-refs`, which is denied on purpose | The commit succeeded: check `git log -1`. Do not retry |
+| `no project access` in the footer or `/sandbox`; `ls .` fails | Pi started in `/`, `$HOME`, `~/.pi`, `~/Library` or `~/.config`: the sandbox grants no project folder | Only temp folders work. Ask the human to restart in a project folder |
+| `docker refused: <reason>` (exit 126) | `docker-guard` refused a host-takeover form (host bind outside the project, `--privileged`, `--cap-add`, host namespaces, `-H`, `--volumes-from`, an unknown flag) | Fix the command to match the reason; never look for another way to the Docker socket. A direct socket connection is refused too |
+| `NEEDS_HUMAN: … human-only on the server` (docker) | On the server, only `compose up -d/down/ps/logs/pull/restart/build` in the project and `ps`/`logs` are allowed; `exec`, `run`, `cp`, `--env-file` are human-only | Stop. Last line `NEEDS_HUMAN: <what> — <reason>` |
+| `NEEDS_HUMAN: docker login/pull for private registries …` or `docker config not rendered` | Credential helpers do not run in the sandbox | Stop with `NEEDS_HUMAN`. The human renders the docker config or pulls outside Pi |
+| `bash blocked: nono unavailable (<reason>)` | nono missing, older than 0.82.0, probe failed, profile or `pi-local.json` invalid, or (Linux) a plain `.env*` in the start folder | Stop. Tell the human the reason and the fix (the message names `bash scripts/server-env-relocate.sh --apply` for the `.env` case). `read`, `write`, `edit`, `grep`, `find`, `ls` still work. A worker ends with `NEEDS_HUMAN: install or fix nono — <reason>` |
+| `gh`, `git push`, `git fetch/pull` over SSH, `npm publish`, a listening port | No tokens, no SSH agent, no binding — by design | Unsandboxed one-shot (below) |
+| `uv`/`pipx` fails on `~/.cache/uv` or `~/.local` | Tool installs write outside the writable paths | Hand `uv tool upgrade` / `pipx upgrade` to the human; a `!` shell inside Pi is sandboxed too |
 
 At start, the sandbox sets `diff.ignoreSubmodules = all` and `status.submoduleSummary = false` in the repo's git config (an info notice shows old and new values), so `git status` never enters a nested repo a session staged as a gitlink.
 
-Still open: a git repo a session builds outside the repo tree (under `$TMPDIR` or `/tmp`) can carry a planted config. Do not run git by hand in such a folder. Before running git yourself in a run worktree, run `npx tsx scripts/git-pointer-check.ts <main checkout>` (in this repo) and expect `ok`. Do not use `isolation: worktree` for subagents in this repo: its unsandboxed `git add -A` enters a nested repo a session planted.
+`/sandbox` prints the profile path, the sockets, the project access, and whether `pi-local.json` is loaded with its extra paths.
+
+Still open: a git repo a session builds outside the repo tree (under `$TMPDIR` or `/tmp`) can carry a planted config. Review agent-written files (git config, hooks, `package.json`, `.husky/`) before running tools on them outside Pi. Before running git yourself in a run worktree, run `npx tsx scripts/git-pointer-check.ts <main checkout>` (in this repo) and expect `ok`. Do not use `isolation: worktree` for subagents in this repo: its unsandboxed `git add -A` enters a nested repo a session planted.
 
 ## Unsandboxed one-shot
 
-- Orchestrator in cmux: follow `$cmux-orchestration` → "Unsandboxed one-shot". A domain never qualifies.
-- cmux worker or subagent: stop. Last line `NEEDS_UNSANDBOXED: <command> — <reason>` or `NEEDS_DOMAIN: <host> — <reason>`.
+- Orchestrator in cmux: follow `$cmux-orchestration` → "Unsandboxed one-shot".
+- cmux worker or subagent: stop. Last line `NEEDS_UNSANDBOXED: <command> — <reason>`, or `NEEDS_HUMAN: <what> — <reason>` when the human must act in person (docker on the server, nono repair).
 - Not in cmux: give the human the exact command for a normal terminal, then wait.
 
 ## Never
 
-- Add `--sandbox-grant` to a boot line yourself unless the human approved that preset for that session (handsoff: the gate's Grants slot).
 - Retry a blocked command, or re-run it through another interpreter, `eval`, a script file, or a different path.
-- Edit `~/.pi/agent/sandbox.json` or the sandbox extension files to get past a block.
+- Edit `~/.config/nono/pi-local.json`, `~/.pi/agent/nono/`, or the sandbox extension files to get past a block.
 - Type commands into a bare cmux shell; only a pi run started with `--no-sandbox` runs unsandboxed work.
 - Pass `--no-sandbox` where the sandbox extension is not loaded (`$SANDBOX_RUNTIME` empty outside any `--no-sandbox` session): pi rejects the unknown flag there.

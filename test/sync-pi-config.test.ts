@@ -10,6 +10,7 @@ import {
 	isManagedRelativePath,
 	isProjectOnlyExtensionPath,
 	ORCA_OWNED_EXTENSION_PATTERN,
+	PROJECT_ONLY_EXTENSION_FILES,
 } from "../scripts/sync-pi-config.ts";
 import { fakeSecrets } from "./fixtures/security/cases.ts";
 
@@ -1155,71 +1156,46 @@ describe("sync-pi-config", () => {
 			fs.writeFileSync(filePath, content, "utf-8");
 		}
 
-		it("matches only the exact listed paths", () => {
-			expect(isProjectOnlyExtensionPath("sandbox-bash.ts")).toBe(true);
-			expect(isProjectOnlyExtensionPath("lib/sandbox-bash.ts")).toBe(true);
-			expect(isProjectOnlyExtensionPath("sandbox-bash-extra.ts")).toBe(false);
-			expect(isProjectOnlyExtensionPath("other/sandbox-bash.ts")).toBe(false);
-			expect(isProjectOnlyExtensionPath("lib/sandbox-bash.ts.bak")).toBe(false);
+		// Step 6 of the nono spec rolled the sandbox out globally: nothing stays project-only.
+		it("lists no file, so the sandbox extension rolls out globally", () => {
+			expect([...PROJECT_ONLY_EXTENSION_FILES]).toEqual([]);
+			expect(isProjectOnlyExtensionPath("sandbox-bash.ts")).toBe(false);
+			expect(isProjectOnlyExtensionPath("lib/sandbox-bash.ts")).toBe(false);
 		});
 
-		it("push copies every extension file except the project-only ones", () => {
-			const { localPiDir, globalAgentDir } = setupRoots("pi-sync-project-only-push-");
+		it("push copies the sandbox extension files like any other extension file", () => {
+			const { localPiDir, globalAgentDir } = setupRoots("pi-sync-sandbox-rollout-push-");
 			writeFile(path.join(localPiDir, "extensions", "sandbox-bash.ts"), "sandbox\n");
 			writeFile(path.join(localPiDir, "extensions", "lib", "sandbox-bash.ts"), "core\n");
-			writeFile(path.join(localPiDir, "extensions", "lib", "helpers.ts"), "helpers\n");
-			writeFile(path.join(localPiDir, "extensions", "gates.ts"), "gates\n");
 
 			const result = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
 
-			expect(result.updated.sort()).toEqual(["extensions/gates.ts", "extensions/lib/helpers.ts"]);
-			expect(fs.existsSync(path.join(globalAgentDir, "extensions", "sandbox-bash.ts"))).toBe(false);
-			expect(fs.existsSync(path.join(globalAgentDir, "extensions", "lib", "sandbox-bash.ts"))).toBe(false);
+			expect(result.updated.sort()).toEqual(["extensions/lib/sandbox-bash.ts", "extensions/sandbox-bash.ts"]);
+			expect(fs.readFileSync(path.join(globalAgentDir, "extensions", "sandbox-bash.ts"), "utf-8")).toBe("sandbox\n");
 		});
 
-		it("pull keeps the project copies unchanged, even when a global copy differs", () => {
-			const { localPiDir, globalAgentDir } = setupRoots("pi-sync-project-only-pull-");
-			const local = path.join(localPiDir, "extensions", "sandbox-bash.ts");
-			const localLib = path.join(localPiDir, "extensions", "lib", "sandbox-bash.ts");
-			writeFile(local, "project\n");
-			writeFile(localLib, "project core\n");
-			writeFile(path.join(globalAgentDir, "extensions", "sandbox-bash.ts"), "stale global\n");
+		it("pull brings a changed global sandbox extension back into the project", () => {
+			const { localPiDir, globalAgentDir } = setupRoots("pi-sync-sandbox-rollout-pull-");
+			writeFile(path.join(localPiDir, "extensions", "sandbox-bash.ts"), "project\n");
+			writeFile(path.join(globalAgentDir, "extensions", "sandbox-bash.ts"), "global\n");
 
 			const result = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
 
-			expect(result.updated).toEqual([]);
-			expect(fs.readFileSync(local, "utf-8")).toBe("project\n");
-			expect(fs.readFileSync(localLib, "utf-8")).toBe("project core\n");
+			expect(result.updated).toEqual(["extensions/sandbox-bash.ts"]);
 		});
 
-		it.each(["sandbox-bash.ts", "lib/sandbox-bash.ts"])("push neither updates nor deletes a manual global copy of %s", (file) => {
-			const { localPiDir, globalAgentDir } = setupRoots("pi-sync-project-only-twin-");
-			const globalCopy = path.join(globalAgentDir, "extensions", file);
-			writeFile(path.join(localPiDir, "extensions", file), "project core\n");
-			writeFile(globalCopy, "manual global\n");
+		it("keeps sandbox-run/ and sandbox.json on the keep list", () => {
+			const { localPiDir, globalAgentDir } = setupRoots("pi-sync-sandbox-keep-");
+			writeFile(path.join(localPiDir, "extensions", "gates.ts"), "gates\n");
+			writeFile(path.join(globalAgentDir, "sandbox-run", "1-a.json"), "{}\n");
+			writeFile(path.join(globalAgentDir, "sandbox.json"), "{}\n");
 
 			const result = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
 
-			expect(result.updated).toEqual([]);
 			expect(result.deleted).toEqual([]);
-			expect(fs.readFileSync(globalCopy, "utf-8")).toBe("manual global\n");
+			expect(fs.existsSync(path.join(globalAgentDir, "sandbox-run", "1-a.json"))).toBe(true);
+			expect(fs.existsSync(path.join(globalAgentDir, "sandbox.json"))).toBe(true);
 		});
-
-		it.each(["push", "pull"] as const)(
-			"%s keeps a local folder that holds a project-only file, even when the global folder is managed",
-			(mode) => {
-				const { localPiDir, globalAgentDir } = setupRoots(`pi-sync-project-only-prune-${mode}-`);
-				const localLib = path.join(localPiDir, "extensions", "lib", "sandbox-bash.ts");
-				writeFile(localLib, "project core\n");
-				writeFile(path.join(globalAgentDir, "extensions", "lib", "helpers.ts"), "global helpers\n");
-				writeFile(path.join(globalAgentDir, "extensions", "lib", ".pi-managed"), "");
-
-				const result = syncManagedPiDirectory(mode, localPiDir, globalAgentDir);
-
-				expect(result.directoriesRemoved).toEqual([]);
-				expect(fs.readFileSync(localLib, "utf-8")).toBe("project core\n");
-			},
-		);
 	});
 
 	describe("file modes on push", () => {

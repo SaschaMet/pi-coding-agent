@@ -37,7 +37,7 @@ Write the config before the install; without it, the installer may pick the vend
 5. **Skill copy.** Run `cp -R ~/.pi/agent/skills/hindsight-coding-agent .pi/skills/` before any `npm run pi:sync-global`. A push without the copy deletes the global skill.
 6. **Personal profile.** Create the mental model once (see "Personal bank").
 
-Docker, the installer and the sync are human steps. Sandboxed bash reaches neither Docker nor `127.0.0.1`.
+Docker, the installer and the sync are human steps. Sandboxed bash runs Docker only through `docker-guard` (project compose lifecycle, `ps`, `logs`) and has no secret variables, so the server commands below need your terminal.
 
 ## Opting a repository in or out
 
@@ -120,7 +120,7 @@ Routine, about 5 minutes:
 2. **Banks:** open the web UI, or run `curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8888/v1/default/banks`. Bank names are `<folder>-<hash>`; delete each bank whose repo no longer exists at its old path.
 3. **Export before you delete** anything you might want back: `curl --fail-with-body -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8888/v1/default/banks/<bank id>/transfer/export`. It runs in the background and returns an operation id.
 
-These are human steps: sandboxed bash reaches neither Docker nor `127.0.0.1`.
+These are human steps: sandboxed bash has no secret variables, and its Docker access is limited to `docker-guard`'s allow-list.
 
 ## Load knobs
 

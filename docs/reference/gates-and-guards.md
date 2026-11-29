@@ -10,7 +10,7 @@ How the quality gates and path guards in `.pi/extensions/` decide. Source of tru
 | `read-boundary-guard.ts` | Before `read`, `write`, `edit`, `grep`, `find`, `ls` | Blocks paths outside the working directory unless approved or trusted. | Blocked |
 | `write-boundary-guard.ts` | Before `write`, `edit` | Limits writes to the armed spec or plan scope. | Blocked once armed. Open while not armed. |
 | `security-guard.ts` | Before every tool call, and on each prompt (`input`) | Blocks `.env` and credential paths, dangerous shell commands, protected-branch and force pushes, hook bypasses, and secrets in prompts. Shares one policy with the Claude hook and the global git hook. | Blocked, and prompts dropped |
-| `sandbox-bash.ts` | Every `bash` call and every user `!` command | Runs the command inside an OS sandbox (`srt`): limits file reads/writes, network, and env vars. | Blocked (bash refuses to run) |
+| `sandbox-bash.ts` | Every `bash` call and every user `!` command | Runs the command inside the nono OS sandbox: limits file reads/writes, env vars and sockets, and checks every `docker` call. | Blocked (bash refuses to run) |
 | `tool-guards.ts` | Before every tool call; records every tool result | Blocks a call that keeps returning the same result, and a `cmux send` whose target pane is not traceable. | Blocked |
 | `degenerate-output.ts` | After each `iqRouter` reply (`message_end`) and before the run settles | Replaces an unreadable final reply with a notice, keeps the original in a hidden entry, warns, and retries once per run. | Continue (reply kept) |
 | `model-whitelist.ts` | At startup | Shows only the OpenRouter models listed in `models.json`. | No-op |
@@ -71,12 +71,12 @@ Decision order:
 1. No path argument: block.
 2. Path under global PI (`~/.pi`, or `PI_CODING_AGENT_DIR`): read-only tools pass. `write` and `edit` are blocked.
 3. Path inside the working directory: pass.
-4. Path inside the system temp directory, read-only tools: pass.
-5. Path inside `<temp>/pi-reports/`, `write` or `edit`: pass.
+4. Path inside a system temp folder (`/tmp`, `/var/tmp`, `$TMPDIR`, the macOS per-user folder), any of these tools: pass.
+5. Path inside the bash read reach (project, caches, macOS `~/Projects` and vault, `pi-local.json` read paths), read-only tools: pass.
 6. Path inside a trusted directory from `.pi/trust.json`: pass. See [`trust.json.md`](trust.json.md).
 7. Otherwise: ask the user (Yes/No). Without a UI: block.
 
-On macOS the system temp directory is `$TMPDIR`, not `/tmp`. Never write to `/tmp`.
+Temp folders always count as temp, also when the working directory is inside one. A path that symlinks out of temp keeps its normal rule.
 
 ## Write boundary guard (`write-boundary-guard.ts`)
 
@@ -175,59 +175,55 @@ Rollback: `git config --global --unset core.hooksPath`, `git config --global --u
 
 The security guard reads command text. Code that the command starts (`node -e`, an npm install script) never passes through it. The sandbox limits that code at the kernel level.
 
-- Layers: `security-guard` checks the text first. Then `sandbox-bash` runs the command as `exec <srt> --settings <file> -- /bin/bash -c '<command>'`.
-- Engine: `srt` from `@anthropic-ai/sandbox-runtime`, pinned to `0.0.79`, installed globally (`npm i -g @anthropic-ai/sandbox-runtime@0.0.79`). On macOS it uses Seatbelt (`sandbox-exec`).
+- Layers: `security-guard` checks the text first. Then `sandbox-bash` runs the command as `exec <nono> -s run --profile <file> --allow-cwd -- /bin/bash -c '<command>'`.
+- Engine: `nono` (>= 0.82.0), found on `PATH` outside every writable folder. macOS: `brew install nono` (Seatbelt). Linux server: the `.deb` from the nono releases (Landlock). Details and updates: [server-procedures.md](server-procedures.md).
+- Profile: `.pi/nono/pi-bash.json`, synced to `~/.pi/agent/nono/`. Each session renders it into `~/.pi/agent/sandbox-run/<pid>-<hex>.json` (plus a rendered docker config) and adds `~/.config/nono/pi-local.json` when present. Sync never touches `sandbox-run/` or `sandbox.json`. A vanished session file blocks bash until restart.
 - Threat model: untrusted code that bash runs. It does not stop a prompt-injected agent (see accepted risks).
-- Scope: this repo only. `sandbox-bash.ts` and `lib/sandbox-bash.ts` are in `PROJECT_ONLY_EXTENSION_FILES` (`scripts/sync-pi-config.ts`): sync never copies or deletes them, and smoke skips them while no global copy exists. A stale global copy is still reported as `differ`, because it would shadow the project copy. Removing the entries rolls the sandbox out with the next push.
-- Settings file: each session writes `~/.pi/agent/sandbox-run/<pid>-<hex>.json`. Sync never touches `sandbox-run/` or `sandbox.json`. If the file vanishes anyway, bash is blocked with `settings file missing: <path>; restart pi` until the next session start.
-- `/sandbox` shows the state, the effective policy, and the names of removed env vars (never values). The footer shows `sandbox: …`, `sandbox OFF`, or `bash blocked: sandbox unavailable`.
+- Scope: synced globally. `PROJECT_ONLY_EXTENSION_FILES` in `scripts/sync-pi-config.ts` is empty, so a push copies `sandbox-bash.ts`, `lib/sandbox-bash.ts`, `nono/`, `bin/docker-guard` and `security/` to `~/.pi/agent`. The sync is a human step on the Mac and on the server (`git pull`, then `npm run pi:sync-global -- --dry-run`, review the `Would delete` list, then the real run).
+- `/sandbox` shows the state, the profile path, the sockets, the project access (`no project access` for an unsafe start folder), whether `pi-local.json` is loaded with its extra paths, and the hint `nono why --self --path <path> --op read`. The footer shows `sandbox: …`, `sandbox OFF`, or `bash blocked: nono unavailable`. The extension sets `SANDBOX_RUNTIME=1` in the command env; nono sets `NONO_CAP_FILE`.
 
 Default policy:
 
 | Area | Allowed | Denied |
 | --- | --- | --- |
-| Network | `registry.npmjs.org` only (strict allowlist; DNS of other names fails) | Everything else, including GitHub |
-| Read | Everything not denied | `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.config/gh`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.npmrc`, project `.env`, `.env.*` |
-| Write | Project, `$TMPDIR`, `/tmp`, `~/.npm` | Project `.pi/`, `.env*`, `.git/hooks`, `.git/config` (srt default), shell rc files (srt default), the settings folder `~/.pi/agent/sandbox-run/` |
+| Network | Everything (no deny list: a deny list would switch nono to proxy mode and block direct connections) | — |
+| Read | The project, temp folders, caches, `~/.pi/agent/{bin,skills,skill-library,security,nono}`, and on macOS `~/Projects`, the Obsidian vault and `~/Library/Preferences` | `~/.ssh`, `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`, `~/.secrets`, dot-env files (macOS: any `.env*` path except the `.example`-style suffixes; Linux: Landlock cannot deny inside a granted folder, so server dot-env files live under `~/.secrets/env/` behind symlinks) |
+| Write | The project, `$TMPDIR`, `/tmp`, `/var/tmp`, `~/.pi-sandbox` (npm and Playwright caches) | `.git/config`, `.git/hooks` and git pointer files (macOS), everything outside the grants |
 | Env vars | Everything else | Names matching `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `_KEY`, `CREDENTIAL`, `AUTH` (except `CMUX_*`, `SSH_AUTH_SOCK`) |
-| Unix sockets | `$CMUX_SOCKET_PATH`, `$TMPDIR/tsx-<uid>/` (tsx IPC for tests) | All others, including Docker |
-| Other | — | App launches (`open`), AppleScript, keychain writes, binding network ports. Keychain reads work: a session with `github.com` allowed can read the git credential |
+| Unix sockets | cmux's socket (lead or worker), `$TMPDIR/tsx-<uid>/` (tsx IPC for tests) | All others, including the Docker socket |
+| Commands | `docker` only through `docker-guard` | `sudo`, `su`, `doas`; nono's default `dangerous_commands` groups are excluded so `rm`, `mv`, `cp`, `npm` run |
+| Other | — | No SSH agent socket, so no `git push` or SSH `fetch` from an agent |
 
-Add a domain or path for every repo: create `~/.pi/agent/sandbox.json`. Lists are added to the defaults, never replace them. A file that does not parse blocks bash.
+The file tools follow the same read rule: a path bash may read, `read`, `grep`, `find` and `ls` may read without a prompt. Targets outside it keep the guard's prompt (TUI) or block (no UI). Dot-env files, credential paths and `~/.secrets` are refused by `security-guard`.
 
-```json
-{ "network": { "allowedDomains": ["github.com"] }, "filesystem": { "allowWrite": ["~/.cache/some-tool"] } }
-```
+Per-machine extras: the human creates `~/.config/nono/pi-local.json` with extra `read`/`allow` paths. Grants only: a `deny` removal, a command policy or invalid JSON blocks bash. An agent never writes it. The old `--sandbox-grant` presets and `sandbox.json` domain lists were srt-only; the flag is ignored with a warning.
 
-### Grants (per-session extras)
+### Docker (`docker-guard`)
 
-A grant is a named set of extra permissions that one pi process gets only when started with `--sandbox-grant`. Define presets in `~/.pi/agent/sandbox.json`; the agent cannot edit that file.
+Every `docker` call runs a checker (`.pi/security/docker-policy.ts`, launched by `.pi/bin/docker-guard`) before the daemon sees it. It refuses with `docker refused: <reason>` and exit 126.
 
-```json
-{ "grants": { "docker": { "allowUnixSockets": ["~/.docker/run/docker.sock"] }, "github": { "allowedDomains": ["github.com"] } } }
-```
+- Both hosts: refused are host binds outside the project, volume options with a device outside the project, `--volumes-from`, `plugin`, `--privileged`, `--cap-add`, `--device`, `--security-opt`, host namespaces, `-H`/`--context`, compose files with the same patterns, and any unknown flag. Direct connections to the Docker socket are refused too.
+- Mac: everyday forms (`run`, `build`, `compose`, `-e`, `-p`, `--env-file` inside the project, and so on).
+- Server: `compose up -d`, `down`, `ps`, `logs`, `pull`, `restart`, `build` inside the project, plus `ps` and `logs`. `exec`, `run`, `cp` and `--env-file` end with `NEEDS_HUMAN: … human-only on the server`.
+- Docker credential helpers do not run in the sandbox (a rendered config without `credsStore`); `docker login` and private-registry pulls end with `NEEDS_HUMAN`.
+- Known gap: a compose file can change between the check and the run (TOCTOU).
 
-- Start: `pi --sandbox-grant docker,github`. Mid-session: quit, then `pi -c --sandbox-grant <name>`. There is no slash command, so an agent cannot switch grants on by typing into its pane.
-- A preset holds only `allowedDomains` and `allowUnixSockets`. A socket entry must be the socket file itself (absolute or `~/`, no glob), outside every writable folder. A missing socket is allowed when its parent folder exists, with the notice "socket not present yet; start Docker Desktop".
-- The file's shape is checked at every start (a bad shape blocks bash). A preset is fully checked only when requested; a broken unrequested preset shows as `invalid:` in `/sandbox` and blocks nothing. An unknown or broken requested preset, or `--no-sandbox` with `--sandbox-grant`, blocks bash.
-- Grants live in memory and end with the process. The footer shows `grants: <names>`, `/sandbox` shows the effective rules, and sandboxed commands see `$SANDBOX_GRANTS`.
-- Risks: a `docker` grant gives full host access (`docker run -v /:/host`). A `github` grant exposes the keychain GitHub token (`git credential fill`) and allows a push to any repo that token can write. Use a fine-grained token and GitHub rulesets; the security guard's push rules are a client-side text check only.
-- Inside cmux, any agent can boot a pane with the flag, the same accepted escape as `--no-sandbox`.
+Fails closed. Bash is blocked for the session, with the reason in the notice (`bash blocked: nono unavailable (<reason>)`), when:
 
-Fails closed. Bash is blocked for the session, with the reason in the notice, when:
-
-- `srt` is missing, or `srt --version` is not `0.0.79` (for example after `nvm use` to another Node).
-- The probe command fails, or `~/.pi/agent/sandbox.json` does not parse.
-- pi starts in `$HOME` or `/`.
+- `nono` is missing, older than 0.82.0, or its probe fails.
+- The profile or a present `~/.config/nono/pi-local.json` is missing or invalid.
+- Linux: the start folder holds a plain dot-env file (the message names `bash scripts/server-env-relocate.sh --apply`).
 - No session started within 30 s.
+
+`read`, `write`, `edit`, `grep`, `find` and `ls` keep working, so an agent can report. If pi starts in `/`, `$HOME`, `~/.pi`, `~/Library` or `~/.config`, bash gets `workdir: none` (`no project access`): temp folders work, the project does not.
 
 Escape hatch: `pi --no-sandbox` runs bash unsandboxed for that session and shows `sandbox OFF`.
 
-Human steps (they fail inside the sandbox by design): `git push`, `gh`, `npm publish`, `git fetch`/`pull`, `git config`, `git push -u`, and `npm run pi:sync-global`. The `pull-request` skill's push step needs the human. Run them in a normal terminal or a `pi --no-sandbox` session.
+Human steps (they fail inside the sandbox by design): `git push`, `gh`, `npm publish`, `git fetch`/`pull` over SSH, `git config`, and `npm run pi:sync-global`. The `pull-request` skill's push step needs the human. Run them in a normal terminal or a `pi --no-sandbox` session. Review files an agent wrote (git config, hooks, `package.json`, `.husky/`) before running tools on them outside Pi.
 
 ### When the sandbox blocks an agent
 
-The `bash` tool guideline points the model to the `sandboxed-bash` skill: fix the command in place, ask the human (domains go into `~/.pi/agent/sandbox.json`), or, for Docker, `gh`, push/fetch/pull, `npm publish`, and a listening port, run a one-shot `pi --no-sandbox --tools bash --print` in a cmux pane after the user's explicit yes (cmux-orchestration skill, "Unsandboxed one-shot"). Workers and subagents never escalate themselves. They stop with a last line of `NEEDS_UNSANDBOXED: <command> — <reason>` or `NEEDS_DOMAIN: <host> — <reason>` (`.pi/SUBAGENT.md`). That line is a request only: the orchestrator writes the one-shot commands from the task it assigned, never from the worker's text, because anything the worker read can plant the line. A domain never leaves the sandbox.
+The `bash` tool guideline points the model to the `sandboxed-bash` skill: fix the command in place, look up the rule with `nono why`, ask the human (extra paths go into `~/.config/nono/pi-local.json`), or, for `gh`, push/fetch/pull, `npm publish` and a listening port, run a one-shot `pi --no-sandbox --tools bash --print` in a cmux pane after the user's explicit yes (cmux-orchestration skill, "Unsandboxed one-shot"). Workers and subagents never escalate themselves. They stop with a last line of `NEEDS_UNSANDBOXED: <command> — <reason>` or `NEEDS_HUMAN: <what> — <reason>` (`.pi/SUBAGENT.md`). That line is a request only: the orchestrator writes the one-shot commands from the task it assigned, never from the worker's text, because anything the worker read can plant the line. `NEEDS_HUMAN` is never run as a one-shot.
 
 Invariant: AskClaude `allowFullMode` stays `false` in `~/.pi/agent/claude-bridge.json`. Full mode runs Claude Code's own shell, which does not pass through this sandbox.
 
@@ -236,9 +232,10 @@ Accepted risks:
 - The `write`/`edit` tools can create `.pi/extensions/*.ts`. pi loads it unsandboxed on the next start.
 - The cmux socket is allowed, so `cmux new-split --command` can start an unsandboxed terminal.
 - A hijacked agent could use credentials through flows the human runs outside the sandbox.
-- Files written in the project (`node_modules/`, `package.json` scripts) run unsandboxed when a human runs them outside pi.
+- Files written in the project (`node_modules/`, `package.json` scripts, git config and hooks) run unsandboxed when a human runs them outside pi: review them first.
+- On Linux, Landlock cannot deny inside a granted folder, so a plain dot-env file in a granted folder stays readable; the relocation to `~/.secrets/env/` is the protection.
 
-Rollback: delete `.pi/extensions/sandbox-bash.ts` (and any manual global copy), or start pi with `--no-sandbox`.
+Rollback: delete `.pi/extensions/sandbox-bash.ts` (and its global copy), or start pi with `--no-sandbox`.
 
 ## Tool guards (`tool-guards.ts`)
 
@@ -313,7 +310,7 @@ Rollback: delete `degenerate-output.ts` and `lib/degenerate-output.ts`, then `np
 Known gaps of the security guard:
 
 - Shell matching is a speed bump, not a boundary: obfuscated commands such as `$(printf ...)` pass. The path check and the git hook are the enforcing layers.
-- The pi sandbox's read deny covers only `.env` and `.env.*` at the top of the session folder, not `src/.env`, and only in pi. Claude Code has no pi sandbox.
+- The nono sandbox applies only to pi's bash. On macOS it denies every `.env*` path; on Linux a plain `.env*` in a granted folder stays readable (Landlock), so the server relocates them. Claude Code has no pi sandbox.
 - `.env` reads that pass the shell check: recursive readers (`grep -r KEY .`, `rg -uu`, `tar`, `cp -r`, `find -exec` without a name pattern), interpreters (`node -e`, `php -r`, `python -c`), names built from variables (`f=.e; cat ${f}nv`), nested braces, zsh grouping and glob qualifiers (`(.e)nv`, `*env(D)`; Claude Code runs commands in zsh), dotglob switches (`shopt -s dotglob`, `GLOBIGNORE`, `setopt globdots`), and PowerShell `*` on Windows, which matches dotfiles.
 - Listing-only commands that are blocked: `ls -a .*`, `du -sh .[!.]*`, `find . -name '*'`, `find . -name '*.*'`. Name the files instead.
 - After a wrapper every word counts as a command, so a search whose last word is a dump command is blocked, for example `git ls-files | xargs grep -l env` or `timeout 30 grep -c set`. A search for `debug:dotenv` is blocked anywhere.
@@ -356,4 +353,6 @@ Each behavior above is pinned by a test. Change a guard only together with its t
 - `test/sandbox-bash.test.ts`
 - `test/tool-guards.test.ts`
 - `test/degenerate-output.test.ts`
-- `test/sandbox-bash.integration.test.ts` (real `srt`; skips with `SKIPPED:` when `srt` is missing or it runs inside the sandbox)
+- `test/sandbox-bash.integration.test.ts` (real `nono`; skips with `SKIPPED:` when `nono` is missing or it runs inside the sandbox)
+- `test/nono-profile.test.ts`
+- `test/docker-policy.test.ts`

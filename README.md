@@ -246,7 +246,7 @@ PI here enforces a spec-gated workflow. Read `.pi/SYSTEM.md` and `AGENTS.md` for
 
 The guards and gates only act from the global copy in `~/.pi/agent/extensions/`. Run `npm run pi:sync-global` after every change, or they are not active.
 
-PI does not block reading `.env` files. The author's Claude Code setup has a separate hook for that. A PI-only install has no such protection, so keep secrets out of files the agent can read.
+Pi's bash runs inside the nono sandbox: `.env*` files, `~/.ssh` and Pi's login files are unreadable there, and Docker only runs through `docker-guard`. The file tools are covered by `security-guard`. On the Linux server, dot-env files must live under `~/.secrets/env/` (`scripts/server-env-relocate.sh`). Setup and human procedures: [`docs/reference/server-procedures.md`](docs/reference/server-procedures.md). Still keep secrets out of files the agent can read.
 
 These are intended. Do not work around them. Full rules, decision order, and how to unblock: [`docs/reference/gates-and-guards.md`](docs/reference/gates-and-guards.md).
 

@@ -125,11 +125,9 @@ function ensureDir(dirPath: string): void {
 
 // Extension files that stay in this repo until their rollout is decided.
 // Sync never copies or deletes them; smoke skips them while no global copy exists.
-// Remove an entry to roll the file out globally with the next push.
-export const PROJECT_ONLY_EXTENSION_FILES: ReadonlySet<string> = new Set([
-	"sandbox-bash.ts",
-	"lib/sandbox-bash.ts",
-]);
+// Add an entry to hold a file back; remove it to roll the file out globally with the next push.
+// Empty since the nono sandbox rolled out globally (spec sandbox-nono, step 6).
+export const PROJECT_ONLY_EXTENSION_FILES: ReadonlySet<string> = new Set<string>([]);
 
 export function isProjectOnlyExtensionPath(extensionRelativePath: string): boolean {
 	return PROJECT_ONLY_EXTENSION_FILES.has(extensionRelativePath.split(path.sep).join("/"));
