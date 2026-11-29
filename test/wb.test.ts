@@ -469,6 +469,12 @@ describe("wait", () => {
         ).toBe(3);
     });
 
+    it("NEEDS_HUMAN → exit 3", () => {
+        const res = run(["wait", "T3", "surface:4"], { ...FAST_WAIT, FAKE_SCREEN: "  NEEDS_HUMAN: docker exec — human-only on the server" });
+        expect(res.status).toBe(3);
+        expect(res.stdout).toContain("NEEDS_HUMAN");
+    });
+
     it("'bash blocked: nono unavailable' (the nono sandbox's message) → exit 3", () => {
         const res = run(["wait", "T3", "surface:4"], { ...FAST_WAIT, FAKE_SCREEN: "  bash blocked: nono unavailable (nono not found)" });
         expect(res.status).toBe(3);

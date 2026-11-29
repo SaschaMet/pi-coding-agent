@@ -183,7 +183,7 @@ describe("cmux-orchestration skill", () => {
         const script = readWaitScript();
         for (const body of [text, script]) expect(body).not.toContain("NEEDS_UNSANDBOXED:|NEEDS_DOMAIN:|bash blocked:|Refusing");
         // The pi TUI left-pads every rendered line, so a bare `^` would never match.
-        expect(script).toContain("'^[[:space:]]*(NEEDS_UNSANDBOXED|NEEDS_DOMAIN): '");
+        expect(script).toContain("'^[[:space:]]*(NEEDS_UNSANDBOXED|NEEDS_DOMAIN|NEEDS_HUMAN): '");
         expect(script).toContain("'^[[:space:]]*(bash blocked: (sandbox|nono) unavailable|Refusing to run with the built-in defaults)'");
     });
 

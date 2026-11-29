@@ -57,6 +57,12 @@ describe("sandboxed-bash skill", () => {
         expect(text).not.toMatch(/\bsrt\b/);
     });
 
+    it("handsoff boots leads without a grant flag", () => {
+        const handsoff = fs.readFileSync(path.join(process.cwd(), ".pi", "skills", "handsoff", "SKILL.md"), "utf-8");
+        expect(handsoff).not.toContain("--sandbox-grant");
+        expect(handsoff).toContain("~/.config/nono/pi-local.json");
+    });
+
     // Workers load SUBAGENT.md, not this skill, so the stop lines must match there.
     it("matches the stop sentinels in the subagent rules", () => {
         const subagent = fs.readFileSync(path.join(process.cwd(), ".pi", "SUBAGENT.md"), "utf-8");
