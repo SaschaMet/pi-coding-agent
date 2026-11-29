@@ -22,4 +22,6 @@ if [ -z "$node" ]; then
 	done
 fi
 [ -n "$node" ] || { echo "docker refused: node not found (nvm, /opt/homebrew/bin, /usr/local/bin, /usr/bin)" >&2; exit 126; }
-exec "$node" "$cli" "$@"
+# node reads --env-file (and --env-file-if-exists) from anywhere in argv, even after the script; it would
+# load a file into the checker or exit 9. `--` makes everything after it plain arguments.
+exec "$node" "$cli" -- "$@"

@@ -183,6 +183,12 @@ describe("checkDockerArgs: AC10b server is lifecycle-only", () => {
 		});
 	}
 
+	it("allows plain docker pull on the server; login stays human-only", () => {
+		expect(check(["pull", "alpine"], "server")).toEqual({ allow: true });
+		expect(check(["pull", "-q", "nginx"], "server")).toEqual({ allow: true });
+		expect(refused(check(["login"], "server"))).toMatch(/^NEEDS_HUMAN/);
+	});
+
 	it("allows compose up -d/down/ps/logs/pull/restart/build in the project", () => {
 		const config = fixtureConfig();
 		for (const argv of [
@@ -331,6 +337,35 @@ describe("docker-guard-cli.ts and the launcher", () => {
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	// node reads --env-file from anywhere in argv; the launcher's `--` keeps docker's flags away from node.
+	it("launcher passes `--` so docker's --env-file reaches the checker, not node", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "docker-guard-dd-"));
+		try {
+			const home = path.join(root, "home");
+			fs.mkdirSync(path.join(home, ".pi/agent/security"), { recursive: true });
+			fs.writeFileSync(path.join(home, ".pi/agent/security/docker-guard-cli.ts"), "console.log(JSON.stringify(process.argv.slice(2)));\n");
+			fs.mkdirSync(path.join(home, ".nvm/versions/node/v1/bin"), { recursive: true });
+			fs.symlinkSync(process.execPath, path.join(home, ".nvm/versions/node/v1/bin/node"));
+			const lone = path.join(root, "lone");
+			fs.mkdirSync(lone);
+			fs.copyFileSync(guardPath, path.join(lone, "docker-guard"));
+			const res = spawnSync("/bin/bash", [path.join(lone, "docker-guard"), "compose", "up", "--env-file", "x"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: home } });
+			expect(res.stderr).toBe("");
+			expect(JSON.parse(res.stdout)).toEqual(["--", "compose", "up", "--env-file", "x"]);
+			expect(res.status).toBe(0);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("the CLI drops a leading `--` and still refuses", () => {
+		withDir((dir) => {
+			const res = cli(["--", "plugin", "install", "x"], dir);
+			expect(res.status).toBe(126);
+			expect(res.stderr.trim()).toMatch(/^docker refused: plugin/);
+		});
 	});
 
 	it("refuses with `docker refused: <reason>` and exit 126 before any docker call", () => {
