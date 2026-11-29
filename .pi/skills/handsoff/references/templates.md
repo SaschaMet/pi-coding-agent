@@ -23,7 +23,7 @@ One message, this order, plain words. Fill every slot; a slot you cannot fill is
 
 **Budget.** <rounds> rounds × plateau <n> per package, 1 to 5 workers per round, wall clock <N> s (estimate <E> s × 1.5). On clock-out every lead finishes its round, runs review and preflight, and signals.
 
-**Grants.** <lead grants: preset names | "none" | "n/a: this repo has no sandbox">. A `docker` grant gives each lead full host access. `github` is never granted to leads.
+**Grants.** <extra paths this lead may read, from the human's `~/.config/nono/pi-local.json` | "none" | "n/a: this repo has no sandbox">. Docker needs no grant: it runs through `docker-guard`. Leads get no GitHub or SSH access.
 
 **Done per package.** Every acceptance criterion done, every test and check green, no HIGH or security review finding, preflight with no open agent item. MEDIUM and lower findings are accepted and listed.
 

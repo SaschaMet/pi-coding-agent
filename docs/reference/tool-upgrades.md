@@ -4,16 +4,17 @@ Runbook for bumping the three external tools this repo depends on. Write a plan 
 
 ## Which step runs where
 
-The agent's bash is sandboxed. It can edit files in the repo (through the edit tool for `.pi/`), run `graphify update .`, `graphify query`, and the npm gate. Everything below runs in **your normal terminal**. A `!` shell inside PI is sandboxed too.
+The agent's bash is sandboxed by nono. It can edit files in the repo (through the edit tool for `.pi/`), run `graphify update .`, `graphify query`, and the npm gate. Everything below runs in **your normal terminal**. A `!` shell inside PI is sandboxed too.
 
 | Step | Why the sandbox cannot |
 | --- | --- |
 | `uv tool upgrade graphifyy`, `pipx upgrade …` | Writes `~/.cache/uv`, `~/.local` |
 | `graphify hook install` | Writes `.git/hooks` |
 | `npm run pi:sync-global` | Writes `~/.pi/agent` |
-| `docker …`, `curl http://127.0.0.1:8788/…` | No Docker socket, no local ports |
+| `docker exec/run/cp` on the server, `docker login`, anything `docker-guard` refuses | Docker only passes through `docker-guard`'s allow-list (`docker refused: …`, `NEEDS_HUMAN: …`) |
+| `sudo …`, `gh …`, `git push` | `sudo` is denied; no tokens, no SSH agent socket |
 
-Release notes: read GitHub release pages through the fetch MCP. PyPI's robots.txt blocks automated fetches, and `raw.githubusercontent.com` returns 403 from the sandbox.
+Release notes: read GitHub release pages through the fetch MCP. PyPI's robots.txt blocks automated fetches, and `raw.githubusercontent.com` returned 403 from the old srt sandbox (the network is open under nono).
 
 ## graphify
 

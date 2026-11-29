@@ -30,26 +30,31 @@ describe("sandboxed-bash skill", () => {
         expect(description).not.toMatch(/^Use this skill/);
     });
 
-    it("uses no /tmp path", () => {
-        expect(readSkill().text).not.toContain("/tmp/");
+    it("explains the nono sandbox: probe, denial lookup, docker, fail-closed, local grants", () => {
+        const { text } = readSkill();
+        expect(text).toContain("echo $SANDBOX_RUNTIME");
+        expect(text).toContain("nono why --self --path <path> --op read");
+        expect(text).toContain("docker refused: <reason>");
+        expect(text).toContain("NEEDS_HUMAN: ");
+        expect(text).toContain("bash blocked: nono unavailable");
+        expect(text).toContain("no project access");
+        expect(text).toContain("~/.config/nono/pi-local.json");
     });
 
-    it("gives workers both stop sentinels and keeps domains inside the sandbox", () => {
+    it("names the temp folders and the one shared read rule", () => {
+        const { text } = readSkill();
+        expect(text).toContain("/tmp");
+        expect(text).toContain("$TMPDIR");
+        expect(text).toMatch(/same read (rule|reach)/i);
+    });
+
+    it("keeps the unsandboxed one-shot sentinel and drops the srt-only rows", () => {
         const { text } = readSkill();
         expect(text).toContain("NEEDS_UNSANDBOXED: <command> — <reason>");
-        expect(text).toContain("NEEDS_DOMAIN: <host> — <reason>");
-        expect(text).toMatch(/domain never qualifies/i);
-        expect(text).toContain("~/.pi/agent/sandbox.json");
-    });
-
-    // On macOS srt answers a blocked host with a proxy 403, not a resolve error.
-    it("names both blocked-host symptoms", () => {
-        const { text } = readSkill();
-        const subagent = fs.readFileSync(path.join(process.cwd(), ".pi", "SUBAGENT.md"), "utf-8");
-        for (const body of [text, subagent]) {
-            expect(body).toContain("CONNECT tunnel failed, response 403");
-            expect(body).toContain("ENOTFOUND");
+        for (const gone of ["--sandbox-grant", "SANDBOX_GRANTS", "NEEDS_DOMAIN", "sandbox.json", "CONNECT tunnel failed", "ENOTFOUND", "sandbox-runtime"]) {
+            expect(text, gone).not.toContain(gone);
         }
+        expect(text).not.toMatch(/\bsrt\b/);
     });
 
     // Workers load SUBAGENT.md, not this skill, so the stop lines must match there.
@@ -57,7 +62,9 @@ describe("sandboxed-bash skill", () => {
         const subagent = fs.readFileSync(path.join(process.cwd(), ".pi", "SUBAGENT.md"), "utf-8");
         const whenToStop = subagent.slice(subagent.indexOf("# When to Stop"));
         expect(whenToStop).toContain("NEEDS_UNSANDBOXED: <command> — <reason>");
-        expect(whenToStop).toContain("NEEDS_DOMAIN: <host> — <reason>");
+        expect(whenToStop).toContain("NEEDS_HUMAN: <what> — <reason>");
+        expect(whenToStop).not.toContain("NEEDS_DOMAIN");
+        expect(whenToStop).not.toMatch(/\bsrt\b/);
     });
 
     // Models change; the skill follows the cmux skill's worker model rule instead.

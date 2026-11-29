@@ -33,21 +33,21 @@ All files under `.pi/` except:
 | `mcp.log` | Built-in MCP server log, per machine |
 | `zentui.json`, `themes/` | Per-machine UI preferences |
 | `compact-tools-notices/` | pi-compact-tools release-notice markers |
-| `sandbox-run/` | Live settings files of running sandboxed sessions; deleting one kills that session's bash |
-| `sandbox.json` | The user's sandbox policy override (extra domains), per machine |
+| `sandbox-run/` | Live per-session profile and docker config of running sandboxed sessions; deleting one kills that session's bash |
+| `sandbox.json` | Legacy srt policy override, per machine; ignored by nono, removed by hand in step 7 of the nono spec |
 | `extensions/orca-*.ts` | Pi extensions the Orca app writes and refreshes itself (status, prefill, title); the `orca-` prefix is reserved, a test fails if the repo holds one |
 
 Sync leaves `sandbox-run/` files of crashed sessions behind. Files whose pid no longer runs are safe to delete by hand; never delete the file of a running session.
 
 ## Project-only extension files
 
-`PROJECT_ONLY_EXTENSION_FILES` lists extension files (paths relative to `extensions/`) that stay in this repo until their rollout is decided. Today: `sandbox-bash.ts` and `lib/sandbox-bash.ts`.
+`PROJECT_ONLY_EXTENSION_FILES` lists extension files (paths relative to `extensions/`) that stay in this repo until their rollout is decided. Today: none. `sandbox-bash.ts` and `lib/sandbox-bash.ts` were listed until the nono sandbox rolled out globally; the next push copies them to `~/.pi/agent/extensions/` (a human step: review `--dry-run` first). The mechanism stays for the next held-back file.
 
 - Push never copies them; pull never overwrites them; a manual global copy is neither updated nor deleted.
 - The extension-directory pruning skips a local folder that holds one, even when the global folder carries `.pi-managed`.
 - Smoke's drift check skips them while no global copy exists. A global copy that differs is reported as `differ`, because the global copy shadows the project copy.
 - Matching is exact: `sandbox-bash-extra.ts` is a normal extension file.
-- Rollout: remove the entry; the next push copies the file globally.
+- Rollout: remove the entry; the next push copies the file globally. The nono profile and checker travel with the same push (`nono/`, `bin/docker-guard`, `security/`).
 
 ## File Modes
 

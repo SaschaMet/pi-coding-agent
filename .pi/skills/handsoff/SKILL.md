@@ -85,7 +85,7 @@ Check: every package passes `python3 -I "$HC" init --run "$RUN/packages/<package
 
 Send the gate message from [references/templates.md](references/templates.md): brief, package table, matrix per package, verifier per package, budget, refusal list, what the handback will be. Then wait. Edit on feedback and send again. Start only on an explicit yes.
 
-Check: the operator approved in one reply. From here on, no message to the operator until step 8, except a `SANDBOX STOP` that needs a `sandbox.json` edit (relay the line, wait, resume).
+Check: the operator approved in one reply. From here on, no message to the operator until step 8, except a `SANDBOX STOP` that needs the human (a `NEEDS_HUMAN` line or `bash blocked: nono unavailable`; relay the line, wait, resume).
 
 ### 4. Boot
 
@@ -116,7 +116,7 @@ Run `bash <cmux-orchestration skill dir>/scripts/wait-or-prompt.sh <package>-don
 | --- | --- | --- |
 | 0 | lead signalled | read `$RUN/packages/<package>/lead-report.md`; `package --state done --stop <reason> --aggregate <x>`; close every pane the report lists under `open_panes`, then the lead: `cmux close-surface --workspace "$CMUX_WORKSPACE_ID" --surface <lead surface ref> --force` (`--force`: pi still runs in it; the lead gets no follow-up) |
 | 2 | permission prompt | inside the lead's worktree or `$RUN`: approve (`send-key enter`). Anything else: pick the prompt's No, `issue --run "$RUN" [--package <package>] --text "refused: <action>"`, steer the lead with "refused, continue without it" |
-| 3 | sandbox stop | `NEEDS_UNSANDBOXED`: never; log as refused. `NEEDS_DOMAIN` or `bash blocked`: the one allowed interruption; relay to the operator, wait, resume |
+| 3 | sandbox stop | `NEEDS_UNSANDBOXED`: never; log as refused. `NEEDS_HUMAN`, `NEEDS_DOMAIN` (old srt sessions) or `bash blocked`: the one allowed interruption; relay to the operator, wait, resume |
 | 4 | idle without signal | task still in the input box: press Enter. Pane dead or no progress after two idle reports: `package --respawn` and boot the lead again on the same worktree with "resume from your last AI-Note"; a second loss: `--state failed --stop lead_lost` |
 | 1 | timed out | same as idle |
 

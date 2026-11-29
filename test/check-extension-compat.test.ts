@@ -116,24 +116,22 @@ describe("compareExtensionTrees", () => {
         expect(compareExtensionTrees(project, global)).toEqual([]);
     });
 
-    it("skips a project-only file while no global copy exists", () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), "compat-drift-project-only-"));
+    // The project-only list is empty since the nono rollout, so the sandbox files count like any other.
+    it("reports the sandbox extension files as drift while no global copy exists", () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "compat-drift-sandbox-rollout-"));
         const project = path.join(root, "project");
         const global = path.join(root, "global");
-        makeTree(project, {
-            "sandbox-bash.ts": "sandbox",
-            "lib/sandbox-bash.ts": "core",
-            "sandbox-bash-extra.ts": "not listed",
-        });
+        makeTree(project, { "sandbox-bash.ts": "sandbox", "lib/sandbox-bash.ts": "core" });
         makeTree(global, {});
 
         expect(compareExtensionTrees(project, global)).toEqual([
-            { path: "sandbox-bash-extra.ts", status: "only-project" },
+            { path: "lib/sandbox-bash.ts", status: "only-project" },
+            { path: "sandbox-bash.ts", status: "only-project" },
         ]);
     });
 
-    it("reports a project-only file whose global copy differs", () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), "compat-drift-project-only-twin-"));
+    it("reports a sandbox extension file whose global copy differs", () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "compat-drift-sandbox-twin-"));
         const project = path.join(root, "project");
         const global = path.join(root, "global");
         makeTree(project, { "sandbox-bash.ts": "new", "lib/sandbox-bash.ts": "same" });
