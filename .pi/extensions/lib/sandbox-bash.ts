@@ -1,5 +1,19 @@
 import fs from "node:fs";
 import path from "node:path";
+import { expandProfilePath, type PiLocalGrants } from "./extension-helpers.ts";
+
+// The pi-local.json and read-reach helpers live in extension-helpers.ts, which the global read
+// guard shares; this project-only file re-exports them so callers keep one import.
+export {
+	bashReadRoots,
+	defaultBaseProfilePath,
+	defaultPiLocalPath,
+	loadPiLocal,
+	type PiLocalGrants,
+	piLocalPaths,
+	type ProfilePathEntry,
+	validatePiLocal,
+} from "./extension-helpers.ts";
 
 export const SRT_VERSION = "0.0.79";
 export const CONFIG_FILE_NAME = "sandbox.json";
@@ -837,80 +851,8 @@ export function plainEnvFiles(cwd: string): string[] {
 		.sort();
 }
 
-// ---- ~/.config/nono/pi-local.json: per-machine grants, owned by the human ----
-
-export type ProfilePathEntry = string | { path: string; when?: string | string[] };
-const LOCAL_GRANT_FIELDS = ["allow", "read", "write", "allow_file", "read_file", "write_file"] as const;
-type LocalGrantField = (typeof LOCAL_GRANT_FIELDS)[number];
-export interface PiLocalGrants {
-	filesystem: Partial<Record<LocalGrantField, ProfilePathEntry[]>>;
-}
-const LOCAL_TOP_KEYS = new Set(["meta", "filesystem"]);
-const TOO_BROAD = new Set(["/", "~", "~/", "$HOME", "$HOME/"]);
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function checkLocalEntry(entry: unknown, where: string): ProfilePathEntry {
-	if (typeof entry === "string") {
-		if (!entry) throw new Error(`${where}: empty path`);
-		if (TOO_BROAD.has(entry)) throw new Error(`${where}: ${entry} grants the filesystem root or the home folder`);
-		return entry;
-	}
-	if (isPlainObject(entry) && typeof entry.path === "string" && Object.keys(entry).every((k) => k === "path" || k === "when")) {
-		const when = entry.when;
-		if (when !== undefined && typeof when !== "string" && !(Array.isArray(when) && when.every((w) => typeof w === "string"))) {
-			throw new Error(`${where}: "when" must be a string or a list of strings`);
-		}
-		checkLocalEntry(entry.path, where);
-		return when === undefined ? { path: entry.path } : { path: entry.path, when: when as string | string[] };
-	}
-	throw new Error(`${where}: each entry must be a path string or {"path", "when"}`);
-}
-
-/** Grants only: anything that removes a deny, adds a socket, a command policy or a group throws. */
-export function validatePiLocal(raw: unknown, file: string): PiLocalGrants {
-	if (!isPlainObject(raw)) throw new Error(`${file}: must be a JSON object`);
-	for (const key of Object.keys(raw)) {
-		if (!LOCAL_TOP_KEYS.has(key)) throw new Error(`${file}: "${key}" is not allowed; pi-local.json holds filesystem grants only`);
-	}
-	const filesystem: PiLocalGrants["filesystem"] = {};
-	if (raw.filesystem === undefined) return { filesystem };
-	if (!isPlainObject(raw.filesystem)) throw new Error(`${file}: "filesystem" must be an object`);
-	for (const [key, value] of Object.entries(raw.filesystem)) {
-		if (!(LOCAL_GRANT_FIELDS as readonly string[]).includes(key)) {
-			throw new Error(`${file}: filesystem.${key} is not allowed; only ${LOCAL_GRANT_FIELDS.join(", ")} grants`);
-		}
-		if (!Array.isArray(value)) throw new Error(`${file}: filesystem.${key} must be a list`);
-		filesystem[key as LocalGrantField] = value.map((entry) => checkLocalEntry(entry, `${file}: filesystem.${key}`));
-	}
-	return { filesystem };
-}
-
-/** Undefined when the file is absent; throws when it is unreadable, not JSON, or not grants only. */
-export function loadPiLocal(file: string): PiLocalGrants | undefined {
-	let text: string;
-	try {
-		text = fs.readFileSync(file, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw new Error(`${file}: cannot read (${errorText(error)})`);
-	}
-	let raw: unknown;
-	try {
-		raw = JSON.parse(text);
-	} catch {
-		throw new Error(`${file}: not valid JSON`);
-	}
-	return validatePiLocal(raw, file);
-}
-
-export function piLocalPaths(local: PiLocalGrants | undefined): string[] {
-	if (!local) return [];
-	return Object.entries(local.filesystem).flatMap(([field, entries]) =>
-		(entries ?? []).map((e) => `${field}: ${typeof e === "string" ? e : `${e.path}${e.when ? ` (${[e.when].flat().join(", ")})` : ""}`}`),
-	);
 }
 
 // ---- macOS git write protection ----
@@ -1041,15 +983,6 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	return profile;
 }
 
-// Expands the variables pi-bash.json uses; an unknown one stays, so it never matches a real path.
-function expandProfilePath(entry: string, vars: PathVars): string {
-	return entry
-		.replace(/^~(?=\/|$)/, vars.home)
-		.replace(/\$HOME(?=\/|$)/g, vars.home)
-		.replace(/\$TMPDIR(?=\/|$)/g, vars.tmpdir.replace(/\/+$/, ""))
-		.replace(/\$WORKDIR(?=\/|$)/g, vars.cwd);
-}
-
 /** Every folder the session's bash may write, for refusing a nono binary that sits inside one. */
 export function profileWritableRoots(profile: Json, vars: PathVars, access: WorkdirAccess): string[] {
 	const filesystem = isPlainObject(profile.filesystem) ? profile.filesystem : {};
@@ -1063,3 +996,5 @@ export function profileWritableRoots(profile: Json, vars: PathVars, access: Work
 	if (access === "readwrite") roots.push(vars.cwd);
 	return roots;
 }
+
+

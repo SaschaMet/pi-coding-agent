@@ -129,7 +129,11 @@ function armedGuard(spec: string = SPEC_BODY) {
 }
 
 beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-write-guard-"));
+    // Temp is exempt from the scope checks (also with the cwd in temp), so the fixture cwd lives
+    // in the repo's gitignored fixture folder.
+    const fixtures = path.join(process.cwd(), "test", ".fixtures");
+    fs.mkdirSync(fixtures, { recursive: true });
+    tmpDir = fs.mkdtempSync(path.join(fixtures, "pi-write-guard-"));
 });
 
 afterEach(() => {
@@ -543,6 +547,8 @@ describe("write boundary guard extension", () => {
 
         expect(result?.block).toBe(true);
         expect(result?.reason?.endsWith(` ${NO_ANSWER}`)).toBe(true);
+        // AC15b: Pi's native dialog timeout closes an unanswered prompt as "No".
+        expect((ui.select as unknown as { mock: { calls: unknown[][] } }).mock.calls[0][2]).toEqual({ timeout: 120_000 });
         expect(result?.reason).not.toContain("Blocked by user");
         expect(result?.reason?.slice(0, -(NO_ANSWER.length + 1)).trim()).not.toBe("");
     });
@@ -628,7 +634,7 @@ describe("writes to the armed spec", () => {
     }
 
     function yesUi(answer = "Yes") {
-        const select = vi.fn(async (_prompt: string, _options: string[]) => answer);
+        const select = vi.fn(async (_prompt: string, _options: string[], _opts?: { timeout?: number }) => answer);
         return { ...createFakeUi(), select };
     }
 
@@ -685,6 +691,7 @@ describe("writes to the armed spec", () => {
         const result = await toolCall(pi, "edit", { path: SPEC, edits }, makeCtx({ hasUI: true, ui }));
         expect(result).toBeUndefined();
         const prompt = String(ui.select.mock.calls[0][0]);
+        expect(ui.select.mock.calls[0][2]).toEqual({ timeout: 120_000 });
         expect(prompt).toMatch(/widens/);
         expect(prompt).toContain("src/**, package.json");
         expect(prompt).toContain("src/**, package.json, scripts/**");
@@ -892,14 +899,14 @@ describe("tmp directory exemption", () => {
         expect(result).toBeUndefined();
     });
 
-    it("blocks a path that escapes the tmp directory via ..", async () => {
+    it("blocks a path that escapes above the per-user temp folder via ..", async () => {
         const pi = armedGuardInRepo();
         await armInRepo(pi);
 
         const result = await toolCall(
             pi,
             "write",
-            { path: path.join(os.tmpdir(), "..", "outside-tmp.ts") },
+            { path: path.join(os.tmpdir(), "..", "..", "outside-tmp.ts") },
             repoCtx(),
         );
 
@@ -931,9 +938,8 @@ describe("tmp directory exemption", () => {
         }
     });
 
-    it("keeps blocking sibling tmp writes when the working directory is inside the tmp directory", async () => {
-        // The default fixture cwd (tmpDir) is inside os.tmpdir(): the exemption must stay
-        // inactive there, so a sibling of the cwd is still outside the working directory.
+    it("allows sibling tmp writes when the working directory is inside the tmp directory (AC6)", async () => {
+        // The default fixture cwd (tmpDir) is inside os.tmpdir(); temp stays exempt there too.
         const pi = armedGuard();
         await arm(pi, "docs/specs/spec-demo.md");
 
@@ -941,7 +947,6 @@ describe("tmp directory exemption", () => {
             path: path.join(os.tmpdir(), "pi-sibling-scratch.ts"),
         });
 
-        expect(result?.block).toBe(true);
-        expect(result?.reason).toContain("outside the working directory");
+        expect(result).toBeUndefined();
     });
 });

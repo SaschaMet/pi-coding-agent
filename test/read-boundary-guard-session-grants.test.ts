@@ -1,9 +1,27 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import readBoundaryGuardExtension from "../.pi/extensions/read-boundary-guard.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
+
+// These cases test the prompt itself. Temp and the bash read reach now pass without one, so the
+// fixtures (in temp) run with the temp exemption off and no nono profile; temp has its own tests.
+vi.mock("../.pi/extensions/lib/extension-helpers.ts", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../.pi/extensions/lib/extension-helpers.ts")>()),
+	isWithinTempDir: () => false,
+}));
+const savedNono = { profile: process.env.PI_NONO_PROFILE, local: process.env.PI_NONO_LOCAL };
+beforeAll(() => {
+	process.env.PI_NONO_PROFILE = path.join(os.tmpdir(), `pi-no-profile-${process.pid}.json`);
+	process.env.PI_NONO_LOCAL = path.join(os.tmpdir(), `pi-no-pi-local-${process.pid}.json`);
+});
+afterAll(() => {
+	for (const [key, value] of [["PI_NONO_PROFILE", savedNono.profile], ["PI_NONO_LOCAL", savedNono.local]] as const) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+});
 
 const ONCE = "Yes, once";
 const FILE = "Yes, this file for the session";
@@ -32,8 +50,6 @@ const pick = (label: string) => (options: string[]) => options.find((o) => o ===
 const pickDir = (options: string[]) => options.find(isDirOption);
 const no = () => "No";
 
-// The temp-dir exemption switches off when the cwd itself is in the temp dir, so these
-// fixtures still reach the prompt.
 describe("read boundary guard session grants", () => {
 	it("offers once, file, directory and no", async () => {
 		const { outside, call } = setup();

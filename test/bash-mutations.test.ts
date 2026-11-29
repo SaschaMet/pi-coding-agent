@@ -30,13 +30,10 @@ describe("extractBashMutations", () => {
         expect(extractBashMutations(`npm test 2> ${target}`).map((m) => m.path)).toEqual([]);
     });
 
-    it("does not exempt the shared /tmp or /var/tmp", () => {
-        expect(extractBashMutations("npm test 2> /tmp/err.log").map((m) => m.path)).toEqual([
-            "/tmp/err.log",
-        ]);
-        expect(extractBashMutations("npm test 2> /var/tmp/err.log").map((m) => m.path)).toEqual([
-            "/var/tmp/err.log",
-        ]);
+    // /tmp and /var/tmp are temp roots too: scratch writes there are not project changes.
+    it("drops targets in the shared /tmp and /var/tmp", () => {
+        expect(extractBashMutations("npm test 2> /tmp/err.log").map((m) => m.path)).toEqual([]);
+        expect(extractBashMutations("npm test 2> /var/tmp/err.log").map((m) => m.path)).toEqual([]);
     });
 
     it("returns nothing for non-mutating commands", () => {

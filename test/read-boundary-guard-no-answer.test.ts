@@ -1,10 +1,28 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { NO_ANSWER } from "../.pi/extensions/lib/extension-helpers.ts";
 import readBoundaryGuardExtension from "../.pi/extensions/read-boundary-guard.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
+
+// These cases test the prompt itself. Temp and the bash read reach now pass without one, so the
+// fixtures (in temp) run with the temp exemption off and no nono profile; temp has its own tests.
+vi.mock("../.pi/extensions/lib/extension-helpers.ts", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../.pi/extensions/lib/extension-helpers.ts")>()),
+	isWithinTempDir: () => false,
+}));
+const savedNono = { profile: process.env.PI_NONO_PROFILE, local: process.env.PI_NONO_LOCAL };
+beforeAll(() => {
+	process.env.PI_NONO_PROFILE = path.join(os.tmpdir(), `pi-no-profile-${process.pid}.json`);
+	process.env.PI_NONO_LOCAL = path.join(os.tmpdir(), `pi-no-pi-local-${process.pid}.json`);
+});
+afterAll(() => {
+	for (const [key, value] of [["PI_NONO_PROFILE", savedNono.profile], ["PI_NONO_LOCAL", savedNono.local]] as const) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+});
 
 async function askOutsideRead(answer: string | undefined) {
 	const tmp = fs.mkdtempSync(

@@ -336,6 +336,8 @@ export default function writeBoundaryGuardExtension(pi: ExtensionAPI): void {
                 const choice = await ctx.ui.select(
                     `Allow ${event.toolName} outside the armed spec scope?\n\n${reason}`,
                     ["Yes", "No"],
+                    // Pi's native dialog timeout: an unanswered prompt closes as "No".
+                    { timeout: 120_000 },
                 );
                 if (choice === undefined) {
                     return { block: true, reason: `${reason} ${NO_ANSWER}` };
@@ -378,7 +380,7 @@ export default function writeBoundaryGuardExtension(pi: ExtensionAPI): void {
             if (!ctx.hasUI) {
                 return { block: true, reason: `${reason} (no UI for approval)` };
             }
-            const choice = await ctx.ui.select(`${question}\n\n${reason}`, ["Yes", "No"]);
+            const choice = await ctx.ui.select(`${question}\n\n${reason}`, ["Yes", "No"], { timeout: 120_000 });
             if (choice === undefined) {
                 return { block: true, reason: `${reason} ${NO_ANSWER}` };
             }

@@ -17,6 +17,31 @@ const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const TSX = path.join(REPO_ROOT, "node_modules/.bin/tsx");
 const SYNC_SCRIPT = path.join(REPO_ROOT, "scripts/sync-pi-config.ts");
 
+// A synced extension that imports a project-only file would fail to load from ~/.pi/agent, and a
+// guard that fails to load guards nothing.
+describe("project-only extension files", () => {
+	it("are never imported by an extension file that sync copies", () => {
+		const root = path.join(REPO_ROOT, ".pi", "extensions");
+		const offenders: string[] = [];
+		const walk = (dir: string) => {
+			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+				const full = path.join(dir, entry.name);
+				if (entry.isDirectory()) walk(full);
+				else if (entry.name.endsWith(".ts")) {
+					const rel = path.relative(root, full);
+					if (isProjectOnlyExtensionPath(rel)) continue;
+					for (const m of fs.readFileSync(full, "utf8").matchAll(/from "(\.{1,2}\/[^"]+)"/g)) {
+						const target = path.relative(root, path.resolve(path.dirname(full), m[1]));
+						if (isProjectOnlyExtensionPath(target)) offenders.push(`${rel} -> ${target}`);
+					}
+				}
+			}
+		};
+		walk(root);
+		expect(offenders).toEqual([]);
+	});
+});
+
 function runSyncScript(
 	cwd: string,
 	home: string,

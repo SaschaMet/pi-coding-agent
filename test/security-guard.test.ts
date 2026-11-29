@@ -77,6 +77,31 @@ describe("security guard extension", () => {
 		}
 	});
 
+	// AC3 (read tool) and AC6b: Pi and Claude login files and ~/.secrets are credential paths.
+	it("refuses Pi and Claude login files and ~/.secrets for the file tools", async () => {
+		const handler = loadToolCallHandler(securityGuardExtension as never);
+		const home = os.homedir();
+		const ctx = { hasUI: false, cwd: repos.feature };
+		for (const target of [
+			"~/.pi/agent/auth.json",
+			path.join(home, ".pi/agent/models.json"),
+			"~/.claude/.credentials.json",
+			"~/.secrets/env/app/production",
+			path.join(home, ".secrets"),
+		]) {
+			for (const tool of ["read", "grep", "ls"]) {
+				const result = await handler({ toolName: tool, input: { path: target, pattern: "x" } }, ctx);
+				expect(result?.block, `${tool} ${target}`).toBe(true);
+				expect(result?.reason, `${tool} ${target}`).toMatch(/Credential path/);
+			}
+		}
+		// Neighbors stay readable.
+		for (const target of ["~/.pi/agent/settings.json", "~/.claude/settings.json"]) {
+			expect((await handler({ toolName: "read", input: { path: target } }, ctx))?.block, target).not.toBe(true);
+		}
+		expect(policy.credentialHomeDirs).toContain(".secrets");
+	});
+
 	it("blocks every tool call and drops every prompt when the policy cannot be loaded", async () => {
 		const copy = path.join(scratch, "broken");
 		copyExtensionWithoutPolicy(copy);
