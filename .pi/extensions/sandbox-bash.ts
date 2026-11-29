@@ -30,6 +30,7 @@ import {
 	linkedWorktreeGitWrites,
 	loadPiLocal,
 	NONO_MIN_VERSION,
+	orcaRuntimeAccess,
 	type PiLocalGrants,
 	parseNonoVersion,
 	piLocalPaths,
@@ -203,7 +204,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		label: "bash (sandboxed)",
 		promptGuidelines: [...(inner.promptGuidelines ?? []), GUIDELINE],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const current = refreshPointerLiterals(checkProfileFile(await currentState(), ctx), ctx);
+			const current = refreshPointerLiterals(refreshOrcaAccess(checkProfileFile(await currentState(), ctx), ctx), ctx);
 			if (current.kind === "blocked") throw new Error(blockedMessage(current.reason));
 			return counted(() => inner.execute(toolCallId, params, signal, onUpdate, ctx));
 		},
@@ -262,7 +263,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("user_bash", async (_event, ctx) => {
-		const current = refreshPointerLiterals(checkProfileFile(await currentState(), ctx), ctx);
+		const current = refreshPointerLiterals(refreshOrcaAccess(checkProfileFile(await currentState(), ctx), ctx), ctx);
 		if (current.kind === "off") return undefined;
 		if (current.kind === "active") return { operations: sandboxedOperations(current) };
 		const reason = current.kind === "blocked" ? current.reason : "sandbox not ready";
@@ -346,11 +347,12 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			gitRules = rules;
 		}
 
-		const input: SessionProfileInput = {
+		let input: SessionProfileInput = {
 			access,
 			platform: process.platform,
-			// One lead/worker switch; the Orca spec extends it. This spec grants only cmux's socket.
+			// cmux's socket for both roles; Orca's socket is granted separately and to leads only.
 			sockets: sessionSockets(process.env.WB_WORKER === "1" ? "worker" : "lead", process.env),
+			orca: orcaRuntimeAccess(process.env, ctx.cwd, home),
 			local,
 			extraAllow,
 			gitRules,
@@ -372,7 +374,15 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		const profilePath = path.join(profileDir, `${process.pid}-${randomBytes(6).toString("hex")}.json`);
 		writeProfile(profilePath, base, input);
 
-		const probe = await pi.exec("/bin/bash", ["-c", wrapCommand("true", profilePath, nonoPath)], { cwd: ctx.cwd, timeout: PROBE_TIMEOUT_MS });
+		const runProbe = () => pi.exec("/bin/bash", ["-c", wrapCommand("true", profilePath, nonoPath)], { cwd: ctx.cwd, timeout: PROBE_TIMEOUT_MS });
+		let probe = await runProbe();
+		if (probe.code !== 0 && input.orca) {
+			// Orca may have died between resolving its socket and this probe, leaving a dead socket in the
+			// profile; retry once without the grant so the session still gets bash.
+			input = { ...input, orca: undefined };
+			writeProfile(profilePath, base, input);
+			probe = await runProbe();
+		}
 		if (probe.code !== 0) {
 			fs.rmSync(profilePath, { force: true });
 			return blocked(`nono probe failed (exit ${probe.code}): ${probe.stderr.trim().slice(0, 200)}`);
@@ -436,6 +446,29 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			return state;
 		} catch (error) {
 			return fail(`cannot refresh git pointer protection: ${errorMessage(error)}`);
+		}
+	}
+
+	// Orca restarting renames its socket and rewrites its metadata. Runs for every session shape
+	// because the pointer refresh above returns early outside a git checkout.
+	function refreshOrcaAccess(snapshot: State, ctx: ExtensionContext | undefined): State {
+		if (snapshot.kind !== "active") return snapshot;
+		let current: Active = snapshot;
+		if (state !== snapshot) {
+			if (state.kind !== "active" || state.profilePath !== snapshot.profilePath) return blocked("sandbox is restarting");
+			current = state;
+		}
+		const orca = orcaRuntimeAccess(process.env, current.cwd, os.homedir());
+		if (JSON.stringify(orca) === JSON.stringify(current.input.orca)) return current;
+		try {
+			const input = { ...current.input, orca };
+			writeProfile(current.profilePath, current.base, input);
+			state = { ...current, input };
+			return state;
+		} catch (error) {
+			state = blocked(`cannot refresh Orca access: ${errorMessage(error)}`);
+			if (ctx) report(ctx);
+			return state;
 		}
 	}
 
@@ -504,6 +537,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 				`Profile: ${s.profilePath}`,
 				access === "none" ? `Project access: no project access (${s.accessReason ?? s.cwd})` : `Project access: read-write (${s.cwd})`,
 				`Unix sockets: ${s.input.sockets.join(", ") || "(none)"}`,
+				`Orca runtime: ${s.input.orca ? `lead (${s.input.orca.metadataFile}${s.input.orca.socket ? ` + ${s.input.orca.socket}` : ", no socket"})` : "none"}`,
 				s.local ? `pi-local.json: loaded ${s.localFile}` : `pi-local.json: not present (${s.localFile})`,
 				...localPaths.map((p) => `  ${p}`),
 				s.docker.ok ? `Docker config: rendered (${s.docker.detail})` : `Docker config: not rendered: ${s.docker.detail}`,
