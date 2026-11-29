@@ -52,6 +52,8 @@ const SETTINGS_RELATIVE_PATH = "settings.json";
 const MACHINE_LOCAL_SETTINGS_KEYS = ["lastChangelogVersion"];
 const MCP_RELATIVE_PATH = "mcp.json";
 const EXTENSIONS_RELATIVE_PATH = "extensions";
+// Orca writes and refreshes these Pi extensions itself; sync must neither copy nor delete them.
+export const ORCA_OWNED_EXTENSION_PATTERN = /^extensions\/orca-[^/]+\.ts$/;
 
 function resolveGlobalAgentDir(): string {
 	const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
@@ -153,6 +155,7 @@ export function isManagedRelativePath(relativePath: string): boolean {
 	) {
 		return false;
 	}
+	if (ORCA_OWNED_EXTENSION_PATTERN.test(normalized)) return false;
 	return !EXCLUDED_TOP_LEVEL_PATHS.has(topLevel);
 }
 

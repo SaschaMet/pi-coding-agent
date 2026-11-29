@@ -7,7 +7,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	syncManagedPiDirectory,
 	copySystemMdToClaudeMd,
+	isManagedRelativePath,
 	isProjectOnlyExtensionPath,
+	ORCA_OWNED_EXTENSION_PATTERN,
 } from "../scripts/sync-pi-config.ts";
 import { fakeSecrets } from "./fixtures/security/cases.ts";
 
@@ -1071,6 +1073,55 @@ describe("sync-pi-config", () => {
 		expect(pulled.updated).toEqual([]);
 		expect(fs.existsSync(path.join(localPiDir, "sandbox-run"))).toBe(false);
 		expect(fs.existsSync(path.join(localPiDir, "sandbox.json"))).toBe(false);
+	});
+
+	describe("Orca-owned extension files", () => {
+		const ORCA_FILES = ["orca-agent-status.ts", "orca-prefill.ts", "orca-titlebar-spinner.ts"];
+
+		it("matches only top-level orca-*.ts files under extensions/", () => {
+			for (const name of ORCA_FILES) {
+				expect(isManagedRelativePath(`extensions/${name}`)).toBe(false);
+			}
+			for (const p of [
+				"extensions/orca-x.js",
+				"extensions/lib/orca-x.ts",
+				"extensions/orca-dir/x.ts",
+				"extensions/orcax.ts",
+				"orca-x.ts",
+			]) {
+				expect(ORCA_OWNED_EXTENSION_PATTERN.test(p)).toBe(false);
+			}
+			expect(isManagedRelativePath("extensions/gates.ts")).toBe(true);
+		});
+
+		// The orca- prefix is reserved for Orca: an extension of ours with it would never sync.
+		it("the repo holds no extension with the Orca-reserved orca- prefix", () => {
+			const extDir = path.join(REPO_ROOT, ".pi", "extensions");
+			const clashes = fs
+				.readdirSync(extDir, { recursive: true })
+				.map((p) => `extensions/${String(p).split(path.sep).join("/")}`)
+				.filter((p) => ORCA_OWNED_EXTENSION_PATTERN.test(p));
+			expect(clashes).toEqual([]);
+		});
+
+		it("never deletes or copies Orca-owned extension files on push or pull", () => {
+			const { localPiDir, globalAgentDir } = setupRoots("pi-sync-orca-owned-");
+			const globalExtDir = path.join(globalAgentDir, "extensions");
+			fs.mkdirSync(globalExtDir, { recursive: true });
+			for (const name of ORCA_FILES) {
+				fs.writeFileSync(path.join(globalExtDir, name), "// @orca-managed-pi-extension\n", "utf-8");
+			}
+
+			const pushed = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+			const pulled = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+
+			expect(pushed.deleted).toEqual([]);
+			expect(pulled.updated).toEqual([]);
+			for (const name of ORCA_FILES) {
+				expect(fs.existsSync(path.join(globalExtDir, name))).toBe(true);
+				expect(fs.existsSync(path.join(localPiDir, "extensions", name))).toBe(false);
+			}
+		});
 	});
 
 	describe("project-only extension files", () => {
