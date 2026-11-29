@@ -851,7 +851,9 @@ beforeEach(() => {
 
 afterEach(() => {
 	process.env.PATH = saved.PATH;
-	process.env.TMPDIR = saved.TMPDIR;
+	// Assigning undefined stores the string "undefined", which later breaks os.tmpdir().
+	if (saved.TMPDIR === undefined) delete process.env.TMPDIR;
+	else process.env.TMPDIR = saved.TMPDIR;
 	if (saved.PI_CODING_AGENT_DIR === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = saved.PI_CODING_AGENT_DIR;
 	delete process.env.SBX_TEST_TOKEN;
