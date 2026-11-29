@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const profilePath = path.join(repoRoot, ".pi/nono/pi-bash.json");
-const guardPath = path.join(repoRoot, ".pi/bin/docker-guard");
 const probePath = path.join(repoRoot, "scripts/nono-probe.sh");
 
 type Os = "linux" | "macos";
@@ -17,19 +16,21 @@ type CommandSandbox = Record<string, unknown>;
 type CommandPolicy = {
 	sandbox?: CommandSandbox;
 	from?: Record<string, unknown>;
+	can_use?: string[];
 	intercept?: { args?: string[]; action?: unknown }[];
 };
+type CommandPolicies = { commands?: Record<string, CommandPolicy>; credentials?: unknown };
 type Profile = {
 	extends?: string;
 	workdir?: { access?: string };
 	security?: { capability_elevation?: boolean };
 	groups?: { include?: NameEntry[]; exclude?: string[] };
 	filesystem?: Record<string, PathEntry[] | undefined>;
-	platform_overrides?: Record<string, { filesystem?: Record<string, PathEntry[] | undefined> }>;
+	platform_overrides?: Record<string, { filesystem?: Record<string, PathEntry[] | undefined>; command_policies?: CommandPolicies }>;
 	unsafe_macos_seatbelt_rules?: string[];
 	environment?: { deny_vars?: string[]; case_insensitive_vars?: boolean; set_vars?: Record<string, string> };
 	network?: Record<string, unknown>;
-	command_policies?: { commands?: Record<string, CommandPolicy>; credentials?: unknown };
+	command_policies?: CommandPolicies;
 };
 
 const GRANT_FIELDS = [
@@ -46,7 +47,7 @@ const GRANT_FIELDS = [
 	"unix_socket_subtree",
 	"unix_socket_subtree_bind",
 ];
-const COMMAND_SANDBOX_GRANTS = ["fs_read", "fs_write", "fs_read_file", "fs_write_file", "unix_socket_bind"];
+const COMMAND_SANDBOX_GRANTS = ["fs_read", "fs_write", "fs_read_file", "fs_write_file", "unix_socket_bind", "exec_paths"];
 const DANGEROUS_GROUPS = ["dangerous_commands", "dangerous_commands_macos", "dangerous_commands_linux"];
 
 // A fake Linux host: the paths only need to be consistent with each other.
@@ -114,7 +115,11 @@ function profileGrants(profile: Profile, target: Os): string[] {
 			}
 		}
 	}
-	for (const policy of Object.values(profile.command_policies?.commands ?? {})) {
+	const policies = [
+		...Object.values(profile.command_policies?.commands ?? {}),
+		...Object.values(profile.platform_overrides?.[target]?.command_policies?.commands ?? {}),
+	];
+	for (const policy of policies) {
 		const sandboxes = [policy.sandbox, ...Object.values(policy.from ?? {})].filter(
 			(s): s is CommandSandbox => typeof s === "object" && s !== null,
 		);
@@ -192,6 +197,11 @@ function envDenied(name: string, patterns: string[]): boolean {
 		const rx = new RegExp(`^${p.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "i");
 		return rx.test(name);
 	});
+}
+
+function dockerSandbox(policies: CommandPolicies | undefined): CommandSandbox {
+	const session = policies?.commands?.docker?.from?.session as { sandbox?: CommandSandbox } | undefined;
+	return session?.sandbox ?? {};
 }
 
 function seatbeltRegex(rule: string): RegExp {
@@ -333,13 +343,44 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(profile.filesystem?.suppress_save_prompt?.length ?? 0).toBeGreaterThan(0);
 	});
 
-	it("routes every docker invocation to the docker-guard stub through an exec intercept", () => {
+	it("routes every docker invocation to docker-guard through an exec intercept", () => {
 		const docker = loadProfile().command_policies?.commands?.docker;
-		const last = docker?.intercept?.at(-1);
-		expect(last).toEqual({
-			args: [],
-			action: { type: "exec", command: ["$HOME/.pi/agent/bin/docker-guard"] },
-		});
+		// No fixed args: nono refuses $WORKDIR there ("not set in the environment"); the guard uses its cwd.
+		expect(docker?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/docker-guard"] } }]);
+	});
+
+	it("gives the docker command sandbox the project, ~/.docker and the checker", () => {
+		const sandbox = dockerSandbox(loadProfile().command_policies);
+		expect(sandbox.fs_read).toEqual(expect.arrayContaining(["$HOME/.docker", "$WORKDIR", "$HOME/.pi/agent/bin", "$HOME/.pi/agent/security"]));
+		expect(sandbox.fs_write).toEqual(["$WORKDIR"]);
+		const env = sandbox.environment as { allow_vars?: string[]; set_vars?: Record<string, string> };
+		expect(env.set_vars).toBeUndefined();
+		// DOCKER_HOST, DOCKER_CONTEXT, COMPOSE_FILE would point docker past the checker.
+		for (const v of env.allow_vars ?? []) expect(v).not.toMatch(/^(DOCKER|COMPOSE|\*)/);
+	});
+
+	it("binds the Docker socket only inside the docker command sandbox, per OS", () => {
+		const profile = loadProfile();
+		const mac = profile.platform_overrides?.macos?.command_policies;
+		const linux = profile.platform_overrides?.linux?.command_policies;
+		expect(dockerSandbox(mac).unix_socket_bind).toEqual(["$HOME/.docker/run/docker.sock"]);
+		expect(dockerSandbox(linux).unix_socket_bind).toEqual(["/var/run/docker.sock"]);
+		const session = [profile.filesystem ?? {}, ...Object.values(profile.platform_overrides ?? {}).map((o) => o.filesystem ?? {})];
+		for (const block of session) for (const field of GRANT_FIELDS) for (const e of block[field] ?? []) expect(entryPath(e)).not.toMatch(/docker/);
+	});
+
+	// Fallback after the keychain route failed (nono's shim refused osxkeychain's cwd): docker runs with
+	// DOCKER_CONFIG = a rendered copy without credsStore/credHelpers, so no credential helper and no keychain.
+	it("gives docker the rendered config folder and no credential helpers or keychain access", () => {
+		const profile = loadProfile();
+		expect(dockerSandbox(profile.command_policies).fs_read).toContain("$HOME/.pi/agent/sandbox-run/docker-config");
+		const text = JSON.stringify(profile);
+		expect(text).not.toMatch(/keychain_access|docker-credential|Library\/Containers/);
+		for (const os of ["macos", "linux"]) {
+			const commands = profile.platform_overrides?.[os]?.command_policies?.commands ?? {};
+			expect(Object.keys(commands), os).toEqual(["docker"]);
+			expect(commands.docker?.can_use, os).toBeUndefined();
+		}
 	});
 
 	it("denies .env and .env.* but re-allows reading the template suffixes (macOS rule)", () => {
@@ -365,16 +406,6 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 			expect(envDenied(name, patterns), name).toBe(true);
 		for (const name of ["CMUX_SOCKET_PATH", "CMUX_SOCKET", "CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_PANEL_ID", "PATH", "HOME"])
 			expect(envDenied(name, patterns), name).toBe(false);
-	});
-});
-
-describe("docker-guard stub", () => {
-	it("is executable (755) and refuses every call with exit 126", () => {
-		expect(fs.statSync(guardPath).mode & 0o777).toBe(0o755);
-		const res = spawnSync(guardPath, ["version"], { encoding: "utf8", timeout: 10_000 });
-		expect(res.status).toBe(126);
-		expect(res.stdout).toBe("");
-		expect(res.stderr.trim()).toBe("docker refused: docker-guard stub (step 3)");
 	});
 });
 
@@ -459,6 +490,30 @@ describe("scripts/nono-probe.sh", () => {
 		const src = fs.readFileSync(probePath, "utf8");
 		expect(src).toContain('if [ "$1" -le 500 ]');
 		expect(src).not.toMatch(/-le 300|<= 300 ms/);
+	});
+
+	it("has a --docker mode covering AC9-AC11 and the credential helper, with no stub left", () => {
+		const src = fs.readFileSync(probePath, "utf8");
+		for (const tag of ["AC9", "AC10 ", "AC10b", "AC10c", "AC11", "credential helper", "private registry"]) expect(src, tag).toContain(tag);
+		// The guard needs the rendered config; the probe renders it outside nono before the inner half.
+		expect(src).toContain("--render-docker-config");
+		expect(src).toMatch(/--docker\) MODE=docker_outer/);
+		expect(src).not.toMatch(/docker-guard stub|STUB_MESSAGE/);
+		// A launcher crash has no refusal text; "not refused" would count it as a PASS. AC10c must exit 0.
+		expect(src).not.toMatch(/check_not_refused/);
+		expect(src).toMatch(/check_ok "AC10c run /);
+		expect(src).toMatch(/check_ok "AC10c build /);
+		// The fixture lives in temp; a real project folder must work too.
+		expect(src).toContain("AC9 docker pull from the repo cwd");
+		// Both outer halves end with a SUMMARY line (normal probe and --docker).
+		expect(src.match(/echo "SUMMARY \$FAILS failed"/g)?.length).toBe(2);
+		// nono's PATH warning must not hide the real error; up to 3 lines are kept.
+		expect(src).toMatch(/err_lines\(\) \{[^}]*grep -v 'not found on PATH'[^}]*sed -n 1,3p/);
+		expect(src).not.toMatch(/\$err" \| sed -n 1p/);
+		// A guard that cannot start also prints "docker refused:"; that must not count as a policy refusal.
+		expect(src).toContain('GUARD_BROKEN="workdir unknown|checker not found|checker failed|node not found|real docker binary not found"');
+		// inspect and compose config output carries container secrets; the probe never runs them.
+		expect(src).not.toMatch(/docker (container )?inspect|compose[^\n]* config/);
 	});
 
 	it("rejects a missing audit root and unknown options", () => {
