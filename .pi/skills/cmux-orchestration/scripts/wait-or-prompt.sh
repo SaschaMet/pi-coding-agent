@@ -17,7 +17,7 @@ for _ in $(seq 1 36); do
   fi
   # A sandboxed worker that stopped or lost bash cannot signal. Anchor to line start (after the
   # TUI's left padding): this repo's sandbox files quote the same phrases mid-line, and a worker may display them.
-  if printf '%s\n' "$SCR" | grep -qE '^[[:space:]]*(NEEDS_UNSANDBOXED|NEEDS_DOMAIN): ' || printf '%s\n' "$SCR" | grep -qE '^[[:space:]]*(bash blocked: (sandbox|nono) unavailable|Refusing to run with the built-in defaults)'; then
+  if printf '%s\n' "$SCR" | grep -qE '^[[:space:]]*(NEEDS_UNSANDBOXED|NEEDS_DOMAIN|NEEDS_HUMAN): ' || printf '%s\n' "$SCR" | grep -qE '^[[:space:]]*(bash blocked: (sandbox|nono) unavailable|Refusing to run with the built-in defaults)'; then
     echo "SANDBOX STOP on $SURF"; printf '%s\n' "$SCR" | tail -15; exit 3
   fi
   # Idle without having signalled: a lost Enter, or the worker stopped early. Four idle slices in a row (about a minute) → report.

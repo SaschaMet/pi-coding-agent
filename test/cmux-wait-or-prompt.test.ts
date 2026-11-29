@@ -87,6 +87,12 @@ describe("wait-or-prompt.sh", () => {
         expect(res.stdout).toContain("SANDBOX STOP");
     });
 
+    it("exits 3 on a NEEDS_HUMAN line", () => {
+        const res = run(["tok", "surf"], { WS: "ws1", FAKE_SCREEN: "  NEEDS_HUMAN: install or fix nono — probe failed" });
+        expect(res.status).toBe(3);
+        expect(res.stdout).toContain("SANDBOX STOP");
+    });
+
     it("exits 3 on a 'bash blocked' line from either sandbox", () => {
         for (const line of ["  bash blocked: sandbox unavailable (srt missing)", "  bash blocked: nono unavailable (nono not found)"]) {
             const res = run(["tok", "surf"], { WS: "ws1", FAKE_SCREEN: line });
