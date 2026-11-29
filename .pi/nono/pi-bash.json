@@ -1,0 +1,64 @@
+{
+  "extends": "default",
+  "meta": {
+    "name": "pi-bash",
+    "version": "1.0.0",
+    "description": "Bash tool of Pi sessions"
+  },
+  "workdir": { "access": "readwrite" },
+  "security": { "capability_elevation": false, "signal_mode": "isolated" },
+  "groups": {
+    "include": [
+      "node_runtime",
+      "python_runtime",
+      "rust_runtime",
+      "git_config",
+      { "name": "user_caches_macos", "when": "macos" },
+      { "name": "user_caches_linux", "when": "linux" }
+    ],
+    "exclude": ["dangerous_commands", "dangerous_commands_macos", "dangerous_commands_linux"]
+  },
+  "filesystem": {
+    "allow": ["$TMPDIR", "/tmp", "/var/tmp", "$HOME/.npm", "$HOME/.cache", "$HOME/.cargo"],
+    "read": [
+      "$HOME/.pi/agent/bin",
+      "$HOME/.pi/agent/skills",
+      "$HOME/.pi/agent/skill-library",
+      "$HOME/.pi/agent/security",
+      "$HOME/.pi/agent/nono",
+      { "path": "$HOME/Projects", "when": "macos" },
+      { "path": "$HOME/Documents/Documents", "when": "macos" }
+    ],
+    "deny": [
+      "$HOME/.pi/agent/auth.json",
+      "$HOME/.pi/agent/models.json",
+      "$HOME/.claude/.credentials.json",
+      "$HOME/.config/gh"
+    ],
+    "unix_socket_dir_bind": ["$TMPDIR/tsx-$UID"],
+    "suppress_save_prompt": ["/"]
+  },
+  "linux": { "af_unix_mediation": "pathname" },
+  "unsafe_macos_seatbelt_rules": [
+    "(deny file-read-data file-write* (regex #\"/\\.env(\\.[^/]+)?$\"))",
+    "(allow file-read-data (regex #\"/\\.env\\.(example|sample|template|dist|defaults|vault)$\"))"
+  ],
+  "environment": {
+    "case_insensitive_vars": true,
+    "deny_vars": ["*TOKEN*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*API_KEY*", "*_KEY", "*CREDENTIAL*", "*AUTH*"]
+  },
+  "network": { "block": false },
+  "command_policies": {
+    "commands": {
+      "sudo": { "from": { "session": "deny" } },
+      "su": { "from": { "session": "deny" } },
+      "doas": { "from": { "session": "deny" } },
+      "docker": {
+        "from": { "session": { "sandbox": {} } },
+        "intercept": [
+          { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/docker-guard"] } }
+        ]
+      }
+    }
+  }
+}

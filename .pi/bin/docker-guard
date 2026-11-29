@@ -1,0 +1,4 @@
+#!/bin/bash
+# Refuse-all placeholder: nono routes every `docker` call here until the real checker lands.
+echo "docker refused: docker-guard stub (step 3)" >&2
+exit 126

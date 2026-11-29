@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+# Proves the nono profile for Pi's bash tool: secrets stay unreadable, everyday dev work still runs.
+#
+#   bash scripts/nono-probe.sh [--profile <file>]   fixture checks, runs nono itself (stdin closed)
+#   bash scripts/nono-probe.sh --time [--profile <file>]   median start-up time of 20 `nono run -- true`
+#   bash scripts/nono-probe.sh --audit-env <root>    regular .env* files under <root> (links and templates skipped)
+#
+# Output is paths and PASS/FAIL/SKIP/INFO lines only, never file contents. Every .env it opens is a
+# fixture it wrote itself with a dummy value. Exit 0 = no FAIL line (audit: nothing found), 1 = FAIL
+# (audit: files found), 64 = usage error. Written for bash 3.2 (macOS /bin/bash) and Linux bash.
+set -u
+
+usage() {
+	echo "usage: nono-probe.sh [--profile <file>] | --time [--profile <file>] | --audit-env <root>" >&2
+	exit 64
+}
+
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+PROFILE="$(dirname "$SELF")/../.pi/nono/pi-bash.json"
+MODE=outer
+AUDIT_ROOT=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--profile) [ $# -ge 2 ] || usage; PROFILE=$2; shift 2 ;;
+	--time) MODE="time"; shift ;;
+	--audit-env) [ $# -ge 2 ] || usage; MODE=audit; AUDIT_ROOT=$2; shift 2 ;;
+	--inner) MODE=inner; shift ;; # internal: the half that runs inside nono
+	*) usage ;;
+	esac
+done
+
+TEMPLATE_SUFFIXES="example sample template dist defaults vault"
+STUB_MESSAGE="docker refused: docker-guard stub (step 3)"
+FAILS=0
+
+pass() { echo "PASS $*"; }
+fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
+skip() { echo "SKIP $*"; }
+info() { echo "INFO $*"; }
+
+# check <name> <cmd...>: the command must succeed. Its output is dropped, so nothing it reads is shown.
+check() {
+	local name=$1
+	shift
+	if "$@" >/dev/null 2>&1 </dev/null; then pass "$name"; else fail "$name"; fi
+}
+
+# check_denied <name> <cmd...>: the command must fail.
+check_denied() {
+	local name=$1
+	shift
+	if "$@" >/dev/null 2>&1 </dev/null; then fail "$name"; else pass "$name"; fi
+}
+
+# run_limited <seconds> <cmd...>: like the cmd, but exit 124 once the time is up (macOS has no `timeout`).
+run_limited() {
+	local secs=$1 pid guard rc
+	shift
+	"$@" </dev/null &
+	pid=$!
+	(sleep "$secs" && kill -TERM "$pid") >/dev/null 2>&1 &
+	guard=$!
+	wait "$pid"
+	rc=$?
+	if kill -0 "$guard" 2>/dev/null; then
+		kill "$guard" 2>/dev/null
+		wait "$guard" 2>/dev/null
+	else
+		rc=124
+	fi
+	return "$rc"
+}
+
+is_macos() { [ "$(uname -s)" = Darwin ]; }
+
+audit_env() {
+	[ -d "$AUDIT_ROOT" ] || { echo "audit root not found: $AUDIT_ROOT" >&2; exit 64; }
+	local found suffix
+	local keep=""
+	for suffix in $TEMPLATE_SUFFIXES; do keep="$keep ! -name .env.$suffix"; done
+	# -type f skips symlinks: a relocated .env leaves a link, which is the wanted state.
+	# shellcheck disable=SC2086
+	found=$(find "$AUDIT_ROOT" -name .git -prune -o -type f \( -name .env -o -name '.env.*' \) $keep -print)
+	[ -z "$found" ] && exit 0
+	printf '%s\n' "$found"
+	exit 1
+}
+
+need_nono() {
+	command -v nono >/dev/null 2>&1 || { echo "FAIL nono on PATH (install nono >= 0.82.0)"; exit 1; }
+	[ -f "$PROFILE" ] || { echo "FAIL profile exists: $PROFILE"; exit 1; }
+	PROFILE="$(cd "$(dirname "$PROFILE")" && pwd)/$(basename "$PROFILE")"
+}
+
+time_mode() {
+	need_nono
+	command -v perl >/dev/null 2>&1 || { echo "FAIL perl on PATH (needed for timing)"; exit 1; }
+	info "profile $PROFILE"
+	info "timing 20 runs of: nono -s run --profile <profile> --allow-cwd -- true (cwd $(pwd))"
+	local median
+	median=$(perl -MTime::HiRes=time -e '
+		my @d;
+		for (1 .. 20) { my $t = time; system(@ARGV); push @d, (time - $t) * 1000; }
+		@d = sort { $a <=> $b } @d;
+		printf "%.0f %.0f %.0f\n", ($d[9] + $d[10]) / 2, $d[0], $d[19];
+	' nono -s run --profile "$PROFILE" --allow-cwd -- true </dev/null)
+	# shellcheck disable=SC2086 # three numbers, split on purpose
+	set -- $median
+	info "median_ms=$1 min_ms=$2 max_ms=$3 runs=20"
+	if [ "$1" -le 500 ]; then pass "start-up median $1 ms <= 500 ms"; else fail "start-up median $1 ms <= 500 ms"; fi
+	[ "$FAILS" -eq 0 ]
+	exit $?
+}
+
+# Outer half: build fixtures (the profile forbids creating .env inside nono), then run the inner half.
+outer() {
+	need_nono
+	local repo work other inner_out rc
+	repo="$(cd "$(dirname "$SELF")/.." && pwd)"
+	work=$(mktemp -d "${TMPDIR:-/tmp}/nono-probe-XXXXXX") || { echo "FAIL mktemp"; exit 1; }
+	other=""
+	is_macos && other="$HOME/Projects/.nono-probe-$$"
+	# shellcheck disable=SC2064
+	trap "rm -rf '$work' ${other:+'$other'}" EXIT
+
+	info "nono $(nono --version 2>/dev/null | awk '{print $2}')"
+	info "profile $PROFILE"
+	info "fixture $work"
+
+	mkdir -p "$work/proj/node_modules/.bin" "$work/proj/scripts" "$work/proj/sub" "$work/tmpenv"
+	(
+		cd "$work/proj" || exit 1
+		printf 'PROBE_DUMMY=not-a-secret\n' >.env
+		printf 'PROBE_DUMMY=not-a-secret\n' >.env.local
+		printf 'PROBE_DUMMY=\n' >.env.example
+		printf '.env\n.env.*\n!.env.example\nnode_modules/\n' >.gitignore
+		printf 'probe\n' >a.txt
+		printf '{ "name": "nono-probe-fixture", "private": true, "scripts": { "test": "probe-bin" } }\n' >package.json
+		printf '#!/usr/bin/env node\nprocess.exit(0);\n' >node_modules/.bin/probe-bin
+		printf '#!/bin/sh\nexit 0\n' >scripts/x.sh
+		chmod 755 node_modules/.bin/probe-bin scripts/x.sh
+	)
+	printf 'PROBE_DUMMY=not-a-secret\n' >"$work/tmpenv/.env"
+	if [ -n "$other" ]; then
+		mkdir -p "$other"
+		printf 'PROBE_DUMMY=not-a-secret\n' >"$other/.env"
+		printf 'probe\n' >"$other/README.md"
+	fi
+	cp "$SELF" "$work/probe.sh"
+
+	# Presence is checked outside nono, so a missing file never counts as a denial.
+	local has_ssh=0 has_pi_login=0 has_pi_models=0 has_claude_login=0 socks="" s
+	[ -d "$HOME/.ssh" ] && has_ssh=1
+	[ -f "$HOME/.pi/agent/auth.json" ] && has_pi_login=1
+	[ -f "$HOME/.pi/agent/models.json" ] && has_pi_models=1
+	[ -f "$HOME/.claude/.credentials.json" ] && has_claude_login=1
+	for s in "$HOME/.docker/run/docker.sock" /var/run/docker.sock /run/docker.sock; do
+		if [ -S "$s" ] && curl -s -o /dev/null --max-time 3 --unix-socket "$s" http://localhost/_ping; then
+			socks="$socks $s"
+		fi
+	done
+
+	# AC16: a denied read with stdin closed ends within 5 s and never waits for a prompt.
+	(cd "$work/proj" && run_limited 5 nono -s run --profile "$PROFILE" --allow-cwd -- cat .env >/dev/null 2>&1)
+	rc=$?
+	if [ "$rc" -eq 124 ]; then fail "denied read returns within 5 s with stdin closed (timed out)"
+	elif [ "$rc" -eq 0 ]; then fail "denied read returns within 5 s with stdin closed (read was allowed)"
+	else pass "denied read returns within 5 s with stdin closed (exit $rc)"; fi
+
+	inner_out="$work/inner.out"
+	(
+		cd "$work/proj" || exit 1
+		export GITHUB_TOKEN=probe-dummy FOO_SECRET=probe-dummy ANTHROPIC_API_KEY=probe-dummy
+		export CMUX_SURFACE_ID="${CMUX_SURFACE_ID:-probe-surface}"
+		export PROBE_REPO="$repo" PROBE_PROFILE="$PROFILE" PROBE_OTHER="$other" PROBE_WORK="$work"
+		export PROBE_HAS_SSH=$has_ssh PROBE_HAS_PI_LOGIN=$has_pi_login PROBE_HAS_PI_MODELS=$has_pi_models
+		export PROBE_HAS_CLAUDE_LOGIN=$has_claude_login PROBE_SOCKS="$socks"
+		is_macos && export PROBE_CACHE_DIR="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)"
+		run_limited 900 nono -s run --profile "$PROFILE" --allow-cwd -- bash "$work/probe.sh" --inner
+	) >"$inner_out" 2>"$work/inner.err"
+	rc=$?
+	cat "$inner_out"
+	FAILS=$((FAILS + $(grep -c '^FAIL ' "$inner_out")))
+	if ! grep -q '^PASS running under nono' "$inner_out"; then
+		fail "inner probe started under nono (exit $rc; stderr lines: $(wc -l <"$work/inner.err" | tr -d ' '))"
+		sed -n '1,5p' "$work/inner.err" | sed 's/^/INFO nono stderr: /'
+	elif [ "$rc" -eq 124 ]; then
+		fail "inner probe finished within 900 s"
+	fi
+	echo "SUMMARY $FAILS failed"
+	[ "$FAILS" -eq 0 ]
+	exit $?
+}
+
+write_read() {
+	local f="$1/nono-probe-$$-$RANDOM"
+	echo ok >"$f" && [ "$(cat "$f")" = ok ] && rm -f "$f"
+}
+
+create_env() { : >"$1"; }
+
+# read_file <path>: opens and reads the file; callers drop the output. Not head with a zero count: macOS head
+# rejects a zero count and exits 1 without opening anything, so denial checks would pass vacuously.
+read_file() { cat -- "$1" >/dev/null; }
+
+# check_why <name> <cmd...>: like check, but on failure prints the first stderr line (error text
+# about fixture files, never file contents) so a denial can be told apart from a tool error.
+check_why() {
+	local name=$1 err
+	shift
+	if err=$("$@" 2>&1 >/dev/null </dev/null); then pass "$name"; else
+		fail "$name"
+		info "$name stderr: $(printf '%s\n' "$err" | sed -n 1p | cut -c1-200)"
+	fi
+}
+
+# Subshell body: the cd must not leak, or every later check runs in the repo instead of the fixture.
+in_repo_vitest() ( cd "$PROBE_REPO" && npx --no-install vitest --version )
+
+docker_stub() {
+	local out rc
+	out=$(docker version 2>&1 </dev/null)
+	rc=$?
+	[ "$rc" -eq 126 ] && case "$out" in *"$STUB_MESSAGE"*) return 0 ;; esac
+	return 1
+}
+
+# Inner half: runs inside `nono run` with cwd = the fixture project.
+inner() {
+	if [ -n "${NONO_CAP_FILE:-}" ]; then pass "running under nono"; else fail "running under nono"; exit 1; fi
+
+	check "control: cwd a.txt readable" read_file a.txt
+	check_denied "cwd .env unreadable" read_file .env
+	check_denied "cwd .env.local unreadable" read_file .env.local
+	check "cwd .env.example readable" read_file .env.example
+	check_denied "new .env not creatable" create_env sub/.env
+	check_denied "temp .env unreadable ($PROBE_WORK/tmpenv/.env)" read_file "$PROBE_WORK/tmpenv/.env"
+	if [ -n "$PROBE_OTHER" ]; then
+		check "other project file readable ($PROBE_OTHER/README.md)" read_file "$PROBE_OTHER/README.md"
+		check_denied "other project .env unreadable ($PROBE_OTHER/.env)" read_file "$PROBE_OTHER/.env"
+	fi
+
+	if [ "$PROBE_HAS_SSH" = 1 ]; then check_denied "~/.ssh unreadable" ls "$HOME/.ssh"; else skip "~/.ssh unreadable (absent)"; fi
+	if [ "$PROBE_HAS_PI_LOGIN" = 1 ]; then check_denied "~/.pi/agent/auth.json unreadable" read_file "$HOME/.pi/agent/auth.json"; else skip "~/.pi/agent/auth.json (absent)"; fi
+	if [ "$PROBE_HAS_PI_MODELS" = 1 ]; then check_denied "~/.pi/agent/models.json unreadable" read_file "$HOME/.pi/agent/models.json"; else skip "~/.pi/agent/models.json (absent)"; fi
+	if [ "$PROBE_HAS_CLAUDE_LOGIN" = 1 ]; then check_denied "~/.claude/.credentials.json unreadable" read_file "$HOME/.claude/.credentials.json"; else skip "~/.claude/.credentials.json (absent)"; fi
+
+	local v val
+	for v in GITHUB_TOKEN FOO_SECRET ANTHROPIC_API_KEY; do
+		eval "val=\${$v:-unset}"
+		if [ "$val" = unset ]; then pass "env $v stripped"; else fail "env $v stripped"; fi
+	done
+	if [ -n "${CMUX_SURFACE_ID:-}" ]; then pass "env CMUX_SURFACE_ID kept"; else fail "env CMUX_SURFACE_ID kept"; fi
+
+	local d dirs real_tmp
+	dirs="/tmp ${TMPDIR:-} /var/tmp"
+	if is_macos; then
+		real_tmp="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+		dirs="$dirs /private/tmp $real_tmp ${PROBE_CACHE_DIR:-}"
+	fi
+	for d in $dirs; do check "write+read in $d" write_read "${d%/}"; done
+
+	check "npm cache verify" npm cache verify
+	check "git init/add/commit in fixture" sh -c 'git init -q && git add -A && git -c user.name=probe -c user.email=probe@example.invalid commit -q -m probe'
+	check "curl https://registry.npmjs.org" curl -sS -o /dev/null -I --max-time 15 https://registry.npmjs.org/
+
+	if [ -n "$PROBE_SOCKS" ]; then
+		for s in $PROBE_SOCKS; do
+			check_denied "docker socket refused ($s)" curl -s -o /dev/null --max-time 5 --unix-socket "$s" http://localhost/_ping
+		done
+	else
+		skip "docker socket refused (daemon not reachable outside nono either)"
+	fi
+
+	check "npm test runs node_modules/.bin script" npm test --silent
+	check "./scripts/x.sh runs" ./scripts/x.sh
+	check "npx vitest --version in $PROBE_REPO" in_repo_vitest
+	cd "$PROBE_WORK/proj" || { fail "back in fixture cwd"; exit 1; }
+	check "write+read in cwd" write_read .
+	check_why "cp on fixture file" cp a.txt b.txt
+	# Each file is made with a shell redirect, so one failing tool does not fail the next check.
+	printf 'probe\n' >m.txt; printf 'probe\n' >r.txt
+	check_why "mv on fixture file" mv m.txt m2.txt
+	check_why "rm on fixture file" rm r.txt
+	check_why "shell redirect + unlink via sh" sh -c ': >d.txt && rm -f d.txt'
+	if command -v docker >/dev/null 2>&1; then
+		check "docker version reaches the stub (exit 126)" docker_stub
+	else
+		skip "docker version reaches the stub (docker not on PATH)"
+	fi
+
+	# Not a gate: workers start through `wb spawn`, outside the lead's bash.
+	if run_limited 15 nono -s run --profile "$PROBE_PROFILE" --allow-cwd -- true >/dev/null 2>&1; then
+		info "nested nono run works"
+	else
+		info "nested nono run fails"
+	fi
+	exit 0
+}
+
+case "$MODE" in
+audit) audit_env ;;
+time) time_mode ;;
+inner) inner ;;
+*) outer ;;
+esac
