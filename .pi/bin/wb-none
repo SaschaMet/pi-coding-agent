@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Fail-safe backend: with no workbench, a pane verb must not guess a target.
+echo "wb: no workbench (run inside a workbench app or set WB_BACKEND)" >&2
+exit 69

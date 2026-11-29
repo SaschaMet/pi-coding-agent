@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# cmux backend: maps wb verbs to cmux argv. Exit: 0 ok · 64 usage · 69 no workbench
+set -euo pipefail
+
+need_target() {   # validate before any cmux call: an empty target would hit the focused pane
+  [ -n "${1:-}" ] || { echo "wb: missing target handle" >&2; exit 64; }
+}
+
+workspace() {
+  if [ -n "${CMUX_WORKSPACE_ID:-}" ]; then echo "$CMUX_WORKSPACE_ID"; return; fi
+  local ws
+  ws=$(cmux identify --json | jq -r .caller.workspace_ref)
+  # Without a workspace cmux resolves refs against the focused one, which may be the user's.
+  if [ -z "$ws" ] || [ "$ws" = null ]; then echo "wb: no cmux workspace" >&2; exit 69; fi
+  echo "$ws"
+}
+
+# cmux echoes "OK surface:.. workspace:.." for mutating verbs; wb stdout carries only data (handles, screens).
+verb="${1:-}"; [ $# -gt 0 ] && shift
+case "$verb" in
+  whoami)
+    echo "backend: cmux"
+    echo "handle: $(cmux identify --json | jq -r .caller.surface_ref)"
+    ;;
+  spawn)
+    lead=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --title) shift; [ $# -eq 0 ] || shift ;;   # accepted for backend parity; cmux has no stable rename verb for a split
+        --lead) lead=1; shift ;;
+        --) shift; break ;;
+        *) echo "wb: spawn: unknown option $1" >&2; exit 64 ;;
+      esac
+    done
+    [ $# -gt 0 ] || { echo "wb: spawn: command required after --" >&2; exit 64; }
+    ws=$(workspace)
+    caller="${CMUX_SURFACE_ID:-}"
+    if [ -n "$caller" ]; then
+      out=$(cmux new-split right --surface "$caller" --workspace "$ws" --json)
+    else
+      out=$(cmux new-surface --workspace "$ws" --json)
+    fi
+    handle=$(printf '%s' "$out" | jq -r .surface_ref)
+    [ -n "$handle" ] && [ "$handle" != null ] || { echo "wb: spawn: no handle returned" >&2; exit 1; }
+    # Split surfaces are bare shells, so the variables and command are typed in. Workers get no
+    # lead status and no pi hooks; a lead keeps WB_WORKER unset so it may drive panes itself.
+    prefix="CMUX_PI_HOOKS_DISABLED=1"
+    [ "$lead" = 1 ] || prefix="WB_WORKER=1 $prefix"
+    cmdline="$prefix$(printf ' %q' "$@")"
+    cmux send --workspace "$ws" --surface "$handle" "$cmdline" >/dev/null
+    cmux send-key --workspace "$ws" --surface "$handle" enter >/dev/null
+    echo "$handle"
+    ;;
+  send)
+    need_target "${1:-}"
+    [ $# -ge 2 ] || { echo "wb: send: text required" >&2; exit 64; }
+    ws=$(workspace)
+    cmux send --workspace "$ws" --surface "$1" "$2" >/dev/null
+    ;;
+  key)
+    need_target "${1:-}"
+    case "${2:-}" in enter|ctrl+c) ;; *) echo "wb: key: enter or ctrl+c" >&2; exit 64 ;; esac
+    ws=$(workspace)
+    cmux send-key --workspace "$ws" --surface "$1" "$2" >/dev/null
+    ;;
+  read)
+    need_target "${1:-}"
+    h="$1"; shift; lines=40
+    if [ "${1:-}" = "--lines" ]; then
+      case "${2:-}" in ""|*[!0-9]*) echo "wb: read: --lines needs a number" >&2; exit 64 ;; esac
+      lines="$2"
+    fi
+    ws=$(workspace)
+    cmux read-screen --workspace "$ws" --surface "$h" --lines "$lines"
+    ;;
+  close)
+    need_target "${1:-}"
+    ws=$(workspace)
+    cmux close-surface --workspace "$ws" --surface "$1" >/dev/null
+    ;;
+  list)
+    cmux tree --all --json
+    ;;
+  *)
+    echo "usage: wb <whoami|spawn|send|key|read|close|list|signal|wait> ..." >&2
+    exit 64
+    ;;
+esac

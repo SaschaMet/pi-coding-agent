@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Usage: wb-wait <token> <handle> [--timeout S]
+# Exit: 0 signalled · 1 timeout · 2 approval prompt · 3 sandbox stop · 4 idle · 64 usage
+set -u
+here=$(dirname "$0")
+usage() { echo "usage: wb wait <token> <handle> [--timeout S]" >&2; exit 64; }
+
+[ $# -ge 2 ] || usage
+TOKEN=$1; HANDLE=$2; shift 2
+TIMEOUT=540   # stays under the 600 s bash tool limit; exit 1, then wait again in a new call
+if [ "${1:-}" = "--timeout" ]; then
+  case "${2:-}" in ""|*[!0-9]*) usage ;; esac
+  TIMEOUT=$2; shift 2
+fi
+[ $# -eq 0 ] || usage
+case "$TOKEN" in ""|*[!A-Za-z0-9._-]*) echo "wb: bad token" >&2; exit 64 ;; esac
+[ -n "$HANDLE" ] || usage
+
+if [ -n "${WB_SIGNAL_DIR:-}" ]; then DIR=$WB_SIGNAL_DIR
+else
+  BASE="${TMPDIR:-${XDG_RUNTIME_DIR:-}}"
+  [ -n "$BASE" ] || { echo "wb: TMPDIR and XDG_RUNTIME_DIR unset" >&2; exit 64; }
+  DIR="$BASE/pi-reports/.signals"
+fi
+FILE="$DIR/$TOKEN"
+
+# Test hooks: defaults are a 1 s file poll and a 15 s screen read.
+POLL_MS=${WB_WAIT_POLL_MS:-1000}
+SCREEN_MS=${WB_WAIT_SCREEN_MS:-15000}
+case "$POLL_MS$SCREEN_MS" in *[!0-9]*|"") echo "wb: bad WB_WAIT_* value" >&2; exit 64 ;; esac
+[ "$POLL_MS" -gt 0 ] || POLL_MS=1000
+POLL_S=$(awk -v ms="$POLL_MS" 'BEGIN { printf "%.3f", ms / 1000 }')
+EVERY=$(( (SCREEN_MS + POLL_MS - 1) / POLL_MS )); [ "$EVERY" -ge 1 ] || EVERY=1
+
+IDLE=0; TICK=0; START=$SECONDS
+while :; do
+  if [ -e "$FILE" ]; then rm -f "$FILE"; exit 0; fi
+  [ $((SECONDS - START)) -lt "$TIMEOUT" ] || exit 1
+  sleep "$POLL_S"
+  TICK=$((TICK + 1))
+  [ $((TICK % EVERY)) -eq 0 ] || continue
+  SCR=$(bash "$here/wb" read "$HANDLE" --lines 40); rc=$?
+  [ "$rc" -ne 69 ] || exit 69
+  if printf '%s\n' "$SCR" | grep -qE 'Allow .*\?|Do you want to proceed|Trust project folder|→ Yes'; then
+    echo "PROMPT on $HANDLE"; printf '%s\n' "$SCR" | tail -15; exit 2
+  fi
+  # A sandboxed worker that stopped or lost bash cannot signal. Anchored to line start (after the
+  # TUI's left padding): this repo's sandbox files quote the same phrases mid-line, and a worker may display them.
+  if printf '%s\n' "$SCR" | grep -qE '^[[:space:]]*(NEEDS_UNSANDBOXED|NEEDS_DOMAIN): ' || printf '%s\n' "$SCR" | grep -qE '^[[:space:]]*(bash blocked: sandbox unavailable|Refusing to run with the built-in defaults)'; then
+    echo "SANDBOX STOP on $HANDLE"; printf '%s\n' "$SCR" | tail -15; exit 3
+  fi
+  # Idle without a signal: a lost Enter, or the worker stopped early. Four idle reads in a row → report.
+  if printf '%s\n' "$SCR" | grep -qE 'Working…|Thinking…'; then IDLE=0; else IDLE=$((IDLE + 1)); fi
+  if [ "$IDLE" -ge 4 ]; then echo "IDLE on $HANDLE"; printf '%s\n' "$SCR" | tail -15; exit 4; fi
+done
