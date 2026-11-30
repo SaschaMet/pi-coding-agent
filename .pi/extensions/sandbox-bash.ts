@@ -19,6 +19,7 @@ import { runGitWorktree } from "./lib/git-worktree.ts";
 import {
 	buildSessionProfile,
 	canonicalPath,
+	checkLeadGrant,
 	commandOnPath,
 	defaultBaseProfilePath,
 	defaultPiLocalPath,
@@ -27,6 +28,10 @@ import {
 	gitMaintenanceOff,
 	gitPointerLiterals,
 	gitWriteDenyRules,
+	isBotSession,
+	leadEvidence,
+	leadGrantLines,
+	type LeadGrant,
 	linkedWorktreeGitWrites,
 	loadPiLocal,
 	NONO_MIN_VERSION,
@@ -39,6 +44,8 @@ import {
 	type SessionProfileInput,
 	sameRealPath,
 	sessionSockets,
+	staleLeadGrants,
+	tmpDotenvDir,
 	startFolderAccess,
 	versionAtLeast,
 	type WorkdirAccess,
@@ -55,6 +62,10 @@ const GUIDELINE =
 // The `sandbox OFF` prefix is a contract: the cmux one-shot recipe verifies a pane by it.
 const OFF_MESSAGE = "sandbox OFF: bash runs unsandboxed this session (--no-sandbox)";
 const RELOCATE_COMMAND = "bash scripts/server-env-relocate.sh --apply";
+const GRANT_ALLOW = "Allow for this session";
+const GRANT_DENY = "Deny";
+// Pi's native dialog timeout: an unanswered prompt closes as "no answer".
+const GRANT_PROMPT_TIMEOUT_MS = 120_000;
 
 type Json = Record<string, unknown>;
 
@@ -87,6 +98,18 @@ type Active = Extract<State, { kind: "active" }>;
 
 const baseProfilePath = defaultBaseProfilePath;
 const piLocalPath = defaultPiLocalPath;
+
+function safely<T>(read: () => T, fallback: T): T {
+	try {
+		return read();
+	} catch {
+		return fallback;
+	}
+}
+
+function grantResult(text: string, grantPath: string) {
+	return { content: [{ type: "text" as const, text }], details: { path: grantPath } };
+}
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -128,7 +151,8 @@ function describeState(state: State): Report | undefined {
 	if (state.kind === "blocked") return { status: "bash blocked: nono unavailable", notice: blockedMessage(state.reason), level: "error" };
 	if (state.kind !== "active") return undefined;
 	const noAccess = state.input.access === "none" ? ", no project access" : "";
-	return { status: `sandbox: nono${noAccess}`, level: "warning", extraNotices: state.warnings };
+	const grants = state.input.leadGrants?.length ? ` +${state.input.leadGrants.length} grants` : "";
+	return { status: `sandbox: nono${noAccess}${grants}`, level: "warning", extraNotices: state.warnings };
 }
 
 // SANDBOX_RUNTIME=1 lets an agent's skill check see the sandbox; nono enforces the real rules.
@@ -213,7 +237,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		label: "bash (sandboxed)",
 		promptGuidelines: [...(inner.promptGuidelines ?? []), GUIDELINE],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const current = refreshPointerLiterals(await refreshOrcaAccess(checkProfileFile(await currentState(), ctx), ctx), ctx);
+			const current = await refreshed(ctx);
 			if (current.kind === "blocked") throw new Error(blockedMessage(current.reason));
 			return counted(() => inner.execute(toolCallId, params, signal, onUpdate, ctx));
 		},
@@ -272,7 +296,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("user_bash", async (_event, ctx) => {
-		const current = refreshPointerLiterals(await refreshOrcaAccess(checkProfileFile(await currentState(), ctx), ctx), ctx);
+		const current = await refreshed(ctx);
 		if (current.kind === "off") return undefined;
 		if (current.kind === "active") return { operations: sandboxedOperations(current) };
 		const reason = current.kind === "blocked" ? current.reason : "sandbox not ready";
@@ -365,6 +389,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			local,
 			extraAllow,
 			gitRules,
+			realTmpdir: tmpDotenvDir(process.platform, canonicalPath(os.tmpdir()), canonicalPath(ctx.cwd)),
 			secretsEnvDir: process.platform === "linux" ? path.join(home, ".secrets", "env", path.basename(ctx.cwd)) : undefined,
 			commandPresent: (name) => commandOnPath(name, process.env.PATH ?? ""),
 		};
@@ -484,7 +509,9 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		}
 		try {
 			const input = { ...current.input, orca: accepted ? orca : undefined };
-			const rejectedOrca = accepted ? (orca ? undefined : current.rejectedOrca) : key;
+			// A passing probe clears the memory; a missing access keeps it; a failed probe records this one.
+			let rejectedOrca = accepted ? undefined : key;
+			if (accepted && !orca) rejectedOrca = current.rejectedOrca;
 			writeProfile(current.profilePath, current.base, input);
 			state = { ...current, input, rejectedOrca };
 			return state;
@@ -511,16 +538,136 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	// A sibling file, so commands keep running on the live profile until the new one has passed.
-	async function probeProfile(active: Active, input: SessionProfileInput): Promise<boolean> {
-		const probePath = `${active.profilePath}.probe`;
+	async function probeProfileCode(active: Active, input: SessionProfileInput): Promise<number> {
+		// Own name per probe: a parallel probe must never test (or delete) this one's file.
+		const probePath = `${active.profilePath}.${randomBytes(6).toString("hex")}.probe`;
 		try {
 			writeProfile(probePath, active.base, input);
 			const probe = await pi.exec("/bin/bash", ["-c", wrapCommand("true", probePath, active.nonoPath)], { cwd: active.cwd, timeout: PROBE_TIMEOUT_MS });
-			return probe.code === 0;
+			return probe.code;
 		} finally {
 			fs.rmSync(probePath, { force: true });
 		}
 	}
+
+	async function probeProfile(active: Active, input: SessionProfileInput): Promise<boolean> {
+		return (await probeProfileCode(active, input)) === 0;
+	}
+
+	const realPath = (p: string) => fs.realpathSync.native(p);
+
+	// A grant's real path is checked again before every command: nono follows symlinks on each run, so a
+	// swapped link would otherwise carry the grant to a new target. Runs before any probe or command.
+	function refreshLeadGrants(snapshot: State, ctx: ExtensionContext | undefined): State {
+		if (snapshot.kind !== "active" || !snapshot.input.leadGrants?.length) return snapshot;
+		let current: Active = snapshot;
+		if (state !== snapshot) {
+			if (state.kind !== "active" || state.profilePath !== snapshot.profilePath) return blocked("sandbox is restarting");
+			current = state;
+		}
+		const grants = current.input.leadGrants ?? [];
+		const stale = staleLeadGrants(grants, realPath);
+		if (stale.length === 0) return current;
+		const input = { ...current.input, leadGrants: grants.filter((g) => !stale.includes(g)) };
+		try {
+			writeProfile(current.profilePath, current.base, input);
+		} catch (error) {
+			state = blocked(`cannot drop a changed lead grant: ${errorMessage(error)}`);
+			if (ctx) report(ctx);
+			return state;
+		}
+		state = { ...current, input };
+		for (const g of stale) {
+			const notice = `sandbox grant dropped: the real path of ${g.path} changed`;
+			ctx?.ui?.notify(notice, "warning");
+			if (!ctx?.hasUI) process.stderr.write(`${notice}\n`);
+		}
+		updateStatus(ctx);
+		return state;
+	}
+
+	async function refreshed(ctx: ExtensionContext | undefined): Promise<State> {
+		// Lead grants last: the Orca refresh may await a probe, and a link swapped meanwhile must not reach nono.
+		return refreshLeadGrants(refreshPointerLiterals(await refreshOrcaAccess(checkProfileFile(await currentState(), ctx), ctx), ctx), ctx);
+	}
+
+	// Only the footer: report() would repeat the start warnings.
+	function updateStatus(ctx: ExtensionContext | undefined): void {
+		const line = describeState(state);
+		if (line) ctx?.ui?.setStatus(STATUS_KEY, line.status);
+	}
+
+	const oneLine = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, 200);
+
+	// The live profile is only ever one that passed a probe: if another command rewrote it during the
+	// probe, the new one is probed again before it is written.
+	async function commitProbedGrant(start: Active, next: LeadGrant): Promise<Active> {
+		let current = start;
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const input = { ...current.input, leadGrants: [...(current.input.leadGrants ?? []), next] };
+			const code = await probeProfileCode(current, input).catch((error: unknown) => {
+				throw new Error(`refused: nono probe could not run (${errorMessage(error)})`);
+			});
+			if (code !== 0) throw new Error(`refused: nono rejected the profile (exit ${code})`);
+			if (state === current) {
+				writeProfile(current.profilePath, current.base, input);
+				return { ...current, input };
+			}
+			if (state.kind !== "active" || state.profilePath !== current.profilePath) throw new Error("NEEDS_HUMAN: the sandbox restarted during the grant; call sandbox_grant again");
+			current = state;
+		}
+		throw new Error("refused: the profile kept changing during the probe; call sandbox_grant again");
+	}
+
+	async function grantRead(params: { path: string; reason: string }, ctx: ExtensionContext) {
+		if (process.platform !== "darwin") throw new Error("NEEDS_HUMAN: sandbox_grant is not available on Linux");
+		const home = os.homedir();
+		const lead = leadEvidence({
+			env: process.env,
+			cwd: ctx.cwd,
+			home,
+			hasUI: ctx.hasUI,
+			mode: ctx.mode,
+			tools: safely(() => pi.getAllTools(), []),
+			systemPrompt: safely(() => ctx.getSystemPrompt(), undefined),
+		});
+		if (!lead.ok) throw new Error(`NEEDS_LEAD: ${lead.missing}`);
+		const current = await refreshed(ctx);
+		if (current.kind !== "active") {
+			throw new Error(`NEEDS_HUMAN: the sandbox is not active (${current.kind === "blocked" ? current.reason : current.kind})`);
+		}
+		const check = checkLeadGrant({ path: params.path }, { home, env: process.env, realpath: realPath, exists: fs.existsSync });
+		if (!check.ok) throw new Error(`refused: ${check.reason}`);
+		const grants = current.input.leadGrants ?? [];
+		if (grants.some((g) => g.path === check.path)) return grantResult(`already granted ${check.path}`, check.path);
+		const next: LeadGrant = { path: check.path, reason: oneLine(params.reason) };
+		if (isBotSession(process.env, ctx.cwd, home)) {
+			const choice = await ctx.ui.select(
+				`Allow this bot session to read ${next.path} from bash?\n\nReason: ${next.reason}\nCWD: ${ctx.cwd}`,
+				[GRANT_ALLOW, GRANT_DENY],
+				{ timeout: GRANT_PROMPT_TIMEOUT_MS },
+			);
+			if (choice !== GRANT_ALLOW) throw new Error(`NEEDS_OWNER: the owner did not allow reading ${next.path} (denied, timed out, or no answer)`);
+		}
+		state = await commitProbedGrant(current, next);
+		ctx.ui.notify(`sandbox grant: bash may now read ${next.path} (${next.reason})`, "warning");
+		updateStatus(ctx);
+		pi.appendEntry("sandbox-grant", { path: next.path, reason: next.reason, at: new Date().toISOString() });
+		return grantResult(`granted read ${next.path}`, next.path);
+	}
+
+	pi.registerTool({
+		name: "sandbox_grant",
+		label: "sandbox grant (lead only)",
+		description:
+			"Lead only, macOS. Call only for a path named in an `Operation not permitted` you just read and the task needs. Read-only, bash-only, until the session ends.",
+		promptGuidelines: ["Call sandbox_grant only for a path named in an `Operation not permitted` you just read and that the task needs; a grant is read-only and readable from bash only."],
+		executionMode: "sequential",
+		parameters: Type.Object({ path: Type.String(), reason: Type.String({ minLength: 3 }) }, { additionalProperties: false }),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			return grantRead(params, ctx);
+		},
+	});
 
 	function report(ctx: ExtensionContext): void {
 		const line = describeState(state);
@@ -576,6 +723,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 				s.local ? `pi-local.json: loaded ${s.localFile}` : `pi-local.json: not present (${s.localFile})`,
 				...localPaths.map((p) => `  ${p}`),
 				s.docker.ok ? `Docker config: rendered (${s.docker.detail})` : `Docker config: not rendered: ${s.docker.detail}`,
+				...leadGrantLines(s.input.leadGrants ?? []),
 				`Git write-protect: ${s.input.gitRules.length > 0 ? `${s.input.gitRules.length} rules (macOS)` : "none"}`,
 				"Denied path? nono why --self --path <path> --op read",
 			];

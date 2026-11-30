@@ -187,16 +187,28 @@ Default policy:
 | Area | Allowed | Denied |
 | --- | --- | --- |
 | Network | Everything (no deny list: a deny list would switch nono to proxy mode and block direct connections) | — |
-| Read | The project, temp folders, caches, `~/.pi/agent/{bin,skills,skill-library,security,nono}`, and on macOS `~/Projects`, the Obsidian vault and `~/Library/Preferences` | `~/.ssh`, `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`, `~/.secrets`, dot-env files (macOS: any `.env*` path except the `.example`-style suffixes; Linux: Landlock cannot deny inside a granted folder, so server dot-env files live under `~/.secrets/env/` behind symlinks) |
+| Read | The project, temp folders, caches, `~/.pi/agent/{bin,skills,skill-library,security,nono,npm/node_modules,extensions,local-packages}`, and on macOS `~/Projects`, the Obsidian vault and `~/Library/Preferences` | `~/.ssh`, `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`, `~/.secrets`, dot-env files (macOS: any `.env*` path except the `.example`-style suffixes and, for tests, files under the real temp folder; Linux: Landlock cannot deny inside a granted folder, so server dot-env files live under `~/.secrets/env/` behind symlinks) |
 | Write | The project, `$TMPDIR`, `/tmp`, `/var/tmp`, `~/.pi-sandbox` (npm and Playwright caches) | `.git/config`, `.git/hooks` and git pointer files (macOS), everything outside the grants |
 | Env vars | Everything else | Names matching `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `_KEY`, `CREDENTIAL`, `AUTH` (except `CMUX_*`, `SSH_AUTH_SOCK`) |
 | Unix sockets | cmux's socket (lead or worker), `$TMPDIR/tsx-<uid>/` (tsx IPC for tests) | All others, including the Docker socket |
 | Commands | `docker` only through `docker-guard` | `sudo`, `su`, `doas`; nono's default `dangerous_commands` groups are excluded so `rm`, `mv`, `cp`, `npm` run |
 | Other | — | No SSH agent socket, so no `git push` or SSH `fetch` from an agent |
 
-The file tools follow the same read rule: a path bash may read, `read`, `grep`, `find` and `ls` may read without a prompt. Targets outside it keep the guard's prompt (TUI) or block (no UI). Dot-env files, credential paths and `~/.secrets` are refused by `security-guard`.
+The file tools follow the same read rule for the profile: a path the profile lets bash read, `read`, `grep`, `find` and `ls` may read without a prompt. Targets outside it keep the guard's prompt (TUI) or block (no UI). A path a lead granted with `sandbox_grant` is readable from bash only; the file tools do not follow it. Dot-env files, credential paths and `~/.secrets` are refused by `security-guard`.
 
-Per-machine extras: the human creates `~/.config/nono/pi-local.json` with extra `read`/`allow` paths. Grants only: a `deny` removal, a command policy or invalid JSON blocks bash. An agent never writes it. The old `--sandbox-grant` presets and `sandbox.json` domain lists were srt-only; the flag is ignored with a warning.
+Per-machine extras: the human creates `~/.config/nono/pi-local.json` with extra `read`, `allow` and `write` paths (and their `*_file` variants). Grants only: a `deny` removal, a command policy or invalid JSON blocks bash. An agent never writes it. The old `--sandbox-grant` presets and `sandbox.json` domain lists were srt-only; the flag is ignored with a warning.
+
+### Lead grants (`sandbox_grant`)
+
+The `sandbox_grant {path, reason}` tool (registered only in `sandbox-bash.ts`) adds one read path to the calling session's own profile until the session ends (the next `session_start` or shutdown). macOS only: on Linux it answers `NEEDS_HUMAN: sandbox_grant is not available on Linux`. `~/.config/nono/pi-local.json` stays human-owned.
+
+- Who: a lead, proven by presence, never by absence. Needed: an interactive UI, no worker marker (`WB_WORKER=1`, a non-`term_` `ORCA_TERMINAL_HANDLE`, `CMUX_PI_HOOKS_DISABLED=1`), the session's own `Agent` tool coming from the pi-subagents extension (a subagent's `Agent` is injected as `<sdk:Agent>`, and the extension returns early inside child sessions), no subagent tag in the system prompt, and the Pi TUI or Orca lead markers. A missing proof answers `NEEDS_LEAD: <missing proof>`.
+- Bots (start folder in a bot home, or `ORCA_BOT_TOOLS_TOKEN` in Pi's environment) get an owner prompt, `Allow for this session` / `Deny`, with a 120 s timeout; anything but Allow answers `NEEDS_OWNER`.
+- Never granted, nor any folder that holds one: credential homes and files from `.pi/security/policy.ts`, `~/.gnupg`, `~/.netrc`, `~/.docker`, `~/.git-credentials`, `~/.config/gh`, `~/.config/nono`, Pi's `auth.json`, `models.json`, `sandbox-run` and `sessions`, Orca's data folder, `~/.local/state/nono`, `~/Library/Keychains`, and the personal folders (`~/Documents`, `~/Desktop`, `~/Downloads`, `~/Pictures`, `~/Movies`, `~/Music`, `~/Library` except `Caches`, `/Volumes`). Also `/`, `$HOME` and its parents. A refusal reads `refused: <rule>`.
+- Safety: a nono probe on a sibling `.probe` profile must pass before the live profile changes, and each grant's real path is checked again before every bash command (a swapped symlink drops the grant with a warning).
+- Visible: a notice, `sandbox: nono +N grants` in the footer, `Lead grants:` lines in `/sandbox`, and a `sandbox-grant` session entry.
+- Accepted risk: a lead steered by text it read can grant itself a readable path and send the content out, because bash has open network. Limits: read only, macOS only, the protected list, visible grants.
+- Workers and subagents report `NEEDS_LEAD: <path> read`; the lead grants itself and runs the command itself.
 
 ### Docker (`docker-guard`)
 
