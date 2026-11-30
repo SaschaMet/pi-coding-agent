@@ -10,15 +10,18 @@ Check first: `echo $SANDBOX_RUNTIME` prints `1` → your bash runs inside nono (
 What the sandbox allows, in short:
 
 - Read and write: the project folder, `/tmp`, `/var/tmp`, `$TMPDIR` (on macOS also `/private/var/folders/…`), and the sandbox's own cache folder `~/.pi-sandbox`.
-- Read only: your tools and skills under `~/.pi/agent`, plus on the Mac `~/Projects` and the Obsidian vault. The file tools (`read`, `grep`, `find`, `ls`) follow the same read rule, so a path bash may read, they may read without a prompt.
+- Read only: your tools and skills under `~/.pi/agent` (including the installed packages in `npm/node_modules`, `extensions` and `local-packages`), plus on the Mac `~/Projects` and the Obsidian vault. The file tools (`read`, `grep`, `find`, `ls`) follow the same read rule, so a path the profile lets bash read, they may read without a prompt. A path a lead granted with `sandbox_grant` is readable from bash only: the file tools keep their own prompt.
 - Network: open. There is no domain allow-list.
-- Never readable: `.env` and `.env.*` (not `.env.example`, `.sample`, `.template`, `.dist`, `.defaults`, `.vault`), `~/.ssh`, `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`, `~/.secrets`. Env vars named like `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*_KEY*`, `*CREDENTIAL*`, `*AUTH*` are removed.
+- Never readable: `.env` and `.env.*` (not `.env.example`, `.sample`, `.template`, `.dist`, `.defaults`, `.vault`; on the Mac the real temp folder is the one exception, so tests can write fixtures there), `~/.ssh`, `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`, `~/.secrets`. Env vars named like `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*_KEY*`, `*CREDENTIAL*`, `*AUTH*` are removed.
 - Docker: only through `docker-guard`, which checks every `docker` call before the daemon sees it.
 - `sudo`, `su`, `doas`: denied.
 
 | Symptom | Cause | Do this |
 | --- | --- | --- |
 | `Operation not permitted` or a permission error on a path | Outside the profile (nono denial) | Find the rule: `nono why --self --path <path> --op read` (or `--op write`). Move the work to the project or `$TMPDIR`. Never try another path or interpreter to get past it |
+| `Operation not permitted` on a path you need to read, and you are a lead (a human drives this session, on the Mac) | Lead grant | Call `sandbox_grant {path, reason}` for the path named in the error. It adds a read-only, bash-only grant until the session ends and shows a notice. Credentials, Pi/Orca data and personal folders (`~/Documents`, `~/Desktop`, …) are refused. A bot session asks its owner first |
+| `NEEDS_LEAD: <missing proof>` from `sandbox_grant`, or you are a worker or subagent | Only a lead may grant | Stop. Last line `NEEDS_LEAD: <path> read`. The lead grants itself and runs the command itself; a grant never reaches your session |
+| `NEEDS_HUMAN: sandbox_grant is not available on Linux` or `NEEDS_OWNER` | No Linux grants; the owner declined | Stop and report; the human edits `~/.config/nono/pi-local.json` |
 | Permission error on a `.env*` file | Secrets are unreadable by design | Use `.env.example`, or ask the human for the value. Never copy a secret into the project |
 | A path that is not in the profile but the human wants it on one machine | Per-machine reach | Ask the human to add it to `~/.config/nono/pi-local.json` (grants only: extra `read`/`allow` paths). You never write that file. An invalid file blocks bash |
 | `Operation not permitted` on `<repo>/.git/config`, `.git/hooks`, a `.git` pointer file, `commondir`, `gitdir`, `.git/modules` (macOS) | Git config, hooks and pointers are write-denied: a planted one would run outside the sandbox | Do not create nested repos or submodules. Make or remove worktrees with the `git_worktree` tool. Git config changes go to the human |
@@ -38,6 +41,10 @@ At start, the sandbox sets `diff.ignoreSubmodules = all` and `status.submoduleSu
 `/sandbox` prints the profile path, the sockets, the project access, and whether `pi-local.json` is loaded with its extra paths.
 
 Still open: a git repo a session builds outside the repo tree (under `$TMPDIR` or `/tmp`) can carry a planted config. Review agent-written files (git config, hooks, `package.json`, `.husky/`) before running tools on them outside Pi. Before running git yourself in a run worktree, run `npx tsx scripts/git-pointer-check.ts <main checkout>` (in this repo) and expect `ok`. Do not use `isolation: worktree` for subagents in this repo: its unsandboxed `git add -A` enters a nested repo a session planted.
+
+## Launcher rule
+
+Start another Pi only through a launcher that sets a worker marker (`WB_WORKER=1`, an Orca dispatch worker handle, or `CMUX_PI_HOOKS_DISABLED=1` as the `cmux-orchestration` boot command does). A hand-started Pi is a lead, and whoever started it is responsible for what it grants itself.
 
 ## Unsandboxed one-shot
 

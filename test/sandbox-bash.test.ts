@@ -42,6 +42,16 @@ import {
 	orcaRuntimeAccess,
 	orcaUserDataDir,
 	startFolderAccess,
+	tmpDotenvRule,
+	tmpDotenvDir,
+	SUBAGENT_TAG,
+	isBotSession,
+	leadEvidence,
+	leadGrantLines,
+	ownsSubagentsAgentTool,
+	checkLeadGrant,
+	protectedPaths,
+	staleLeadGrants,
 	validatePiLocal,
 	versionAtLeast,
 } from "../.pi/extensions/lib/sandbox-bash.ts";
@@ -281,6 +291,33 @@ describe("buildSessionProfile", () => {
 		const rules = ['(deny file-write* (regex #"^/r/\\.git/config$"))'];
 		expect((buildSessionProfile(base, { ...input, gitRules: rules }) as any).unsafe_macos_seatbelt_rules).toEqual([...base.unsafe_macos_seatbelt_rules, ...rules]);
 		expect((buildSessionProfile(base, { ...input, platform: "linux", gitRules: rules }) as any).unsafe_macos_seatbelt_rules).toEqual(base.unsafe_macos_seatbelt_rules);
+	});
+
+	it("profile: no temp dotenv rule when the session starts inside the temp folder (its project .env stays denied)", () => {
+		expect(tmpDotenvDir("darwin", "/private/var/T", "/Users/me/Projects/app")).toBe("/private/var/T");
+		expect(tmpDotenvDir("darwin", "/private/var/T", "/private/var/T")).toBeUndefined();
+		expect(tmpDotenvDir("darwin", "/private/var/T", "/private/var/T/wt/app")).toBeUndefined();
+		expect(tmpDotenvDir("darwin", "/private/var/T", "/private/var/T2/app")).toBe("/private/var/T");
+		expect(tmpDotenvDir("linux", "/tmp", "/home/a/app")).toBeUndefined();
+	});
+
+	it("profile: tmpDotenvRule escapes . and + in the real temp folder and anchors on it", () => {
+		expect(tmpDotenvRule("/private/var/f.o+lders/T")).toBe(
+			'(allow file-read-data file-write* (regex #"^/private/var/f\\.o\\+lders/T/(.+/)?\\.env(\\.[^/]+)?$"))',
+		);
+	});
+
+	it("profile: adds the temp dotenv rule after the base and git rules on macOS only, never without a real temp folder", () => {
+		const git = ['(deny file-write* (regex #"^/r/\\.git/config$"))'];
+		const rule = tmpDotenvRule("/private/tmp/t");
+		const mac = buildSessionProfile(base, { ...input, gitRules: git, realTmpdir: "/private/tmp/t" }) as any;
+		expect(mac.unsafe_macos_seatbelt_rules).toEqual([...base.unsafe_macos_seatbelt_rules, ...git, rule]);
+		expect((buildSessionProfile(base, { ...input, platform: "linux", realTmpdir: "/tmp/t" }) as any).unsafe_macos_seatbelt_rules).toEqual(base.unsafe_macos_seatbelt_rules);
+		expect((buildSessionProfile(base, input) as any).unsafe_macos_seatbelt_rules).toEqual(base.unsafe_macos_seatbelt_rules);
+		// A quote or line break would end the Seatbelt string early, so no rule is better than a broken one.
+		for (const bad of ['/tmp/a"b', "/tmp/a\nb"]) {
+			expect((buildSessionProfile(base, { ...input, realTmpdir: bad }) as any).unsafe_macos_seatbelt_rules).toEqual(base.unsafe_macos_seatbelt_rules);
+		}
 	});
 
 	it("on Linux gives the docker sandbox read on the project's own secrets folder only", () => {
@@ -1684,6 +1721,41 @@ describe("sandbox-bash extension (nono)", () => {
 		});
 	});
 
+	describe("temp dotenv rule at start (macOS)", () => {
+		const hasTmpRule = (profile: any) => (profile.unsafe_macos_seatbelt_rules ?? []).some((r: string) => r.startsWith("(allow file-read-data file-write*"));
+
+		it("is left out when the start folder is inside the temp folder", async () => {
+			installFakeNono();
+			const saved = process.env.TMPDIR;
+			// The project folder as TMPDIR: the session starts inside temp. (Scratch itself would also hold
+			// the fake nono, which the sandbox refuses inside a writable folder.)
+			process.env.TMPDIR = projectDir;
+			try {
+				const s = setup();
+				await withPlatform("darwin", () => s.start());
+				expect(hasTmpRule(s.profile())).toBe(false);
+			} finally {
+				process.env.TMPDIR = saved;
+			}
+		});
+
+		it("is added when the start folder is outside the temp folder", async () => {
+			installFakeNono();
+			// A temp folder that does not hold the project (the scratch project lives under TMPDIR).
+			const otherTmp = fs.mkdtempSync(path.join("/tmp", "pi-sbx-test-"));
+			const saved = process.env.TMPDIR;
+			process.env.TMPDIR = otherTmp;
+			try {
+				const s = setup();
+				await withPlatform("darwin", () => s.start());
+				expect(hasTmpRule(s.profile())).toBe(true);
+			} finally {
+				process.env.TMPDIR = saved;
+				fs.rmSync(otherTmp, { recursive: true, force: true });
+			}
+		});
+	});
+
 	describe("Linux", () => {
 		it("blocks bash when the start folder holds a plain .env, naming the relocate command (AC17)", async () => {
 			installFakeNono();
@@ -1864,6 +1936,467 @@ describe("orcaRuntimeAccess", () => {
 		const out = run(env, fakeIo({ [meta]: {} }));
 		expect(out?.setVars).toEqual({ ORCA_PANE_KEY: "pane1", ORCA_TAB_ID: "t1", ORCA_MCP_TOKEN: "m" });
 		for (const key of Object.keys(out?.setVars ?? {})) expect(ORCA_REINJECT_ENV_NAMES as readonly string[]).toContain(key);
+	});
+});
+
+describe("lead grant rules", () => {
+	let home: string;
+	const env = {} as NodeJS.ProcessEnv;
+	const ctxFor = () => ({ home, env, realpath: (p: string) => fs.realpathSync(p), exists: (p: string) => fs.existsSync(p) });
+	const mk = (...parts: string[]) => {
+		const dir = path.join(home, ...parts);
+		fs.mkdirSync(dir, { recursive: true });
+		return dir;
+	};
+	const refusedBy = (p: string) => {
+		const res = checkLeadGrant({ path: p }, ctxFor());
+		expect(res.ok, `${p} should be refused`).toBe(false);
+		return res.ok ? "" : res.reason;
+	};
+
+	beforeEach(() => {
+		home = path.join(scratch, "home");
+		fs.mkdirSync(home, { recursive: true });
+	});
+
+	it("refuses the macOS firmlink view of the disk, which realpath leaves as it is", () => {
+		const ctx = { home: "/Users/me", env, realpath: (p: string) => p, exists: () => true };
+		for (const p of ["/System/Volumes/Data", "/System/Volumes/Data/Users/me", "/System/Volumes/Data/Users/me/Documents", "/system/volumes/data/users/me/.ssh", "/System/Volumes/Data/opt/tool"]) {
+			const res = checkLeadGrant({ path: p }, ctx);
+			expect(res.ok, p).toBe(false);
+		}
+	});
+
+	it("the temp dotenv rule matches only dotenv names inside the real temp folder", () => {
+		const rule = tmpDotenvRule("/private/var/T.x+");
+		const source = rule.match(/regex #"(.*)"\)\)$/)?.[1];
+		expect(source).toBeDefined();
+		const re = new RegExp(source!);
+		for (const p of ["/private/var/T.x+/x/.env", "/private/var/T.x+/.env.example", "/private/var/T.x+/a/b/.env.local"]) expect(re.test(p), p).toBe(true);
+		for (const p of ["/private/var/T.x+2/x/.env", "/private/var/TAx+/.env", "/proj/.env", "/private/var/T.x+/x/env", "/private/var/T.x+/x/.envrc/y"]) expect(re.test(p), p).toBe(false);
+	});
+
+	it("no extension code writes pi-local.json", () => {
+		const root = path.resolve(import.meta.dirname, "../.pi/extensions");
+		const files = (fs.readdirSync(root, { recursive: true }) as string[]).filter((f) => f.endsWith(".ts"));
+		const writers = /(writeFileSync|appendFileSync|renameSync|copyFileSync|createWriteStream)\([^;]*pi-local/;
+		for (const f of files) expect(writers.test(fs.readFileSync(path.join(root, f), "utf8")), f).toBe(false);
+	});
+
+	it("protectedPaths lists credentials from policy.ts, Pi/Orca/nono data and the personal folders", () => {
+		const list = protectedPaths(home, { ORCA_USER_DATA_PATH: "/x/orca-data" });
+		for (const rel of [".ssh", ".aws", ".kube", ".npmrc", ".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono", ".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/sandbox-run", ".pi/agent/sessions", ".claude/.credentials.json", ".local/state/nono", "Library/Keychains", "Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library"]) {
+			expect(list, rel).toContain(path.join(home, rel));
+		}
+		expect(list).toContain("/Volumes");
+		expect(list).toContain("/x/orca-data");
+	});
+
+	it("accepts an existing project folder and returns its real path", () => {
+		const proj = mk("proj");
+		expect(checkLeadGrant({ path: proj }, ctxFor())).toEqual({ ok: true, path: fs.realpathSync(proj) });
+		const file = path.join(proj, "a.txt");
+		fs.writeFileSync(file, "x");
+		expect(checkLeadGrant({ path: file }, ctxFor())).toEqual({ ok: true, path: fs.realpathSync(file) });
+	});
+
+	it("refuses relative, missing and unsafe-character paths", () => {
+		mk("proj");
+		expect(refusedBy("proj")).toMatch(/absolute/);
+		expect(refusedBy(path.join(home, "nope"))).toMatch(/exist/);
+		for (const name of ["a$b", "a~b", 'a"b', "a'b", "a\nb"]) {
+			const dir = mk(name);
+			expect(refusedBy(dir), name).toMatch(/character|line break/);
+		}
+	});
+
+	it("refuses /, the home folder and every parent of it", () => {
+		expect(refusedBy("/")).toMatch(/home/);
+		expect(refusedBy(home)).toMatch(/home/);
+		expect(refusedBy(scratch)).toMatch(/home/);
+	});
+
+	it("refuses a protected path, anything inside it, and any folder that contains one", () => {
+		for (const rel of [".ssh", ".config/gh", "Documents", "Library/Keychains", ".pi/agent/sessions"]) mk(rel);
+		mk(".ssh", "sub");
+		mk("Documents", "Documents");
+		mk(".config");
+		mk(".pi", "agent");
+		fs.writeFileSync(path.join(home, ".npmrc"), "t");
+		for (const p of [".ssh", ".ssh/sub", ".config/gh", ".config", "Documents", "Documents/Documents", "Library/Keychains", "Library", ".pi/agent", ".pi/agent/sessions", ".npmrc"]) {
+			expect(refusedBy(path.join(home, p)), p).toMatch(/protected/);
+		}
+	});
+
+	it("refuses by real path: a symlink into a protected folder, and a different letter case", () => {
+		mk(".ssh");
+		mk("proj");
+		const link = path.join(home, "proj", "innocent");
+		fs.symlinkSync(path.join(home, ".ssh"), link);
+		expect(refusedBy(link)).toMatch(/protected/);
+		const upper = path.join(home, ".SSH");
+		if (fs.existsSync(upper)) expect(refusedBy(upper)).toMatch(/protected/);
+	});
+
+	it("allows ~/Library/Caches and below, nothing else under ~/Library", () => {
+		const caches = mk("Library", "Caches", "tool");
+		mk("Library", "Application Support");
+		expect(checkLeadGrant({ path: caches }, ctxFor()).ok).toBe(true);
+		expect(checkLeadGrant({ path: path.join(home, "Library", "Caches") }, ctxFor()).ok).toBe(true);
+		expect(refusedBy(path.join(home, "Library", "Application Support"))).toMatch(/protected/);
+	});
+
+	it("staleLeadGrants returns grants whose real path changed or vanished", () => {
+		const a = fs.realpathSync(mk("a"));
+		const b = fs.realpathSync(mk("b"));
+		const c = fs.realpathSync(mk("c"));
+		const grants = [{ path: a, reason: "r" }, { path: b, reason: "r" }, { path: c, reason: "r" }];
+		expect(staleLeadGrants(grants, (p) => fs.realpathSync(p))).toEqual([]);
+		fs.rmSync(b, { recursive: true });
+		fs.rmSync(c, { recursive: true });
+		fs.symlinkSync(a, c);
+		expect(staleLeadGrants(grants, (p) => fs.realpathSync(p)).map((g) => g.path)).toEqual([b, c]);
+	});
+
+	it("profile: leadGrants add read for folders and read_file for files, after the local grants", () => {
+		const dir = fs.realpathSync(mk("d"));
+		const file = path.join(dir, "f.txt");
+		fs.writeFileSync(file, "x");
+		const base = { filesystem: { read: ["$HOME/x"] } };
+		const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [], local: { filesystem: { read: ["/data"] } } };
+		const out = buildSessionProfile(base, { ...input, leadGrants: [{ path: dir, reason: "a" }, { path: file, reason: "b" }] }) as any;
+		expect(out.filesystem.read).toEqual(["$HOME/x", "/data", dir]);
+		expect(out.filesystem.read_file).toEqual([file]);
+		expect((buildSessionProfile(base, input) as any).filesystem.read_file).toBeUndefined();
+	});
+
+	it("exports one SUBAGENT_TAG that subagent-rules-injection imports instead of defining", () => {
+		expect(SUBAGENT_TAG).toBe('<active_agent name="');
+		const source = fs.readFileSync(path.resolve(import.meta.dirname, "../.pi/extensions/subagent-rules-injection.ts"), "utf8");
+		expect(source).toMatch(/import \{[^}]*SUBAGENT_TAG[^}]*\} from "\.\/lib\/sandbox-bash\.ts"/);
+		expect(source).not.toMatch(/const SUBAGENT_TAG/);
+	});
+});
+
+describe("lead evidence", () => {
+	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
+	const facts = (over: Partial<Parameters<typeof leadEvidence>[0]> = {}) => ({
+		env: {} as NodeJS.ProcessEnv,
+		cwd: "/work/p",
+		home: "/home/u",
+		hasUI: true,
+		mode: "tui",
+		tools: [{ name: "bash" }, subagentsTool],
+		systemPrompt: "You are pi.",
+		...over,
+	});
+
+	it("accepts a Pi TUI whose own Agent tool comes from pi-subagents", () => {
+		expect(leadEvidence(facts())).toEqual({ ok: true });
+	});
+
+	it("accepts an Orca lead outside the TUI", () => {
+		expect(leadEvidence(facts({ mode: "rpc", env: { TERM_PROGRAM: "Orca" } }))).toEqual({ ok: true });
+	});
+
+	it.each([
+		["no UI", { hasUI: false }, /interactive UI/],
+		["WB_WORKER", { env: { WB_WORKER: "1" } }, /WB_WORKER/],
+		["an Orca worker handle", { env: { TERM_PROGRAM: "Orca", ORCA_TERMINAL_HANDLE: "structworker_1" } }, /worker terminal handle/],
+		["a cmux worker", { env: { CMUX_PI_HOOKS_DISABLED: "1" } }, /CMUX_PI_HOOKS_DISABLED/],
+		["no Agent tool", { tools: [{ name: "bash" }] }, /pi-subagents/],
+		["an unreadable system prompt", { systemPrompt: undefined }, /system prompt/],
+		["the subagent tag", { systemPrompt: `${SUBAGENT_TAG}Explore"/>` }, /subagent tag/],
+		["rpc without Orca markers", { mode: "rpc" }, /neither a Pi TUI nor an Orca lead/],
+		["an unknown mode", { mode: undefined }, /neither a Pi TUI/],
+	])("refuses with the missing proof: %s", (_name, over, pattern) => {
+		const res = leadEvidence(facts(over as any));
+		expect(res.ok).toBe(false);
+		expect(res.ok ? "" : res.missing).toMatch(pattern);
+	});
+
+	it("tells a loaded pi-subagents Agent tool from an injected or foreign one", () => {
+		expect(ownsSubagentsAgentTool([subagentsTool])).toBe(true);
+		expect(ownsSubagentsAgentTool([{ name: "Agent", sourceInfo: { path: "<sdk:Agent>", source: "sdk" } }])).toBe(false);
+		expect(ownsSubagentsAgentTool([{ name: "Agent", sourceInfo: { path: "<inline:1>", source: "inline" } }])).toBe(false);
+		expect(ownsSubagentsAgentTool([{ name: "Agent", sourceInfo: { path: "/x/other-ext/index.ts", source: "auto" } }])).toBe(false);
+		expect(ownsSubagentsAgentTool([{ name: "Agent" }])).toBe(false);
+		expect(ownsSubagentsAgentTool([])).toBe(false);
+	});
+
+	it("calls a session a bot when Pi's environment carries Orca's bot token", () => {
+		expect(isBotSession({ ORCA_BOT_TOOLS_TOKEN: "t" }, "/work/p", "/home/u")).toBe(true);
+		expect(isBotSession({}, "/work/p", "/home/u")).toBe(false);
+	});
+
+	it("prints the grant lines for /sandbox", () => {
+		expect(leadGrantLines([])).toEqual(["Lead grants: none"]);
+		expect(leadGrantLines([{ path: "/a", reason: "why" }])).toEqual(["Lead grants:", "  read /a — why"]);
+	});
+});
+
+describe("sandbox_grant", () => {
+	const GRANT_ENV = ["HOME", "CMUX_PI_HOOKS_DISABLED", "ORCA_BOT_TOOLS_TOKEN"] as const;
+	const savedGrantEnv: Record<string, string | undefined> = {};
+	const savedPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+	let fakeHome: string;
+	let target: string;
+	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
+
+	beforeEach(() => {
+		for (const name of GRANT_ENV) savedGrantEnv[name] = process.env[name];
+		delete process.env.CMUX_PI_HOOKS_DISABLED;
+		delete process.env.ORCA_BOT_TOOLS_TOKEN;
+		fakeHome = path.join(scratch, "home");
+		fs.mkdirSync(path.join(fakeHome, ".ssh"), { recursive: true });
+		process.env.HOME = fakeHome;
+		target = fs.realpathSync(fs.mkdirSync(path.join(scratch, "data", "tool"), { recursive: true }) as string);
+		Object.defineProperty(process, "platform", { ...savedPlatform, value: "darwin" });
+	});
+
+	afterEach(() => {
+		Object.defineProperty(process, "platform", savedPlatform);
+		for (const name of GRANT_ENV) {
+			if (savedGrantEnv[name] === undefined) delete process.env[name];
+			else process.env[name] = savedGrantEnv[name];
+		}
+	});
+
+	async function lead(options: Parameters<typeof setup>[0] = {}) {
+		installFakeNono();
+		const s = setup(options);
+		s.fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: extensionPath } }, subagentsTool];
+		await s.start();
+		const ctx = (over: Record<string, unknown> = {}) => ({ ...s.toolCtx, mode: "tui", getSystemPrompt: () => "You are pi.", ...over });
+		const grant = (params: { path: string; reason?: string }, over: Record<string, unknown> = {}) =>
+			s.fake.tools.get("sandbox_grant")!.execute("g1", { reason: "needed by the task", ...params }, undefined, undefined, ctx(over));
+		return { ...s, ctx, grant };
+	}
+
+	it("is registered once, by sandbox-bash.ts only, and says read-only and lead-only", async () => {
+		const s = await lead();
+		const tool = s.fake.tools.get("sandbox_grant") as any;
+		expect(tool.description).toMatch(/Lead only/);
+		expect(tool.description).toMatch(/Read-only, bash-only/);
+		expect(tool.executionMode).toBe("sequential");
+		for (const file of fs.readdirSync(path.resolve(import.meta.dirname, "../.pi/extensions")).filter((f) => f.endsWith(".ts"))) {
+			const source = fs.readFileSync(path.resolve(import.meta.dirname, "../.pi/extensions", file), "utf8");
+			expect(/name: "sandbox_grant"/.test(source), file).toBe(file === "sandbox-bash.ts");
+		}
+	});
+
+	it("AC1: a lead grants a folder: profile read, notice, session entry, footer count, /sandbox line", async () => {
+		const s = await lead();
+		const result = await s.grant({ path: target, reason: "cache lives here" });
+		expect(s.text(result)).toBe(`granted read ${target}`);
+		expect(s.profile().filesystem.read).toContain(target);
+		expect(s.ui.notify).toHaveBeenCalledWith(expect.stringContaining(target), "warning");
+		expect(s.fake.entries.at(-1)).toMatchObject({ customType: "sandbox-grant", data: { path: target, reason: "cache lives here" } });
+		expect(s.lastStatus()).toBe("sandbox: nono +1 grants");
+		expect(await s.sandboxReport()).toContain(`Lead grants:\n  read ${target} — cache lives here`);
+	});
+
+	it("AC1: a file goes to read_file, and a second call for the same path says already granted", async () => {
+		const s = await lead();
+		const file = path.join(target, "f.txt");
+		fs.writeFileSync(file, "x");
+		expect(s.text(await s.grant({ path: file }))).toBe(`granted read ${file}`);
+		expect(s.profile().filesystem.read_file).toContain(file);
+		expect(s.text(await s.grant({ path: file }))).toBe(`already granted ${file}`);
+		expect(s.profile().filesystem.read_file.filter((p: string) => p === file)).toHaveLength(1);
+		expect(s.fake.entries.filter((e: any) => e.customType === "sandbox-grant")).toHaveLength(1);
+	});
+
+	function orcaOn() {
+		const data = path.join(scratch, "orca-data");
+		fs.mkdirSync(data, { recursive: true });
+		const meta = path.join(data, "orca-runtime.json");
+		const socket = (name: string) => {
+			const sock = path.join(scratch, name);
+			fs.writeFileSync(sock, "");
+			fs.writeFileSync(meta, JSON.stringify({ transports: [{ kind: "unix", endpoint: sock }] }));
+			return sock;
+		};
+		const first = socket("o1.sock");
+		process.env.ORCA_USER_DATA_PATH = data;
+		process.env.ORCA_CHAT_SCRATCH_DIR = path.join(scratch, "chat");
+		return { first, socket };
+	}
+	const isProbe = (command: string, args: string[]) => command === "/bin/bash" && args.join(" ").includes(".probe");
+
+	it("AC2: grants end with the session: shutdown removes the profile that holds them", async () => {
+		const s = await lead();
+		await s.grant({ path: target });
+		expect(s.profileFiles()).toHaveLength(1);
+		await s.shutdown();
+		expect(s.profileFiles()).toHaveLength(0);
+	});
+
+	it("probes each change on its own file, so parallel probes never test each other's profile", async () => {
+		const s = await lead();
+		const original = s.fake.exec;
+		const probes: string[] = [];
+		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
+			if (isProbe(command, args)) probes.push(args.join(" ").match(/--profile '?([^' ]+\.probe[^' ]*)/)?.[1] ?? "");
+			return original(command, args, opts);
+		});
+		const other = fs.realpathSync(fs.mkdirSync(path.join(scratch, "data", "other"), { recursive: true }) as string);
+		await s.grant({ path: target });
+		await s.grant({ path: other });
+		expect(probes).toHaveLength(2);
+		expect(probes[0]).not.toBe("");
+		expect(new Set(probes).size).toBe(2);
+		expect(probes).not.toContain(`${s.profileFiles()[0]}.probe`);
+	});
+
+	it("AC5: re-checks grants after the Orca refresh's probe, right before the command runs", async () => {
+		const { socket } = orcaOn();
+		const s = await lead();
+		await s.grant({ path: target });
+		const elsewhere = fs.mkdirSync(path.join(scratch, "elsewhere"), { recursive: true }) as string;
+		const original = s.fake.exec;
+		let swapped = false;
+		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
+			if (isProbe(command, args) && !swapped) {
+				swapped = true;
+				fs.rmSync(target, { recursive: true });
+				fs.symlinkSync(elsewhere, target);
+			}
+			return original(command, args, opts);
+		});
+		socket("o2.sock");
+		expect(s.text(await s.run("echo hi"))).toContain("hi");
+		expect(swapped).toBe(true);
+		expect(s.profile().filesystem.read ?? []).not.toContain(target);
+	});
+
+	it("probes again when another command changed the profile during the grant's probe", async () => {
+		const { first } = orcaOn();
+		const s = await lead();
+		const original = s.fake.exec;
+		let probes = 0;
+		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
+			if (isProbe(command, args) && ++probes === 1) {
+				// Orca dies mid-grant; a parallel command drops its socket and rewrites the profile.
+				fs.rmSync(first);
+				await s.run("echo parallel");
+			}
+			return original(command, args, opts);
+		});
+		expect(s.text(await s.grant({ path: target }))).toBe(`granted read ${target}`);
+		expect(probes).toBe(3);
+		expect(s.profile().filesystem.read).toContain(target);
+		expect(s.profile().filesystem.unix_socket ?? []).not.toContain(first);
+	});
+
+	it("AC2: a grant survives later bash commands, and is gone after the next session start", async () => {
+		const s = await lead();
+		await s.grant({ path: target });
+		expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
+		expect(s.profile().filesystem.read).toContain(target);
+		await s.start();
+		expect(s.profile().filesystem.read ?? []).not.toContain(target);
+		expect(await s.sandboxReport()).toContain("Lead grants: none");
+	});
+
+	it.each([
+		["no UI", { hasUI: false }, {}, /NEEDS_LEAD: no interactive UI/],
+		["WB_WORKER=1", {}, { WB_WORKER: "1" }, /NEEDS_LEAD: worker session/],
+		["a worker terminal handle", {}, { ORCA_TERMINAL_HANDLE: "structworker_9" }, /NEEDS_LEAD: Orca worker/],
+		["CMUX_PI_HOOKS_DISABLED=1", {}, { CMUX_PI_HOOKS_DISABLED: "1" }, /NEEDS_LEAD: cmux worker/],
+		["the subagent tag", { getSystemPrompt: () => `${SUBAGENT_TAG}Explore"/>` }, {}, /NEEDS_LEAD: subagent session/],
+		["rpc without Orca markers", { mode: "rpc" }, {}, /NEEDS_LEAD: neither a Pi TUI/],
+	])("AC3: refuses with NEEDS_LEAD and leaves the profile alone: %s", async (_name, ctxOver, env, pattern) => {
+		const s = await lead();
+		const before = fs.readFileSync(s.profileFiles()[0], "utf8");
+		Object.assign(process.env, env);
+		await expect(s.grant({ path: target }, ctxOver as any)).rejects.toThrow(pattern as RegExp);
+		expect(fs.readFileSync(s.profileFiles()[0], "utf8")).toBe(before);
+	});
+
+	it("AC3: a session without a pi-subagents Agent tool is refused", async () => {
+		const s = await lead();
+		s.fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: extensionPath } }, { name: "Agent", sourceInfo: { path: "<sdk:Agent>", source: "sdk" } }];
+		await expect(s.grant({ path: target })).rejects.toThrow(/NEEDS_LEAD: no Agent tool from the pi-subagents extension/);
+	});
+
+	it("AC4: refuses with the rule named: relative, protected, home", async () => {
+		const s = await lead();
+		const before = fs.readFileSync(s.profileFiles()[0], "utf8");
+		await expect(s.grant({ path: "data/tool" })).rejects.toThrow(/^refused: the path must be absolute/);
+		await expect(s.grant({ path: path.join(fakeHome, ".ssh") })).rejects.toThrow(/^refused: protected path/);
+		await expect(s.grant({ path: fakeHome })).rejects.toThrow(/^refused: the home folder/);
+		expect(fs.readFileSync(s.profileFiles()[0], "utf8")).toBe(before);
+	});
+
+	it("AC5: drops a grant whose real path changed before the next bash command, with a warning", async () => {
+		const s = await lead();
+		await s.grant({ path: target });
+		const other = fs.mkdtempSync(path.join(scratch, "other-"));
+		fs.rmSync(target, { recursive: true });
+		fs.symlinkSync(other, target);
+		s.ui.notify.mockClear();
+		await s.run("echo hi");
+		expect(s.profile().filesystem.read ?? []).not.toContain(target);
+		expect(s.ui.notify).toHaveBeenCalledWith(expect.stringContaining(target), "warning");
+		expect(s.lastStatus()).toBe("sandbox: nono");
+	});
+
+	it("AC6: a bot session asks the owner; only Allow applies the grant", async () => {
+		process.env.ORCA_BOT_TOOLS_TOKEN = "t";
+		const s = await lead();
+		s.ui.select.mockResolvedValueOnce("Deny");
+		await expect(s.grant({ path: target })).rejects.toThrow(/^NEEDS_OWNER/);
+		s.ui.select.mockResolvedValueOnce(undefined as any);
+		await expect(s.grant({ path: target })).rejects.toThrow(/^NEEDS_OWNER/);
+		expect(s.profile().filesystem.read ?? []).not.toContain(target);
+		s.ui.select.mockResolvedValueOnce("Allow for this session");
+		expect(s.text(await s.grant({ path: target }))).toBe(`granted read ${target}`);
+		expect(s.ui.select).toHaveBeenCalledWith(expect.stringContaining(target), ["Allow for this session", "Deny"], { timeout: 120_000 });
+	});
+
+	it("AC6: a refused path never reaches the owner, and a plain lead is never asked", async () => {
+		process.env.ORCA_BOT_TOOLS_TOKEN = "t";
+		const bot = await lead();
+		await expect(bot.grant({ path: path.join(fakeHome, ".ssh") })).rejects.toThrow(/^refused/);
+		expect(bot.ui.select).not.toHaveBeenCalled();
+		delete process.env.ORCA_BOT_TOOLS_TOKEN;
+		const plain = await lead();
+		await plain.grant({ path: target });
+		expect(plain.ui.select).not.toHaveBeenCalled();
+	});
+
+	it("AC7: a probe failure refuses the grant, keeps the live profile and leaves no probe file", async () => {
+		const s = await lead();
+		const before = fs.readFileSync(s.profileFiles()[0], "utf8");
+		s.fake.exec = vi.fn(async () => ({ stdout: "", stderr: "bad profile", code: 7, killed: false }));
+		await expect(s.grant({ path: target })).rejects.toThrow("refused: nono rejected the profile (exit 7)");
+		expect(fs.readFileSync(s.profileFiles()[0], "utf8")).toBe(before);
+		expect(fs.readdirSync(path.join(scratch, "agent", "sandbox-run")).filter((f) => f.endsWith(".probe"))).toEqual([]);
+		expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
+	});
+
+	it("AC7: the probe runs on a profile that already holds the new grant", async () => {
+		const s = await lead();
+		let probed = "";
+		s.fake.exec = vi.fn(async (_cmd: string, args: string[]) => {
+			const file = /--profile (\S+\.probe)/.exec(args.join(" "))?.[1]?.replace(/'/g, "");
+			if (file) probed = fs.readFileSync(file, "utf8");
+			return { stdout: "", stderr: "", code: 0, killed: false };
+		});
+		await s.grant({ path: target });
+		expect(JSON.parse(probed).filesystem.read).toContain(target);
+	});
+
+	it("AC8: on Linux the tool answers NEEDS_HUMAN", async () => {
+		const s = await lead();
+		Object.defineProperty(process, "platform", { ...savedPlatform, value: "linux" });
+		await expect(s.grant({ path: target })).rejects.toThrow("NEEDS_HUMAN: sandbox_grant is not available on Linux");
+	});
+
+	it("answers NEEDS_HUMAN while the sandbox is off or blocked", async () => {
+		const s = await lead({ flags: { "no-sandbox": true } });
+		await expect(s.grant({ path: target })).rejects.toThrow(/^NEEDS_HUMAN: the sandbox is not active/);
 	});
 });
 

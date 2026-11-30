@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { policy } from "../../security/policy.ts";
 import { expandProfilePath, type PiLocalGrants } from "./extension-helpers.ts";
 
 // The pi-local.json and read-reach helpers live in extension-helpers.ts, which the global read
@@ -993,8 +994,26 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 // ---- macOS git write protection ----
 
 // Seatbelt regex text for one literal path, matching any letter case (macOS disks ignore case).
+function seatbeltRegexEscape(p: string): string {
+	return p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function pathRegex(p: string): string {
-	return anyCase(p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+	return anyCase(seatbeltRegexEscape(p));
+}
+
+/**
+ * The real temp folder for the dotenv-fixture rule, or undefined. A session started inside temp (a temp
+ * worktree, a test project) gets no rule: its own project .env must stay denied.
+ */
+export function tmpDotenvDir(platform: NodeJS.Platform, realTmpdir: string, realCwd: string): string | undefined {
+	if (platform !== "darwin") return undefined;
+	return isWithin(realCwd, realTmpdir) ? undefined : realTmpdir;
+}
+
+/** Allows tests to write and read dotenv fixtures under the real temp folder; a later Seatbelt rule beats the base deny. */
+export function tmpDotenvRule(realTmpdir: string): string {
+	return `(allow file-read-data file-write* (regex #"^${seatbeltRegexEscape(realTmpdir)}/(.+/)?\\.env(\\.[^/]+)?$"))`;
 }
 
 function writeDeny(regex: string): string {
@@ -1044,6 +1063,10 @@ export interface SessionProfileInput {
 	commandPresent?: (name: string) => boolean;
 	/** Lead sessions only: lets the orca CLI read its runtime metadata and reach Orca's socket. */
 	orca?: OrcaRuntimeAccess;
+	/** macOS: the real path of the temp folder, where dotenv fixtures are allowed. */
+	realTmpdir?: string;
+	/** Read paths a lead gave itself with sandbox_grant; real paths, checked by checkLeadGrant. */
+	leadGrants?: readonly LeadGrant[];
 }
 
 type Json = Record<string, unknown>;
@@ -1118,6 +1141,28 @@ function addOrcaAccess(profile: Json, filesystem: Json, orca: OrcaRuntimeAccess,
 	environment.set_vars = { ...(isPlainObject(environment.set_vars) ? environment.set_vars : {}), ...orca.setVars };
 }
 
+function addSeatbeltRules(profile: Json, input: SessionProfileInput): void {
+	appendList(profile, "unsafe_macos_seatbelt_rules", input.gitRules);
+	// A quote or line break would end the Seatbelt string early; no rule beats a broken one.
+	if (input.realTmpdir && !/["\r\n]/.test(input.realTmpdir)) appendList(profile, "unsafe_macos_seatbelt_rules", [tmpDotenvRule(input.realTmpdir)]);
+}
+
+function isDirectory(target: string): boolean {
+	try {
+		return fs.statSync(target).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+function addLeadGrants(filesystem: Json, grants: readonly LeadGrant[]): void {
+	for (const g of grants) {
+		// A path that vanished is skipped here; staleLeadGrants drops it before the next command.
+		const field = isDirectory(g.path) ? "read" : fs.existsSync(g.path) ? "read_file" : undefined;
+		if (field) appendList(filesystem, field, [g.path]);
+	}
+}
+
 /** The profile one session runs with: pi-bash.json plus this session's grants. Returns a new object. */
 export function buildSessionProfile(base: Json, input: SessionProfileInput): Json {
 	const profile = structuredClone(base);
@@ -1135,7 +1180,8 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	appendList(filesystem, "allow", input.extraAllow);
 	appendList(filesystem, "unix_socket", input.sockets);
 	if (input.orca) addOrcaAccess(profile, filesystem, input.orca, input.platform);
-	if (input.platform === "darwin") appendList(profile, "unsafe_macos_seatbelt_rules", input.gitRules);
+	if (input.platform === "darwin") addSeatbeltRules(profile, input);
+	addLeadGrants(filesystem, input.leadGrants ?? []);
 	if (input.platform === "linux" && input.access === "readwrite" && input.secretsEnvDir) {
 		const sandbox = child(child(child(child(child(child(child(child(profile, "platform_overrides"), "linux"), "command_policies"), "commands"), "docker"), "from"), "session"), "sandbox");
 		appendList(sandbox, "fs_read", [input.secretsEnvDir]);
@@ -1158,3 +1204,159 @@ export function profileWritableRoots(profile: Json, vars: PathVars, access: Work
 }
 
 
+
+// ---- lead grants (sandbox_grant) ----
+
+/** pi-subagents puts this tag in every subagent system prompt (buildAgentPrompt); it is the hook for detecting child sessions. */
+export const SUBAGENT_TAG = '<active_agent name="';
+
+export interface LeadGrant {
+	path: string;
+	reason: string;
+}
+
+export interface LeadGrantContext {
+	home: string;
+	env: NodeJS.ProcessEnv;
+	realpath: (p: string) => string;
+	exists: (p: string) => boolean;
+}
+
+/** Never granted, nor any folder that holds one: credentials, Pi/Orca/nono data, personal folders. */
+export function protectedPaths(home: string, env: NodeJS.ProcessEnv): string[] {
+	const underHome = (...rels: string[]) => rels.map((rel) => path.join(home, rel));
+	return [
+		...new Set([
+			...underHome(...policy.credentialHomeDirs, ...policy.credentialHomeFiles),
+			...underHome(".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono"),
+			...underHome(".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/sandbox-run", ".pi/agent/sessions"),
+			...underHome(".claude/.credentials.json", ".local/state/nono", "Library/Keychains"),
+			orcaUserDataDir(env, home),
+			// The vault stays readable through the base profile, so nothing under Documents needs a grant.
+			...underHome("Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library"),
+			"/Volumes",
+		]),
+	];
+}
+
+const UNSAFE_GRANT_CHARS = /[$~"'`\r\n\0]/;
+
+function realOrRaw(realpath: (p: string) => string, p: string): string {
+	try {
+		return realpath(p);
+	} catch {
+		return p;
+	}
+}
+
+// macOS volumes ignore letter case, so a different case must not slip past the list.
+function overlaps(a: string, b: string): boolean {
+	const x = a.toLowerCase();
+	const y = b.toLowerCase();
+	return isWithin(x, y) || isWithin(y, x);
+}
+
+type GrantCheck = { ok: true; path: string } | { ok: false; reason: string };
+
+/** The rules for one lead grant, on the real path. A refusal names its rule. */
+export function checkLeadGrant(request: { path: string }, ctx: LeadGrantContext): GrantCheck {
+	const raw = request.path;
+	if (!path.isAbsolute(raw)) return { ok: false, reason: "the path must be absolute" };
+	if (UNSAFE_GRANT_CHARS.test(raw)) return { ok: false, reason: "the path holds a character that is not allowed ($ ~ quote, backtick or line break)" };
+	if (!ctx.exists(raw)) return { ok: false, reason: "the path does not exist" };
+	let real: string;
+	try {
+		real = ctx.realpath(raw);
+	} catch {
+		return { ok: false, reason: "the path does not exist" };
+	}
+	if (UNSAFE_GRANT_CHARS.test(real)) return { ok: false, reason: "the real path holds a character that is not allowed ($ ~ quote, backtick or line break)" };
+	// macOS firmlinks: /System/Volumes/Data/Users/<me> is the home folder under another name, and
+	// realpath leaves it as it is, so no later check would see it.
+	if (isWithin(real.toLowerCase(), "/system/volumes")) return { ok: false, reason: "/System/Volumes is another view of the disk and cannot be granted" };
+	const realHome = realOrRaw(ctx.realpath, ctx.home);
+	// Equal to the home folder or any folder above it (the root included).
+	if (isWithin(realHome.toLowerCase(), real.toLowerCase())) {
+		return { ok: false, reason: "the home folder or a parent of it cannot be granted" };
+	}
+	const realCaches = realOrRaw(ctx.realpath, path.join(ctx.home, "Library", "Caches"));
+	const library = path.join(ctx.home, "Library");
+	for (const entry of protectedPaths(ctx.home, ctx.env)) {
+		for (const candidate of new Set([entry, realOrRaw(ctx.realpath, entry)])) {
+			if (!overlaps(real, candidate)) continue;
+			// ~/Library is protected except its caches; a grant inside Caches does not overlap anything else.
+			if (entry === library && isWithin(real.toLowerCase(), realCaches.toLowerCase())) continue;
+			return { ok: false, reason: `protected path: ${candidate}` };
+		}
+	}
+	return { ok: true, path: real };
+}
+
+/** Grants whose real path is no longer the one that was checked (a symlink swapped, a folder removed). */
+export function staleLeadGrants(grants: readonly LeadGrant[], realpath: (p: string) => string): LeadGrant[] {
+	return grants.filter((g) => {
+		try {
+			return realpath(g.path) !== g.path;
+		} catch {
+			return true;
+		}
+	});
+}
+
+/** A bot session: started in a bot home, or Pi's own environment carries Orca's bot token. Bots ask the owner first. */
+export function isBotSession(env: NodeJS.ProcessEnv, cwd: string, home: string): boolean {
+	return Boolean(env.ORCA_BOT_TOOLS_TOKEN) || isBotHome(cwd, home, env);
+}
+
+export interface LeadToolFact {
+	name: string;
+	sourceInfo?: { path?: string; source?: string; baseDir?: string };
+}
+
+export interface LeadFacts {
+	env: NodeJS.ProcessEnv;
+	cwd: string;
+	home: string;
+	hasUI: boolean;
+	mode?: string;
+	/** Every tool registered in this session (pi.getAllTools()). */
+	tools: readonly LeadToolFact[];
+	/** This session's system prompt; undefined when it cannot be read. */
+	systemPrompt?: string;
+}
+
+/**
+ * True when this session's own `Agent` tool comes from a loaded pi-subagents extension. A subagent's
+ * `Agent` (nested delegation) is injected by the runner as `<sdk:Agent>`, and the extension returns
+ * early inside child sessions, so a child never owns one.
+ */
+export function ownsSubagentsAgentTool(tools: readonly LeadToolFact[]): boolean {
+	const info = tools.filter((t) => t.name === "Agent").at(-1)?.sourceInfo;
+	if (!info) return false;
+	if ((info.path ?? "").startsWith("<")) return false;
+	return [info.path, info.source, info.baseDir].some((v) => typeof v === "string" && /pi-subagents/i.test(v));
+}
+
+/**
+ * Positive proof that a human drives this session. Every item must be present: an unknown value or a
+ * missing marker is a "no". Returns the first missing proof.
+ */
+export function leadEvidence(f: LeadFacts): { ok: true } | { ok: false; missing: string } {
+	const no = (missing: string) => ({ ok: false as const, missing });
+	if (!f.hasUI) return no("no interactive UI in this session");
+	if (f.env.WB_WORKER === "1") return no("worker session (WB_WORKER=1)");
+	const handle = f.env.ORCA_TERMINAL_HANDLE;
+	if (handle && !handle.startsWith("term_")) return no("Orca worker terminal handle");
+	if (f.env.CMUX_PI_HOOKS_DISABLED === "1") return no("cmux worker (CMUX_PI_HOOKS_DISABLED=1)");
+	if (!ownsSubagentsAgentTool(f.tools)) return no("no Agent tool from the pi-subagents extension in this session");
+	if (f.systemPrompt === undefined) return no("the system prompt cannot be read");
+	if (f.systemPrompt.includes(SUBAGENT_TAG)) return no("subagent session (its system prompt carries the subagent tag)");
+	if (f.mode !== "tui" && !orcaLeadSession(f.env, f.cwd, f.home)) return no("neither a Pi TUI nor an Orca lead session");
+	return { ok: true };
+}
+
+/** The `/sandbox` lines for a session's lead grants. */
+export function leadGrantLines(grants: readonly LeadGrant[]): string[] {
+	if (grants.length === 0) return ["Lead grants: none"];
+	return ["Lead grants:", ...grants.map((g) => `  read ${g.path} — ${g.reason}`)];
+}

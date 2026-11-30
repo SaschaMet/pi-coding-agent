@@ -73,6 +73,40 @@ describe("sandboxed-bash skill", () => {
         expect(whenToStop).not.toMatch(/\bsrt\b/);
     });
 
+    describe("lead grants (sandbox_grant)", () => {
+        const read = (...parts: string[]) => fs.readFileSync(path.join(process.cwd(), ...parts), "utf-8");
+
+        it("tells a lead to call sandbox_grant and a worker to report NEEDS_LEAD", () => {
+            const { text } = readSkill();
+            expect(text).toContain("sandbox_grant");
+            expect(text).toContain("NEEDS_LEAD: <path> read");
+            expect(text).toContain("readable from bash only");
+            expect(text).toMatch(/the lead grants itself and runs the command itself/i);
+        });
+
+        it("states the launcher rule in the playbook and in the cmux skill", () => {
+            for (const text of [readSkill().text, read(".pi", "skills", "cmux-orchestration", "SKILL.md")]) {
+                expect(text).toContain("Launcher rule");
+                expect(text).toMatch(/worker marker/);
+                expect(text).toMatch(/hand-started Pi is a lead/);
+            }
+        });
+
+        it("gives workers the NEEDS_LEAD sentinel in the subagent rules", () => {
+            const whenToStop = read(".pi", "SUBAGENT.md").split("# When to Stop")[1];
+            expect(whenToStop).toContain("NEEDS_LEAD: <path> read");
+        });
+
+        it("documents the grants in the reference and both AGENTS files, with the corrected read rule", () => {
+            const guards = read("docs", "reference", "gates-and-guards.md");
+            expect(guards).toContain("sandbox_grant");
+            expect(guards).toContain("readable from bash only");
+            expect(guards).not.toContain("a path bash may read, `read`, `grep`, `find` and `ls` may read without a prompt");
+            expect(read("AGENTS.md")).toContain("sandbox_grant");
+            expect(read(".pi", "extensions", "AGENTS.md")).toContain("sandbox_grant");
+        });
+    });
+
     // Models change; the skill follows the cmux skill's worker model rule instead.
     it("names no fixed model", () => {
         expect(readSkill().text).not.toMatch(/[A-Za-z0-9-]+\/[A-Za-z0-9.-]+:(low|medium|high)/);

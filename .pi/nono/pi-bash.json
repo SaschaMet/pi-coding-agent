@@ -27,6 +27,9 @@
       "$HOME/.pi/agent/skill-library",
       "$HOME/.pi/agent/security",
       "$HOME/.pi/agent/nono",
+      "$HOME/.pi/agent/npm/node_modules",
+      "$HOME/.pi/agent/extensions",
+      "$HOME/.pi/agent/local-packages",
       { "path": "$HOME/Projects", "when": "macos" },
       { "path": "$HOME/Documents/Documents", "when": "macos" },
       { "path": "$HOME/Library/Preferences", "when": "macos" }
