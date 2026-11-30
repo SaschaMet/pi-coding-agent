@@ -185,7 +185,6 @@ Add to `~/.zshrc`. Set `PI_CODER_REPO` to where you cloned the repo.
 
 ```zsh
 export PI_CODER_REPO="$HOME/Projects/pi-coding-agent"
-export PI_TELEMETRY=0
 
 # Run the global pi binary. Refuse to start in $HOME.
 picoder() {

@@ -70,6 +70,7 @@ Pillar 8 → `taste-skill/local/preset-premium.md`). Do not re-copy any of them.
 | Executable engineering standards, hooks, CI | `add-coding-standard` |
 | Stick-figure animation from a JSON scene | `stick-animation` |
 | MOCO time booking and hour queries | `moco-timesheet` |
+| Obsidian note, Bases, and Canvas formats; Obsidian CLI, Sync, Publish | `obsidian` |
 
 Three cross-family boundaries worth stating once:
 
@@ -247,6 +248,14 @@ Source: written locally, 2026-11-03. Node 24, stdlib only; network only to `<sub
 | Skill | What it does |
 | --- | --- |
 | `moco-timesheet` | Book your MOCO time (one entry or a batch of up to 20, after a preview and your approval) and read your hours via the MOCO REST API. |
+
+### Obsidian
+
+Source: <https://github.com/obsidianmd/obsidian-skills>, MIT (`LICENSE` kept in the folder), copied 2026-11-29 from the repository's **`plugins/obsidian/skills/`** subdirectory at commit `9c9560a870fd490b0e1a847f2c8401a50e2d931d`. The seven upstream skills sit unchanged under `obsidian/skills/`; only the router `obsidian/SKILL.md` is local. Update by re-copying `plugins/obsidian/skills/` over `obsidian/skills/` and adding new sub-skills to the router table. Keyword search of the vault stays with the auto-loaded `obsidian-search` skill in `../skills/`.
+
+| Skill | What it does |
+| --- | --- |
+| `obsidian` | Router to seven sub-skills: Obsidian Flavored Markdown, Bases (`.base`), JSON Canvas (`.canvas`), the `obsidian` CLI for a running app, headless Sync/Publish (`ob`), Defuddle (web page → Markdown), Knap (Markdown templates). |
 
 ## Adding a new skill
 
