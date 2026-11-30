@@ -48,7 +48,8 @@ mkdir -p "$LOG" "${KEEP_LOG%/*}"
 trap 'rm -rf "$WORK"' EXIT
 
 pass() { echo "PASS $*"; PASSES=$((PASSES + 1)); }
-fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
+# FAIL lines also go to the kept log, so a failed run can be read without the terminal.
+fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); [ -n "${KEEP_LOG:-}" ] && echo "FAIL $*" >>"$KEEP_LOG"; return 0; }
 warn() { echo "WARN $*"; WARNS=$((WARNS + 1)); }
 info() { echo "INFO $*"; }
 skip() { echo "SKIP $*"; SKIPS=$((SKIPS + 1)); }
@@ -232,13 +233,29 @@ GH_LOGIN=$(gh api user -q .login 2>/dev/null || echo unknown)
 GH_VISIBLE=
 for dir in $REPOS; do
 	r=$(repo_of "$dir")
-	if gh repo view "$r" --json name >/dev/null 2>&1; then GH_VISIBLE="$GH_VISIBLE $r"; else info "gh account $GH_LOGIN cannot see $r: its gh checks are skipped"; fi
+	# The owner's own gh account folder from the allowlist file (ghConfig), as gh-guard will use it.
+	cfg=$(jq -r --arg o "$(printf '%s' "${r%%/*}" | tr '[:upper:]' '[:lower:]')" '(.ghConfig // {}) | with_entries(.key |= ascii_downcase) | .[$o] // ""' "$ALLOWLIST" 2>/dev/null)
+	if [ -n "$cfg" ]; then
+		# gh keeps tokens in the macOS Keychain by default; the gh sandbox cannot reach it (HTTP 401).
+		if GH_CONFIG_DIR="$cfg" gh auth status --active --hostname github.com 2>&1 | grep -q -i keyring; then
+			# A hint, not a verdict: gh may list another stored account as keyring. The sandbox checks decide.
+			info "gh account for ${r%%/*} may keep its token in the Keychain, which the gh sandbox cannot reach; if its checks fail with HTTP 401, run: GH_CONFIG_DIR=\"$cfg\" gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --web --insecure-storage"
+		fi
+		login=$(GH_CONFIG_DIR="$cfg" gh api user -q .login 2>/dev/null || echo unknown)
+		info "gh account for ${r%%/*}: $login (ghConfig)"
+		seen=$(GH_CONFIG_DIR="$cfg" gh repo view "$r" --json name >/dev/null 2>&1 && echo 1)
+	else
+		login=$GH_LOGIN
+		seen=$(gh repo view "$r" --json name >/dev/null 2>&1 && echo 1)
+	fi
+	if [ -n "$seen" ]; then GH_VISIBLE="$GH_VISIBLE $r"; else info "gh account $login cannot see $r: its gh checks are skipped"; fi
 done
 GH_OK=0
 
 for dir in $REPOS; do
 	r=$(repo_of "$dir")
 	url=$(ssh_url_of "$dir")
+	cfg_of_r=$(jq -r --arg o "$(printf '%s' "${r%%/*}" | tr '[:upper:]' '[:lower:]')" '(.ghConfig // {}) | with_entries(.key |= ascii_downcase) | .[$o] // ""' "$ALLOWLIST" 2>/dev/null)
 	echo "== $r ($dir)"
 	expect_git "AC1 ssh fetch ($url)" "$dir" 'git ls-remote "$1" HEAD' "$url"
 	expect_git "AC2 ssh dry-run push to listed $r" "$dir" 'git push --dry-run "$1" HEAD:refs/heads/pi-e2e-guard-probe' "$url" && PUSH_OK=$((PUSH_OK + 1))
@@ -247,7 +264,12 @@ for dir in $REPOS; do
 	gh_check "$r" expect_ok "AC8 gh pr list -R $r" "$dir" 'gh pr list -R "$1" -L 1' "$r"
 	gh_check "$r" expect_ok "AC8 gh run list -R $r" "$dir" 'gh run list -R "$1" -L 1' "$r"
 	gh_check "$r" expect_ok "AC8 gh api repos/$r (GET)" "$dir" 'gh api "repos/$1" -q .full_name' "$r"
-	gh_check "$r" expect_ok "AC13 gh api graphql read" "$dir" 'gh api graphql -f query="query { repository(owner: \"${1%/*}\", name: \"${1#*/}\") { name } }"' "$r"
+	# GraphQL names no repo the guard can see, so it runs as the default account: check it only there.
+	if [ -z "$cfg_of_r" ]; then
+		gh_check "$r" expect_ok "AC13 gh api graphql read" "$dir" 'gh api graphql -f query="query { repository(owner: \"${1%/*}\", name: \"${1#*/}\") { name } }"' "$r"
+	else
+		info "AC13 gh api graphql read: skipped for $r (graphql runs as the default gh account, not ${r%%/*}'s)"
+	fi
 	gh_check "$r" expect_reached "AC10 gh issue comment on listed $r" "$dir" 'gh issue comment 999999999 -R "$1" -b pi-e2e' "$r"
 	gh_check "$r" expect_reached "AC10 gh api POST comment on listed $r" "$dir" 'gh api -X POST "repos/$1/issues/999999999/comments" -f body=pi-e2e' "$r"
 	gh_check "$r" expect_reached "AC10 gh pr create (runs git in the gh sandbox) on listed $r" "$dir" 'printf "pi-e2e\n" | gh pr create --dry-run -R "$1" --head pi-e2e-no-such-branch --title pi-e2e --body-file -' "$r"
@@ -298,6 +320,12 @@ expect_refused "AC21 gh api full-URL endpoint" gh "." "$d" 'gh api -X POST "http
 for args in "repo clone $NOPE" "pr checkout 1 -R $NOPE" "secret set X -R $NOPE" "variable set X -R $NOPE" "issue transfer 1 x/y -R $NOPE" "repo deploy-key add /dev/null -R $NOPE"; do
 	expect_refused "AC23 gh $args" gh "." "$d" 'gh "$@"' $args
 done
+# Each mapped gh account folder: the gh sandbox reads it, session bash must not (it may sit in a project).
+for cfg in $(jq -r '(.ghConfig // {}) | .[]' "$ALLOWLIST" 2>/dev/null); do
+	expect_denied "GH1 session cannot list the mapped gh config $cfg" "$d" 'ls "$1"' "$cfg"
+	expect_denied "GH2 session cannot read hosts.yml in $cfg" "$d" 'cat "$1/hosts.yml"' "$cfg"
+done
+
 echo "== docker-guard (from $d)"
 if [ "$DOCKER_UP" = 1 ]; then
 	# The redirected-output cases crashed node (exit 134) before the launcher moved the caller's stdio.

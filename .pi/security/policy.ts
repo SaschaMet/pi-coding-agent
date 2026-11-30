@@ -40,7 +40,8 @@ export const policy: Policy = {
 	credentialHomeDirs: [".ssh", ".aws", ".gnupg", ".kube", ".secrets", ".config/gh"],
 	credentialHomeFiles: [".npmrc", ".pi/agent/auth.json", ".pi/agent/models.json", ".claude/.credentials.json", ".config/nono/pi-git-write.json"],
 	credentialExtensions: [".pem", ".key"],
-	credentialDirNames: ["secrets"],
+	// .gh: a per-repo gh config (direnv GH_CONFIG_DIR=<repo>/.gh) holds a token inside a project folder.
+	credentialDirNames: ["secrets", ".gh"],
 	protectedBranches: ["main", "master", "production", "release/*"],
 	// Lookahead form of `-[a-zA-Z]*[rRf][a-zA-Z]*`, which is quadratic on one long dash word.
 	rmFlag: String.raw`^(?:-(?=[a-zA-Z]*[rRf])[a-zA-Z]*|--recursive|--force)$`,

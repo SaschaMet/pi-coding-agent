@@ -125,6 +125,19 @@ describe("security guard extension", () => {
 		}
 	});
 
+	// A per-repo gh config (direnv GH_CONFIG_DIR=<repo>/.gh) holds a token inside a project folder.
+	it("refuses a .gh config folder anywhere, and leaves .github alone", async () => {
+		const handler = loadToolCallHandler(securityGuardExtension as never);
+		const ctx = { hasUI: false, cwd: repos.feature };
+		for (const target of ["~/Projects/x/shopware/.gh/hosts.yml", path.join(repos.feature, ".gh", "config.yml")]) {
+			const result = await handler({ toolName: "read", input: { path: target } }, ctx);
+			expect(result?.block, target).toBe(true);
+			expect(result?.reason, target).toMatch(/Credential path/);
+		}
+		const workflow = path.join(repos.feature, ".github", "workflows", "ci.yml");
+		expect((await handler({ toolName: "read", input: { path: workflow } }, ctx))?.block).not.toBe(true);
+	});
+
 	it("blocks every tool call and drops every prompt when the policy cannot be loaded", async () => {
 		const copy = path.join(scratch, "broken");
 		copyExtensionWithoutPolicy(copy);
