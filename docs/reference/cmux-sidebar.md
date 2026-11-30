@@ -43,6 +43,8 @@ The pi extension `cmux-status` runs `cmux set-status` only inside a live cmux te
 | `pi-<surface id>` | `needs input` | `bell.fill` | `#ff3b30` | A UI prompt opens during a run (also flashes the pane and sends a notification) |
 | `pi-tabs` (per workspace) | tab titles joined with ` · ` | `rectangle.stack` | — | Session start and after `set_pane_title` when the text changed; every agent end, even unchanged |
 
+The state pill is re-asserted every 30 seconds while the session lives. A `set-status` write can fail with no error to react to — `pi.exec` resolves with a non-zero exit code on a timeout or CLI failure; it never rejects — so a lost write would stick until the next agent turn (observed: `working` on a pane that had been idle for minutes). The tick chains onto the extension's serialized call queue, so it cannot overtake a pending state change, and it stops before the shutdown clears.
+
 On session shutdown the extension runs `cmux clear-status pi-<surface id>` and `cmux clear-status pi-tabs --workspace <id>`. Another pi session in the same workspace restores `pi-tabs` on its next agent end.
 
 A pi that is killed skips that shutdown and leaves its `pi-<surface id>` pill behind. On session start the extension lists the workspace's pills (`cmux list-status`) and its live tabs (`cmux --id-format uuids tree --json`), then clears each `pi-<surface id>` pill whose tab is gone. It clears nothing unless the tree lists its own tab, so a failed tree call never removes live pills.

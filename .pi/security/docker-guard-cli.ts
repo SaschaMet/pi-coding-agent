@@ -7,7 +7,7 @@
 // without credential stores or helpers: no keychain is reachable, public pulls are anonymous, and a
 // private registry ends with a NEEDS_HUMAN line. A human renders that copy outside the sandbox:
 //   node <agentDir>/security/docker-guard-cli.ts --render-docker-config [--source <dir>] [--out <dir>]
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type StdioOptions } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,8 +32,35 @@ const REAL_DOCKER: Record<Policy.DockerHost, string[]> = {
 const DROP_ENV = /^(DOCKER_(HOST|CONTEXT|CONFIG|TLS_VERIFY|CERT_PATH)|COMPOSE_.*)$/;
 const STDERR_TAIL = 64 * 1024;
 
+// Where the caller's stdio is. The launcher moves it to fd 3-5 (node aborts at start-up when it cannot
+// stat fd 0-2) and says so; started any other way (the human's --render-docker-config), it is fd 0-2.
+const MOVED = process.env.PI_GUARD_STDIO_MOVED === "1";
+const CALLER: { stdio: StdioOptions; inFd: number; outFd: number; errFd: number } = MOVED
+	? { stdio: [3, 4, 5], inFd: 3, outFd: 4, errFd: 5 }
+	: { stdio: "inherit", inFd: 0, outFd: 1, errFd: 2 };
+
+let decided = false;
+// Tells the launcher this checker reached a verdict, so node's exit code is the verdict's and not a crash.
+// fd 6 is closed right after, so docker never holds the launcher's pipe open.
+function markDecided(): void {
+	if (decided || !MOVED) return;
+	decided = true;
+	try {
+		fs.writeSync(6, "decided\n");
+		fs.closeSync(6);
+	} catch {
+		// No fd 6: the launcher then reports a crash and refuses, which is the safe side.
+	}
+}
+
+function toCaller(fd: number, text: string | Buffer): void {
+	if (typeof text === "string") fs.writeSync(fd, text);
+	else fs.writeSync(fd, text);
+}
+
 function refuse(reason: string): number {
-	process.stderr.write(`docker refused: ${reason}\n`);
+	markDecided();
+	toCaller(CALLER.errFd, `docker refused: ${reason}\n`);
 	return REFUSED;
 }
 
@@ -108,7 +135,7 @@ function renderDockerConfig(policy: typeof Policy, args: string[]): number {
 		try {
 			original = JSON.parse(fs.readFileSync(sourceFile, "utf8"));
 		} catch {
-			process.stderr.write(`render failed: ${sourceFile} is not valid JSON\n`);
+			toCaller(CALLER.errFd, `render failed: ${sourceFile} is not valid JSON\n`);
 			return 1;
 		}
 	}
@@ -130,17 +157,18 @@ function renderDockerConfig(policy: typeof Policy, args: string[]): number {
 	const host = hostOf(process.platform);
 	const docker = host ? REAL_DOCKER[host].find((p) => fs.existsSync(p)) : undefined;
 	if (docker) fs.symlinkSync(fs.realpathSync(docker), path.join(bin, "docker"));
-	process.stdout.write(`rendered ${out}\n`);
+	toCaller(CALLER.outFd, `rendered ${out}\n`);
 	return 0;
 }
 
 // Streams docker's stderr through and keeps its tail, so a registry auth failure can be named.
 function runWatchingStderr(docker: string, argv: string[], env: NodeJS.ProcessEnv): Promise<{ code: number | null; signal: NodeJS.Signals | null; tail: string }> {
 	return new Promise((resolve, reject) => {
-		const child = spawn(docker, argv, { env, stdio: ["inherit", "inherit", "pipe"] });
+		markDecided();
+		const child = spawn(docker, argv, { env, stdio: [CALLER.inFd, CALLER.outFd, "pipe"] });
 		let tail = "";
-		child.stderr.on("data", (chunk: Buffer) => {
-			process.stderr.write(chunk);
+		child.stderr?.on("data", (chunk: Buffer) => {
+			toCaller(CALLER.errFd, chunk);
 			tail = (tail + chunk.toString("utf8")).slice(-STDERR_TAIL);
 		});
 		child.on("error", reject);
@@ -159,7 +187,10 @@ function exitWith(code: number | null, signal: NodeJS.Signals | null): number {
 async function main(policy: typeof Policy): Promise<number> {
 	const argv = process.argv.slice(2);
 	if (argv[0] === "--") argv.shift();
-	if (argv[0] === "--render-docker-config") return renderDockerConfig(policy, argv.slice(1));
+	if (argv[0] === "--render-docker-config") {
+		markDecided();
+		return renderDockerConfig(policy, argv.slice(1));
+	}
 
 	const host = hostOf(process.platform);
 	if (!host) return refuse(`unsupported platform ${process.platform}`);
@@ -199,10 +230,11 @@ async function main(policy: typeof Policy): Promise<number> {
 
 	if (policy.mayPull(argv)) {
 		const run = await runWatchingStderr(realDocker, argv, env);
-		if (run.code !== 0 && policy.privateRegistryHint(run.tail)) process.stderr.write(`${policy.PRIVATE_REGISTRY_REASON}\n`);
+		if (run.code !== 0 && policy.privateRegistryHint(run.tail)) toCaller(CALLER.errFd, `${policy.PRIVATE_REGISTRY_REASON}\n`);
 		return exitWith(run.code, run.signal);
 	}
-	const run = spawnSync(realDocker, argv, { env, stdio: "inherit" });
+	markDecided();
+	const run = spawnSync(realDocker, argv, { env, stdio: CALLER.stdio });
 	if (run.error) return refuse(`could not start docker: ${run.error.message}`);
 	return exitWith(run.status, run.signal);
 }

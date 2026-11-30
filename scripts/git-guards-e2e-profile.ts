@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readAllowlist } from "../.pi/security/git-write-allowlist.ts";
 import { defaultBaseProfilePath, defaultPiLocalPath, loadPiLocal } from "../.pi/extensions/lib/extension-helpers.ts";
 import {
 	buildSessionProfile,
@@ -16,6 +17,7 @@ import {
 	sessionSockets,
 	sshAgentAccess,
 	sshPublicKeys,
+	ghConfigDirs,
 	startFolderAccess,
 	tmpDotenvDir,
 } from "../.pi/extensions/lib/sandbox-bash.ts";
@@ -52,14 +54,19 @@ function main(): void {
 		realTmpdir: tmpDotenvDir(process.platform, canonicalPath(os.tmpdir()), canonicalPath(cwd)),
 		sshAgent: process.platform === "darwin" ? sshAgentAccess(process.env) : undefined,
 		sshPublicKeys: process.platform === "darwin" ? sshPublicKeys(home) : undefined,
+		ghConfigDirs: process.platform === "darwin" ? ghConfigDirs(readAllowlist(os.userInfo().homedir)).dirs : undefined,
 	};
 	const profile = buildSessionProfile(base, input);
-	// Only the two command policies move to the staging copy; the session part stays as Pi renders it.
-	const commands = ((profile.platform_overrides as Json).macos as Json).command_policies as Json;
-	const table = commands.commands as Json;
+	// Only the guard command policies move to the staging copy; the session part stays as Pi renders it.
+	// gh and ssh live under the macOS overrides, docker (both platforms) at the top level.
 	const real = "$HOME/.pi/agent/";
 	const staged = `${stage.replace(home, "$HOME").replace(/\/?$/, "/")}`;
-	for (const name of ["ssh", "gh"]) table[name] = JSON.parse(JSON.stringify(table[name]).replaceAll(real, staged));
+	const restage = (table: Json, name: string) => {
+		if (table[name] !== undefined) table[name] = JSON.parse(JSON.stringify(table[name]).replaceAll(real, staged));
+	};
+	const macos = (((profile.platform_overrides as Json).macos as Json).command_policies as Json).commands as Json;
+	for (const name of ["ssh", "gh"]) restage(macos, name);
+	restage((profile.command_policies as Json).commands as Json, "docker");
 	fs.writeFileSync(out, JSON.stringify(profile, null, 2), { mode: 0o600 });
 	process.stdout.write(`${access}\n`);
 }

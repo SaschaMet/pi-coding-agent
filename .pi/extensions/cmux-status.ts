@@ -5,8 +5,9 @@
  * "working" while the top-level agent loop is active, "needs input" (plus
  * flash and notification) while a UI prompt blocks the loop. A second,
  * workspace-wide pill lists the workspace's tab names. Both pills are removed
- * on session shutdown. Uses the cmux CLI via pi.exec and runs nothing outside
- * a live cmux terminal.
+ * on session shutdown; the state pill is also re-sent every 30 seconds, so a
+ * lost set-status write (cmux busy, exec timeout) heals within one tick.
+ * Uses the cmux CLI via pi.exec and runs nothing outside a live cmux terminal.
  *
  * Also offers a `set_pane_title` tool so the agent can name its tab and,
  * when the pane is alone in its workspace, the workspace. The tool is only
@@ -24,6 +25,12 @@ import { isInsideCmux, isShadowedProjectCopy } from "./lib/extension-helpers.ts"
 const CMUX_STATUS_REGISTERED = Symbol.for("pi.extensions.cmux-status.registered");
 
 const EXEC_TIMEOUT_MS = 3000;
+
+// A set-status can fail silently: pi.exec resolves with a non-zero code on a
+// timeout or CLI failure (it never rejects), so the extension cannot react.
+// The current state is re-sent on this cadence until shutdown, and one lost
+// write heals within one tick.
+const REASSERT_MS = 30_000;
 
 // The cmux gate guarantees a surface id, so the key is always per pane.
 const stateKey = (): string => `pi-${process.env.CMUX_SURFACE_ID}`;
@@ -185,8 +192,27 @@ const staleStateKeys = (statusLines: string, treeJson: string, workspaceId: stri
         .filter((key): key is string => key !== undefined && !live.has(key.slice(3).toUpperCase()));
 };
 
+// The state last sent to cmux; undefined until the first setState call.
+let pillState: keyof typeof STATES | undefined;
+
 const setState = (pi: ExtensionAPI, state: keyof typeof STATES): void => {
+    pillState = state;
     runCmux(pi, ["set-status", stateKey(), ...STATES[state]]);
+};
+
+let reassertTimer: ReturnType<typeof setInterval> | undefined;
+
+const stopReassert = (): void => {
+    if (reassertTimer !== undefined) clearInterval(reassertTimer);
+    reassertTimer = undefined;
+};
+
+// Reload re-fires session_start; stopping first keeps exactly one timer.
+const startReassert = (pi: ExtensionAPI): void => {
+    stopReassert();
+    reassertTimer = setInterval(() => {
+        if (pillState !== undefined) setState(pi, pillState);
+    }, REASSERT_MS);
 };
 
 // Subagent sessions bind extensions in "print" mode and must not touch the
@@ -300,6 +326,7 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
     pi.on("session_start", (event, ctx) => {
         if (!active(ctx)) return;
         setState(pi, "idle");
+        startReassert(pi);
         refreshTabs();
         clearStalePills();
         // A reload keeps the tab's cmux rename, which may come from set_pane_title.
@@ -372,6 +399,8 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
     });
 
     pi.on("session_shutdown", async (_event, ctx) => {
+        stopReassert();
+        pillState = undefined;
         if (!active(ctx)) return;
         runCmux(pi, ["clear-status", stateKey()]);
         const workspaceId = process.env.CMUX_WORKSPACE_ID;

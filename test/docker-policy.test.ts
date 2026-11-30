@@ -15,6 +15,8 @@ import {
 	sandboxDockerConfig,
 	sandboxPath,
 } from "../.pi/security/docker-policy.ts";
+import { CRASHING_CLIS, DECIDED_EXIT_1, decidedPrinting, runLauncherWithCli } from "./helpers/guard-launcher.ts";
+import { canSandboxExec, runWithUnstattableOutput } from "./helpers/unstattable-output.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const cliPath = path.join(repoRoot, ".pi/security/docker-guard-cli.ts");
@@ -324,7 +326,7 @@ describe("docker-guard-cli.ts and the launcher", () => {
 		try {
 			const home = path.join(root, "home");
 			fs.mkdirSync(path.join(home, ".pi/agent/security"), { recursive: true });
-			fs.writeFileSync(path.join(home, ".pi/agent/security/docker-guard-cli.ts"), "console.log('fallback-checker-ran');\n");
+			fs.writeFileSync(path.join(home, ".pi/agent/security/docker-guard-cli.ts"), decidedPrinting("'fallback-checker-ran'"));
 			fs.mkdirSync(path.join(home, ".nvm/versions/node/v1/bin"), { recursive: true });
 			fs.symlinkSync(process.execPath, path.join(home, ".nvm/versions/node/v1/bin/node"));
 			const lone = path.join(root, "lone");
@@ -345,7 +347,7 @@ describe("docker-guard-cli.ts and the launcher", () => {
 		try {
 			const home = path.join(root, "home");
 			fs.mkdirSync(path.join(home, ".pi/agent/security"), { recursive: true });
-			fs.writeFileSync(path.join(home, ".pi/agent/security/docker-guard-cli.ts"), "console.log(JSON.stringify(process.argv.slice(2)));\n");
+			fs.writeFileSync(path.join(home, ".pi/agent/security/docker-guard-cli.ts"), decidedPrinting("JSON.stringify(process.argv.slice(2))"));
 			fs.mkdirSync(path.join(home, ".nvm/versions/node/v1/bin"), { recursive: true });
 			fs.symlinkSync(process.execPath, path.join(home, ".nvm/versions/node/v1/bin/node"));
 			const lone = path.join(root, "lone");
@@ -358,6 +360,50 @@ describe("docker-guard-cli.ts and the launcher", () => {
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	// node aborts at start-up (exit 134, no message) when it cannot fstat fd 0-2, and the docker command
+	// sandbox cannot stat a file the caller redirected output to (`docker ps > out.txt`).
+	it.skipIf(!canSandboxExec())("launcher works when the sandbox cannot stat the caller's output file", () => {
+		const res = runWithUnstattableOutput(["/bin/bash", guardPath, "plugin", "install", "x"], { PATH: "", HOME: process.env.HOME ?? "" });
+		expect(res.output).not.toMatch(/Native stack trace/);
+		expect(res.status).toBe(126);
+		expect(res.output).toMatch(/docker refused: plugin/);
+	});
+
+	it("launcher refuses when the checker crashes before a verdict, and keeps docker's own exit code", () => {
+		for (const [kind, source] of Object.entries(CRASHING_CLIS)) {
+			const res = runLauncherWithCli(guardPath, "docker", source, ["ps"]);
+			expect(res.status, kind).toBe(126);
+			expect(res.stderr.trim(), kind).toMatch(/^docker refused: checker crashed \(exit (134|1)\)$/);
+		}
+		const ran = runLauncherWithCli(guardPath, "docker", DECIDED_EXIT_1, ["ps"]);
+		expect(ran.status).toBe(1);
+		expect(ran.stderr).not.toMatch(/refused/);
+	});
+
+	it("launcher still refuses when the caller closed stdin, stdout or stderr", () => {
+		for (const close of ["<&-", ">&-", "2>&-"]) {
+			const res = spawnSync("/bin/bash", ["-c", `/bin/bash "$@" ${close}`, "_", guardPath, "plugin", "install", "x"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+			expect(res.status, close).toBe(126);
+			if (close !== "2>&-") expect(res.stderr, close).toMatch(/docker refused: plugin/);
+		}
+	});
+
+	it("the CLI refuses on the caller's moved stderr and tells the launcher it decided", () => {
+		withDir((dir) => {
+			const script = 'exec 3</dev/null 4>"$1/out" 5>"$1/err" 6>"$1/verdict"; exec "$2" "$3" -- plugin install x';
+			const res = spawnSync("/bin/bash", ["-c", script, "_", dir, process.execPath, cliPath], { cwd: dir, encoding: "utf8", timeout: 20_000, env: { PATH: process.env.PATH ?? "", HOME: "/nonexistent-home", PI_GUARD_STDIO_MOVED: "1" } });
+			const read = (name: string) => fs.readFileSync(path.join(dir, name), "utf8");
+			try {
+				expect(res.status).toBe(126);
+				expect(res.stderr).toBe("");
+				expect(read("err")).toMatch(/^docker refused: plugin/);
+				expect(read("verdict")).toBe("decided\n");
+			} finally {
+				for (const name of ["out", "err", "verdict"]) fs.rmSync(path.join(dir, name), { force: true });
+			}
+		});
 	});
 
 	it("the CLI drops a leading `--` and still refuses", () => {
@@ -435,7 +481,8 @@ describe("docker-guard-cli.ts and the launcher", () => {
 		expect(fs.statSync(guardPath).mode & 0o777).toBe(0o755);
 		const text = fs.readFileSync(guardPath, "utf8");
 		expect(text).toMatch(/security\/docker-guard-cli\.ts/);
-		expect(text).not.toMatch(/docker-guard stub|dirname|command -v|\$\(/);
+		// The one command substitution is the verdict capture; it runs node, which is an absolute path.
+		expect(text).not.toMatch(/docker-guard stub|dirname|command -v|\$\((?!"\$node" "\$cli")/);
 		withDir((dir) => {
 			const res = spawnSync("/bin/bash", [guardPath, "plugin", "install", "x"], {
 				cwd: dir,
