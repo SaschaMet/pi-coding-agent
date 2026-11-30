@@ -70,8 +70,16 @@ Rule: **review agent-written files before running them outside Pi.**
 
 `~/.config/nono/pi-local.json` is the one per-machine file. You create and edit it; an agent never does. It holds grants only (extra `read` or `allow` paths). A `deny` removal, a command policy or invalid JSON blocks bash. `/sandbox` shows whether it is loaded and lists its extra paths.
 
-## Open human steps for the rollout
+## Rollout status (2026-11-30)
 
-- Sync on the Mac and on the server (step 3), after reviewing the `Would delete` list.
-- AC12: in an Orca terminal and in Orca chat, run `echo $SANDBOX_RUNTIME; test -n "$NONO_CAP_FILE" && echo nono`. Expect `1` and `nono`.
-- AC14 (server, overnight): one `wb spawn` worker runs the unattended task. Expect its report file and signal the next morning.
+- Mac and server synced. The nono sandbox, the Orca runtime access (PRs #11 and #12) and lead grants with write and Linux support (PRs #14–#16) are live on both.
+- AC12 verified: Orca terminal, Orca chat and the Ionos Lead bot show `SANDBOX_RUNTIME=1`; `orca` works for leads and answers `runtime_access_denied` for dispatch workers.
+- Open: AC14 (server, overnight): one `wb spawn` worker runs the unattended task. Expect its report file and signal the next morning.
+
+## 8. Checks on the server
+
+- Over `ssh Ionos '<cmd>'` the shell lacks Orca's CLI on `PATH`. Prefix server checks with `export PATH="$HOME/.config/orca/cli/bin:$HOME/.local/bin:$PATH";`. Otherwise nono skips the `orca` command policy and `orca` reports `command not found`.
+- Session profile without a session: `npx tsx` a script that calls `buildSessionProfile(base, { access: "readwrite", platform: "linux", sockets: [], extraAllow: [], gitRules: [], orca: orcaRuntimeAccess({ ...process.env, ORCA_TERMINAL_HANDLE: "term_x", TERM_PROGRAM: "Orca" }, cwd, home) })` from `.pi/extensions/lib/sandbox-bash.ts`. Then `nono profile validate <file>` and `nono -s run --profile <file> --allow-cwd -- /bin/bash -c '<cmd>'`.
+- A live lead check needs a UI, because `sandbox_grant` refuses print mode (`NEEDS_LEAD: no interactive UI`) and the Ionos runtime cannot open Pi as an Orca chat. From an unsandboxed Mac shell, run `orca agent launch --environment Ionos --worktree path:/home/adminuser/server/pi-coding-agent --agent pi --surface terminal --model <model> --prompt "<task>"`. Have the task write its report to `/tmp` and read it with `ssh Ionos cat`.
+- A Pi started inside `~/server/pi-coding-agent` loads that checkout's own `.pi/extensions` copy. A worker started there is sandboxed even when `~/.pi/agent` has no sandbox extension.
+- Rollback of the sandbox extension: move `~/.pi/agent/extensions/sandbox-bash.ts` and `lib/sandbox-bash.ts` into `~/pi-agent-backups/`. New sessions then run unsandboxed. Do not sync until the fix lands, or the sync copies them back.
