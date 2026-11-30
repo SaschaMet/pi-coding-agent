@@ -1,8 +1,8 @@
 {
   "mcpServers": {
-    "MCP_DOCKER_PLAYWRIGHT": { "command": "docker", "args": ["mcp", "gateway", "run", "--profile", "playwright"], "exposure": "codemode", "enabled": false, "description": "Browser automation with Playwright: open pages, click, take screenshots" },
-    "MCP_DOCKER_CONTEXT7": { "command": "docker", "args": ["mcp", "gateway", "run", "--profile", "context7"], "exposure": "codemode", "description": "Current library and framework documentation (Context7)" },
-    "MCP_DOCKER_Sandbox": { "command": "docker", "args": ["mcp", "gateway", "run", "--profile", "sandbox"], "exposure": "codemode", "description": "Run code in isolated Docker sandbox containers" },
-    "MCP_DOCKER_FETCH_WEB_SEARCH": { "command": "docker", "args": ["mcp", "gateway", "run", "--profile", "fetch_web_search"], "exposure": "codemode", "description": "Fetch web pages and run web searches" }
+    "MCP_DOCKER_PLAYWRIGHT": {"command": "docker", "args": ["mcp", "gateway", "run", "--profile", "playwright"], "exposure": "codemode", "enabled": false, "description": "Browser automation with Playwright: open pages, click, take screenshots"},
+    "MCP_DOCKER_CONTEXT7": {"url": "http://127.0.0.1:8812/mcp", "headers": {"Authorization": "!echo Bearer $(cat ~/.config/pi-mcp-gateway/token)"}, "exposure": "codemode", "description": "Current library and framework documentation (Context7)"},
+    "MCP_DOCKER_Sandbox": {"command": "docker", "args": ["mcp", "gateway", "run", "--profile", "sandbox"], "exposure": "codemode", "description": "Run code in isolated Docker sandbox containers"},
+    "MCP_DOCKER_FETCH_WEB_SEARCH": {"url": "http://127.0.0.1:8813/mcp", "headers": {"Authorization": "!echo Bearer $(cat ~/.config/pi-mcp-gateway/token)"}, "exposure": "codemode", "description": "Fetch web pages and run web searches"}
   }
 }

@@ -98,12 +98,19 @@ describe("mcp.json", () => {
         expect(Object.keys(readJson(file).mcpServers).sort()).toEqual([...names].sort());
     });
 
+    // context7 and fetch_web_search share one launchd-run gateway each (scripts/mcp-gateways-install.sh);
+    // test/mcp-gateways.test.ts pins their URLs. Playwright and sandbox stay per-session stdio gateways.
     it("runs each server through the docker gateway with codemode exposure", () => {
         const servers = readJson(file).mcpServers;
         for (const name of names) {
             const s = servers[name];
-            expect(s.command, name).toBe("docker");
-            expect(s.args, name).toEqual(["mcp", "gateway", "run", "--profile", profiles[name]]);
+            if (name === "MCP_DOCKER_PLAYWRIGHT" || name === "MCP_DOCKER_Sandbox") {
+                expect(s.command, name).toBe("docker");
+                expect(s.args, name).toEqual(["mcp", "gateway", "run", "--profile", profiles[name]]);
+            } else {
+                expect(s.command, name).toBeUndefined();
+                expect(s.url, name).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+            }
             expect(s.exposure, name).toBe("codemode");
             expect(typeof s.description === "string" && s.description.length > 0, name).toBe(true);
         }
