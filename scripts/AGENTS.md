@@ -14,6 +14,7 @@ Dev utilities outside the runtime: bidirectional config sync (`.pi/` ↔ `~/.pi/
 - `smoke.ts` — extension/resource discovery smoke check.
 - `headroom-up.sh` — brings up the Docker headroom service (`headroom-compose.yml`).
 - `hindsight-up.sh` — start the Hindsight memory server without waiting for health; exits 0 when Docker, the iqRouter key, or the API token is missing.
+- `mcp-gateway-run.sh` / `mcp-gateways-install.sh` — launchd-run shared Docker MCP gateways (one per profile) that `.pi/mcp.json` points at; see `docs/reference/mcp-gateways.md` and `test/mcp-gateways.test.ts`.
 - `headroom-log-rotate.sh` — rotates the proxy log inside the headroom container (weekly cron); accepts a local directory argument for deterministic tests (`test/headroom-log-rotate.test.ts`).
 
 ## Local Contracts
