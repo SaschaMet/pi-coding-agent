@@ -24,7 +24,7 @@ Stop only when one of these holds:
 5. A tool or guard blocks an action. Report the block. Do not reach the same result another way.
 6. The task needs a command the nono bash sandbox blocks (`gh`, `git push/fetch/pull`, `npm publish`, a listening port). Last line: `NEEDS_UNSANDBOXED: <command> — <reason>`.
 7. Only a human can proceed: a `docker refused: NEEDS_HUMAN …` line, or `bash blocked: nono unavailable (<reason>)`. Last line: `NEEDS_HUMAN: <what> — <reason>` (for a nono failure: `NEEDS_HUMAN: install or fix nono — <reason>`).
-8. A permission error on a path you need to read (`Operation not permitted`). Only a lead may grant it, and a grant never reaches your session. Last line: `NEEDS_LEAD: <path> read`.
+8. A permission error on a path you need to read or write (`Operation not permitted`). Only a lead may grant it, and a grant never reaches your session. Last line: `NEEDS_LEAD: <path> <read|write>`.
 
 Never retry or work around a sandbox block (`$sandboxed-bash`). When a subagent of yours returns any of these sentinels, print it as your own last line.
 

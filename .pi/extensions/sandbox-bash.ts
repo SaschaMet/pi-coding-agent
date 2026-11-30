@@ -20,6 +20,7 @@ import {
 	buildSessionProfile,
 	canonicalPath,
 	checkLeadGrant,
+	droppedLeadGrants,
 	commandOnPath,
 	defaultBaseProfilePath,
 	defaultPiLocalPath,
@@ -28,10 +29,11 @@ import {
 	gitMaintenanceOff,
 	gitPointerLiterals,
 	gitWriteDenyRules,
-	isBotSession,
 	leadEvidence,
 	leadGrantLines,
+	type GrantAccess,
 	type LeadGrant,
+	LINUX_WRITE_TTL_MS,
 	linkedWorktreeGitWrites,
 	loadPiLocal,
 	NONO_MIN_VERSION,
@@ -44,7 +46,6 @@ import {
 	type SessionProfileInput,
 	sameRealPath,
 	sessionSockets,
-	staleLeadGrants,
 	tmpDotenvDir,
 	startFolderAccess,
 	versionAtLeast,
@@ -62,10 +63,6 @@ const GUIDELINE =
 // The `sandbox OFF` prefix is a contract: the cmux one-shot recipe verifies a pane by it.
 const OFF_MESSAGE = "sandbox OFF: bash runs unsandboxed this session (--no-sandbox)";
 const RELOCATE_COMMAND = "bash scripts/server-env-relocate.sh --apply";
-const GRANT_ALLOW = "Allow for this session";
-const GRANT_DENY = "Deny";
-// Pi's native dialog timeout: an unanswered prompt closes as "no answer".
-const GRANT_PROMPT_TIMEOUT_MS = 120_000;
 
 type Json = Record<string, unknown>;
 
@@ -151,7 +148,9 @@ function describeState(state: State): Report | undefined {
 	if (state.kind === "blocked") return { status: "bash blocked: nono unavailable", notice: blockedMessage(state.reason), level: "error" };
 	if (state.kind !== "active") return undefined;
 	const noAccess = state.input.access === "none" ? ", no project access" : "";
-	const grants = state.input.leadGrants?.length ? ` +${state.input.leadGrants.length} grants` : "";
+	const leadGrants = state.input.leadGrants ?? [];
+	const writes = leadGrants.filter((g) => g.access === "write").length;
+	const grants = leadGrants.length ? ` +${leadGrants.length} grants${writes ? ` (${writes} write)` : ""}` : "";
 	return { status: `sandbox: nono${noAccess}${grants}`, level: "warning", extraNotices: state.warnings };
 }
 
@@ -566,19 +565,19 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			current = state;
 		}
 		const grants = current.input.leadGrants ?? [];
-		const stale = staleLeadGrants(grants, realPath);
-		if (stale.length === 0) return current;
-		const input = { ...current.input, leadGrants: grants.filter((g) => !stale.includes(g)) };
+		const dropped = droppedLeadGrants(grants, { realpath: realPath, platform: process.platform, now: Date.now() });
+		if (dropped.length === 0) return current;
+		const input = { ...current.input, leadGrants: grants.filter((g) => !dropped.some((d) => d.grant === g)) };
 		try {
 			writeProfile(current.profilePath, current.base, input);
 		} catch (error) {
-			state = blocked(`cannot drop a changed lead grant: ${errorMessage(error)}`);
+			state = blocked(`cannot drop a lead grant: ${errorMessage(error)}`);
 			if (ctx) report(ctx);
 			return state;
 		}
 		state = { ...current, input };
-		for (const g of stale) {
-			const notice = `sandbox grant dropped: the real path of ${g.path} changed`;
+		for (const { why } of dropped) {
+			const notice = `sandbox grant dropped: ${why}`;
 			ctx?.ui?.notify(notice, "warning");
 			if (!ctx?.hasUI) process.stderr.write(`${notice}\n`);
 		}
@@ -604,7 +603,8 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	async function commitProbedGrant(start: Active, next: LeadGrant): Promise<Active> {
 		let current = start;
 		for (let attempt = 0; attempt < 3; attempt++) {
-			const input = { ...current.input, leadGrants: [...(current.input.leadGrants ?? []), next] };
+			// A write grant replaces a read grant on the same path.
+			const input = { ...current.input, leadGrants: [...(current.input.leadGrants ?? []).filter((g) => g.path !== next.path), next] };
 			const code = await probeProfileCode(current, input).catch((error: unknown) => {
 				throw new Error(`refused: nono probe could not run (${errorMessage(error)})`);
 			});
@@ -619,8 +619,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		throw new Error("refused: the profile kept changing during the probe; call sandbox_grant again");
 	}
 
-	async function grantRead(params: { path: string; reason: string }, ctx: ExtensionContext) {
-		if (process.platform !== "darwin") throw new Error("NEEDS_HUMAN: sandbox_grant is not available on Linux");
+	async function grantAccess(params: { path: string; access?: GrantAccess; reason: string }, ctx: ExtensionContext) {
 		const home = os.homedir();
 		const lead = leadEvidence({
 			env: process.env,
@@ -636,36 +635,51 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		if (current.kind !== "active") {
 			throw new Error(`NEEDS_HUMAN: the sandbox is not active (${current.kind === "blocked" ? current.reason : current.kind})`);
 		}
-		const check = checkLeadGrant({ path: params.path }, { home, env: process.env, realpath: realPath, exists: fs.existsSync });
+		const access: GrantAccess = params.access ?? "read";
+		const check = checkLeadGrant(
+			{ path: params.path, access },
+			{
+				home,
+				env: process.env,
+				realpath: realPath,
+				exists: fs.existsSync,
+				platform: process.platform,
+				ownGitCommon: current.common,
+				nonoDir: path.dirname(safely(() => realPath(current.nonoPath), current.nonoPath)),
+			},
+		);
 		if (!check.ok) throw new Error(`refused: ${check.reason}`);
-		const grants = current.input.leadGrants ?? [];
-		if (grants.some((g) => g.path === check.path)) return grantResult(`already granted ${check.path}`, check.path);
-		const next: LeadGrant = { path: check.path, reason: oneLine(params.reason) };
-		if (isBotSession(process.env, ctx.cwd, home)) {
-			const choice = await ctx.ui.select(
-				`Allow this bot session to read ${next.path} from bash?\n\nReason: ${next.reason}\nCWD: ${ctx.cwd}`,
-				[GRANT_ALLOW, GRANT_DENY],
-				{ timeout: GRANT_PROMPT_TIMEOUT_MS },
-			);
-			if (choice !== GRANT_ALLOW) throw new Error(`NEEDS_OWNER: the owner did not allow reading ${next.path} (denied, timed out, or no answer)`);
-		}
+		const existing = (current.input.leadGrants ?? []).find((g) => g.path === check.path);
+		if (existing?.access === "write") return grantResult(`already granted write ${check.path}`, check.path);
+		if (existing && access === "read") return grantResult(`already granted ${check.path}`, check.path);
+		// Linux cannot protect anything inside a granted folder, so its write grants end on their own.
+		const timed = access === "write" && process.platform === "linux";
+		const next: LeadGrant = { path: check.path, reason: oneLine(params.reason), access, ...(timed ? { expiresAt: Date.now() + LINUX_WRITE_TTL_MS } : {}) };
 		state = await commitProbedGrant(current, next);
-		ctx.ui.notify(`sandbox grant: bash may now read ${next.path} (${next.reason})`, "warning");
+		const ends = timed ? "; ends after 60 minutes" : "";
+		ctx.ui.notify(`sandbox grant: bash may now ${access} ${next.path} (${next.reason})${ends}`, "warning");
 		updateStatus(ctx);
-		pi.appendEntry("sandbox-grant", { path: next.path, reason: next.reason, at: new Date().toISOString() });
-		return grantResult(`granted read ${next.path}`, next.path);
+		pi.appendEntry("sandbox-grant", { path: next.path, access, reason: next.reason, expiresAt: next.expiresAt, at: new Date().toISOString() });
+		return grantResult(`granted ${access} ${next.path}${timed ? " (ends after 60 minutes)" : ""}`, next.path);
 	}
 
 	pi.registerTool({
 		name: "sandbox_grant",
 		label: "sandbox grant (lead only)",
 		description:
-			"Lead only, macOS. Call only for a path named in an `Operation not permitted` you just read and the task needs. Read-only, bash-only, until the session ends.",
-		promptGuidelines: ["Call sandbox_grant only for a path named in an `Operation not permitted` you just read and that the task needs; a grant is read-only and readable from bash only."],
+			"Lead only. Call only for a path named in an `Operation not permitted` you just read and the task needs. Access is read by default; ask for write only when that error came from a write. Bash-only, until the session ends. macOS: a write grant names one git checkout (or a folder inside it) under ~/Projects or ~/orca/workspaces; .git, .pi and .claude inside it stay read-only. Linux: read and write only inside ~/server; refused if the folder holds a plain dotenv file, or (write) a .git; re-checked before every command; a write grant ends after 60 minutes.",
+		promptGuidelines: ["Call sandbox_grant only for a path named in an `Operation not permitted` you just read and that the task needs; use access write only for a write that failed. A grant is reachable from bash only."],
 		executionMode: "sequential",
-		parameters: Type.Object({ path: Type.String(), reason: Type.String({ minLength: 3 }) }, { additionalProperties: false }),
+		parameters: Type.Object(
+			{
+				path: Type.String(),
+				access: Type.Optional(Type.Union([Type.Literal("read"), Type.Literal("write")])),
+				reason: Type.String({ minLength: 3 }),
+			},
+			{ additionalProperties: false },
+		),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			return grantRead(params, ctx);
+			return grantAccess(params, ctx);
 		},
 	});
 
