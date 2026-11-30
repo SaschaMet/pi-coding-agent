@@ -28,8 +28,9 @@ Date: 2026-11-30. Goal: fewer new files per worktree. Microsoft Defender scans e
 | Ecosystem | Verdict | Why |
 |---|---|---|
 | Go | nothing to do | Modules and build output live in the user-global `GOMODCACHE` / `GOCACHE`. No repo here has a `vendor/` dir. |
-| Python (`.venv`) | not yet | See follow-up PR. |
-| PHP composer `vendor/` | not yet | See follow-up PR. |
+| Python (`.venv`, uv) | skipped | Measured 2026-11-30: `uv sync` of requests+pydantic gives 348 entries in `.venv` with the default clone mode and 348 with `UV_LINK_MODE=symlink` (254 of them links). uv's link modes keep one entry per file, so file-create count, the load driver here, does not drop. A real saving needs per-package directory links plus local `bin/` scripts and `.dist-info`; not proven safe, not built. Only `regiomanager` (uv) uses Python. |
+| PHP composer `vendor/` | skipped | `composer` is not installed on this machine, so no autoloader behaviour could be tested. A whole-`vendor` link is unsafe (autoload paths derive from the real path, so the project's own `src` would resolve inside the cache). Per-package links under a local `vendor/composer` may work but are unproven; shopware also uses path plugins. Not built. |
+| Rust, Gradle, Maven, Ruby | not present | No `Cargo.toml`, `pom.xml`, `build.gradle` or `Gemfile` in `~/Projects` at depth 3. Rust would need a shared `CARGO_TARGET_DIR`, which serialises parallel builds; Gradle and Maven already use global caches. |
 
 ## Revert
 - Remove the hooks: `scripts/wt-deps-install.sh --uninstall` (backups stay in `$TMPDIR/wt-deps-backup/`).
