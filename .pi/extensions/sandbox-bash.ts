@@ -667,7 +667,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		name: "sandbox_grant",
 		label: "sandbox grant (lead only)",
 		description:
-			"Lead only. Call only for a path named in an `Operation not permitted` you just read and the task needs. Access is read by default; ask for write only when that error came from a write. Bash-only, until the session ends. macOS: a write grant names one git checkout (or a folder inside it) under ~/Projects or ~/orca/workspaces; .git, .pi and .claude inside it stay read-only. Linux: read and write only inside ~/server; refused if the folder holds a plain dotenv file, or (write) a .git; re-checked before every command; a write grant ends after 60 minutes.",
+			"Lead only. Call only for a path named in an `Operation not permitted` you just read and the task needs. Access is read by default; ask for write only when that error came from a write. Bash-only, until the session ends. macOS: a write grant names one git checkout (or a folder inside it) under ~/Projects or ~/orca/workspaces; .git, .pi and .claude inside it stay read-only. Linux: read and write only inside ~/server; refused if the folder holds a plain dotenv file, or (write) a .git, .pi or .claude; re-checked before every command; a write grant ends after 60 minutes. Linux: a read grant cannot run files there; a write grant can.",
 		promptGuidelines: ["Call sandbox_grant only for a path named in an `Operation not permitted` you just read and that the task needs; use access write only for a write that failed. A grant is reachable from bash only."],
 		executionMode: "sequential",
 		parameters: Type.Object(
