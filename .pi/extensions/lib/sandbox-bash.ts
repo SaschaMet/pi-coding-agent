@@ -966,6 +966,11 @@ export function orcaRuntimeAccess(
 
 const ENV_TEMPLATE_SUFFIXES = new Set(["example", "sample", "template", "dist", "defaults", "vault"]);
 
+/** A dotenv file name that is not a template (a name with a template suffix is skipped). */
+export function isPlainEnvName(name: string): boolean {
+	return /^\.env(\..+)?$/.test(name) && !ENV_TEMPLATE_SUFFIXES.has(name.slice(5));
+}
+
 // Linux cannot hide a file inside an allowed folder, so a plain .env in the start folder blocks bash.
 // Names only, never contents; a link is the relocated state and passes.
 export function plainEnvFiles(cwd: string): string[] {
@@ -976,7 +981,7 @@ export function plainEnvFiles(cwd: string): string[] {
 		return [];
 	}
 	return names
-		.filter((name) => /^\.env(\..+)?$/.test(name) && !ENV_TEMPLATE_SUFFIXES.has(name.slice(5)))
+		.filter(isPlainEnvName)
 		.filter((name) => {
 			try {
 				return fs.lstatSync(path.join(cwd, name)).isFile();
@@ -1065,7 +1070,7 @@ export interface SessionProfileInput {
 	orca?: OrcaRuntimeAccess;
 	/** macOS: the real path of the temp folder, where dotenv fixtures are allowed. */
 	realTmpdir?: string;
-	/** Read paths a lead gave itself with sandbox_grant; real paths, checked by checkLeadGrant. */
+	/** Paths a lead gave itself with sandbox_grant; real paths, checked by checkLeadGrant. */
 	leadGrants?: readonly LeadGrant[];
 }
 
@@ -1155,9 +1160,17 @@ function isDirectory(target: string): boolean {
 	}
 }
 
-function addLeadGrants(filesystem: Json, grants: readonly LeadGrant[]): void {
+function addLeadGrants(profile: Json, filesystem: Json, grants: readonly LeadGrant[], platform: NodeJS.Platform): void {
 	for (const g of grants) {
 		// A path that vanished is skipped here; staleLeadGrants drops it before the next command.
+		if (g.access === "write") {
+			// Write grants name a folder; a file was refused when the grant was checked.
+			if (!isDirectory(g.path)) continue;
+			appendList(filesystem, "allow", [g.path]);
+			// Linux cannot deny inside a granted folder; the walker and the re-check stand in for a rule.
+			if (platform === "darwin") appendList(profile, "unsafe_macos_seatbelt_rules", [grantWriteDenyRule(g.path)]);
+			continue;
+		}
 		const field = isDirectory(g.path) ? "read" : fs.existsSync(g.path) ? "read_file" : undefined;
 		if (field) appendList(filesystem, field, [g.path]);
 	}
@@ -1181,7 +1194,7 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	appendList(filesystem, "unix_socket", input.sockets);
 	if (input.orca) addOrcaAccess(profile, filesystem, input.orca, input.platform);
 	if (input.platform === "darwin") addSeatbeltRules(profile, input);
-	addLeadGrants(filesystem, input.leadGrants ?? []);
+	addLeadGrants(profile, filesystem, input.leadGrants ?? [], input.platform);
 	if (input.platform === "linux" && input.access === "readwrite" && input.secretsEnvDir) {
 		const sandbox = child(child(child(child(child(child(child(child(profile, "platform_overrides"), "linux"), "command_policies"), "commands"), "docker"), "from"), "session"), "sandbox");
 		appendList(sandbox, "fs_read", [input.secretsEnvDir]);
@@ -1210,9 +1223,14 @@ export function profileWritableRoots(profile: Json, vars: PathVars, access: Work
 /** pi-subagents puts this tag in every subagent system prompt (buildAgentPrompt); it is the hook for detecting child sessions. */
 export const SUBAGENT_TAG = '<active_agent name="';
 
+export type GrantAccess = "read" | "write";
+
 export interface LeadGrant {
 	path: string;
 	reason: string;
+	access: GrantAccess;
+	/** Linux write grants: epoch ms after which the grant is dropped. */
+	expiresAt?: number;
 }
 
 export interface LeadGrantContext {
@@ -1220,6 +1238,153 @@ export interface LeadGrantContext {
 	env: NodeJS.ProcessEnv;
 	realpath: (p: string) => string;
 	exists: (p: string) => boolean;
+	/** Defaults to the running platform. */
+	platform?: NodeJS.Platform;
+	/** The session's own git common folder; a write grant never contains it. */
+	ownGitCommon?: string;
+	/** The folder that holds nono's binary; a write grant never contains it. */
+	nonoDir?: string;
+	/** Linux: the folder walker; defaults to scanGrantFolder on the real disk. */
+	walk?: (root: string) => ScanResult;
+}
+
+// ---- the grant-folder walker (Linux) ----
+
+export interface ScanEntry {
+	name: string;
+	dir: boolean;
+	file: boolean;
+}
+
+export interface ScanIo {
+	list(dir: string): ScanEntry[];
+}
+
+export interface ScanResult {
+	/** Relative path of the first plain dotenv file. */
+	plainEnv?: string;
+	/** Relative path of the first .git entry (file or folder). */
+	gitEntry?: string;
+	/** Relative path of the first .git, .pi or .claude entry: what loads or runs code outside the sandbox. */
+	readOnlyEntry?: string;
+	/** More than SCAN_MAX_ENTRIES entries within SCAN_MAX_LEVELS levels. */
+	capped: boolean;
+	/** A folder the walker could not list; unknown content counts as a refusal. */
+	unreadable?: string;
+}
+
+export const SCAN_MAX_LEVELS = 4;
+export const SCAN_MAX_ENTRIES = 20_000;
+
+const fsScanIo: ScanIo = {
+	list: (dir) => fs.readdirSync(dir, { withFileTypes: true }).map((e) => ({ name: e.name, dir: e.isDirectory(), file: e.isFile() })),
+};
+
+/**
+ * Looks for what Linux cannot hide or protect inside a granted folder: a plain dotenv file and a
+ * .git entry. Links are not followed (a link is the relocated dotenv state). Skips the insides of
+ * .git and node_modules. Stops at the cap with `capped`, so a huge folder is refused, not skipped.
+ */
+export function scanGrantFolder(root: string, io: ScanIo = fsScanIo): ScanResult {
+	const result: ScanResult = { capped: false };
+	let seen = 0;
+	const queue: { dir: string; rel: string; level: number }[] = [{ dir: root, rel: "", level: 0 }];
+	for (let next = queue.shift(); next; next = queue.shift()) {
+		let entries: ScanEntry[];
+		try {
+			entries = io.list(next.dir);
+		} catch {
+			return { ...result, unreadable: next.dir };
+		}
+		for (const entry of entries) {
+			if (++seen > SCAN_MAX_ENTRIES) return { ...result, capped: true };
+			const rel = next.rel ? `${next.rel}/${entry.name}` : entry.name;
+			if (READ_ONLY_NAMES.includes(entry.name)) result.readOnlyEntry ??= rel;
+			if (entry.name === ".git") result.gitEntry ??= rel;
+			else if (entry.file && isPlainEnvName(entry.name)) return { ...result, plainEnv: rel };
+			else if (entry.dir && entry.name !== "node_modules" && next.level + 1 < SCAN_MAX_LEVELS) queue.push({ dir: path.join(next.dir, entry.name), rel, level: next.level + 1 });
+		}
+	}
+	return result;
+}
+
+/** Why a scan result refuses a grant, or undefined. */
+function scanProblem(scan: ScanResult, access: GrantAccess): string | undefined {
+	if (scan.capped) return `the folder has more than ${SCAN_MAX_ENTRIES} entries within ${SCAN_MAX_LEVELS} levels (the scan cap); name a smaller folder`;
+	if (scan.unreadable) return `the folder scan could not read ${scan.unreadable}`;
+	if (scan.plainEnv) return `the folder holds a plain dotenv file (${scan.plainEnv}); Linux cannot hide it inside a granted folder`;
+	if (access === "write" && scan.gitEntry) return `the folder holds a .git entry (${scan.gitEntry}); a write grant there could change what git runs`;
+	if (access === "write" && scan.readOnlyEntry) return `the folder holds ${scan.readOnlyEntry}; Pi and Claude load code from it outside the sandbox`;
+	return undefined;
+}
+
+export const LINUX_WRITE_TTL_MS = 60 * 60 * 1000;
+
+// Linux has no deny list inside a granted folder, so the grant itself must be harmless: ~/server
+// only, no plain dotenv, and for write no .git.
+function checkLinuxGrant(real: string, access: GrantAccess, ctx: LeadGrantContext): string | undefined {
+	const root = realOrRaw(ctx.realpath, writeRoots(ctx.home, "linux")[0]);
+	if (!isWithin(real, root)) return `outside ${root}; Linux grants live inside it only`;
+	if (real === root) return `${root} itself cannot be granted; name a folder inside it`;
+	if (!isDirectory(real)) {
+		if (access === "write") return "a write grant names a folder; name the folder instead of the file";
+		return isPlainEnvName(path.basename(real)) ? "the file is a plain dotenv file; Linux cannot hide it" : undefined;
+	}
+	if (access === "write") {
+		const part = real.split(path.sep).find((seg) => READ_ONLY_NAMES.includes(seg));
+		if (part) return `the path has a ${part} part; ${READ_ONLY_NAMES.join(", ")} stay read-only`;
+		const onPath = pathEntryInside(real, ctx, (p) => p);
+		if (onPath) return onPath;
+	}
+	return scanProblem((ctx.walk ?? ((r: string) => scanGrantFolder(r)))(real), access);
+}
+
+export interface DroppedGrant {
+	grant: LeadGrant;
+	why: string;
+}
+
+/**
+ * Grants that must go before the next command: the real path changed, a Linux write grant is
+ * past its 60 minutes, or the folder now holds something the walker refuses.
+ */
+export function droppedLeadGrants(
+	grants: readonly LeadGrant[],
+	env: { realpath: (p: string) => string; platform: NodeJS.Platform; now: number; walk?: (root: string) => ScanResult; isDir?: (p: string) => boolean },
+): DroppedGrant[] {
+	const stale = new Set(staleLeadGrants(grants, env.realpath));
+	const isDir = env.isDir ?? isDirectory;
+	const out: DroppedGrant[] = [];
+	for (const grant of grants) {
+		if (stale.has(grant)) {
+			out.push({ grant, why: `the real path of ${grant.path} changed` });
+		} else if (env.platform === "linux") {
+			if (grant.expiresAt !== undefined && grant.expiresAt <= env.now) {
+				out.push({ grant, why: `the 60 minutes of the write grant on ${grant.path} ended` });
+			} else {
+				const problem = isDir(grant.path) ? scanProblem((env.walk ?? ((r: string) => scanGrantFolder(r)))(grant.path), grant.access) : undefined;
+				if (problem) out.push({ grant, why: `${grant.path}: ${problem}` });
+			}
+		}
+	}
+	return out;
+}
+
+/** The only places a write grant may point, per platform. */
+export function writeRoots(home: string, platform: NodeJS.Platform): string[] {
+	return platform === "darwin" ? [path.join(home, "Projects"), path.join(home, "orca", "workspaces")] : [path.join(home, "server")];
+}
+
+const READ_ONLY_NAMES = [".git", ".pi", ".claude"];
+
+/**
+ * One Seatbelt rule: nothing named .git, .pi or .claude below a write grant is writable, in any
+ * letter case. They run code later (git hooks and config, Pi extensions, Claude hooks). A linked
+ * worktree's .git is a file, so the name is matched with or without a following folder.
+ */
+export function grantWriteDenyRule(realPath: string): string {
+	const names = READ_ONLY_NAMES.map((n) => pathRegex(n)).join("|");
+	return writeDeny(`${pathRegex(realPath)}(/.+)?/(${names})(/.*)?`);
 }
 
 /** Never granted, nor any folder that holds one: credentials, Pi/Orca/nono data, personal folders. */
@@ -1259,7 +1424,7 @@ function overlaps(a: string, b: string): boolean {
 type GrantCheck = { ok: true; path: string } | { ok: false; reason: string };
 
 /** The rules for one lead grant, on the real path. A refusal names its rule. */
-export function checkLeadGrant(request: { path: string }, ctx: LeadGrantContext): GrantCheck {
+export function checkLeadGrant(request: { path: string; access?: GrantAccess }, ctx: LeadGrantContext): GrantCheck {
 	const raw = request.path;
 	if (!path.isAbsolute(raw)) return { ok: false, reason: "the path must be absolute" };
 	if (UNSAFE_GRANT_CHARS.test(raw)) return { ok: false, reason: "the path holds a character that is not allowed ($ ~ quote, backtick or line break)" };
@@ -1289,7 +1454,48 @@ export function checkLeadGrant(request: { path: string }, ctx: LeadGrantContext)
 			return { ok: false, reason: `protected path: ${candidate}` };
 		}
 	}
+	const access = request.access ?? "read";
+	const refusal = (ctx.platform ?? process.platform) === "linux" ? checkLinuxGrant(real, access, ctx) : access === "write" ? checkWriteGrant(real, ctx) : undefined;
+	if (refusal) return { ok: false, reason: refusal };
 	return { ok: true, path: real };
+}
+
+// Write rules, on the real path. macOS ignores letter case, so every comparison lower-cases both sides.
+function checkWriteGrant(real: string, ctx: LeadGrantContext): string | undefined {
+	const platform = ctx.platform ?? process.platform;
+	const lower = (p: string) => (platform === "darwin" ? p.toLowerCase() : p);
+	const roots = writeRoots(ctx.home, platform).map((r) => realOrRaw(ctx.realpath, r));
+	const root = roots.find((r) => isWithin(lower(real), lower(r)));
+	if (!root) return `outside the write roots (${roots.join(", ")})`;
+	if (lower(real) === lower(root)) return `${root} is a write root itself; name a folder inside it`;
+	if (!isDirectory(real)) return "a write grant names a folder; name the folder instead of the file";
+	const part = real.split(path.sep).find((seg) => READ_ONLY_NAMES.includes(seg.toLowerCase()));
+	if (part) return `the path has a ${part} part; ${READ_ONLY_NAMES.join(", ")} stay read-only`;
+	// A folder that only holds checkouts would let one grant reach all of them.
+	let dir = real;
+	let inCheckout = false;
+	while (lower(dir) !== lower(root) && isWithin(lower(dir), lower(root))) {
+		if (ctx.exists(path.join(dir, ".git"))) {
+			inCheckout = true;
+			break;
+		}
+		dir = path.dirname(dir);
+	}
+	if (!inCheckout) return "the folder is not a git checkout and not inside one; grant one checkout";
+	if (ctx.ownGitCommon && isWithin(lower(ctx.ownGitCommon), lower(real))) return "the folder contains this session's own git folder (its commits would break)";
+	if (ctx.nonoDir && isWithin(lower(ctx.nonoDir), lower(real))) return "the folder holds nono's binary";
+	return pathEntryInside(real, ctx, lower);
+}
+
+// A writable PATH folder lets bash plant a binary that a later unsandboxed shell runs by name.
+function pathEntryInside(real: string, ctx: LeadGrantContext, lower: (p: string) => string): string | undefined {
+	for (const dir of (ctx.env.PATH ?? "").split(path.delimiter)) {
+		if (!dir || !path.isAbsolute(dir)) continue;
+		for (const candidate of new Set([dir, realOrRaw(ctx.realpath, dir)])) {
+			if (isWithin(lower(candidate), lower(real))) return `the folder holds ${candidate}, which is on PATH`;
+		}
+	}
+	return undefined;
 }
 
 /** Grants whose real path is no longer the one that was checked (a symlink swapped, a folder removed). */
@@ -1301,11 +1507,6 @@ export function staleLeadGrants(grants: readonly LeadGrant[], realpath: (p: stri
 			return true;
 		}
 	});
-}
-
-/** A bot session: started in a bot home, or Pi's own environment carries Orca's bot token. Bots ask the owner first. */
-export function isBotSession(env: NodeJS.ProcessEnv, cwd: string, home: string): boolean {
-	return Boolean(env.ORCA_BOT_TOOLS_TOKEN) || isBotHome(cwd, home, env);
 }
 
 export interface LeadToolFact {
@@ -1358,5 +1559,5 @@ export function leadEvidence(f: LeadFacts): { ok: true } | { ok: false; missing:
 /** The `/sandbox` lines for a session's lead grants. */
 export function leadGrantLines(grants: readonly LeadGrant[]): string[] {
 	if (grants.length === 0) return ["Lead grants: none"];
-	return ["Lead grants:", ...grants.map((g) => `  read ${g.path} — ${g.reason}`)];
+	return ["Lead grants:", ...grants.map((g) => `  ${g.access} ${g.path} — ${g.reason}${g.expiresAt === undefined ? "" : ` (ends ${new Date(g.expiresAt).toISOString()})`}`)];
 }

@@ -45,13 +45,16 @@ import {
 	tmpDotenvRule,
 	tmpDotenvDir,
 	SUBAGENT_TAG,
-	isBotSession,
 	leadEvidence,
 	leadGrantLines,
 	ownsSubagentsAgentTool,
 	checkLeadGrant,
 	protectedPaths,
 	staleLeadGrants,
+	writeRoots,
+	scanGrantFolder,
+	droppedLeadGrants,
+	grantWriteDenyRule,
 	validatePiLocal,
 	versionAtLeast,
 } from "../.pi/extensions/lib/sandbox-bash.ts";
@@ -1942,7 +1945,7 @@ describe("orcaRuntimeAccess", () => {
 describe("lead grant rules", () => {
 	let home: string;
 	const env = {} as NodeJS.ProcessEnv;
-	const ctxFor = () => ({ home, env, realpath: (p: string) => fs.realpathSync(p), exists: (p: string) => fs.existsSync(p) });
+	const ctxFor = (extra: Record<string, unknown> = {}) => ({ home, env, platform: "darwin" as NodeJS.Platform, realpath: (p: string) => fs.realpathSync(p), exists: (p: string) => fs.existsSync(p), ...extra });
 	const mk = (...parts: string[]) => {
 		const dir = path.join(home, ...parts);
 		fs.mkdirSync(dir, { recursive: true });
@@ -1960,7 +1963,7 @@ describe("lead grant rules", () => {
 	});
 
 	it("refuses the macOS firmlink view of the disk, which realpath leaves as it is", () => {
-		const ctx = { home: "/Users/me", env, realpath: (p: string) => p, exists: () => true };
+		const ctx = { home: "/Users/me", env, platform: "darwin" as NodeJS.Platform, realpath: (p: string) => p, exists: () => true };
 		for (const p of ["/System/Volumes/Data", "/System/Volumes/Data/Users/me", "/System/Volumes/Data/Users/me/Documents", "/system/volumes/data/users/me/.ssh", "/System/Volumes/Data/opt/tool"]) {
 			const res = checkLeadGrant({ path: p }, ctx);
 			expect(res.ok, p).toBe(false);
@@ -2050,7 +2053,7 @@ describe("lead grant rules", () => {
 		const a = fs.realpathSync(mk("a"));
 		const b = fs.realpathSync(mk("b"));
 		const c = fs.realpathSync(mk("c"));
-		const grants = [{ path: a, reason: "r" }, { path: b, reason: "r" }, { path: c, reason: "r" }];
+		const grants = [a, b, c].map((p) => ({ path: p, reason: "r", access: "read" as const }));
 		expect(staleLeadGrants(grants, (p) => fs.realpathSync(p))).toEqual([]);
 		fs.rmSync(b, { recursive: true });
 		fs.rmSync(c, { recursive: true });
@@ -2064,10 +2067,320 @@ describe("lead grant rules", () => {
 		fs.writeFileSync(file, "x");
 		const base = { filesystem: { read: ["$HOME/x"] } };
 		const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [], local: { filesystem: { read: ["/data"] } } };
-		const out = buildSessionProfile(base, { ...input, leadGrants: [{ path: dir, reason: "a" }, { path: file, reason: "b" }] }) as any;
+		const out = buildSessionProfile(base, { ...input, leadGrants: [{ path: dir, reason: "a", access: "read" }, { path: file, reason: "b", access: "read" }] }) as any;
 		expect(out.filesystem.read).toEqual(["$HOME/x", "/data", dir]);
 		expect(out.filesystem.read_file).toEqual([file]);
 		expect((buildSessionProfile(base, input) as any).filesystem.read_file).toBeUndefined();
+	});
+
+	describe("write grants (macOS)", () => {
+		const checkout = (...parts: string[]) => {
+			const dir = mk(...parts);
+			fs.mkdirSync(path.join(dir, ".git"), { recursive: true });
+			return fs.realpathSync(dir);
+		};
+		const write = (p: string, extra: Record<string, unknown> = {}) => checkLeadGrant({ path: p, access: "write" }, ctxFor(extra));
+		const refusedWrite = (p: string, extra: Record<string, unknown> = {}) => {
+			const res = write(p, extra);
+			expect(res.ok, `${p} should be refused`).toBe(false);
+			return res.ok ? "" : res.reason;
+		};
+
+		it("lists the write roots per platform", () => {
+			expect(writeRoots("/Users/me", "darwin")).toEqual(["/Users/me/Projects", "/Users/me/orca/workspaces"]);
+			expect(writeRoots("/home/u", "linux")).toEqual(["/home/u/server"]);
+		});
+
+		it("the deny rule covers .git, .pi and .claude below the grant, in any letter case, and nothing else", () => {
+			const root = "/w/Proj.x+";
+			const rule = grantWriteDenyRule(root);
+			const source = rule.match(/^\(deny file-write\* \(regex #"(.*)"\)\)$/)?.[1];
+			expect(source).toBeDefined();
+			const re = new RegExp(source!);
+			for (const p of ["/w/Proj.x+/.git", "/w/Proj.x+/sub/.git/config", "/w/Proj.x+/.pi/extensions/x.ts", "/w/Proj.x+/.claude/settings.json", "/w/Proj.x+/.GIT", "/w/Proj.x+/a/.Pi/x", "/w/Proj.x+/.CLAUDE/y", "/w/proj.X+/.git"]) {
+				expect(re.test(p), p).toBe(true);
+			}
+			for (const p of ["/w/Proj.x+/.gitignore", "/w/Proj.x+/.github/x", "/w/Proj.x+/.pirc", "/w/Proj.x+/file.txt", "/w/Proj.x+2/.git", "/w/ProjAx+/.git", "/w/Proj.x+/.claude-x/y", "/w/Proj.x+/a.git/x", "/w/other/.git"]) {
+				expect(re.test(p), p).toBe(false);
+			}
+		});
+
+		it("accepts a checkout, a folder inside one and a workspace checkout, and returns real paths", () => {
+			const co = checkout("Projects", "app");
+			fs.mkdirSync(path.join(co, "packages", "a"), { recursive: true });
+			expect(write(co)).toEqual({ ok: true, path: co });
+			expect(write(path.join(co, "packages", "a"))).toEqual({ ok: true, path: path.join(co, "packages", "a") });
+			const ws = checkout("orca", "workspaces", "repo", "wt");
+			expect(write(ws)).toEqual({ ok: true, path: ws });
+			// A linked worktree's .git is a pointer file.
+			const linked = mk("Projects", "linked");
+			fs.writeFileSync(path.join(linked, ".git"), "gitdir: /x\n");
+			expect(write(linked).ok).toBe(true);
+		});
+
+		it("read is the default access", () => {
+			const outside = mk("anywhere");
+			expect(checkLeadGrant({ path: outside }, ctxFor()).ok).toBe(true);
+			expect(checkLeadGrant({ path: outside, access: "read" }, ctxFor()).ok).toBe(true);
+			expect(refusedWrite(outside)).toMatch(/write root/);
+		});
+
+		it("refuses a file, paths outside both roots, and the roots themselves (any case, real path)", () => {
+			const co = checkout("Projects", "app");
+			const file = path.join(co, "a.txt");
+			fs.writeFileSync(file, "x");
+			expect(refusedWrite(file)).toMatch(/folder/);
+			fs.writeFileSync(path.join(home, ".zshrc"), "x");
+			for (const p of [path.join(home, ".zshrc"), mk(".config", "x"), mk("bin"), mk("Library", "Caches", "x"), mk(".pi", "agent", "x")]) {
+				expect(refusedWrite(p), p).toMatch(/write root|protected/);
+			}
+			expect(refusedWrite(mk("Projects"))).toMatch(/root itself/);
+			expect(refusedWrite(mk("orca", "workspaces"))).toMatch(/root itself/);
+			const upper = path.join(home, "PROJECTS");
+			if (fs.existsSync(upper)) expect(refusedWrite(upper)).toMatch(/root itself/);
+		});
+
+		it("refuses the root itself when the root is a symlink", () => {
+			const real = path.join(scratch, "elsewhere", "Projects");
+			fs.mkdirSync(real, { recursive: true });
+			fs.symlinkSync(real, path.join(home, "Projects"));
+			expect(refusedWrite(path.join(home, "Projects"))).toMatch(/root itself/);
+			fs.mkdirSync(path.join(real, "co", ".git"), { recursive: true });
+			expect(write(path.join(home, "Projects", "co")).ok).toBe(true);
+		});
+
+		it("refuses a folder that only holds checkouts", () => {
+			checkout("Projects", "Private", "one");
+			expect(refusedWrite(path.join(home, "Projects", "Private"))).toMatch(/checkout/);
+		});
+
+		it("refuses a path with a .git, .pi or .claude part", () => {
+			const co = checkout("Projects", "app");
+			fs.mkdirSync(path.join(co, ".git", "hooks"), { recursive: true });
+			fs.mkdirSync(path.join(co, ".pi", "x"), { recursive: true });
+			fs.mkdirSync(path.join(co, ".claude"), { recursive: true });
+			expect(refusedWrite(path.join(co, ".git", "hooks"))).toMatch(/\.git/);
+			expect(refusedWrite(path.join(co, ".git"))).toMatch(/\.git/);
+			expect(refusedWrite(path.join(co, ".pi", "x"))).toMatch(/\.pi/);
+			expect(refusedWrite(path.join(co, ".claude"))).toMatch(/\.claude/);
+		});
+
+		it("refuses a folder that holds a folder on PATH", () => {
+			const co = checkout("Projects", "tools");
+			const bin = fs.realpathSync(mk("Projects", "tools", "bin"));
+			expect(refusedWrite(co, { env: { PATH: `/usr/bin:${bin.toUpperCase()}` } })).toMatch(/PATH/);
+			expect(refusedWrite(bin, { env: { PATH: `/usr/bin:${bin}` } })).toMatch(/PATH/);
+			expect(write(co, { env: { PATH: "/usr/bin:relative/bin" } }).ok).toBe(true);
+		});
+
+		it("refuses a folder that contains the session's own git common folder or nono's folder", () => {
+			const co = checkout("Projects", "main");
+			expect(refusedWrite(co, { ownGitCommon: path.join(co, ".git") })).toMatch(/own git/);
+			const bin = mk("Projects", "tools", "bin");
+			fs.mkdirSync(path.join(bin, "..", ".git"));
+			expect(refusedWrite(path.join(bin, ".."), { nonoDir: bin })).toMatch(/nono/);
+			expect(write(co, { ownGitCommon: path.join(scratch, "other", ".git"), nonoDir: "/opt/homebrew/bin" }).ok).toBe(true);
+		});
+
+		it("the profile gets the folder in filesystem.allow plus one deny rule on macOS, none without a write grant", () => {
+			const co = checkout("Projects", "app");
+			const base = { filesystem: { read: ["$HOME/x"] } };
+			const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [] };
+			const plain = buildSessionProfile(base, input);
+			const out = buildSessionProfile(base, { ...input, leadGrants: [{ path: co, reason: "w", access: "write" }] }) as any;
+			expect(out.filesystem.allow).toEqual([co]);
+			expect(out.filesystem.read).toEqual(["$HOME/x"]);
+			expect(out.unsafe_macos_seatbelt_rules).toEqual([grantWriteDenyRule(co)]);
+			const readOnly = buildSessionProfile(base, { ...input, leadGrants: [{ path: co, reason: "r", access: "read" }] }) as any;
+			expect(readOnly.filesystem.allow).toBeUndefined();
+			expect(readOnly.unsafe_macos_seatbelt_rules).toBeUndefined();
+			expect(JSON.stringify(buildSessionProfile(base, { ...input, leadGrants: [] }))).toBe(JSON.stringify(plain));
+		});
+	});
+
+	describe("Linux grants and the folder walker", () => {
+		type Tree = Record<string, { name: string; dir?: boolean; file?: boolean }[]>;
+		const io = (tree: Tree) => ({
+			list: (dir: string) => {
+				const entries = tree[dir];
+				if (!entries) throw new Error("ENOENT");
+				return entries.map((e) => ({ name: e.name, dir: Boolean(e.dir), file: Boolean(e.file) }));
+			},
+		});
+		const d = (name: string) => ({ name, dir: true });
+		const f = (name: string) => ({ name, file: true });
+
+		it("finds a plain dotenv file within 4 levels and not at level 5", () => {
+			const tree: Tree = { "/r": [d("a")], "/r/a": [d("b")], "/r/a/b": [d("c")], "/r/a/b/c": [f(".env"), d("deep")], "/r/a/b/c/deep": [f(".env")] };
+			expect(scanGrantFolder("/r", io(tree))).toEqual({ plainEnv: "a/b/c/.env", capped: false });
+			const level5: Tree = { "/r": [d("a")], "/r/a": [d("b")], "/r/a/b": [d("c")], "/r/a/b/c": [d("d")], "/r/a/b/c/d": [f(".env")] };
+			expect(scanGrantFolder("/r", io(level5))).toEqual({ capped: false });
+		});
+
+		it("lets template suffixes and links through, and sees .env.local", () => {
+			const ok: Tree = { "/r": [f(".env.example"), f(".env.sample"), f(".env.vault"), { name: ".env" }] };
+			expect(scanGrantFolder("/r", io(ok))).toEqual({ capped: false });
+			expect(scanGrantFolder("/r", io({ "/r": [f(".env.local")] })).plainEnv).toBe(".env.local");
+		});
+
+		it("skips .git and node_modules but notices a .git entry, file or folder", () => {
+			const tree: Tree = { "/r": [d("node_modules"), d(".git"), d("sub")], "/r/node_modules": [f(".env")], "/r/.git": [f(".env")], "/r/sub": [] };
+			expect(scanGrantFolder("/r", io(tree))).toEqual({ gitEntry: ".git", readOnlyEntry: ".git", capped: false });
+			expect(scanGrantFolder("/r", io({ "/r": [d("sub")], "/r/sub": [f(".git")] }))).toEqual({ gitEntry: "sub/.git", readOnlyEntry: "sub/.git", capped: false });
+			expect(scanGrantFolder("/r", io({ "/r": [d("a")], "/r/a": [d(".pi")], "/r/a/.pi": [] }))).toEqual({ readOnlyEntry: "a/.pi", capped: false });
+		});
+
+		it("caps at 20 000 entries and reports it, and fails closed on an unreadable folder", () => {
+			const many = Array.from({ length: 20_001 }, (_, i) => f(`f${i}`));
+			expect(scanGrantFolder("/r", io({ "/r": many })).capped).toBe(true);
+			expect(scanGrantFolder("/r", io({ "/r": many.slice(0, 20_000) })).capped).toBe(false);
+			expect(scanGrantFolder("/r", io({ "/r": [d("a")] })).unreadable).toBe("/r/a");
+		});
+
+		describe("checkLeadGrant on Linux", () => {
+			const linuxCtx = (extra: Record<string, unknown> = {}) => ctxFor({ platform: "linux", ...extra });
+			const server = () => mk("server");
+			const sub = (name: string) => fs.realpathSync(mk("server", name));
+			const clean = () => ({ capped: false });
+			const refusedLinux = (p: string, access: "read" | "write", extra: Record<string, unknown> = {}) => {
+				const res = checkLeadGrant({ path: p, access }, linuxCtx({ walk: clean, ...extra }));
+				expect(res.ok, `${p} ${access} should be refused`).toBe(false);
+				return res.ok ? "" : res.reason;
+			};
+
+			it("grants read and write inside ~/server, with no .git or dotenv in the way", () => {
+				server();
+				const app = sub("app");
+				expect(checkLeadGrant({ path: app, access: "read" }, linuxCtx({ walk: clean }))).toEqual({ ok: true, path: app });
+				expect(checkLeadGrant({ path: app, access: "write" }, linuxCtx({ walk: clean }))).toEqual({ ok: true, path: app });
+				expect(checkLeadGrant({ path: app }, linuxCtx({ walk: clean }))).toEqual({ ok: true, path: app });
+			});
+
+			it("refuses anything outside ~/server and ~/server itself", () => {
+				server();
+				fs.writeFileSync(path.join(home, "x.txt"), "x");
+				for (const p of ["/etc", mk(".config", "x"), mk("other"), path.join(home, "x.txt")]) {
+					expect(refusedLinux(p, "read"), p).toMatch(/server/);
+					expect(refusedLinux(p, "write"), p).toMatch(/server/);
+				}
+				expect(refusedLinux(path.join(home, "server"), "read")).toMatch(/itself/);
+				expect(refusedLinux(path.join(home, "server"), "write")).toMatch(/itself/);
+			});
+
+			it("refuses by real path: a link inside ~/server that points out", () => {
+				server();
+				const out = mk("elsewhere");
+				fs.symlinkSync(out, path.join(home, "server", "link"));
+				expect(refusedLinux(path.join(home, "server", "link"), "read")).toMatch(/server/);
+			});
+
+			it("a write grant names a folder; a read grant may name a file, but not a plain dotenv file", () => {
+				server();
+				const file = path.join(sub("app"), "a.txt");
+				fs.writeFileSync(file, "x");
+				expect(refusedLinux(file, "write")).toMatch(/folder/);
+				expect(checkLeadGrant({ path: file, access: "read" }, linuxCtx({ walk: clean })).ok).toBe(true);
+				const dotenv = path.join(sub("app"), ".env");
+				fs.writeFileSync(dotenv, "S=1");
+				expect(refusedLinux(dotenv, "read")).toMatch(/dotenv/);
+				const template = path.join(sub("app"), ".env.example");
+				fs.writeFileSync(template, "S=");
+				expect(checkLeadGrant({ path: template, access: "read" }, linuxCtx({ walk: clean })).ok).toBe(true);
+			});
+
+			it("the walker's findings refuse: a plain dotenv (any access), a .git entry (write only), the cap (any access)", () => {
+				server();
+				const app = sub("app");
+				expect(refusedLinux(app, "read", { walk: () => ({ plainEnv: "a/.env", capped: false }) })).toMatch(/dotenv.*a\/\.env/);
+				expect(refusedLinux(app, "write", { walk: () => ({ plainEnv: "a/.env", capped: false }) })).toMatch(/dotenv/);
+				expect(refusedLinux(app, "write", { walk: () => ({ gitEntry: "x/.git", capped: false }) })).toMatch(/\.git.*x\/\.git/);
+				expect(checkLeadGrant({ path: app, access: "read" }, linuxCtx({ walk: () => ({ gitEntry: ".git", capped: false }) })).ok).toBe(true);
+				expect(refusedLinux(app, "read", { walk: () => ({ capped: true }) })).toMatch(/20000|20 000/);
+				expect(refusedLinux(app, "write", { walk: () => ({ unreadable: "/x", capped: false }) })).toMatch(/read/);
+			});
+
+			it("a write grant with a .git part in its path is refused", () => {
+				server();
+				const inner = fs.realpathSync(mk("server", "app", ".git", "hooks"));
+				expect(refusedLinux(inner, "write")).toMatch(/\.git/);
+			});
+
+			it("refuses a Linux write grant on or over .pi and .claude, which load code unsandboxed (read stays allowed)", () => {
+				server();
+				const app = sub("app");
+				fs.mkdirSync(path.join(app, ".pi", "extensions"), { recursive: true });
+				fs.mkdirSync(path.join(app, ".claude"), { recursive: true });
+				expect(refusedLinux(path.join(app, ".pi", "extensions"), "write")).toMatch(/\.pi/);
+				expect(refusedLinux(path.join(app, ".claude"), "write")).toMatch(/\.claude/);
+				expect(checkLeadGrant({ path: app, access: "write" }, linuxCtx()).ok).toBe(false);
+				expect(checkLeadGrant({ path: app, access: "read" }, linuxCtx()).ok).toBe(true);
+				expect(scanGrantFolder(app).readOnlyEntry).toMatch(/^\.(pi|claude)$/);
+			});
+
+			it("refuses a Linux write grant over a folder on PATH", () => {
+				server();
+				const app = sub("tools");
+				const bin = fs.realpathSync(mk("server", "tools", "bin"));
+				expect(refusedLinux(app, "write", { env: { PATH: `/usr/bin:${bin}` } })).toMatch(/PATH/);
+				expect(checkLeadGrant({ path: app, access: "read" }, linuxCtx({ walk: clean, env: { PATH: `/usr/bin:${bin}` } })).ok).toBe(true);
+			});
+
+			it("the real walker runs by default", () => {
+				server();
+				const app = sub("app");
+				fs.writeFileSync(path.join(app, ".env"), "S=1");
+				const res = checkLeadGrant({ path: app, access: "read" }, linuxCtx());
+				expect(res.ok).toBe(false);
+				fs.rmSync(path.join(app, ".env"));
+				fs.mkdirSync(path.join(app, ".git"));
+				expect(checkLeadGrant({ path: app, access: "read" }, linuxCtx()).ok).toBe(true);
+				expect(checkLeadGrant({ path: app, access: "write" }, linuxCtx()).ok).toBe(false);
+			});
+
+			it("the profile holds a Linux write grant in filesystem.allow and no Seatbelt rule", () => {
+				const app = sub("app");
+				const input = { access: "readwrite" as const, platform: "linux" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [] };
+				const out = buildSessionProfile({ filesystem: {} }, { ...input, leadGrants: [{ path: app, reason: "w", access: "write" }] }) as any;
+				expect(out.filesystem.allow).toEqual([app]);
+				expect(out.unsafe_macos_seatbelt_rules).toBeUndefined();
+			});
+		});
+
+		describe("droppedLeadGrants", () => {
+			const base = { realpath: (p: string) => p, platform: "linux" as NodeJS.Platform, now: 1_000_000, walk: () => ({ capped: false }) };
+			const g = (name: string, access: "read" | "write", extra: Record<string, unknown> = {}) => ({ path: `/h/server/${name}`, reason: "r", access, ...extra });
+
+			it("drops a write grant after its expiry and keeps read grants and unexpired ones", () => {
+				const grants = [g("a", "write", { expiresAt: 999_999 }), g("b", "write", { expiresAt: 1_000_001 }), g("c", "read")];
+				const dropped = droppedLeadGrants(grants, { ...base, isDir: () => true });
+				expect(dropped.map((x) => x.grant.path)).toEqual(["/h/server/a"]);
+				expect(dropped[0].why).toMatch(/60 minutes/);
+			});
+
+			it("drops a grant whose folder now holds a plain dotenv (any access) or a .git entry (write)", () => {
+				const grants = [g("env-read", "read"), g("git-write", "write"), g("git-read", "read")];
+				const walk = (root: string) => (root.endsWith("env-read") ? { plainEnv: ".env", capped: false } : { gitEntry: ".git", capped: false });
+				const dropped = droppedLeadGrants(grants, { ...base, walk, isDir: () => true });
+				expect(dropped.map((x) => x.grant.path)).toEqual(["/h/server/env-read", "/h/server/git-write"]);
+				expect(dropped.map((x) => x.why).join("\n")).toMatch(/dotenv/);
+			});
+
+			it("drops a grant whose real path changed, on any platform, and never walks on macOS", () => {
+				const walk = vi.fn(() => ({ plainEnv: ".env", capped: false }));
+				const moved = (p: string) => (p.endsWith("a") ? "/elsewhere" : p);
+				expect(droppedLeadGrants([g("a", "read"), g("b", "read")], { ...base, realpath: moved, walk, isDir: () => true }).map((x) => x.grant.path)).toEqual(["/h/server/a", "/h/server/b"]);
+				walk.mockClear();
+				const mac = droppedLeadGrants([g("a", "write", { expiresAt: 1 })], { ...base, platform: "darwin", walk, isDir: () => true });
+				expect(mac).toEqual([]);
+				expect(walk).not.toHaveBeenCalled();
+			});
+
+			it("does not walk a file grant", () => {
+				const walk = vi.fn(() => ({ plainEnv: ".env", capped: false }));
+				expect(droppedLeadGrants([g("f.txt", "read")], { ...base, walk, isDir: () => false })).toEqual([]);
+				expect(walk).not.toHaveBeenCalled();
+			});
+		});
 	});
 
 	it("exports one SUBAGENT_TAG that subagent-rules-injection imports instead of defining", () => {
@@ -2124,14 +2437,11 @@ describe("lead evidence", () => {
 		expect(ownsSubagentsAgentTool([])).toBe(false);
 	});
 
-	it("calls a session a bot when Pi's environment carries Orca's bot token", () => {
-		expect(isBotSession({ ORCA_BOT_TOOLS_TOKEN: "t" }, "/work/p", "/home/u")).toBe(true);
-		expect(isBotSession({}, "/work/p", "/home/u")).toBe(false);
-	});
-
 	it("prints the grant lines for /sandbox", () => {
 		expect(leadGrantLines([])).toEqual(["Lead grants: none"]);
-		expect(leadGrantLines([{ path: "/a", reason: "why" }])).toEqual(["Lead grants:", "  read /a — why"]);
+		expect(leadGrantLines([{ path: "/a", reason: "why", access: "read" }])).toEqual(["Lead grants:", "  read /a — why"]);
+		expect(leadGrantLines([{ path: "/b", reason: "w", access: "write" }])).toEqual(["Lead grants:", "  write /b — w"]);
+		expect(leadGrantLines([{ path: "/b", reason: "w", access: "write", expiresAt: Date.UTC(2026, 0, 1, 12) }])).toEqual(["Lead grants:", "  write /b — w (ends 2026-01-01T12:00:00.000Z)"]);
 	});
 });
 
@@ -2168,16 +2478,20 @@ describe("sandbox_grant", () => {
 		s.fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: extensionPath } }, subagentsTool];
 		await s.start();
 		const ctx = (over: Record<string, unknown> = {}) => ({ ...s.toolCtx, mode: "tui", getSystemPrompt: () => "You are pi.", ...over });
-		const grant = (params: { path: string; reason?: string }, over: Record<string, unknown> = {}) =>
+		const grant = (params: { path: string; reason?: string; access?: "read" | "write" }, over: Record<string, unknown> = {}) =>
 			s.fake.tools.get("sandbox_grant")!.execute("g1", { reason: "needed by the task", ...params }, undefined, undefined, ctx(over));
 		return { ...s, ctx, grant };
 	}
 
-	it("is registered once, by sandbox-bash.ts only, and says read-only and lead-only", async () => {
+	it("is registered once, by sandbox-bash.ts only, and says lead-only, bash-only, read by default", async () => {
 		const s = await lead();
 		const tool = s.fake.tools.get("sandbox_grant") as any;
 		expect(tool.description).toMatch(/Lead only/);
-		expect(tool.description).toMatch(/Read-only, bash-only/);
+		expect(tool.description).toMatch(/bash-only/i);
+		expect(tool.description).toMatch(/read by default/i);
+		expect(tool.description).toMatch(/write/);
+		expect(tool.description).not.toMatch(/Read-only, bash-only/);
+		expect(tool.parameters.properties.access).toBeDefined();
 		expect(tool.executionMode).toBe("sequential");
 		for (const file of fs.readdirSync(path.resolve(import.meta.dirname, "../.pi/extensions")).filter((f) => f.endsWith(".ts"))) {
 			const source = fs.readFileSync(path.resolve(import.meta.dirname, "../.pi/extensions", file), "utf8");
@@ -2342,30 +2656,6 @@ describe("sandbox_grant", () => {
 		expect(s.lastStatus()).toBe("sandbox: nono");
 	});
 
-	it("AC6: a bot session asks the owner; only Allow applies the grant", async () => {
-		process.env.ORCA_BOT_TOOLS_TOKEN = "t";
-		const s = await lead();
-		s.ui.select.mockResolvedValueOnce("Deny");
-		await expect(s.grant({ path: target })).rejects.toThrow(/^NEEDS_OWNER/);
-		s.ui.select.mockResolvedValueOnce(undefined as any);
-		await expect(s.grant({ path: target })).rejects.toThrow(/^NEEDS_OWNER/);
-		expect(s.profile().filesystem.read ?? []).not.toContain(target);
-		s.ui.select.mockResolvedValueOnce("Allow for this session");
-		expect(s.text(await s.grant({ path: target }))).toBe(`granted read ${target}`);
-		expect(s.ui.select).toHaveBeenCalledWith(expect.stringContaining(target), ["Allow for this session", "Deny"], { timeout: 120_000 });
-	});
-
-	it("AC6: a refused path never reaches the owner, and a plain lead is never asked", async () => {
-		process.env.ORCA_BOT_TOOLS_TOKEN = "t";
-		const bot = await lead();
-		await expect(bot.grant({ path: path.join(fakeHome, ".ssh") })).rejects.toThrow(/^refused/);
-		expect(bot.ui.select).not.toHaveBeenCalled();
-		delete process.env.ORCA_BOT_TOOLS_TOKEN;
-		const plain = await lead();
-		await plain.grant({ path: target });
-		expect(plain.ui.select).not.toHaveBeenCalled();
-	});
-
 	it("AC7: a probe failure refuses the grant, keeps the live profile and leaves no probe file", async () => {
 		const s = await lead();
 		const before = fs.readFileSync(s.profileFiles()[0], "utf8");
@@ -2388,10 +2678,188 @@ describe("sandbox_grant", () => {
 		expect(JSON.parse(probed).filesystem.read).toContain(target);
 	});
 
-	it("AC8: on Linux the tool answers NEEDS_HUMAN", async () => {
-		const s = await lead();
-		Object.defineProperty(process, "platform", { ...savedPlatform, value: "linux" });
-		await expect(s.grant({ path: target })).rejects.toThrow("NEEDS_HUMAN: sandbox_grant is not available on Linux");
+	describe("write access (macOS)", () => {
+		let checkout: string;
+		beforeEach(() => {
+			checkout = path.join(fakeHome, "Projects", "repo");
+			fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+			checkout = fs.realpathSync(checkout);
+		});
+
+		it("AC1: a lead grants write on a checkout: allow entry, one deny rule, notice, entry, footer and /sandbox say write", async () => {
+			const s = await lead();
+			const result = await s.grant({ path: checkout, access: "write", reason: "tests write here" });
+			expect(s.text(result)).toBe(`granted write ${checkout}`);
+			expect(s.profile().filesystem.allow).toContain(checkout);
+			expect(s.profile().filesystem.read ?? []).not.toContain(checkout);
+			expect(s.profile().unsafe_macos_seatbelt_rules.filter((r: string) => r === grantWriteDenyRule(checkout))).toHaveLength(1);
+			expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`write.*${checkout}`)), "warning");
+			expect(s.fake.entries.at(-1)).toMatchObject({ customType: "sandbox-grant", data: { path: checkout, access: "write", reason: "tests write here" } });
+			expect(s.lastStatus()).toBe("sandbox: nono +1 grants (1 write)");
+			expect(await s.sandboxReport()).toContain(`Lead grants:\n  write ${checkout} \u2014 tests write here`);
+		});
+
+		it("AC2: a refused write leaves the profile unchanged", async () => {
+			const s = await lead();
+			const before = fs.readFileSync(s.profileFiles()[0], "utf8");
+			await expect(s.grant({ path: target, access: "write" })).rejects.toThrow(/^refused: outside the write roots/);
+			await expect(s.grant({ path: path.join(fakeHome, "Projects"), access: "write" })).rejects.toThrow(/^refused: .*write root itself/);
+			await expect(s.grant({ path: path.join(checkout, ".git"), access: "write" })).rejects.toThrow(/^refused: .*\.git/);
+			expect(fs.readFileSync(s.profileFiles()[0], "utf8")).toBe(before);
+		});
+
+		it("AC3: a write request replaces a read grant on the same path; a read request on it answers already granted write", async () => {
+			const s = await lead();
+			expect(s.text(await s.grant({ path: checkout }))).toBe(`granted read ${checkout}`);
+			expect(s.profile().filesystem.read).toContain(checkout);
+			expect(s.text(await s.grant({ path: checkout, access: "write" }))).toBe(`granted write ${checkout}`);
+			expect(s.profile().filesystem.read ?? []).not.toContain(checkout);
+			expect(s.profile().filesystem.allow).toContain(checkout);
+			expect(s.lastStatus()).toBe("sandbox: nono +1 grants (1 write)");
+			expect(s.text(await s.grant({ path: checkout }))).toBe(`already granted write ${checkout}`);
+			expect(s.text(await s.grant({ path: checkout, access: "write" }))).toBe(`already granted write ${checkout}`);
+			expect(s.profile().filesystem.allow.filter((p: string) => p === checkout)).toHaveLength(1);
+		});
+
+		it("AC8: a worker session gets NEEDS_LEAD for write too", async () => {
+			const s = await lead();
+			process.env.WB_WORKER = "1";
+			try {
+				await expect(s.grant({ path: checkout, access: "write" })).rejects.toThrow(/NEEDS_LEAD: worker session/);
+			} finally {
+				delete process.env.WB_WORKER;
+			}
+		});
+
+		it("rejects an access value other than read or write", async () => {
+			const s = await lead();
+			const tool = s.fake.tools.get("sandbox_grant") as any;
+			expect(JSON.stringify(tool.parameters)).toMatch(/"read"/);
+			expect(JSON.stringify(tool.parameters)).toMatch(/"write"/);
+		});
+
+	});
+
+	describe("no owner prompt, and Linux", () => {
+		const onLinux = () => Object.defineProperty(process, "platform", { ...savedPlatform, value: "linux" });
+		let app: string;
+		beforeEach(() => {
+			app = path.join(fakeHome, "server", "app");
+			fs.mkdirSync(app, { recursive: true });
+			app = fs.realpathSync(app);
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it("AC8: a bot grants itself on macOS, read and write, with no prompt", async () => {
+			process.env.ORCA_BOT_TOOLS_TOKEN = "t";
+			const checkout = path.join(fakeHome, "Projects", "repo");
+			fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+			const s = await lead();
+			expect(s.text(await s.grant({ path: target }))).toBe(`granted read ${target}`);
+			const real = fs.realpathSync(checkout);
+			expect(s.text(await s.grant({ path: checkout, access: "write" }))).toBe(`granted write ${real}`);
+			expect(s.ui.select).not.toHaveBeenCalled();
+		});
+
+		it("AC8: the grant path holds no owner prompt", () => {
+			const source = fs.readFileSync(extensionPath, "utf8");
+			expect(source).not.toMatch(/ui\.select|NEEDS_OWNER|isBotSession/);
+		});
+
+		it("AC4: a lead and a bot grant read inside ~/server on Linux with no prompt", async () => {
+			const s = await lead();
+			onLinux();
+			expect(s.text(await s.grant({ path: app }))).toBe(`granted read ${app}`);
+			expect(s.profile().filesystem.read).toContain(app);
+			process.env.ORCA_BOT_TOOLS_TOKEN = "t";
+			const other = fs.realpathSync(fs.mkdirSync(path.join(fakeHome, "server", "other"), { recursive: true }) as string);
+			expect(s.text(await s.grant({ path: other }))).toBe(`granted read ${other}`);
+			expect(s.ui.select).not.toHaveBeenCalled();
+			expect(s.fake.entries.at(-1).data.expiresAt).toBeUndefined();
+		});
+
+		it("AC4: a Linux write grant says it ends after 60 minutes, and the entry and /sandbox line carry the end", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(Date.UTC(2026, 0, 1, 12));
+			const s = await lead();
+			onLinux();
+			const result = await s.grant({ path: app, access: "write", reason: "deploy script" });
+			expect(s.text(result)).toBe(`granted write ${app} (ends after 60 minutes)`);
+			expect(s.profile().filesystem.allow).toContain(app);
+			expect(s.ui.notify).toHaveBeenCalledWith(expect.stringContaining("60 minutes"), "warning");
+			expect(s.fake.entries.at(-1)).toMatchObject({ data: { access: "write", expiresAt: Date.UTC(2026, 0, 1, 13) } });
+			expect(await s.sandboxReport()).toContain(`write ${app} — deploy script (ends 2026-01-01T13:00:00.000Z)`);
+		});
+
+		it("AC5: a Linux grant outside ~/server is refused without a prompt", async () => {
+			const s = await lead();
+			onLinux();
+			const before = fs.readFileSync(s.profileFiles()[0], "utf8");
+			await expect(s.grant({ path: target })).rejects.toThrow(/^refused: outside .*server/);
+			await expect(s.grant({ path: "/etc", access: "write" })).rejects.toThrow(/^refused: /);
+			await expect(s.grant({ path: path.join(fakeHome, "server") })).rejects.toThrow(/^refused: .*itself/);
+			expect(s.ui.select).not.toHaveBeenCalled();
+			expect(fs.readFileSync(s.profileFiles()[0], "utf8")).toBe(before);
+		});
+
+		it("AC6: a plain dotenv refuses any grant, a .git entry refuses write only", async () => {
+			const s = await lead();
+			onLinux();
+			fs.writeFileSync(path.join(app, ".env.local"), "S=1");
+			await expect(s.grant({ path: app })).rejects.toThrow(/^refused: .*dotenv/);
+			await expect(s.grant({ path: app, access: "write" })).rejects.toThrow(/^refused: .*dotenv/);
+			fs.rmSync(path.join(app, ".env.local"));
+			fs.writeFileSync(path.join(app, ".env.example"), "S=");
+			fs.mkdirSync(path.join(app, "sub", ".git"), { recursive: true });
+			await expect(s.grant({ path: app, access: "write" })).rejects.toThrow(/^refused: .*\.git/);
+			expect(s.text(await s.grant({ path: app }))).toBe(`granted read ${app}`);
+		});
+
+		it("AC7: a plain dotenv that appears later drops the grant before the next command, with a warning", async () => {
+			const s = await lead();
+			onLinux();
+			await s.grant({ path: app });
+			fs.writeFileSync(path.join(app, ".env"), "S=1");
+			s.ui.notify.mockClear();
+			await s.run("echo hi");
+			expect(s.profile().filesystem.read ?? []).not.toContain(app);
+			expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/dotenv/), "warning");
+			expect(s.lastStatus()).toBe("sandbox: nono");
+		});
+
+		it("AC7: a .git entry drops a write grant and keeps a read grant", async () => {
+			const s = await lead();
+			onLinux();
+			const other = fs.realpathSync(fs.mkdirSync(path.join(fakeHome, "server", "other"), { recursive: true }) as string);
+			await s.grant({ path: app, access: "write" });
+			await s.grant({ path: other });
+			fs.mkdirSync(path.join(app, ".git"));
+			fs.mkdirSync(path.join(other, ".git"));
+			await s.run("echo hi");
+			expect(s.profile().filesystem.allow ?? []).not.toContain(app);
+			expect(s.profile().filesystem.read).toContain(other);
+		});
+
+		it("AC7: a Linux write grant ends after 60 minutes; a read grant does not", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(Date.UTC(2026, 0, 1, 12));
+			const s = await lead();
+			onLinux();
+			const other = fs.realpathSync(fs.mkdirSync(path.join(fakeHome, "server", "other"), { recursive: true }) as string);
+			await s.grant({ path: app, access: "write" });
+			await s.grant({ path: other });
+			vi.setSystemTime(Date.UTC(2026, 0, 1, 12, 59));
+			await s.run("echo hi");
+			expect(s.profile().filesystem.allow).toContain(app);
+			vi.setSystemTime(Date.UTC(2026, 0, 1, 13, 1));
+			s.ui.notify.mockClear();
+			await s.run("echo hi");
+			expect(s.profile().filesystem.allow ?? []).not.toContain(app);
+			expect(s.profile().filesystem.read).toContain(other);
+			expect(s.ui.notify).toHaveBeenCalledWith(expect.stringContaining("60 minutes"), "warning");
+		});
 	});
 
 	it("answers NEEDS_HUMAN while the sandbox is off or blocked", async () => {

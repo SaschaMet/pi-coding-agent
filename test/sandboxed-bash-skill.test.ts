@@ -79,8 +79,16 @@ describe("sandboxed-bash skill", () => {
         it("tells a lead to call sandbox_grant and a worker to report NEEDS_LEAD", () => {
             const { text } = readSkill();
             expect(text).toContain("sandbox_grant");
-            expect(text).toContain("NEEDS_LEAD: <path> read");
-            expect(text).toContain("readable from bash only");
+            expect(text).toContain("NEEDS_LEAD: <path> <read|write>");
+            expect(text).toContain("reachable from bash only; the file tools keep their own prompt");
+            expect(text).toMatch(/access.*`read` \(default\) or `write`/);
+            expect(text).toMatch(/no owner prompt/);
+            expect(text).toContain("~/Projects");
+            expect(text).toContain("~/orca/workspaces");
+            expect(text).toMatch(/`\.git`, `\.pi` and `\.claude`/);
+            expect(text).toContain("~/server");
+            expect(text).toContain("60 minutes");
+            expect(text).not.toContain("NEEDS_OWNER");
             expect(text).toMatch(/the lead grants itself and runs the command itself/i);
         });
 
@@ -94,16 +102,26 @@ describe("sandboxed-bash skill", () => {
 
         it("gives workers the NEEDS_LEAD sentinel in the subagent rules", () => {
             const whenToStop = read(".pi", "SUBAGENT.md").split("# When to Stop")[1];
-            expect(whenToStop).toContain("NEEDS_LEAD: <path> read");
+            expect(whenToStop).toContain("NEEDS_LEAD: <path> <read|write>");
         });
 
         it("documents the grants in the reference and both AGENTS files, with the corrected read rule", () => {
             const guards = read("docs", "reference", "gates-and-guards.md");
             expect(guards).toContain("sandbox_grant");
-            expect(guards).toContain("readable from bash only");
+            expect(guards).toContain("reachable from bash only");
+            expect(guards).not.toContain("NEEDS_OWNER");
+            expect(guards).not.toContain("owner prompt, `Allow for this session`");
+            expect(guards).toMatch(/never asks the owner/);
+            expect(guards).toContain("Accepted risk, Critical (macOS write, no click)");
+            expect(guards).toContain("Accepted risk, Critical (Linux, no human in the loop)");
+            expect(guards).toContain("~/server");
+            expect(guards).toContain("60 minutes");
             expect(guards).not.toContain("a path bash may read, `read`, `grep`, `find` and `ls` may read without a prompt");
             expect(read("AGENTS.md")).toContain("sandbox_grant");
-            expect(read(".pi", "extensions", "AGENTS.md")).toContain("sandbox_grant");
+            const extensions = read(".pi", "extensions", "AGENTS.md");
+            expect(extensions).toContain("sandbox_grant");
+            expect(extensions).toMatch(/no owner prompt/);
+            expect(extensions).toContain("60 minutes");
         });
     });
 
