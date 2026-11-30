@@ -14,6 +14,7 @@ What the sandbox allows, in short:
 - Network: open. There is no domain allow-list.
 - Never readable: `.env` and `.env.*` (not `.env.example`, `.sample`, `.template`, `.dist`, `.defaults`, `.vault`; on the Mac the real temp folder is the one exception, so tests can write fixtures there), `~/.ssh`, `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`, `~/.secrets`. Env vars named like `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*_KEY*`, `*CREDENTIAL*`, `*AUTH*` are removed.
 - Docker: only through `docker-guard`, which checks every `docker` call before the daemon sees it.
+- GitHub (macOS): `gh` only through `gh-guard`, `ssh` (so `git fetch`/`push` over SSH) only through `ssh-guard`. Only those two sandboxes reach the gh token and the SSH agent. Reads work on any repo; writes only on repos in the human's `~/.config/nono/pi-git-write.json`. With `gh`, name the repo with `-R owner/repo`, pass text with `--body-file -` (stdin), and use `git clone`/`git fetch` instead of `gh repo clone`/`gh pr checkout`. On Linux both stay human steps.
 - `sudo`, `su`, `doas`: denied.
 
 | Symptom | Cause | Do this |
@@ -33,12 +34,15 @@ What the sandbox allows, in short:
 | `NEEDS_HUMAN: … human-only on the server` (docker) | On the server, only `compose up -d/down/ps/logs/pull/restart/build` in the project and `ps`/`logs` are allowed; `exec`, `run`, `cp`, `--env-file` are human-only | Stop. Last line `NEEDS_HUMAN: <what> — <reason>` |
 | `NEEDS_HUMAN: docker login/pull for private registries …` or `docker config not rendered` | Credential helpers do not run in the sandbox | Stop with `NEEDS_HUMAN`. The human renders the docker config or pulls outside Pi |
 | `bash blocked: nono unavailable (<reason>)` | nono missing, older than 0.82.0, probe failed, profile or `pi-local.json` invalid, or (Linux) a plain `.env*` in the start folder | Stop. Tell the human the reason and the fix (the message names `bash scripts/server-env-relocate.sh --apply` for the `.env` case). `read`, `write`, `edit`, `grep`, `find`, `ls` still work. A worker ends with `NEEDS_HUMAN: install or fix nono — <reason>` |
-| `gh`, `git push`, `git fetch/pull` over SSH, `npm publish`, a listening port | No tokens, no SSH agent, no binding — by design | Unsandboxed one-shot (below) |
+| `gh refused: <reason>` or `ssh refused: <reason>` (exit 126, macOS) | The guard refused: repo not in the write allowlist, missing `-R owner/repo`, a file flag (use `-`), a URL as write target, a token, account or admin command, a non-git ssh call, a host that is not github.com | Follow the hint in the reason; never retry through another path, binary or interpreter. A repo missing from the allowlist: stop and ask the human; only the human edits `~/.config/nono/pi-git-write.json` |
+| `git push` reaches GitHub but it answers `Permission to <repo> denied to <account>` | The guard let it through; the ssh config picked a key of another GitHub account | Report it to the human; key choice lives in their ssh config |
+| `git push`/`fetch` to an `https://github.com/…` remote asks for a username or fails on credentials | Only SSH remotes go through `ssh-guard`; HTTPS has no credentials in the sandbox | Fetch: `git fetch git@github.com:<owner>/<repo>.git <ref>`. Push: human step (do not rewrite the remote) |
+| `npm publish`, a listening port, or (Linux) `gh`, `git push`, `git fetch/pull` over SSH | No tokens, no binding — by design | Unsandboxed one-shot (below) |
 | `uv`/`pipx` fails on `~/.cache/uv` or `~/.local` | Tool installs write outside the writable paths | Hand `uv tool upgrade` / `pipx upgrade` to the human; a `!` shell inside Pi is sandboxed too |
 
 At start, the sandbox sets `diff.ignoreSubmodules = all` and `status.submoduleSummary = false` in the repo's git config (an info notice shows old and new values), so `git status` never enters a nested repo a session staged as a gitlink.
 
-`/sandbox` prints the profile path, the sockets, the project access, and whether `pi-local.json` is loaded with its extra paths.
+`/sandbox` prints the profile path, the sockets, the project access, whether `pi-local.json` is loaded with its extra paths, and the `Git guards:` line (agent socket, write allowlist: `<n> repos`, `missing` or `invalid`).
 
 Still open: a git repo a session builds outside the repo tree (under `$TMPDIR` or `/tmp`) can carry a planted config. Review agent-written files (git config, hooks, `package.json`, `.husky/`) before running tools on them outside Pi. Before running git yourself in a run worktree, run `npx tsx scripts/git-pointer-check.ts <main checkout>` (in this repo) and expect `ok`. Do not use `isolation: worktree` for subagents in this repo: its unsandboxed `git add -A` enters a nested repo a session planted.
 

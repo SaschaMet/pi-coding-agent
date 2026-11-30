@@ -5,6 +5,9 @@
 #   bash scripts/nono-probe.sh --time [--profile <file>]   median start-up time of 20 `nono run -- true`
 #   bash scripts/nono-probe.sh --audit-env <root>    regular .env* files under <root> (links and templates skipped)
 #   bash scripts/nono-probe.sh --docker [--profile <file>]   Docker through docker-guard (AC9-AC11); needs a running daemon
+#   bash scripts/nono-probe.sh --git-creds [--profile <file>]   macOS: the session cannot reach the gh token, the write
+#       allowlist or the SSH agent. Default profile: the newest live session profile in ~/.pi/agent/sandbox-run, because
+#       the agent socket deny is added there at render time.
 #
 # Output is paths and PASS/FAIL/SKIP/INFO lines only, never file contents. Every .env it opens is a
 # fixture it wrote itself with a dummy value. Exit 0 = no FAIL line (audit: nothing found), 1 = FAIL
@@ -16,7 +19,7 @@
 set -u
 
 usage() {
-	echo "usage: nono-probe.sh [--profile <file>] | --time [--profile <file>] | --docker [--profile <file>] | --audit-env <root>" >&2
+	echo "usage: nono-probe.sh [--profile <file>] | --time [--profile <file>] | --docker [--profile <file>] | --git-creds [--profile <file>] | --audit-env <root>" >&2
 	exit 64
 }
 
@@ -24,9 +27,11 @@ SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 PROFILE="$(dirname "$SELF")/../.pi/nono/pi-bash.json"
 MODE=outer
 AUDIT_ROOT=""
+PROFILE_SET=0
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--profile) [ $# -ge 2 ] || usage; PROFILE=$2; shift 2 ;;
+	--profile) [ $# -ge 2 ] || usage; PROFILE=$2; PROFILE_SET=1; shift 2 ;;
+	--git-creds) MODE=git_creds; shift ;;
 	--time) MODE="time"; shift ;;
 	--audit-env) [ $# -ge 2 ] || usage; MODE=audit; AUDIT_ROOT=$2; shift 2 ;;
 	--docker) MODE=docker_outer; shift ;;
@@ -577,8 +582,44 @@ docker_inner() {
 	exit 0
 }
 
+# macOS deny side of the gh/ssh guards. Every check must fail inside the session sandbox; nothing read is shown.
+git_creds() {
+	need_nono
+	if [ "$PROFILE_SET" = 0 ]; then
+		PROFILE=$(ls -t "$HOME"/.pi/agent/sandbox-run/*.json 2>/dev/null | grep -v '\.probe\.json$' | grep -v 'docker' | sed -n 1p)
+		[ -n "$PROFILE" ] || { echo "FAIL no live session profile in ~/.pi/agent/sandbox-run (start Pi first, or pass --profile)"; exit 1; }
+	fi
+	info "profile: $PROFILE"
+	local run="nono -s run --profile $PROFILE --allow-cwd --" s n=0 gh
+	check_denied "session cannot list ~/.config/gh" run_limited 15 $run /bin/ls "$HOME/.config/gh"
+	check_denied "session cannot read the gh hosts file" run_limited 15 $run /bin/cat "$HOME/.config/gh/hosts.yml"
+	check_denied "session cannot read the write allowlist" run_limited 15 $run /bin/cat "$HOME/.config/nono/pi-git-write.json"
+	for s in /private/var/run/com.apple.launchd.*/Listeners /private/tmp/com.apple.launchd.*/Listeners; do
+		[ -S "$s" ] && [ -O "$s" ] || continue
+		n=$((n + 1))
+		check_denied "session cannot use the agent socket $s" run_limited 15 $run /usr/bin/env SSH_AUTH_SOCK="$s" /usr/bin/ssh-add -l
+		check "control: the agent socket works outside nono ($s)" /usr/bin/env SSH_AUTH_SOCK="$s" /usr/bin/ssh-add -l
+	done
+	[ "$n" -gt 0 ] || skip "session cannot use the agent socket (no owned launchd agent socket)"
+	# Agent apps (IdentityAgent): the session renders a deny for these too when they exist.
+	for s in "$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock" "$HOME/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"; do
+		[ -S "$s" ] && [ -O "$s" ] || continue
+		check_denied "session cannot use the agent app socket $s" run_limited 15 $run /usr/bin/env SSH_AUTH_SOCK="$s" /usr/bin/ssh-add -l
+	done
+	gh=$(command -v gh 2>/dev/null || true)
+	if [ -n "$gh" ]; then
+		check_denied "copied gh gets no token" run_limited 30 $run /bin/bash -c 'cp "$1" "$TMPDIR/probe-gh-copy" && "$TMPDIR/probe-gh-copy" auth token' _ "$gh"
+	else
+		skip "copied gh gets no token (gh not installed)"
+	fi
+	echo "SUMMARY $FAILS failed (git-creds)"
+	[ "$FAILS" -eq 0 ]
+	exit $?
+}
+
 case "$MODE" in
 audit) audit_env ;;
+git_creds) git_creds ;;
 time) time_mode ;;
 inner) inner ;;
 docker_outer) docker_outer ;;

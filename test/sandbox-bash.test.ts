@@ -57,7 +57,14 @@ import {
 	grantWriteDenyRule,
 	validatePiLocal,
 	versionAtLeast,
+	sshAgentAccess,
+	type SshAgentIo,
+	type SshKeyIo,
+	sshPublicKeys,
+	gitGuardSummary,
+	identityAgentsFromSshG,
 } from "../.pi/extensions/lib/sandbox-bash.ts";
+import { parseAllowlist } from "../.pi/security/git-write-allowlist.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
 let scratch: string;
@@ -346,9 +353,196 @@ describe("buildSessionProfile", () => {
 		expect(Object.keys((buildSessionProfile(withDenies, input) as any).command_policies.commands).sort()).toEqual(["doas", "docker", "su", "sudo"]);
 	});
 
-	it("adds no SSH agent socket and no domain rules", () => {
+	it("adds no SSH agent socket and no domain rules without an agent", () => {
 		const text = JSON.stringify(buildSessionProfile(base, { ...input, sockets: ["/tmp/cmux.sock"] }));
 		expect(text).not.toMatch(/SSH_AUTH_SOCK|allow_domain|deny_domain/);
+	});
+
+	describe("SSH agent", () => {
+		const sshBase = {
+			...base,
+			platform_overrides: {
+				...base.platform_overrides,
+				macos: { command_policies: { commands: { ssh: { from: { session: { sandbox: { fs_read: ["$HOME/.pi/agent/bin"], environment: { allow_vars: ["PATH"] } } } } } } } },
+			},
+		};
+		const agent = { socket: "/private/var/run/com.apple.launchd.abc/Listeners", deny: ["/private/var/run/com.apple.launchd.abc"] };
+
+		it("on macOS binds the socket inside the ssh command sandbox only and denies its folder to the session", () => {
+			const before = JSON.stringify(sshBase);
+			const out = buildSessionProfile(sshBase, { ...input, sshAgent: agent }) as any;
+			const sandbox = out.platform_overrides.macos.command_policies.commands.ssh.from.session.sandbox;
+			expect(sandbox.unix_socket_bind).toEqual([agent.socket]);
+			expect(sandbox.environment).toEqual({ allow_vars: ["PATH"], set_vars: { HOME: os.userInfo().homedir, SSH_AUTH_SOCK: agent.socket } });
+			expect(out.filesystem.deny).toEqual(agent.deny);
+			for (const field of ["allow", "read", "read_file", "unix_socket", "unix_socket_bind", "unix_socket_dir"]) {
+				expect(JSON.stringify(out.filesystem[field] ?? []), field).not.toContain("launchd");
+			}
+			expect(JSON.stringify(sshBase)).toBe(before);
+		});
+
+		it("denies agent sockets to the session even with no chosen socket or no ssh policy in the base", () => {
+			const out = buildSessionProfile(base, { ...input, sshAgent: { deny: ["/private/tmp/com.apple.launchd.x"] } }) as any;
+			expect(out.filesystem.deny).toEqual(["/private/tmp/com.apple.launchd.x"]);
+			expect(JSON.stringify(out.platform_overrides)).not.toContain("launchd");
+			const noPolicy = buildSessionProfile(base, { ...input, sshAgent: agent }) as any;
+			expect(JSON.stringify(noPolicy.platform_overrides)).not.toMatch(/launchd|SSH_AUTH_SOCK/);
+		});
+
+		it("on Linux adds nothing", () => {
+			const out = buildSessionProfile(sshBase, { ...input, platform: "linux", sshAgent: agent });
+			expect(JSON.stringify(out)).not.toMatch(/launchd|SSH_AUTH_SOCK/);
+		});
+	});
+});
+
+describe("gitGuardSummary", () => {
+	it("names the guards, the agent socket and the allowlist state on macOS", () => {
+		const two = parseAllowlist('{"write": ["a/b", "c/d"]}');
+		expect(gitGuardSummary("darwin", { socket: "/private/var/run/com.apple.launchd.x/Listeners", deny: [] }, two)).toBe(
+			"Git guards: ssh (agent socket /private/var/run/com.apple.launchd.x/Listeners), gh; write allowlist: 2 repos",
+		);
+		expect(gitGuardSummary("darwin", { deny: [] }, parseAllowlist(undefined))).toBe("Git guards: ssh (no agent socket), gh; write allowlist: missing");
+		expect(gitGuardSummary("darwin", undefined, parseAllowlist("{"))).toBe("Git guards: ssh (no agent socket), gh; write allowlist: invalid");
+		expect(gitGuardSummary("darwin", undefined, parseAllowlist('{"write": ["a/b"]}'))).toMatch(/write allowlist: 1 repo$/);
+	});
+
+	it("says there are none on Linux", () => {
+		expect(gitGuardSummary("linux", undefined, parseAllowlist(undefined))).toBe("Git guards: none (gh and git push stay human steps on Linux)");
+	});
+});
+
+describe("buildSessionProfile and the guard command sandboxes", () => {
+	// nono does not expand "$HOME" in set_vars: the launcher then missed ~/.nvm and ran a node that aborts.
+	it("sets the real HOME for the gh and ssh command sandboxes, next to the agent socket", () => {
+		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
+		const profile = buildSessionProfile(base, { access: "readwrite", platform: "darwin", sockets: [], extraAllow: [], gitRules: [], sshAgent: { socket: "/s.sock", deny: [] } }) as any;
+		const commands = profile.platform_overrides.macos.command_policies.commands;
+		expect(commands.ssh.from.session.sandbox.environment.set_vars).toEqual({ HOME: os.userInfo().homedir, SSH_AUTH_SOCK: "/s.sock" });
+		expect(commands.gh.from.session.sandbox.environment.set_vars).toEqual({ HOME: os.userInfo().homedir });
+	});
+
+	// ssh picks the agent key for an IdentityFile by its .pub; without it a per-host key is never offered.
+	it("lets only the ssh command sandbox read the public keys, on macOS only", () => {
+		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
+		const input = { access: "readwrite", platform: "darwin", sockets: [], extraAllow: [], gitRules: [], sshPublicKeys: ["/Users/me/.ssh/id_x.pub"] } as const;
+		const profile = buildSessionProfile(base, input) as any;
+		const commands = profile.platform_overrides.macos.command_policies.commands;
+		expect(commands.ssh.from.session.sandbox.fs_read_file).toEqual(["$HOME/.ssh/config", "$HOME/.ssh/known_hosts", "$HOME/.config/nono/pi-git-write.json", "/Users/me/.ssh/id_x.pub"]);
+		expect(JSON.stringify(commands.gh)).not.toMatch(/\.pub/);
+		expect(JSON.stringify(profile.filesystem)).not.toMatch(/\.pub/);
+		const linux = buildSessionProfile(base, { ...input, platform: "linux" }) as any;
+		expect(JSON.stringify(linux)).not.toMatch(/id_x\.pub/);
+	});
+});
+
+describe("sshPublicKeys", () => {
+	const entry = (name: string, kind: "file" | "dir" | "symlink") => ({ name, file: kind === "file" });
+	const publicKey = () => ({ nlink: 1, head: "ssh-ed25519 AAAAC3Nza" });
+	it("lists only regular *.pub files, by real path; never a private key, folder or symlink", () => {
+		const io: SshKeyIo = {
+			realpath: (p) => p.replace(/^\/home\/me/, "/real/me"),
+			list: () => [entry("id_x", "file"), entry("id_x.pub", "file"), entry("config", "file"), entry("y.pub", "symlink"), entry("d.pub", "dir"), entry("known_hosts", "file")],
+			inspect: publicKey,
+		};
+		expect(sshPublicKeys("/home/me", io)).toEqual(["/real/me/.ssh/id_x.pub"]);
+	});
+
+	// A hard link named *.pub can be the private key itself; so can any file whose text is not a public key.
+	it("skips a hard-linked .pub and one that does not start like a public key", () => {
+		const heads: Record<string, { nlink: number; head: string }> = {
+			"/h/.ssh/linked.pub": { nlink: 2, head: "ssh-ed25519 AAAA" },
+			// Split so the repo's secret scan does not see a key header in this file.
+			"/h/.ssh/private.pub": { nlink: 1, head: `-----BEGIN ${"OPENSSH"} PRIVATE KEY-----` },
+			"/h/.ssh/empty.pub": { nlink: 1, head: "" },
+			"/h/.ssh/ecdsa.pub": { nlink: 1, head: "ecdsa-sha2-nistp256 AAAA" },
+			"/h/.ssh/sk.pub": { nlink: 1, head: "sk-ssh-ed25519@openssh.com AAAA" },
+			"/h/.ssh/rsa.pub": { nlink: 1, head: "ssh-rsa AAAA" },
+		};
+		const io: SshKeyIo = {
+			realpath: (p) => p,
+			list: () => [...Object.keys(heads).map((p) => entry(path.basename(p), "file")), entry("gone.pub", "file")],
+			inspect: (p) => {
+				const h = heads[p];
+				if (!h) throw new Error("ENOENT");
+				return h;
+			},
+		};
+		expect(sshPublicKeys("/h", io)).toEqual(["/h/.ssh/ecdsa.pub", "/h/.ssh/sk.pub", "/h/.ssh/rsa.pub"]);
+	});
+
+	it("gives none when the folder cannot be listed", () => {
+		const io: SshKeyIo = {
+			realpath: (p) => p,
+			list: () => {
+				throw new Error("EPERM");
+			},
+			inspect: publicKey,
+		};
+		expect(sshPublicKeys("/home/me", io)).toEqual([]);
+	});
+});
+
+describe("sshAgentAccess", () => {
+	const L1 = "/private/var/run/com.apple.launchd.abc/Listeners";
+	const L2 = "/private/tmp/com.apple.launchd.zz/Listeners";
+	const io = (o: Partial<SshAgentIo> = {}): SshAgentIo => ({
+		launchctlGetenv: () => undefined,
+		listLaunchdSockets: () => [],
+		isOwnedSocket: () => true,
+		realpath: (p) => p.replace(/^\/var\//, "/private/var/").replace(/^\/tmp\//, "/private/tmp/"),
+		...o,
+	});
+
+	it("prefers SSH_AUTH_SOCK and denies every launchd agent folder", () => {
+		expect(sshAgentAccess({ SSH_AUTH_SOCK: "/var/run/com.apple.launchd.abc/Listeners" }, io({ listLaunchdSockets: () => [L1, L2] }))).toEqual({
+			socket: L1,
+			deny: ["/private/var/run/com.apple.launchd.abc", "/private/tmp/com.apple.launchd.zz"],
+		});
+	});
+
+	it("falls back to launchctl, then to the one owned launchd socket, else no socket", () => {
+		expect(sshAgentAccess({}, io({ launchctlGetenv: () => L2, listLaunchdSockets: () => [L1, L2] })).socket).toBe(L2);
+		expect(sshAgentAccess({}, io({ listLaunchdSockets: () => [L1] })).socket).toBe(L1);
+		const two = sshAgentAccess({}, io({ listLaunchdSockets: () => [L1, L2] }));
+		expect(two.socket).toBeUndefined();
+		expect(two.deny).toEqual(["/private/var/run/com.apple.launchd.abc", "/private/tmp/com.apple.launchd.zz"]);
+		expect(sshAgentAccess({}, io())).toEqual({ deny: [] });
+	});
+
+	it("ignores a relative, missing or foreign SSH_AUTH_SOCK", () => {
+		const foreign = io({ isOwnedSocket: (p) => p !== "/private/tmp/other.sock", listLaunchdSockets: () => [L1] });
+		expect(sshAgentAccess({ SSH_AUTH_SOCK: "rel.sock" }, foreign).socket).toBe(L1);
+		expect(sshAgentAccess({ SSH_AUTH_SOCK: "/private/tmp/other.sock" }, foreign)).toEqual({ socket: L1, deny: ["/private/var/run/com.apple.launchd.abc"] });
+	});
+
+	it("denies a non-launchd agent socket by its exact path, not its folder", () => {
+		const sock = "/Users/me/Library/Group Containers/agent/t/agent.sock";
+		expect(sshAgentAccess({ SSH_AUTH_SOCK: sock }, io({ listLaunchdSockets: () => [L1] }))).toEqual({
+			socket: sock,
+			deny: [sock, "/private/var/run/com.apple.launchd.abc"],
+		});
+	});
+
+	// An agent the ssh config names (IdentityAgent, e.g. 1Password) is reachable by its path like any other.
+	it("denies the agents named by IdentityAgent without changing the ssh sandbox's socket", () => {
+		const op = "/Users/me/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock";
+		const access = sshAgentAccess({}, io({ listLaunchdSockets: () => [L1], configAgents: () => [op, "/nope.sock"], isOwnedSocket: (p) => p !== "/nope.sock" }));
+		expect(access).toEqual({ socket: L1, deny: ["/private/var/run/com.apple.launchd.abc", op] });
+	});
+
+	it("follows a symlinked IdentityAgent to the socket it names", () => {
+		const link = "/Users/me/.1password/agent.sock";
+		const real = "/Users/me/Library/Group Containers/x/t/agent.sock";
+		const access = sshAgentAccess({}, io({ configAgents: () => [link], isOwnedSocket: (p) => p === real, realpath: (p) => (p === link ? real : p) }));
+		expect(access).toEqual({ deny: [real] });
+	});
+
+	it("reads IdentityAgent from ssh -G output, skipping none and SSH_AUTH_SOCK", () => {
+		expect(identityAgentsFromSshG("user git\nidentityagent ~/Library/a b/agent.sock\n", "/Users/me")).toEqual(["/Users/me/Library/a b/agent.sock"]);
+		expect(identityAgentsFromSshG("identityagent none\n", "/Users/me")).toEqual([]);
+		expect(identityAgentsFromSshG("identityagent SSH_AUTH_SOCK\n", "/Users/me")).toEqual([]);
+		expect(identityAgentsFromSshG("identityagent relative.sock\n", "/Users/me")).toEqual([]);
 	});
 });
 
@@ -1533,7 +1727,16 @@ describe("sandbox-bash extension (nono)", () => {
 		if (readableSu) expect(commands.su).toEqual({ from: { session: "deny" } });
 	});
 
-	it("adds the cmux socket for a lead and a worker, and never the SSH agent", async () => {
+	it("shows the git guards line in /sandbox", async () => {
+		installFakeNono();
+		const s = setup();
+		await s.start();
+		const expected = process.platform === "darwin" ? /^Git guards: ssh \(.*\), gh; write allowlist: / : /^Git guards: none/;
+		expect(await s.sandboxReport()).toMatch(new RegExp(expected.source, "m"));
+		await s.shutdown();
+	});
+
+	it("adds the cmux socket for a lead and a worker, and never the SSH agent as a session socket", async () => {
 		installFakeNono();
 		const sock = path.join(scratch, "cmux.sock");
 		fs.writeFileSync(sock, "");

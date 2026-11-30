@@ -335,14 +335,67 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(profile.network?.block).toBe(false);
 	});
 
-	it("grants no SSH agent socket", () => {
+	// The agent socket path changes per login: it is added at render time, inside the ssh command sandbox only.
+	it("grants the session no SSH agent socket and no ssh or gh credential path", () => {
 		const profile = loadProfile();
 		expect(JSON.stringify(profile)).not.toContain("SSH_AUTH_SOCK");
-		const sockets = profileGrants(profile, "macos")
-			.concat(profileGrants(profile, "linux"))
-			.filter((p) => /ssh|agent\.sock/i.test(p));
-		expect(sockets).toEqual([]);
+		const session = [profile.filesystem ?? {}, ...Object.values(profile.platform_overrides ?? {}).map((o) => o.filesystem ?? {})];
+		for (const block of session) {
+			for (const field of GRANT_FIELDS) {
+				for (const e of block[field] ?? []) expect(entryPath(e)).not.toMatch(/\.ssh|\.config\/gh|agent\.sock|com\.apple\.launchd/i);
+			}
+		}
+		const linux = profileGrants(profile, "linux").filter((p) => /\.ssh|\.config\/gh|agent\.sock/i.test(p));
+		expect(linux).toEqual([]);
 		expect(profile.command_policies?.credentials).toBeUndefined();
+		const ssh = profile.platform_overrides?.macos?.command_policies?.commands?.ssh;
+		expect(JSON.stringify(ssh)).not.toMatch(/unix_socket|launchd|agent\.sock/);
+	});
+
+	it("routes every macOS ssh call to ssh-guard, which may read only the ssh config, known_hosts and the write allowlist", () => {
+		const profile = loadProfile();
+		expect(profile.command_policies?.commands?.ssh).toBeUndefined();
+		const ssh = profile.platform_overrides?.macos?.command_policies?.commands?.ssh;
+		expect(ssh?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/ssh-guard"] } }]);
+		const sandbox = (ssh?.from as Record<string, { sandbox: CommandSandbox }>).session.sandbox;
+		expect(sandbox.fs_read_file).toEqual(["$HOME/.ssh/config", "$HOME/.ssh/known_hosts", "$HOME/.config/nono/pi-git-write.json"]);
+		for (const p of sandbox.fs_read as string[]) expect(p).not.toMatch(/\.ssh|\.config/);
+		expect(sandbox.fs_write).toBeUndefined();
+		const env = sandbox.environment as { allow_vars?: string[]; set_vars?: Record<string, string> };
+		// A caller's HOME would pick the launcher's node and the allowlist. nono does not expand "$HOME" in
+		// set_vars (the launcher then fell back to a node that aborts), so the session render sets the real path.
+		expect(env.set_vars).toBeUndefined();
+		expect(env.allow_vars).toEqual(expect.arrayContaining(["GIT_PROTOCOL", "PATH"]));
+		expect(env.allow_vars).not.toContain("HOME");
+		for (const v of env.allow_vars ?? []) expect(v).not.toMatch(/^(SSH_|GIT_SSH|\*)/);
+		expect(sandbox.unsafe_macos_seatbelt_rules).toContain('(allow process-exec* (literal "/usr/bin/ssh"))');
+		expect(ssh?.can_use).toBeUndefined();
+	});
+
+	// gh pr create runs git, so git's config and the repo's git dir are readable next to the token;
+	// only gh, git and node may run, and gh may reach no other mediated command.
+	it("routes every macOS gh call to gh-guard, the only place the gh token is readable", () => {
+		const profile = loadProfile();
+		expect(profile.command_policies?.commands?.gh).toBeUndefined();
+		const gh = profile.platform_overrides?.macos?.command_policies?.commands?.gh;
+		expect(gh?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/gh-guard"] } }]);
+		const sandbox = (gh?.from as Record<string, { sandbox: CommandSandbox }>).session.sandbox;
+		expect(sandbox.fs_read).toEqual(expect.arrayContaining(["$HOME/.config/gh", "$WORKDIR", "@git:common-dir", "$HOME/.pi/agent/bin", "$HOME/.pi/agent/security"]));
+		// @git:config-files expands to files (/opt/homebrew/etc/gitconfig, ~/.gitconfig): nono refuses every gh
+		// call with "Expected a directory but got a file" when they sit under fs_read.
+		expect(sandbox.fs_read).not.toContain("@git:config-files");
+		expect(sandbox.fs_read_file).toEqual(["$HOME/.config/nono/pi-git-write.json", "@git:config-files"]);
+		expect(sandbox.fs_write).toEqual(["$WORKDIR"]);
+		expect(JSON.stringify(sandbox)).not.toMatch(/unix_socket|keychain|\.ssh/);
+		const env = sandbox.environment as { allow_vars?: string[]; set_vars?: Record<string, string> };
+		expect(env.set_vars).toBeUndefined();
+		expect(env.allow_vars).not.toContain("HOME");
+		for (const v of env.allow_vars ?? []) expect(v).not.toMatch(/^(GH_|GITHUB|GIT_|\*)/);
+		const rules = (sandbox.unsafe_macos_seatbelt_rules as string[]).join("\n");
+		expect(rules).toContain('(subpath "/opt/homebrew/Cellar/gh")');
+		expect(rules).toContain('(subpath "/opt/homebrew/Cellar/git")');
+		expect(rules).not.toMatch(/subpath \\?"\/opt\/homebrew\\?"\)/);
+		expect(gh?.can_use).toBeUndefined();
 	});
 
 	it("never prompts: capability elevation off, save prompts suppressed", () => {
@@ -395,9 +448,10 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(dockerSandbox(profile.command_policies).fs_read).toContain("$HOME/.pi/agent/sandbox-run/docker-config");
 		const text = JSON.stringify(profile);
 		expect(text).not.toMatch(/keychain_access|docker-credential|Library\/Containers/);
+		const expected: Record<string, string[]> = { macos: ["docker", "ssh", "gh"], linux: ["docker"] };
 		for (const os of ["macos", "linux"]) {
 			const commands = profile.platform_overrides?.[os]?.command_policies?.commands ?? {};
-			expect(Object.keys(commands), os).toEqual(["docker"]);
+			expect(Object.keys(commands), os).toEqual(expected[os]);
 			expect(commands.docker?.can_use, os).toBeUndefined();
 		}
 	});
@@ -498,6 +552,16 @@ describe("scripts/nono-probe.sh", () => {
 		expect(src).toContain('check "write+read in cwd"');
 	});
 
+	// The deny side fails silently after a nono upgrade; the session profile (with the render-time socket deny) is what it checks.
+	it("has a --git-creds mode that checks the session cannot reach the gh token, the allowlist or the SSH agent", () => {
+		const src = fs.readFileSync(probePath, "utf8");
+		expect(src).toMatch(/--git-creds\) MODE=git_creds/);
+		for (const tag of ["session cannot list ~/.config/gh", "session cannot read the gh hosts file", "session cannot read the write allowlist", "session cannot use the agent socket", "copied gh gets no token"]) {
+			expect(src, tag).toContain(tag);
+		}
+		expect(src).toContain(".pi/agent/sandbox-run");
+	});
+
 	it("pins the Linux contract wording", () => {
 		const src = fs.readFileSync(probePath, "utf8");
 		expect(src).toContain('observe "cwd .env (Linux: Landlock allow-only)"');
@@ -548,4 +612,106 @@ describe.runIf(process.platform === "linux" && nonoVersion() !== undefined && !p
 		expect(r.stdout).not.toMatch(/^FAIL /m);
 		expect(r.stdout).toMatch(/^SUMMARY 0 failed$/m);
 	}, 320_000);
+});
+
+// The guards' runtime bugs (a file under fs_read, node without a working folder) passed every check that
+// runs inside Pi; only real nono, outside Pi, sees them. This script is that check, and the only deploy path.
+describe("scripts/git-guards-e2e.sh", () => {
+	const script = path.join(repoRoot, "scripts", "git-guards-e2e.sh");
+	const text = fs.readFileSync(script, "utf8");
+
+	it("refuses to run inside the Pi sandbox", () => {
+		const r = spawnSync("bash", [script], { encoding: "utf8", env: { ...process.env, SANDBOX_RUNTIME: "1" } });
+		expect(r.status).toBe(1);
+		expect(r.stdout).toMatch(/not inside Pi/);
+	});
+
+	it("runs every live acceptance check through nono and deploys only after zero failures", () => {
+		for (const ac of ["AC1", "AC2", "AC3", "AC5", "AC6", "AC8", "AC9", "AC10", "AC11", "AC12", "AC13", "AC14", "AC16", "AC20", "AC21", "AC23"]) {
+			expect(text, ac).toMatch(new RegExp(`"${ac} `));
+		}
+		expect(text).toMatch(/nono -s run --profile/);
+		expect(text).toMatch(/nono-probe\.sh" --git-creds/);
+		const deploy = text.indexOf('if [ "$DEPLOY" = 1 ]');
+		expect(deploy).toBeGreaterThan(text.indexOf('if [ "$FAILS" != 0 ]; then'));
+		expect(text.slice(deploy)).toMatch(/cp -p "\$REPO_ROOT\/\.pi\/\$f" "\$HOME\/\.pi\/agent\/\$f"/);
+	});
+
+	it("probes writes only where nothing can change: dry-run pushes, issue 999999999, a missing branch or repo", () => {
+		expect(text).not.toMatch(/issue comment 1 /);
+		expect(text).not.toMatch(/issues\/1\//);
+		expect(text).toMatch(/git push --dry-run/);
+		expect(text).not.toMatch(/git push (?!--dry-run)/);
+	});
+
+	// git prints "Please make sure you have the correct access rights" after ANY ssh failure, a crashed
+	// guard included; only GitHub's own refusals mean the guard worked and the key's account was refused.
+	it("treats only GitHub's refusals as an account WARN and a crashed guard as broken", () => {
+		const regex = (name: string) => {
+			const m = text.match(new RegExp(`^${name}='([^']*)'$`, "m"));
+			expect(m, name).not.toBeNull();
+			return m?.[1] ?? "";
+		};
+		const matches = (re: string, out: string) => spawnSync("grep", ["-q", "-E", re], { input: out }).status === 0;
+		const account = regex("ACCOUNT");
+		const broken = regex("BROKEN");
+		const gitTrailer = "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.";
+		expect(matches(account, "ERROR: Permission to SaschaMet/pi-coding-agent.git denied to SaschaMetzger.")).toBe(true);
+		expect(matches(account, "ERROR: Repository not found.")).toBe(true);
+		expect(matches(account, gitTrailer)).toBe(false);
+		const crash = `----- Native stack trace -----\n\n 1: 0x1 node::DefaultAbortHandler\n${gitTrailer}`;
+		expect(matches(broken, crash)).toBe(true);
+		expect(matches(broken, "ssh refused: no remote command")).toBe(false);
+		// expect_denied passes on any non-zero exit ("Operation not permitted" is its pass), so it checks a
+		// crash alone.
+		expect(matches(regex("CRASH"), crash)).toBe(true);
+		expect(matches(regex("CRASH"), "ls: /Users/x/.ssh: Operation not permitted")).toBe(false);
+		const denied = text.slice(text.indexOf("expect_denied() {"), text.indexOf("# expect_git <name>"));
+		expect(denied).toMatch(/\$CRASH/);
+		expect(denied).not.toMatch(/\$BROKEN/);
+	});
+
+	// GitHub says "not found" for a repo the owner's gh account cannot see; that is not a guard failure.
+	it("skips the gh checks of a repo the owner's gh cannot see, counting it neither PASS nor FAIL", () => {
+		const fns = text.slice(text.indexOf("pass() {"), text.indexOf("profile_for() {"));
+		const out = spawnSync(
+			"bash",
+			["-c", `${fns}\nPASSES=0 FAILS=0 SKIPS=0 GH_LOGIN=me GH_VISIBLE=" a/seen "\nexpect_ok() { pass "$1"; }\ngh_check a/seen expect_ok "AC8 seen" d s\ngh_check b/hidden expect_ok "AC8 hidden" d s\necho "P=$PASSES F=$FAILS S=$SKIPS"`],
+			{ encoding: "utf8" },
+		).stdout;
+		expect(out).toMatch(/^PASS AC8 seen$/m);
+		expect(out).toMatch(/^SKIP AC8 hidden \(gh account me cannot see b\/hidden\)$/m);
+		expect(out).toMatch(/^P=1 F=0 S=1$/m);
+		// Asked outside nono, as the owner's gh, before any check runs.
+		expect(text.indexOf('gh repo view "$r" --json name')).toBeGreaterThan(-1);
+		expect(text.indexOf('gh repo view "$r" --json name')).toBeLessThan(text.indexOf('echo "== $r ($dir)"'));
+		// Every gh check in the per-repo loop and the failing session's call go through gh_check.
+		const loop = text.slice(text.indexOf('echo "== $r ($dir)"'), text.indexOf('echo "== refusals'));
+		for (const line of loop.split("\n").filter((l) => /^\s*expect_\w+ .*'.*\bgh /.test(l))) expect(line, line).toMatch(/^\s*gh_check /);
+		expect(loop).toMatch(/gh_check grueneerde\/shopware expect_ok "AC8 gh pr view 1000/);
+		expect(text).toMatch(/fail "AC8 no gh-visible repo passed all its gh checks"/);
+		expect(text).toMatch(/== result: \$PASSES PASS, \$WARNS WARN, \$FAILS FAIL, \$SKIPS SKIP/);
+	});
+
+	// expect_denied passes on any non-zero exit; a guard that crashed denied nothing on purpose.
+	it("fails expect_denied on a node abort (exit 134) and on a launcher's 'checker crashed'", () => {
+		const fns = text.slice(text.indexOf("pass() {"), text.indexOf("profile_for() {"));
+		const verdict = (rc: number, out: string) =>
+			spawnSync("bash", ["-c", `${fns}\nPASSES=0 FAILS=0 TOKEN_SEEN=0\nrun() { RC=$1; OUT=$2; }\nexpect_denied probe "$@"`, "_", String(rc), out], { encoding: "utf8" }).stdout.trim();
+		expect(verdict(134, "")).toMatch(/^FAIL probe/);
+		expect(verdict(126, "ssh refused: checker crashed (exit 1)")).toMatch(/^FAIL probe/);
+		expect(verdict(1, "ls: /Users/x/.ssh: Operation not permitted")).toMatch(/^PASS probe/);
+	});
+
+	// git runs ssh and exits 128 whatever ssh returned, so an ssh refusal seen through git is 128 + the message.
+	it("counts an ssh refusal seen through git (exit 128) as refused, and a bare git failure as not", () => {
+		const fns = text.slice(text.indexOf("pass() {"), text.indexOf("profile_for() {"));
+		const verdict = (tool: string, rc: number, out: string) =>
+			spawnSync("bash", ["-c", `${fns}\nrun() { RC=$1; OUT=$2; }\nexpect_refused probe "$@"`, "_", tool, "not in the write allowlist", String(rc), out], { encoding: "utf8" }).stdout.trim();
+		const refusal = "ssh refused: push to a/b is not in the write allowlist\nfatal: Could not read from remote repository.";
+		expect(verdict("ssh", 128, refusal)).toMatch(/^PASS probe/);
+		expect(verdict("ssh", 126, refusal)).toMatch(/^PASS probe/);
+		expect(verdict("ssh", 128, "fatal: Could not read from remote repository.")).toMatch(/^FAIL probe/);
+		expect(verdict("gh", 128, "gh refused: write to a/b is not in the write allowlist")).toMatch(/^FAIL probe/);
+	});
 });

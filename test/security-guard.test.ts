@@ -102,6 +102,29 @@ describe("security guard extension", () => {
 		expect(policy.credentialHomeDirs).toContain(".secrets");
 	});
 
+	// Only the gh and ssh command sandboxes may read these; no agent tool needs them, so no prompt is offered.
+	it("refuses the gh token folder and the git write allowlist for the file tools", async () => {
+		const handler = loadToolCallHandler(securityGuardExtension as never);
+		const home = os.homedir();
+		const ctx = { hasUI: false, cwd: repos.feature };
+		for (const target of ["~/.config/gh/hosts.yml", path.join(home, ".config/gh")]) {
+			for (const tool of ["read", "grep", "ls"]) {
+				const result = await handler({ toolName: tool, input: { path: target, pattern: "x" } }, ctx);
+				expect(result?.block, `${tool} ${target}`).toBe(true);
+				expect(result?.reason, `${tool} ${target}`).toMatch(/Credential path/);
+			}
+		}
+		for (const tool of ["write", "edit", "read"]) {
+			const result = await handler({ toolName: tool, input: { path: "~/.config/nono/pi-git-write.json", content: "{}", oldText: "a", newText: "b" } }, ctx);
+			expect(result?.block, tool).toBe(true);
+			expect(result?.reason, tool).toMatch(/Credential path/);
+		}
+		// Neighbors stay reachable.
+		for (const target of ["~/.config/ghostty/config", "~/.config/nono/pi-local.json"]) {
+			expect((await handler({ toolName: "read", input: { path: target } }, ctx))?.block, target).not.toBe(true);
+		}
+	});
+
 	it("blocks every tool call and drops every prompt when the policy cannot be loaded", async () => {
 		const copy = path.join(scratch, "broken");
 		copyExtensionWithoutPolicy(copy);
