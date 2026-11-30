@@ -83,6 +83,10 @@ describe("wt-deps", () => {
             expect(fs.readFileSync(path.join(nm(), "pkg", "index.js"), "utf8")).toBe("x\n");
         });
 
+        it("reports no outside changes for a plain install", () => {
+            expect(out(run())).not.toContain("outside node_modules");
+        });
+
         it("links a second worktree without installing", () => {
             run();
             const wt2 = addWorktree("wt2");
