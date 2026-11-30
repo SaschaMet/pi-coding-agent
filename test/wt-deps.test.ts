@@ -154,6 +154,23 @@ describe("wt-deps", () => {
         });
     });
 
+    it("skips, never keying on an unknown node, when node is not on PATH", () => {
+        const nodeless = path.join(root, "nodeless");
+        fs.mkdirSync(nodeless);
+        for (const tool of ["git", "shasum", "cut", "cat", "uname", "head", "grep", "sort", "tr", "ls", "mkdir", "sh", "dirname", "basename", "sed"]) {
+            const found = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim();
+            if (found) fs.symlinkSync(found, path.join(nodeless, tool));
+        }
+        const r = sh("/bin/bash", [SCRIPT], wt, {
+            ...env({ WT_DEPS_NODE_DIRS: "" }),
+            PATH: nodeless,
+            HOME: path.join(root, "nohome"),
+        });
+        expect(r.status).toBe(0);
+        expect(out(r)).toContain("node not found");
+        expect(cacheEntries()).toHaveLength(0);
+    });
+
     describe("package manager detection", () => {
         it.each([
             ["pnpm-lock.yaml", "pnpm", "pnpm install --frozen-lockfile"],

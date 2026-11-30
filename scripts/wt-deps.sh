@@ -25,6 +25,7 @@
 #   WT_DEPS_CACHE      cache root (default ~/.cache/wt-deps)
 #   WT_DEPS_REPO       cache subfolder (default: basename of the main checkout)
 #   WT_DEPS_INSTALL    install command, replaces the adapter default
+#   WT_DEPS_NODE_DIRS  extra dirs searched for node when it is not on PATH
 set -euo pipefail
 
 MODE=ensure
@@ -40,6 +41,16 @@ done
 
 [ "${WT_DEPS_DISABLE:-}" = 1 ] && exit 0
 cd "$TARGET" 2>/dev/null || exit 0
+
+# Agent and Orca setup shells are often non-interactive, so nvm never ran and
+# `node` is missing from PATH. Without it the cache key cannot include the node
+# major, and one key for every node version would mix native addons. Look in the
+# usual install dirs, newest nvm version first; if still absent, do nothing.
+if ! command -v node >/dev/null 2>&1; then
+  nvm_dirs="$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V -r | tr '\n' ':' || true)"
+  PATH="$PATH:${WT_DEPS_NODE_DIRS-$nvm_dirs/opt/homebrew/bin:/usr/local/bin}"
+  export PATH
+fi
 
 # Hook output goes to stdout so an agent harness can show it as context.
 say() {
@@ -105,6 +116,7 @@ node_tree_is_portable() {
 
 node_adapter() {
   [ -f package.json ] || return 0
+  if ! command -v node >/dev/null 2>&1; then say "node: node not found on PATH, skipping"; return 0; fi
   # Fast no-op: a real folder is the owner's or a prior install's; never clobber it.
   if [ -e node_modules ] && [ ! -L node_modules ]; then return 0; fi
 
@@ -135,7 +147,7 @@ node_adapter() {
 
   # Native addons and engines differ by node major and platform, so both are part of the key.
   local major key keydir
-  major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo none)"
+  major="$(node -p 'process.versions.node.split(".")[0]')"
   key="$( { cat "$lock"; printf '\n%s %s' "$major" "$(uname -sm)"; [ "$pm" = npm ] || printf ' %s' "$pm"; } | shasum -a 256 | cut -c1-16)"
   keydir="$cache_root/$repo/$key"
 
