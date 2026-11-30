@@ -115,6 +115,22 @@ describe("cache-clock lib", () => {
         expect(cacheTtl(undefined, { PI_CACHE_RETENTION: "long" })).toEqual(short);
     });
 
+    it("AC6 z.ai models get a 15-minute TTL, no auto-compact, before the Anthropic rule", () => {
+        const zai = { ttlMs: 15 * MINUTE_MS, autoCompact: false };
+        const short = { ttlMs: 5 * MINUTE_MS, autoCompact: false };
+        expect(cacheTtl({ provider: "zai" }, {})).toEqual(zai);
+        expect(cacheTtl({ provider: "zai-coding-cn" }, {})).toEqual(zai);
+        expect(cacheTtl({ provider: "custom", baseUrl: "https://api.z.ai/api/coding/paas/v4" }, {})).toEqual(zai);
+        expect(cacheTtl({ provider: "custom", baseUrl: "https://open.bigmodel.cn/api/anthropic" }, {})).toEqual(zai);
+        // A z.ai entry on the Anthropic-compatible endpoint must not inherit the 60-minute rule.
+        expect(cacheTtl({ provider: "zai", api: "anthropic-messages" }, { PI_CACHE_RETENTION: "long" })).toEqual(zai);
+        expect(cacheTtl({ provider: "zai" }, { PI_CACHE_RETENTION: "long" })).toEqual(zai);
+        // Non-z.ai providers keep the unknown-provider fallback, and a malformed URL cannot match.
+        expect(cacheTtl({ provider: "openai", baseUrl: "https://api.openai.com/v1" }, {})).toEqual(short);
+        expect(cacheTtl({ provider: "custom", baseUrl: "not a url" }, {})).toEqual(short);
+        expect(cacheTtl({ provider: "custom", baseUrl: "https://api.z.ai.example.com/v1" }, {})).toEqual(short);
+    });
+
     it("AC4 shouldAutoCompact fires only between minute 58 and 60 on a known clock", () => {
         const base = {
             lastResponseAt: START,
@@ -172,6 +188,19 @@ describe("cache-clock extension", () => {
         vi.advanceTimersByTime(30_000);
         expect(lastStatus(ctx)).toBe("cache 59m");
         expect("cache-clock" < "headroom").toBe(true);
+        await fire(pi, "session_shutdown", ctx);
+    });
+
+    it("AC2 a z.ai model counts down from 15 minutes", async () => {
+        const pi = register();
+        const ctx = makeCtx({ provider: "zai", api: "openai-completions" });
+        await fire(pi, "session_start", ctx);
+        await respond(pi, ctx);
+        expect(lastStatus(ctx)).toBe("cache 15m");
+        vi.advanceTimersByTime(30_000);
+        expect(lastStatus(ctx)).toBe("cache 14m");
+        vi.advanceTimersByTime(15 * MINUTE_MS - 30_000);
+        expect(lastStatus(ctx)).toBe("cache cold");
         await fire(pi, "session_shutdown", ctx);
     });
 

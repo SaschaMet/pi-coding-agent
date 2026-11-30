@@ -71,6 +71,19 @@ describe("settings.json", () => {
     it("uses an explicit empty extensions list so the built-in MCP stays enabled", () => {
         expect(settings().extensions).toEqual([]);
     });
+
+    it("scopes the model picker to the models in daily use", () => {
+        // The z.ai pattern covers glm-5.3, -flash, -highspeed, and 5.4 ("5.3 and
+        // higher"); the others keep the default model and the lead provider
+        // visible in /model and Ctrl+P. No openrouter pattern: the key was
+        // removed on 2026-11-30, and a pattern with no matching models makes
+        // every session start print "No models match pattern".
+        expect(settings().enabledModels).toEqual([
+            "zai/glm-5.[3-9]*",
+            "claude-bridge/*",
+            "iqRouter/*",
+        ]);
+    });
 });
 
 describe("models.json", () => {

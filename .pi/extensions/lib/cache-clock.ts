@@ -3,12 +3,18 @@
  * auto-compact decision. No pi imports and no timers, so it is testable alone.
  */
 
+import { isZaiModel } from "./zai-usage.ts";
+
 export const MINUTE_MS = 60_000;
 /** Two minutes of slack before a 60-minute cache goes cold. */
 export const AUTO_COMPACT_AFTER_MS = 58 * MINUTE_MS;
 
 const LONG_TTL_MS = 60 * MINUTE_MS;
 const SHORT_TTL_MS = 5 * MINUTE_MS;
+// z.ai's implicit prompt cache survives 5-30 min (measured; see the zai-glm
+// spec's research doc). 15 min is the reliably-warm midpoint: "cold" claims
+// err early, which only skips an optimization, never lies warm.
+const ZAI_TTL_MS = 15 * MINUTE_MS;
 
 export interface CacheTtl {
     ttlMs: number;
@@ -31,7 +37,13 @@ export interface AutoCompactInput {
 
 type Env = Record<string, string | undefined>;
 
-export function cacheTtl(model: { provider?: string; api?: string } | undefined, env: Env): CacheTtl {
+export function cacheTtl(
+    model: { provider?: string; api?: string; baseUrl?: string } | undefined,
+    env: Env,
+): CacheTtl {
+    // Checked first: a z.ai entry on the Anthropic-compatible endpoint must not
+    // inherit the 60-minute Anthropic rule.
+    if (isZaiModel(model)) return { ttlMs: ZAI_TTL_MS, autoCompact: false };
     if (model?.provider === "claude-bridge") return { ttlMs: LONG_TTL_MS, autoCompact: true };
     const anthropic = model?.provider === "anthropic" || model?.api === "anthropic-messages";
     if (anthropic && env.PI_CACHE_RETENTION === "long") return { ttlMs: LONG_TTL_MS, autoCompact: true };

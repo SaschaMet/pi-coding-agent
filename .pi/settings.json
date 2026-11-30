@@ -2,6 +2,11 @@
     "$schema": "https://pi.dev/schemas/settings.schema.json",
     "defaultProvider": "iqRouter",
     "defaultModel": "grunt",
+    "enabledModels": [
+        "zai/glm-5.[3-9]*",
+        "claude-bridge/*",
+        "iqRouter/*"
+    ],
     "packages": [
         "npm:@tintinweb/pi-subagents",
         "./local-packages/pii-redaction.ts",
