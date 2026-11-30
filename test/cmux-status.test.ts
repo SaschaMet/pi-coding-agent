@@ -280,6 +280,101 @@ describe("cmux-status extension", () => {
         });
     });
 
+    describe("periodic re-assertion", () => {
+        const REASSERT_MS = 30_000;
+
+        beforeEach(() => {
+            vi.useFakeTimers();
+        });
+
+        afterEach(() => {
+            vi.useRealTimers();
+        });
+
+        /** Fires one handler, then drains the exec queue without real timers. */
+        const fireEvent = async (
+            pi: Fake,
+            event: string,
+            mode: string,
+            payload: Record<string, unknown> = {},
+        ): Promise<void> => {
+            const handlers = pi.handlers.get(event) ?? [];
+            expect(handlers.length).toBe(1);
+            await handlers[0]({ type: event, ...payload }, { mode, hasUI: false });
+            await vi.advanceTimersByTimeAsync(0);
+        };
+
+        /** The state text of every set-status call, in order ("idle", "working", …). */
+        const stateTexts = (execSpy: { mock: { calls: readonly unknown[][] } }): string[] =>
+            execSpy.mock.calls
+                .map(([, args]) => args as string[])
+                .filter((args) => args[0] === "set-status")
+                .map((args) => args[2]);
+
+        it("re-sends the idle state every 30 seconds after session start", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "session_start", "tui");
+            expect(stateTexts(execSpy)).toEqual(["idle"]);
+            await vi.advanceTimersByTimeAsync(REASSERT_MS);
+            expect(stateTexts(execSpy)).toEqual(["idle", "idle"]);
+            await vi.advanceTimersByTimeAsync(REASSERT_MS);
+            expect(stateTexts(execSpy)).toEqual(["idle", "idle", "idle"]);
+        });
+
+        it("re-sends the working state while the agent runs", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "session_start", "tui");
+            await fireEvent(pi, "agent_start", "tui");
+            await vi.advanceTimersByTimeAsync(REASSERT_MS);
+            expect(stateTexts(execSpy)).toEqual(["idle", "working", "working"]);
+        });
+
+        it("stops re-asserting after session shutdown", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "session_start", "tui");
+            await vi.advanceTimersByTimeAsync(REASSERT_MS);
+            expect(stateTexts(execSpy)).toEqual(["idle", "idle"]);
+            await fireEvent(pi, "session_shutdown", "tui");
+            expect(execSpy.mock.calls.some(([, a]) => (a as string[])[0] === "clear-status")).toBe(true);
+            execSpy.mockClear();
+            await vi.advanceTimersByTimeAsync(3 * REASSERT_MS);
+            expect(execSpy).not.toHaveBeenCalled();
+        });
+
+        it("restarts a single tick on reload instead of doubling", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "session_start", "tui");
+            await fireEvent(pi, "session_start", "tui", { reason: "reload" });
+            await vi.advanceTimersByTimeAsync(REASSERT_MS);
+            expect(stateTexts(execSpy)).toEqual(["idle", "idle", "idle"]);
+        });
+
+        it("never ticks outside cmux", async () => {
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "session_start", "tui");
+            await vi.advanceTimersByTimeAsync(3 * REASSERT_MS);
+            expect(execSpy).not.toHaveBeenCalled();
+        });
+
+        it("never ticks in print mode", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "session_start", "print");
+            await vi.advanceTimersByTimeAsync(3 * REASSERT_MS);
+            expect(execSpy).not.toHaveBeenCalled();
+        });
+    });
+
     describe("set_pane_title tool", () => {
         const WORKSPACE_ID = "TEST-WORKSPACE-1";
 
