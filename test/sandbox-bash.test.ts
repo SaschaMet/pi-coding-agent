@@ -62,6 +62,8 @@ import {
 	type SshKeyIo,
 	sshPublicKeys,
 	gitGuardSummary,
+	ghConfigDirs,
+	ghConfigRenameRisks,
 	identityAgentsFromSshG,
 } from "../.pi/extensions/lib/sandbox-bash.ts";
 import { parseAllowlist } from "../.pi/security/git-write-allowlist.ts";
@@ -420,6 +422,41 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 		const commands = profile.platform_overrides.macos.command_policies.commands;
 		expect(commands.ssh.from.session.sandbox.environment.set_vars).toEqual({ HOME: os.userInfo().homedir, SSH_AUTH_SOCK: "/s.sock" });
 		expect(commands.gh.from.session.sandbox.environment.set_vars).toEqual({ HOME: os.userInfo().homedir });
+	});
+
+	// A per-owner gh config sits where session bash could read it (a project's .gh): only gh may.
+	it("lets only the gh command sandbox read each mapped gh config folder", () => {
+		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
+		const input = { access: "readwrite" as const, sockets: [], extraAllow: [], gitRules: [], ghConfigDirs: ["/p/shopware/.gh"] };
+		const mac = buildSessionProfile(base, { ...input, platform: "darwin" }) as any;
+		const commands = mac.platform_overrides.macos.command_policies.commands;
+		expect(commands.gh.from.session.sandbox.fs_read).toContain("/p/shopware/.gh");
+		expect(commands.ssh.from.session.sandbox.fs_read).not.toContain("/p/shopware/.gh");
+		expect(mac.filesystem.deny).toContain("/p/shopware/.gh");
+		const linux = buildSessionProfile(base, { ...input, platform: "linux" }) as any;
+		expect(JSON.stringify(linux)).not.toContain("/p/shopware/.gh");
+	});
+
+	it("maps a write allowlist to the real paths of its existing gh config folders", () => {
+		const list = parseAllowlist(JSON.stringify({ write: [], ghConfig: { a: "/link/.gh", b: "/gone/.gh", c: "/file/.gh" } }));
+		const io = {
+			realpath: (p: string) => {
+				if (p.startsWith("/gone/")) throw new Error("ENOENT");
+				return p.replace("/link/", "/real/");
+			},
+			isDirectory: (p: string) => p === "/real/.gh",
+		};
+		expect(ghConfigDirs(list, io)).toEqual({ dirs: ["/real/.gh"], missing: ["/gone/.gh", "/file/.gh"] });
+		expect(ghConfigDirs({ ok: false, reason: "broken" }, io)).toEqual({ dirs: [], missing: [] });
+	});
+
+	// The deny covers the folder itself (reads and renames); a writable folder above it could still be renamed.
+	it("names mapped gh config folders that a rename above them could move out of the deny", () => {
+		const roots = ["/work/shopware", "/tmp"];
+		expect(ghConfigRenameRisks(["/work/shopware/.gh", "/work/shopware/sub/.gh", "/elsewhere/.gh", "/tmp/a/.gh"], roots)).toEqual([
+			"/work/shopware/sub/.gh",
+			"/tmp/a/.gh",
+		]);
 	});
 
 	// ssh picks the agent key for an IdentityFile by its .pub; without it a per-host key is never offered.

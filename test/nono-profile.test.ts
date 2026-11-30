@@ -637,6 +637,43 @@ describe("scripts/git-guards-e2e.sh", () => {
 		expect(text.slice(deploy)).toMatch(/cp -p "\$REPO_ROOT\/\.pi\/\$f" "\$HOME\/\.pi\/agent\/\$f"/);
 	});
 
+	// docker-guard had the same node fstat abort; the script stages, checks and deploys it with the others.
+	it("checks docker-guard with redirected output through nono and deploys it only with the others", () => {
+		for (const check of ["DK1 docker version into a file", "DK2 docker ps into a file", "DK3 docker run --privileged refused", "DK4 docker refusal into a file"]) {
+			expect(text, check).toContain(`"${check}`);
+		}
+		expect(text).toMatch(/--render-docker-config --out "\$STAGE\/sandbox-run\/docker-config"/);
+		const deploy = text.slice(text.indexOf('if [ "$DEPLOY" = 1 ]'));
+		expect(deploy).toContain("bin/docker-guard");
+		expect(deploy).toContain("security/docker-guard-cli.ts");
+	});
+
+	// A per-owner gh config may sit in a project folder: gh-guard uses it, session bash must not read it.
+	it("uses each owner's mapped gh account and checks that session bash cannot read its folder", () => {
+		expect(text).toMatch(/GH_CONFIG_DIR="\$cfg" gh repo view/);
+		expect(text).toContain('"GH1 session cannot list the mapped gh config');
+		expect(text).toContain('"GH2 session cannot read hosts.yml in');
+	});
+
+	// gh keeps tokens in the macOS Keychain by default; the gh sandbox cannot reach it and gets a 401.
+	// gh lists every stored account, so a Keychain line is a hint only; the sandbox checks decide.
+	it("hints at the Keychain fix without failing a working setup", () => {
+		expect(text).toMatch(/gh auth status[^\n]*keyring/);
+		expect(text).toContain("--insecure-storage");
+		expect(text).toMatch(/info "gh account for [^\n]*Keychain/);
+		expect(text).not.toMatch(/fail "gh account for [^\n]*Keychain/);
+	});
+
+	// GraphQL names no repo the guard can see, so it always runs as the default gh account.
+	it("runs the graphql read only for repos without their own gh account", () => {
+		expect(text).toMatch(/cfg_of_r=\$\(jq /);
+		expect(text).toMatch(/if \[ -z "\$cfg_of_r" \]; then\n\t\tgh_check "\$r" expect_ok "AC13 gh api graphql read"/);
+	});
+
+	it("writes FAIL lines into the kept log too", () => {
+		expect(text).toMatch(/fail\(\) \{[^\n]*>>"\$KEEP_LOG"/);
+	});
+
 	it("probes writes only where nothing can change: dry-run pushes, issue 999999999, a missing branch or repo", () => {
 		expect(text).not.toMatch(/issue comment 1 /);
 		expect(text).not.toMatch(/issues\/1\//);

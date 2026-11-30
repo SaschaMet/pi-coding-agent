@@ -101,16 +101,28 @@ function refuse(reason: string): number {
 	return REFUSED;
 }
 
+/**
+ * The gh account for a repo: the owner's mapped config folder from the human's write-allowlist file, else
+ * gh's default (~/.config/gh). The caller's own GH_CONFIG_DIR never reaches gh, so it cannot pick a token.
+ */
+export function ghConfigEnv(repo: string | undefined, list: Allowlist.WriteAllowlist): { GH_CONFIG_DIR?: string } {
+	if (!repo || !list.ok) return {};
+	const folder = list.ghConfig.get(repo.split("/")[0] ?? "");
+	return folder ? { GH_CONFIG_DIR: folder } : {};
+}
+
 function main(policy: typeof Policy, allowlist: typeof Allowlist): number {
 	const argv = process.argv.slice(2);
 	if (argv[0] === "--") argv.shift();
-	const decision = policy.checkGhArgs(argv, () => allowlist.readAllowlist(allowlistHome()));
+	// Read once: the write check and the account choice see the same file.
+	const list = allowlist.readAllowlist(allowlistHome());
+	const decision = policy.checkGhArgs(argv, () => list);
 	if (!decision.allow) return refuse(decision.reason);
 	const gh = REAL_GH.find((p) => fs.existsSync(p));
 	if (!gh) return refuse(`real gh binary not found (looked in ${REAL_GH.join(", ")})`);
 	const cwd = workingDir(process.env.PI_GUARD_CWD);
 	markDecided();
-	const run = spawnSync(gh, decision.argv, { cwd, env: childEnv(process.env, cwd), stdio: CALLER.stdio });
+	const run = spawnSync(gh, decision.argv, { cwd, env: { ...childEnv(process.env, cwd), ...ghConfigEnv(decision.repo, list) }, stdio: CALLER.stdio });
 	if (run.error) return refuse(`could not start gh: ${run.error.message}`);
 	if (run.signal) {
 		process.kill(process.pid, run.signal);

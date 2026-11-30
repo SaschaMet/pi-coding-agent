@@ -7,7 +7,18 @@
 // Pure functions only.
 import { normalizeRepo, type WriteAllowlist } from "./git-write-allowlist.ts";
 
-export type GhDecision = { allow: true; argv: string[]; kind: "read" | "write" } | { allow: false; reason: string };
+/** `repo`: the owner/repo the call targets, when known; gh-guard picks that owner's gh account. */
+export type GhDecision = { allow: true; argv: string[]; kind: "read" | "write"; repo?: string } | { allow: false; reason: string };
+
+/** owner/repo from a REST endpoint (`repos/o/r/...`, also as an https://api.github.com/ URL). */
+// A path GitHub might resolve to another repo than its first two segments: `..`, encodings, empty parts, templates.
+const UNCLEAR_PATH = /[{}%]|\/\/|(^|\/)\.\.?(\/|$)/;
+
+function repoOfEndpoint(endpoint: string): string | undefined {
+	const pathPart = endpoint.replace(/^https:\/\/api\.github\.com\//i, "").replace(/^\//, "").split("?")[0];
+	const match = /^repos\/([^/]+)\/([^/]+)(\/|$)/.exec(pathPart);
+	return match ? normalizeRepo(`${match[1]}/${match[2]}`) : undefined;
+}
 
 type Kind = "read" | "write";
 // Flag spec words: `long`, `long:s` (short form), then a suffix: none = switch, `=` = takes a value,
@@ -187,6 +198,10 @@ function checkApi(argv: string[], line: string[], allowlist: () => WriteAllowlis
 	const hasBody = fields.length > 0 || values.has("input");
 	const method = (values.get("method")?.at(-1) ?? (hasBody ? "POST" : "GET")).toUpperCase();
 	const endpoint = positionals[0];
+	// The account is picked from the path; it must name the repo gh really calls.
+	if (UNCLEAR_PATH.test(endpoint.replace(/^https:\/\/api\.github\.com\//i, "").replace(/^\//, "").split("?")[0])) {
+		return { allow: false, reason: "gh api paths with .., //, % or {…} are not allowed; write the plain path" };
+	}
 
 	// gh sends `graphql` and `/graphql` to the same place; any method gets the mutation check.
 	if (endpoint.replace(/^\//, "") === "graphql") {
@@ -198,9 +213,9 @@ function checkApi(argv: string[], line: string[], allowlist: () => WriteAllowlis
 		if (method !== "GET" || !/^https:\/\/api\.github\.com\//i.test(endpoint)) {
 			return { allow: false, reason: "gh api with a full URL is allowed only for GET on https://api.github.com/" };
 		}
-		return { allow: true, argv: line, kind: "read" };
+		return { allow: true, argv: line, kind: "read", repo: repoOfEndpoint(endpoint) };
 	}
-	if (method === "GET") return { allow: true, argv: line, kind: "read" };
+	if (method === "GET") return { allow: true, argv: line, kind: "read", repo: repoOfEndpoint(endpoint) };
 	const pathPart = endpoint.replace(/^\//, "").split("?")[0];
 	const match = /^repos\/([^/]+)\/([^/]+)\/(issues|pulls)(\/|$)/.exec(pathPart);
 	if (!match || /[{}%]|(^|\/)\.\.(\/|$)/.test(pathPart)) {
@@ -209,7 +224,7 @@ function checkApi(argv: string[], line: string[], allowlist: () => WriteAllowlis
 	const repo = normalizeRepo(`${match[1]}/${match[2]}`);
 	if (!repo) return { allow: false, reason: `repo ${match[1]}/${match[2]} is not owner/repo` };
 	const denied = writeAllowed(repo, allowlist);
-	return denied ? { allow: false, reason: denied } : { allow: true, argv: line, kind: "write" };
+	return denied ? { allow: false, reason: denied } : { allow: true, argv: line, kind: "write", repo };
 }
 
 /** Decides one gh call. `argv` is gh's argument list without the program name. */
@@ -235,7 +250,9 @@ export function checkGhArgs(argv: readonly string[], allowlist: () => WriteAllow
 	const parsed = parseArgs(line.slice(single ? 1 : 2), flags, name);
 	if ("error" in parsed) return { allow: false, reason: parsed.error };
 	const { values, positionals } = parsed;
-	if (spec.kind === "write" && positionals.some((p) => URL_TARGET.test(p))) return { allow: false, reason: "use -R owner/repo <number> instead of a URL" };
+	// gh follows a URL over -R, and the account is picked from -R: a URL could reach another owner's repo.
+	const targets = spec.repo === "positional" ? positionals.slice(1) : positionals;
+	if (targets.some((p) => URL_TARGET.test(p))) return { allow: false, reason: "use -R owner/repo <number> instead of a URL" };
 	if (spec.repo === "positional" && positionals.length === 0) return { allow: false, reason: `gh ${name} needs owner/repo on github.com` };
 	if (positionals.length < spec.pos[0] || positionals.length > spec.pos[1]) {
 		return { allow: false, reason: `gh ${name} takes ${spec.pos[0]}-${spec.pos[1]} arguments (got ${positionals.length})` };
@@ -254,7 +271,7 @@ export function checkGhArgs(argv: readonly string[], allowlist: () => WriteAllow
 		repo = resolved.repo;
 	}
 
-	if (spec.kind === "read") return { allow: true, argv: line, kind: "read" };
+	if (spec.kind === "read") return { allow: true, argv: line, kind: "read", repo };
 	const denied = writeAllowed(repo as string, allowlist);
-	return denied ? { allow: false, reason: denied } : { allow: true, argv: line, kind: "write" };
+	return denied ? { allow: false, reason: denied } : { allow: true, argv: line, kind: "write", repo };
 }

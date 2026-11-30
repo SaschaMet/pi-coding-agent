@@ -49,6 +49,8 @@ import {
 	sessionSockets,
 	sshAgentAccess,
 	sshPublicKeys,
+	ghConfigDirs,
+	ghConfigRenameRisks,
 	gitGuardSummary,
 	tmpDotenvDir,
 	startFolderAccess,
@@ -178,6 +180,14 @@ function renderDockerConfig(): { ok: boolean; detail: string } {
 	if (result.error) return { ok: false, detail: result.error.message };
 	if (result.status !== 0) return { ok: false, detail: `exit ${result.status ?? "signal"}: ${(result.stderr ?? "").trim().slice(0, 200)}` };
 	return { ok: true, detail: (result.stdout ?? "").trim() };
+}
+
+// Dynamic import: a broken module must not stop bash; it reads as "no allowlist" (no writes, no extra accounts).
+// The real home from the user database: the human's file, wherever $HOME points.
+function loadAllowlist(): Promise<AllowlistModule.WriteAllowlist> {
+	return import(new URL("../security/git-write-allowlist.ts", import.meta.url).href)
+		.then((m: typeof AllowlistModule) => m.readAllowlist(os.userInfo().homedir))
+		.catch(() => ({ ok: false as const, reason: "git-write-allowlist.ts could not be loaded" }));
 }
 
 export default function sandboxBashExtension(pi: ExtensionAPI): void {
@@ -383,6 +393,9 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			gitRules = rules;
 		}
 
+		// Per-owner gh accounts from the human's write-allowlist file: gh may read them, session bash may not.
+		const ghConfig = process.platform === "darwin" ? ghConfigDirs(await loadAllowlist()) : { dirs: [], missing: [] };
+		for (const folder of ghConfig.missing) warnings.push(`gh account folder ${folder} (ghConfig) is missing: that owner's gh calls run logged out`);
 		let input: SessionProfileInput = {
 			access,
 			platform: process.platform,
@@ -398,9 +411,13 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			// Read here, outside the sandbox: Orca-started Pi has no SSH_AUTH_SOCK, launchctl still knows it.
 			sshAgent: process.platform === "darwin" ? sshAgentAccess(process.env) : undefined,
 			sshPublicKeys: process.platform === "darwin" ? sshPublicKeys(home) : undefined,
+			ghConfigDirs: ghConfig.dirs,
 		};
 
 		const roots = profileWritableRoots(buildSessionProfile(base, input), { cwd: ctx.cwd, home, tmpdir: os.tmpdir() }, access);
+		for (const folder of ghConfigRenameRisks(ghConfig.dirs, roots)) {
+			warnings.push(`gh account folder ${folder} sits below a folder this session may rename, which would move it out of the deny; keep a .gh folder at the project root`);
+		}
 		const nonoPath = findNono(process.env.PATH ?? "", roots);
 		if (!nonoPath) return blocked(`nono not found on PATH outside writable folders; install nono >= ${NONO_MIN_VERSION} (brew install nono)`);
 		const versionRun = await pi.exec(nonoPath, ["--version"], { timeout: PROBE_TIMEOUT_MS });
@@ -735,9 +752,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			const s = state;
 			const access: WorkdirAccess = s.input.access;
 			// Dynamic import: a missing module must only spoil this line, never stop the sandbox from loading.
-			const allowlist = await import(new URL("../security/git-write-allowlist.ts", import.meta.url).href)
-				.then((m: typeof AllowlistModule) => m.readAllowlist(os.homedir()))
-				.catch(() => ({ ok: false as const, reason: "git-write-allowlist.ts could not be loaded" }));
+			const allowlist = await loadAllowlist();
 			const localPaths = piLocalPaths(s.local);
 			const lines = [
 				`Sandbox active (nono ${s.version}: ${s.nonoPath})`,

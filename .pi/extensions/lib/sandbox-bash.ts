@@ -1239,6 +1239,68 @@ export interface SessionProfileInput {
 	sshAgent?: SshAgentAccess;
 	/** macOS: real paths of the public keys (sshPublicKeys), readable by the ssh command sandbox only. */
 	sshPublicKeys?: readonly string[];
+	/** macOS: real paths of the per-owner gh config folders (ghConfigDirs), readable by the gh command sandbox only. */
+	ghConfigDirs?: readonly string[];
+}
+
+export interface GhConfigIo {
+	realpath(p: string): string;
+	isDirectory(p: string): boolean;
+}
+
+const defaultGhConfigIo: GhConfigIo = {
+	realpath: (p) => fs.realpathSync(p),
+	isDirectory: (p) => {
+		try {
+			return fs.statSync(p).isDirectory();
+		} catch {
+			return false;
+		}
+	},
+};
+
+/**
+ * The gh config folders the write allowlist maps owners to, as real paths of existing folders. Seatbelt
+ * matches the stored path, so a typed name (a composed ü where the disk has a decomposed one) is resolved first.
+ */
+export function ghConfigDirs(list: WriteAllowlist, io: GhConfigIo = defaultGhConfigIo): { dirs: string[]; missing: string[] } {
+	const dirs = new Set<string>();
+	const missing: string[] = [];
+	if (!list.ok) return { dirs: [], missing };
+	for (const folder of list.ghConfig.values()) {
+		let real: string | undefined;
+		try {
+			real = io.realpath(folder);
+		} catch {
+			real = undefined;
+		}
+		// A missing folder grants nothing and is not denied either: the human gets a warning instead.
+		if (real && io.isDirectory(real)) dirs.add(real);
+		else missing.push(folder);
+	}
+	return { dirs: [...dirs], missing };
+}
+
+/**
+ * Mapped folders a session could move out of the deny: the deny blocks reads and renames of the folder
+ * itself, but a writable folder between a writable root and it can be renamed, and the rule matches by path.
+ */
+export function ghConfigRenameRisks(dirs: readonly string[], writableRoots: readonly string[]): string[] {
+	return dirs.filter((dir) => {
+		const parent = path.dirname(dir);
+		return writableRoots.some((root) => parent !== root && (parent + "/").startsWith(root.replace(/\/$/, "") + "/"));
+	});
+}
+
+// A mapped gh config often sits in a project folder session bash may read: deny it there, grant it to gh.
+function addGhConfigDirs(profile: Json, filesystem: Json, dirs: readonly string[]): void {
+	appendList(filesystem, "deny", dirs);
+	const overrides = profile.platform_overrides;
+	const commands = isPlainObject(overrides) && isPlainObject(overrides.macos) && isPlainObject(overrides.macos.command_policies) ? overrides.macos.command_policies.commands : undefined;
+	const gh = isPlainObject(commands) ? commands.gh : undefined;
+	const session = isPlainObject(gh) && isPlainObject(gh.from) ? gh.from.session : undefined;
+	if (!isPlainObject(session) || !isPlainObject(session.sandbox)) return;
+	appendList(session.sandbox, "fs_read", dirs);
 }
 
 type Json = Record<string, unknown>;
@@ -1401,6 +1463,7 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	if (input.platform === "darwin") addGuardHome(profile);
 	if (input.platform === "darwin" && input.sshAgent) addSshAgent(profile, filesystem, input.sshAgent);
 	if (input.platform === "darwin" && input.sshPublicKeys?.length) addSshPublicKeys(profile, input.sshPublicKeys);
+	if (input.platform === "darwin" && input.ghConfigDirs?.length) addGhConfigDirs(profile, filesystem, input.ghConfigDirs);
 	if (input.platform === "darwin") addSeatbeltRules(profile, input);
 	addLeadGrants(profile, filesystem, input.leadGrants ?? [], input.platform);
 	if (input.platform === "linux" && input.access === "readwrite" && input.secretsEnvDir) {
