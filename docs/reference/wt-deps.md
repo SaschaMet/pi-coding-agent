@@ -32,6 +32,19 @@ Date: 2026-11-30. Goal: fewer new files per worktree. Microsoft Defender scans e
 | PHP composer `vendor/` | skipped | `composer` is not installed on this machine, so no autoloader behaviour could be tested. A whole-`vendor` link is unsafe (autoload paths derive from the real path, so the project's own `src` would resolve inside the cache). Per-package links under a local `vendor/composer` may work but are unproven; shopware also uses path plugins. Not built. |
 | Rust, Gradle, Maven, Ruby | not present | No `Cargo.toml`, `pom.xml`, `build.gradle` or `Gemfile` in `~/Projects` at depth 3. Rust would need a shared `CARGO_TARGET_DIR`, which serialises parallel builds; Gradle and Maven already use global caches. |
 
+## Orca's native sharing, compared
+Source: orca.dev/docs/model/worktrees, "Shared directories & gitignored files" (read 2026-11-30).
+
+| Mechanism | What it does | Fit |
+|---|---|---|
+| Worktree Shared Paths (Settings → Repository, per user) | Clone-copies (APFS) or symlinks paths from the primary checkout | Pure caches only |
+| `worktree.sharedDirectories` in `orca.yaml` | Symlinks gitignored dirs that exist in the primary checkout | Pure caches only |
+| `.worktreeinclude` | Copies gitignored files per worktree | Local config and secrets; not dependencies |
+
+- Test result: the installed Orca (1.4.283) does not contain these features (`sharedDirectories` and `worktreeinclude` do not appear in its `app.asar`). A branch with `worktree.sharedDirectories` created no link, on `pi-coding-agent` (`commandSourcePolicy: local-only`) and on `software-factory` (default policy) alike. So whether `local-only` blocks it is untested; retest after an Orca update.
+- Why not for dependency folders: they link to the primary checkout's live tree. That tree can differ from the worktree's lockfile, and an agent's install in any worktree mutates it for all. wt-deps keys by lockfile hash and keeps the cache read-only.
+- Use native sharing for tool caches that are safe to share and write-tolerant (for example `.cache`), once the Orca version has it. Keep wt-deps for `node_modules`.
+
 ## Revert
 - Remove the hooks: `scripts/wt-deps-install.sh --uninstall` (backups stay in `$TMPDIR/wt-deps-backup/`).
 - A linked worktree to a normal install: `rm node_modules && npm ci`.
