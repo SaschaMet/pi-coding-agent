@@ -2491,6 +2491,9 @@ describe("sandbox_grant", () => {
 		expect(tool.description).toMatch(/read by default/i);
 		expect(tool.description).toMatch(/write/);
 		expect(tool.description).not.toMatch(/Read-only, bash-only/);
+		// Measured on Ionos: Landlock read has no exec; a write grant (allow) can run files.
+		expect(tool.description).toMatch(/Linux: a read grant cannot run files there; a write grant can/);
+		expect(tool.description).toMatch(/\(write\) a \.git, \.pi or \.claude/);
 		expect(tool.parameters.properties.access).toBeDefined();
 		expect(tool.executionMode).toBe("sequential");
 		for (const file of fs.readdirSync(path.resolve(import.meta.dirname, "../.pi/extensions")).filter((f) => f.endsWith(".ts"))) {
