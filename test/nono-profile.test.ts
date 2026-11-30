@@ -217,6 +217,14 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(profile.workdir?.access).toBe("readwrite");
 	});
 
+	it("profile: reads the three Pi package folders and keeps the credential denies", () => {
+		const profile = loadProfile();
+		const read = (profile.filesystem?.read ?? []).map(entryPath);
+		for (const dir of ["npm/node_modules", "extensions", "local-packages"]) expect(read).toContain(`$HOME/.pi/agent/${dir}`);
+		const deny = (profile.filesystem?.deny ?? []).map(entryPath);
+		expect(deny).toEqual(expect.arrayContaining(["$HOME/.pi/agent/auth.json", "$HOME/.pi/agent/models.json"]));
+	});
+
 	it("never grants a parent of a secret path on Linux (profile entries)", () => {
 		const grants = profileGrants(loadProfile(), "linux").map(expand);
 		const offending = grants.flatMap((g) => SECRETS.filter((s) => isParentOrSame(g, s)).map((s) => `${g} -> ${s}`));

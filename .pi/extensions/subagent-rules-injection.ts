@@ -2,13 +2,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { SUBAGENT_TAG } from "./lib/sandbox-bash.ts";
 
 const SUBAGENT_RULES_REGISTERED = Symbol.for("pi.extensions.subagent-rules-injection.registered");
 const SUBAGENT_RULES_INJECTED = Symbol.for("pi.extensions.subagent-rules-injection.injected");
-
-// pi-subagents embeds this tag in every subagent system prompt (buildAgentPrompt) and
-// documents it as the hook for downstream extensions to detect child sessions.
-const SUBAGENT_TAG = '<active_agent name="';
 
 // Subagents start with noContextFiles, so replace-mode agents see neither file unless
 // it is injected; append-mode agents already carry both in the copied parent prompt.
