@@ -1,0 +1,5 @@
+# Orca runs this when it creates a worktree (setup policy: run-by-default).
+# Reuses one node_modules per lockfile instead of a fresh `npm ci` per worktree.
+scripts:
+  setup: |
+    bash scripts/link-node-modules.sh
