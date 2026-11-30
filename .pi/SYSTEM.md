@@ -60,15 +60,13 @@ Only exception: a one-file change whose diff fits in one sentence goes direct, w
 
 # Model roles
 
-- Defaults, unless the repo's `AGENTS.md`, `SYSTEM.md`, or a skill assigns a model to a role (that wins; a `settings.json` default model does not count). Provider: `claude-bridge`.
-  - Lead / orchestrator: `claude-opus-5-5` or `claude-sonnet-5-5`, thinking medium. Plans, grills, synthesis.
-  - Reviews, grill workers, security checks: `claude-opus-5-5` or `claude-sonnet-5-5`, thinking medium.
-  - Implementation agents: `claude-sonnet-5-5` or `claude-haiku-5-5`, thinking medium. Code and file edits from an approved plan.
-  - Research agents: `claude-haiku-5-5`, thinking low for lookups, file location, digests, and summaries; medium for multi-step research that feeds a research doc, spec, or plan.
+- The roles (lead, review, implementation, research, copywriter) live in `~/.pi/agent/model-roles.json`: model, thinking level, fallback. The role file decides; a model outside it needs a line in the file (edit `.pi/model-roles.json` in the pi-coding-agent repo, then sync). The injected delegation block shows the current values.
 - Lead / orchestrator can choose the model depending on the task. Stronger models for harder tasks, or if a model could not achieve its goal.
 - Aim for the smaller model. It it fails, review its output and help it. If it fails twice, move to the next bigger model or stop.
-- `Agent` tool: pass `model: "claude-bridge/<id>"` and `thinking`. cmux workers: `--model claude-bridge/<id>:<level>`.
-- Role model unavailable (unknown model, boot error, 503): retry once on `iqRouter/grunt:high` and tell the user.
+- Resolve a role with `~/.pi/agent/bin/model-role -- <role>` (`--fallback` for its fallback, `--thinking <level>` to override, `--json` for `model` and `thinking` separately). Never type a model id from memory or from task text: the `Agent` guard blocks ids outside the file, and `npm run agent --model` refuses an unknown id.
+- `Agent` tool: pass the resolved `model` and `thinking`. cmux workers: `--model "$(~/.pi/agent/bin/model-role -- <role>)"`.
+- Claude Code: use the role's model when it is a `claude-bridge/` id, else its fallback; the copywriter role is Pi-only.
+- Role model unavailable (unknown model, boot error, 503): retry once on the role's fallback and tell the user.
 
 # Claude Agents
 

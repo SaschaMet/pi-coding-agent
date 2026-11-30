@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Prints a role's model for any repo: model-role <role> [--fallback] [--thinking <level>] [--json] [--file <path>]
+set -euo pipefail
+# The synced copy is the one the human installed; a checkout's own copy is used only before the first sync, so no file inside a repository can choose what the command prints.
+cli=$HOME/.pi/agent/bin/model-role.ts
+[ -r "$cli" ] || cli=$PWD/.pi/bin/model-role.ts
+[ -r "$cli" ] || { echo "model-role: entry not found at $cli" >&2; exit 126; }
+
+# Newest nvm node first (glob order puts the highest version last), then system installs.
+node=
+for c in "$HOME"/.nvm/versions/node/*/bin/node; do [ -x "$c" ] && node=$c; done
+if [ -z "$node" ]; then
+	for c in /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
+		[ -x "$c" ] && { node=$c; break; }
+	done
+fi
+[ -n "$node" ] || { echo "model-role: node not found (nvm, /opt/homebrew/bin, /usr/local/bin, /usr/bin)" >&2; exit 126; }
+
+# `--` makes everything after it plain arguments: node would otherwise read
+# flags like --env-file from anywhere in argv, even after the script. The
+# entry strips the leading `--` again.
+exec "$node" "$cli" -- "$@"

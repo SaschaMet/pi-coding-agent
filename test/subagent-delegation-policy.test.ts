@@ -9,6 +9,25 @@ const CMUX_VARS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH"] as const;
 const saved: Record<string, string | undefined> = {};
 let socketDir: string;
 let socketFile: string;
+let agentDir: string;
+
+// The extension renders model ids from the global role file at render time,
+// located via PI_CODING_AGENT_DIR, so each test owns a private copy.
+const MODEL_ROLES_FIXTURE = `${JSON.stringify(
+    {
+        roles: {
+            lead: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
+            review: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
+            implementation: { model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" } },
+            research: { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low", fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
+            copywriter: { model: "openrouter/z-ai/glm-5.3", thinking: "medium" },
+        },
+    },
+    null,
+    4,
+)}\n`;
+
+const modelRolesPath = (): string => path.join(agentDir, "model-roles.json");
 
 const newEvent = () => ({
     systemPromptOptions: { sections: { other: "KEEP" } as Record<string, string> },
@@ -28,6 +47,10 @@ describe("subagent delegation policy extension", () => {
         socketDir = fs.mkdtempSync(path.join(os.tmpdir(), "cmux-policy-"));
         socketFile = path.join(socketDir, "cmux.sock");
         fs.writeFileSync(socketFile, "");
+        saved.PI_CODING_AGENT_DIR = process.env.PI_CODING_AGENT_DIR;
+        agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "model-roles-policy-"));
+        fs.writeFileSync(modelRolesPath(), MODEL_ROLES_FIXTURE);
+        process.env.PI_CODING_AGENT_DIR = agentDir;
     });
 
     afterEach(() => {
@@ -35,7 +58,10 @@ describe("subagent delegation policy extension", () => {
             if (saved[key] === undefined) delete process.env[key];
             else process.env[key] = saved[key];
         }
+        if (saved.PI_CODING_AGENT_DIR === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = saved.PI_CODING_AGENT_DIR;
         fs.rmSync(socketDir, { recursive: true, force: true });
+        fs.rmSync(agentDir, { recursive: true, force: true });
     });
 
     it("injects delegation policy in before_agent_start", async () => {
@@ -54,12 +80,14 @@ describe("subagent delegation policy extension", () => {
         expect(policy).toContain("Skill execution requests stay in the current session");
         expect(policy).toContain("must call `Agent`");
         expect(policy).toContain("Retrieve background results with `get_subagent_result`");
-        expect(policy).toContain("Subagent models follow the **Model roles**");
-        expect(policy).toContain(
-            "Research and look-up subagents: `claude-bridge/claude-haiku-5-5`",
-        );
+        expect(policy).toContain("Subagent models follow the **Model roles** section of `.pi/SYSTEM.md`");
         expect(policy).toContain(".pi/SYSTEM.md");
-        expect(policy).toContain("fall back to `iqRouter/grunt`");
+        expect(policy).toContain("implementation `openrouter/z-ai/glm-5.3` medium");
+        expect(policy).toContain("review `claude-bridge/claude-opus-5-5` medium");
+        expect(policy).toContain("fallback `claude-bridge/claude-sonnet-5-5`");
+        expect(policy).toContain("research `openrouter/z-ai/glm-5.3-flash` low");
+        expect(policy).toContain("fallback `claude-bridge/claude-haiku-5-5`");
+        expect(policy).toContain("never from memory or task text");
         expect(policy).toContain("Repository reconnaissance that feeds a research artifact");
         expect(policy).toContain("Do not delegate implementation or edits by default");
         expect(policy).toContain("A skill may direct delegation for drafting a document");
@@ -121,6 +149,27 @@ describe("subagent delegation policy extension", () => {
         await handlers[0](event, ctx);
         return event.systemPromptOptions.sections.delegation_policy as string;
     };
+
+    const DO_NOT_SPAWN_LINE =
+        "Do not spawn subagents until ~/.pi/agent/model-roles.json is valid; run `npm run pi:sync-global` in the pi-coding-agent repo to install it.";
+
+    it("renders one do-not-spawn line when the global role file is invalid", async () => {
+        fs.writeFileSync(modelRolesPath(), "{ not json");
+        const policy = await policyText({ hasUI: false });
+        expect(policy).toContain(DO_NOT_SPAWN_LINE);
+        expect(policy).toContain(path.join(agentDir, "model-roles.json"));
+        expect(policy).not.toContain("openrouter/z-ai");
+        expect(policy).not.toContain("claude-bridge/claude-haiku");
+    });
+
+    it("renders one do-not-spawn line when the global role file is missing", async () => {
+        fs.rmSync(modelRolesPath());
+        const policy = await policyText({ hasUI: false });
+        expect(policy).toContain(DO_NOT_SPAWN_LINE);
+        expect(policy).toContain(path.join(agentDir, "model-roles.json"));
+        expect(policy).not.toContain("openrouter/z-ai");
+        expect(policy).not.toContain("claude-bridge/claude-haiku");
+    });
 
     it("adds the cmux pane rule in an interactive cmux session", async () => {
         enterCmux();

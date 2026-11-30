@@ -1,9 +1,9 @@
 ---
-description: German copywriter for Sascha's practice-marketing business, in any repo. Writes and revises German customer-facing text (hero, sections, FAQ, chips, buttons, mails) with its own voice method and the deslop check, at most three sections per run, and writes a before/after proposal file for the operator to read. Runs isolated on Sonnet 5.5 without the engineering prompts, extensions or skills. Never applies text.
+description: German copywriter for Sascha's practice-marketing business, in any repo. Writes and revises German customer-facing text (hero, sections, FAQ, chips, buttons, mails) with its own voice method and the deslop check, at most three sections per run, and writes a before/after proposal file for the operator to read. Runs isolated on zAI GLM 5.3 (`openrouter/z-ai/glm-5.3`) without the engineering prompts, extensions or skills. Never applies text.
 tools: read, write, bash, grep, find, ls
 prompt_mode: replace
 isolated: true
-model: claude-bridge/claude-sonnet-5-5
+model: openrouter/z-ai/glm-5.3
 thinking: medium
 ---
 

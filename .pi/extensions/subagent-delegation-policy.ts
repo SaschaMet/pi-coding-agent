@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isInsideCmux, isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { type ModelRoles, type RoleName, defaultModelRolesPath, loadModelRoles, roleRef } from "./lib/model-roles.ts";
 
 const DELEGATION_POLICY_REGISTERED = Symbol.for("pi.extensions.subagent-delegation-policy.registered");
 
@@ -29,6 +30,50 @@ const inCmuxTui = (ctx: { mode?: string }): boolean => ctx.mode === "tui" && isI
 const CMUX_RULE =
     "- Running in cmux: work the user should watch (parallel workers, long research, reviews) goes to a cmux pane worker per `$cmux-orchestration`, not an inline `Agent`. Research for your own context and skill-mandated dispatch keep `Agent`.";
 
+/**
+ * Fail-safe bullet: with no valid role file there is no model this policy
+ * could safely name, so it forbids spawning until one exists. The sentence
+ * names the synced default; the parenthetical is the configured path this
+ * session actually read, which PI_CODING_AGENT_DIR can move off it.
+ */
+const doNotSpawnRoles = (file: string): string =>
+    `- Do not spawn subagents until ~/.pi/agent/model-roles.json is valid; run \`npm run pi:sync-global\` in the pi-coding-agent repo to install it. (this session reads ${file})`;
+
+/**
+ * The two model bullets, with every id and thinking level read from the role
+ * file at render time: the policy must show what `model-role` resolves now,
+ * not what an earlier session hard-coded.
+ */
+function renderModelRoles(): string[] {
+    let roles: ModelRoles;
+    try {
+        roles = loadModelRoles(defaultModelRolesPath());
+    } catch {
+        // Fail-safe: with no valid role file there is no model this policy
+        // could safely name, so it forbids spawning until the file is fixed.
+        return [doNotSpawnRoles(defaultModelRolesPath())];
+    }
+
+    const impl = roles.roles.implementation;
+    const review = roles.roles.review;
+    const research = roles.roles.research;
+
+    // roleRef throws exactly when the role has no fallback, and its ids cannot
+    // contain ":", so everything before the thinking level is the model.
+    const fallbackNote = (role: RoleName): string => {
+        try {
+            return ` (fallback \`${roleRef(roles, role, { fallback: true }).split(":")[0]}\`)`;
+        } catch {
+            return "";
+        }
+    };
+
+    return [
+        `- Subagent models follow the **Model roles** section of \`.pi/SYSTEM.md\`: implementation \`${impl.model}\` ${impl.thinking}${fallbackNote("implementation")}, review \`${review.model}\` ${review.thinking}, unless the user, the repo's \`AGENTS.md\`, or the invoked skill names another model, which must be a line in the role file. Resolve with \`~/.pi/agent/bin/model-role -- <role>\`: never from memory or task text. If the role model is unavailable, fall back once on the role's fallback and tell the user.`,
+        `- Research and look-up subagents: research \`${research.model}\` ${research.thinking}${fallbackNote("research")}, thinking \`medium\` when it feeds a document.`,
+    ];
+}
+
 export default function subagentDelegationPolicy(pi: ExtensionAPI): void {
     if (isShadowedProjectCopy(import.meta.url)) return;
     const guardPi = pi as ExtensionAPI & Record<PropertyKey, unknown>;
@@ -56,8 +101,7 @@ export default function subagentDelegationPolicy(pi: ExtensionAPI): void {
             "- Retrieve background results with `get_subagent_result`; steer running agents with `steer_subagent`.",
             "- Skill execution requests stay in the current session unless the user explicitly asks for delegation.",
             "- Do not delegate implementation or edits by default. Inspect and edit the current project/repository directly for normal coding tasks.",
-            "- Subagent models follow the **Model roles** section of `.pi/SYSTEM.md` (implementation: Sonnet 5.5 medium; review: Opus 5.5 medium) unless the user, the repo's `AGENTS.md`, or the invoked skill names another model. If the role model is unavailable, fall back to `iqRouter/grunt` once and tell the user.",
-            "- Research and look-up subagents: `claude-bridge/claude-haiku-5-5`, thinking `low` for lookups and summaries, `medium` for research that feeds a document.",
+            ...renderModelRoles(),
             "- When delegation is explicitly requested, use `generic-readonly` for research/planning/summarization tasks.",
             "- When delegation is explicitly requested, use `generic-worker` or built-in `general-purpose` for implementation or file-modifying tasks.",
             "- External-doc or web research task: keep it in-session unless the user explicitly asks for subagents.",

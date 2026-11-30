@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSessionMode, parseSessionModel, toSessionModelOptions } from "../src/session-mode.ts";
+import { modelFlagError, parseSessionMode, parseSessionModel, toSessionModelOptions } from "../src/session-mode.ts";
 
 describe("parseSessionMode", () => {
     it("defaults to continue-recent when no flag is present", () => {
@@ -104,5 +104,23 @@ describe("toSessionModelOptions", () => {
         expect(
             toSessionModelOptions({ model: undefined, thinkingLevel: "high", warning: undefined, error: "unknown model" }),
         ).toEqual({});
+    });
+});
+
+describe("modelFlagError", () => {
+    it("returns undefined when no --model flag was given, so the default model stays", () => {
+        expect(modelFlagError(undefined, { error: "not found" })).toBeUndefined();
+    });
+
+    it("returns undefined when the ref resolved without an error", () => {
+        expect(
+            modelFlagError({ model: "openrouter/z-ai/glm-5.3" }, { error: undefined }),
+        ).toBeUndefined();
+    });
+
+    it("reports the resolver error and refuses to start instead of failing open", () => {
+        const message = modelFlagError({ model: "nope/x" }, { error: "not found" });
+        expect(message).toMatch(/^\[model-flag\] .*not found/);
+        expect(message).toMatch(/refusing to start/);
     });
 });

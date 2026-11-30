@@ -35,8 +35,8 @@ export function parseSessionModel(argv: readonly string[]): SessionModelSelectio
  * Maps a `resolveCliModel` result to the model options of
  * `createAgentSessionFromServices`, including the thinking level from a
  * `--model <ref>:<level>` suffix. No suffix → no `thinkingLevel` key, so the
- * default level stays. A resolver error → no options, so the default model and
- * level stay (Fail-Safe).
+ * default level stays. A resolver error → no options; the boot then stops
+ * rather than silently running a model nobody chose (Fail-Safe).
  */
 export function toSessionModelOptions<M, L>(resolved: {
     model: M | undefined;
@@ -48,6 +48,19 @@ export function toSessionModelOptions<M, L>(resolved: {
     return resolved.thinkingLevel === undefined
         ? { model: resolved.model }
         : { model: resolved.model, thinkingLevel: resolved.thinkingLevel };
+}
+
+/**
+ * The message that stops the boot when `--model` was given and did not resolve:
+ * a requested model must never be swapped silently for the default one.
+ * Undefined when nothing was asked for, or when the ref resolved.
+ */
+export function modelFlagError(
+    cliModel: SessionModelSelection | undefined,
+    resolved: { error: string | undefined },
+): string | undefined {
+    if (cliModel === undefined || resolved.error === undefined) return undefined;
+    return `[model-flag] ${resolved.error} — refusing to start with a model other than the one requested; fix the ref or drop --model`;
 }
 
 function readFlagValue(argv: readonly string[], flag: string): string | undefined {

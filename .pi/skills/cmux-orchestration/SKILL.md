@@ -47,7 +47,7 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
 done
 ```
 
-Then, after a worker reports ready, read its model line once and report it to the user. Silent model fallback (e.g. `iqRouter/grunt:high` → `openrouter/z-ai/glm-5.3-flash:medium`) is otherwise visible only in the pane footer:
+Then, after a worker reports ready, read its model line once and report it to the user. Silent model fallback (for example a requested id that the backend swaps for another model at another level) is otherwise visible only in the pane footer:
 
 ```bash
 cmux read-screen --surface "$W" --scrollback --lines 60 | grep -oE '[A-Za-z0-9._-]+/[A-Za-z0-9._-]+:[a-z]+' | tail -1
@@ -62,12 +62,12 @@ Compare against the requested model. On mismatch: report it, do not silently acc
 **Model default: each worker boots on its role model from **Model roles** in `SYSTEM.md`, unless the user or the repo's `AGENTS.md` names another model.** Set `WORKER_MODEL` per worker:
 
 ```bash
-WORKER_MODEL="claude-bridge/claude-sonnet-5-5:medium"   # implementation
-WORKER_MODEL="claude-bridge/claude-opus-5-5:medium"     # review, grill, security
-WORKER_MODEL="claude-bridge/claude-haiku-5-5:low"       # lookup research; :medium when it feeds a doc
+WORKER_MODEL="$(~/.pi/agent/bin/model-role -- implementation)"   # implementation
+WORKER_MODEL="$(~/.pi/agent/bin/model-role -- review)"           # review, grill, security
+WORKER_MODEL="$(~/.pi/agent/bin/model-role -- research)"         # lookup research; --thinking medium when it feeds a doc
 ```
 
-**Fallback:** only when the worker fails to boot or its model backend errors (e.g. 503 busy, unknown model), respawn that worker once on `iqRouter/grunt:high` and tell the user. If the fallback fails too, report and ask.
+**Fallback:** only when the worker fails to boot or its model backend errors (e.g. 503 busy, unknown model), respawn that worker once on the role's fallback, `$(~/.pi/agent/bin/model-role -- <role> --fallback)`, and tell the user. If the fallback fails too, report and ask.
 
 **Private sessions:** when this session runs with `--private` (or the user says the work is private), append `--private` to every worker boot command: `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model "$WORKER_MODEL" --private`. Workers are separate processes and start with redaction off. Start the analyzer first with `npm run presidio:up`. In the pi-coding-agent repo, `CMUX_PI_HOOKS_DISABLED=1 npm run agent:private -- --new-session` is the equivalent.
 
@@ -92,7 +92,7 @@ Helper panes (Logs/Browser) join the same grid with `new-pane --workspace "$CMUX
 **New workspace only on the user's explicit request** (a separate sidebar tab): a guard blocks agents from creating one, because it opens outside the caller's workspace and its sidebar group. Ask the user to run it; with `.cmux/cmux.json` in the current directory, the command is in `references/roster-workspace.md`. Otherwise use the split recipe above.
 
 To boot agents other than the roster (e.g. `claude`, `codex`, `gemini`, `pi`): split the caller workspace (recipe above; `new-split` returns the new surface ref) and `cmux send` the agent CLI name into each surface; a `pi` worker gets the `CMUX_PI_HOOKS_DISABLED=1` prefix from the worker boot command. Boot Claude Code workers as `claude --permission-mode auto`: a bare `claude` starts in manual mode and asks before every shell command, so the worker stalls on its first command and never signals. Never use `bypassPermissions`: auto mode still stops risky actions, so keep the prompt watcher running.
-Claude Code workers: pass `--model <role model id>` (e.g. `claude-sonnet-5-5`) and use the role's thinking level.
+Claude Code workers: pass `--model <role model id>` (the part after `claude-bridge/` in the role's model or fallback, per Model roles) and use the role's thinking level.
 
 **Launcher rule (sandbox grants):** start another Pi only through a launcher that sets a worker marker, as the worker boot command does with `CMUX_PI_HOOKS_DISABLED=1`. A hand-started Pi is a lead and can give itself read paths with `sandbox_grant`; whoever started it is responsible. A worker's `NEEDS_LEAD: <path> read` line means you grant yourself the path and run the command yourself; grants never cross sessions.
 
@@ -100,7 +100,7 @@ Claude Code workers: pass `--model <role model id>` (e.g. `claude-sonnet-5-5`) a
 
 1. Tell the user in one line what will run unsandboxed and why, then wait for the user's yes — the same gate as an exit-2 prompt. No yes, no pane. One yes may cover a numbered list of one-shots shown together; anything not on the list needs a new yes.
 2. Write the exact commands, taken from the task you assigned, and the expected output to `$TMPDIR/pi-reports/<task>.task.md`. Open the file with the user's approval (date and their words): a worker refuses an unsandboxed task it cannot trace to a human.
-3. In a new split, run `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --no-sandbox --tools <tools> --model <worker model> --print @$TMPDIR/pi-reports/<task>.task.md | tee $TMPDIR/pi-reports/<task>.md`. `<tools>` is `bash` for checks that write nothing, because a bash-only session is read-only and its shell writes may go only to `$TMPDIR/pi-reports/`. Use `bash,edit` when the commands write files (sync, install, patch apply). `<worker model>` is the implementation model (Sonnet), never Haiku: Haiku refused an approved one-shot. Add `--private` in private sessions.
+3. In a new split, run `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --no-sandbox --tools <tools> --model <worker model> --print @$TMPDIR/pi-reports/<task>.task.md | tee $TMPDIR/pi-reports/<task>.md`. `<tools>` is `bash` for checks that write nothing, because a bash-only session is read-only and its shell writes may go only to `$TMPDIR/pi-reports/`. Use `bash,edit` when the commands write files (sync, install, patch apply). `<worker model>` is `$(~/.pi/agent/bin/model-role -- implementation)`, never the research model: Haiku refused an approved one-shot. Add `--private` in private sessions.
 4. Read the screen once: it must show `sandbox OFF` (printed on stderr, so it is on screen only, never in `<task>.md`). On `Unknown options: --no-sandbox` or `bash blocked`, report and stop.
 5. Wait for the process to exit (bounded marker poll), then report `<task>.md`. Close the pane per **Fail-Safe Teardown**.
 

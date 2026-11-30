@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
+import { loadModelRoles } from "../.pi/extensions/lib/model-roles.ts";
 
 const repo = process.cwd();
 const agentsDir = path.join(repo, ".pi", "agents");
@@ -41,12 +42,12 @@ function globalPaths(text: string): string[] {
 }
 
 describe("copywriter agent definition", () => {
-    it("is a closed, isolated Sonnet agent with write and bash tools", () => {
+    it("is a closed, isolated agent on the copywriter role's model", () => {
         const fm = frontmatter(readAgent());
         expect(fm.isolated).toBe(true);
         expect(fm.prompt_mode).toBe("replace");
-        expect(fm.model).toBe("claude-bridge/claude-sonnet-5-5");
-        expect(fm.thinking).toBe("medium");
+        expect(fm.model).toBe(loadModelRoles(path.join(repo, ".pi", "model-roles.json")).roles.copywriter.model);
+        expect(fm.thinking).toBe(loadModelRoles(path.join(repo, ".pi", "model-roles.json")).roles.copywriter.thinking);
         const tools = String(fm.tools)
             .split(",")
             .map((t) => t.trim());

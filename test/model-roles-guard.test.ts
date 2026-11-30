@@ -1,0 +1,151 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import modelRolesGuardExtension from "../.pi/extensions/model-roles-guard.ts";
+import { createFakePi } from "./helpers/fake-pi.ts";
+
+// The fixture the guard reads: the same five roles as .pi/model-roles.json, so the allowed
+// set matches a synced global agent dir without ever touching the real ~/.pi/agent.
+const ROLES_FIXTURE = JSON.stringify({
+	roles: {
+		lead: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
+		review: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
+		implementation: { model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" } },
+		research: { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low", fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
+		copywriter: { model: "openrouter/z-ai/glm-5.3", thinking: "medium" },
+	},
+});
+
+type ToolCallResult = { block?: boolean; reason?: string } | undefined;
+
+type ToolCallHandler = (
+	event: { toolName: string; toolCallId: string; input: Record<string, unknown> },
+	ctx: { hasUI: boolean; cwd: string },
+) => Promise<ToolCallResult>;
+
+// The guard resolves its file through defaultModelRolesPath(), which honours
+// PI_CODING_AGENT_DIR — pointing it at a tmp dir also makes isShadowedProjectCopy
+// find no global twin, so this project copy registers.
+let savedAgentDir: string | undefined;
+let agentDir: string;
+let rolesFile: string;
+
+beforeEach(() => {
+	savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-model-roles-guard-"));
+	rolesFile = path.join(agentDir, "model-roles.json");
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	fs.writeFileSync(rolesFile, ROLES_FIXTURE);
+});
+
+afterEach(() => {
+	if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+	fs.rmSync(agentDir, { recursive: true, force: true });
+});
+
+function registeredHandler(): ToolCallHandler {
+	const pi = createFakePi();
+	modelRolesGuardExtension(pi as any);
+	const handlers = pi.handlers.get("tool_call") ?? [];
+	expect(handlers).toHaveLength(1);
+	return handlers[0] as ToolCallHandler;
+}
+
+function callTool(handler: ToolCallHandler, toolName: string, input: Record<string, unknown>) {
+	return handler({ toolName, toolCallId: "call-1", input }, { hasUI: false, cwd: process.cwd() });
+}
+
+function callAgent(handler: ToolCallHandler, input: Record<string, unknown>) {
+	return callTool(handler, "Agent", input);
+}
+
+describe("model roles guard", () => {
+	it("blocks an Agent model outside the roles file and names the allowed models and the command", async () => {
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { model: "openrouter/no-such-model" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/not in/);
+		expect(result?.reason).toMatch(/openrouter\/z-ai\/glm-5\.3/);
+		expect(result?.reason).toMatch(/claude-bridge\/claude-haiku-5-5/);
+		expect(result?.reason).toMatch(/model-role --/);
+	});
+
+	it("allows an Agent model that is a configured fallback", async () => {
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { model: "claude-bridge/claude-haiku-5-5" });
+
+		expect(result?.block).not.toBe(true);
+	});
+
+	it("allows an Agent model that is a configured role model", async () => {
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { model: "openrouter/z-ai/glm-5.3" });
+
+		expect(result?.block).not.toBe(true);
+	});
+
+	it("allows an Agent call with no model or an empty model (inherits the parent model)", async () => {
+		const handler = registeredHandler();
+
+		const withoutModel = await callAgent(handler, { prompt: "delegate something" });
+		const emptyModel = await callAgent(handler, { model: "" });
+
+		expect(withoutModel?.block).not.toBe(true);
+		expect(emptyModel?.block).not.toBe(true);
+	});
+
+	it("blocks a fuzzy model name that is not an exact id", async () => {
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { model: "haiku" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/not in/);
+	});
+
+	it("blocks every model when the roles file is invalid, and still allows a call without a model", async () => {
+		fs.writeFileSync(rolesFile, "{ not json");
+		const handler = registeredHandler();
+
+		const withModel = await callAgent(handler, { model: "openrouter/z-ai/glm-5.3" });
+		const withoutModel = await callAgent(handler, { prompt: "delegate something" });
+
+		expect(withModel?.block).toBe(true);
+		expect(withModel?.reason).toMatch(/invalid/);
+		expect(withModel?.reason).toMatch(/model-roles\.json/);
+		expect(withModel?.reason).toMatch(/pi:sync-global/);
+		expect(withoutModel?.block).not.toBe(true);
+	});
+
+	it("ignores tools other than Agent", async () => {
+		const handler = registeredHandler();
+
+		const result = await callTool(handler, "bash", { command: "npm test" });
+
+		expect(result).toBeUndefined();
+	});
+
+	it("registers one handler when loaded twice", () => {
+		const pi = createFakePi();
+		modelRolesGuardExtension(pi as any);
+		modelRolesGuardExtension(pi as any);
+
+		expect(pi.handlers.get("tool_call") ?? []).toHaveLength(1);
+	});
+
+	it("blocks an Agent model when the roles file is missing", async () => {
+		fs.rmSync(rolesFile);
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { model: "openrouter/z-ai/glm-5.3" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/model-roles\.json/);
+	});
+});

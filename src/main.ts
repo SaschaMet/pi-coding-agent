@@ -11,7 +11,12 @@ import {
     SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import type { SessionEstablishedEvent } from "./session-established-event.ts";
-import { parseSessionMode, parseSessionModel, toSessionModelOptions } from "./session-mode.ts";
+import {
+    modelFlagError,
+    parseSessionMode,
+    parseSessionModel,
+    toSessionModelOptions,
+} from "./session-mode.ts";
 
 async function main(): Promise<void> {
     const cwd = process.cwd();
@@ -35,8 +40,9 @@ async function main(): Promise<void> {
             });
 
             // Per-worker model passthrough (--model <ref>[:<level>] [--provider]),
-            // thinking level included. Unknown refs fall back to the default model
-            // with a warning (Fail-Safe).
+            // thinking level included. Without --model the default model stays;
+            // with an unresolved --model the boot stops, because a silent swap
+            // would run a worker on a model nobody chose.
             let modelOptions: Pick<
                 Parameters<typeof createAgentSessionFromServices>[0],
                 "model" | "thinkingLevel"
@@ -48,8 +54,10 @@ async function main(): Promise<void> {
                     modelRuntime: services.modelRuntime,
                 });
                 modelOptions = toSessionModelOptions(resolved);
-                if (resolved.error !== undefined) {
-                    console.error(`[model-flag] ${resolved.error} — falling back to the default model.`);
+                const flagError = modelFlagError(cliModel, resolved);
+                if (flagError !== undefined) {
+                    console.error(flagError);
+                    process.exit(1);
                 } else if (resolved.warning !== undefined) {
                     console.error(`[model-flag] ${resolved.warning}`);
                 }

@@ -1,0 +1,9 @@
+{
+  "roles": {
+    "lead": { "model": "claude-bridge/claude-opus-5-5", "thinking": "medium", "fallback": { "model": "iqRouter/grunt", "thinking": "high" } },
+    "review": { "model": "claude-bridge/claude-opus-5-5", "thinking": "medium", "fallback": { "model": "iqRouter/grunt", "thinking": "high" } },
+    "implementation": { "model": "openrouter/z-ai/glm-5.3", "thinking": "medium", "fallback": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" } },
+    "research": { "model": "openrouter/z-ai/glm-5.3-flash", "thinking": "low", "fallback": { "model": "claude-bridge/claude-haiku-5-5", "thinking": "low" } },
+    "copywriter": { "model": "openrouter/z-ai/glm-5.3", "thinking": "medium" }
+  }
+}
