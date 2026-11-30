@@ -7,7 +7,7 @@ import path from "node:path";
  * Runs a copy of a guard launcher whose checker is `cliSource`, so a test controls how the checker ends
  * (crash, refusal, the real tool's exit code) and sees what the launcher makes of it.
  */
-export function runLauncherWithCli(guardPath: string, tool: "gh" | "ssh", cliSource: string, args: string[]) {
+export function runLauncherWithCli(guardPath: string, tool: "gh" | "ssh" | "docker", cliSource: string, args: string[]) {
 	const agent = fs.mkdtempSync(path.join(os.tmpdir(), `${tool}-guard-fixture-`));
 	try {
 		fs.mkdirSync(path.join(agent, "bin"));
@@ -27,3 +27,8 @@ export const CRASHING_CLIS = {
 	throws: 'throw new Error("boom");\n',
 };
 export const DECIDED_EXIT_1 = 'import fs from "node:fs";\nfs.writeSync(6, "decided\\n");\nfs.closeSync(6);\nprocess.exitCode = 1;\n';
+
+/** A stand-in checker that reached a verdict and prints `text` on the caller's stdout (fd 4 once moved). */
+export function decidedPrinting(text: string): string {
+	return `import fs from "node:fs";\nfs.writeSync(6, "decided\\n");\nfs.closeSync(6);\nfs.writeSync(4, ${text} + "\\n");\n`;
+}
