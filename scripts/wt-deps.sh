@@ -79,7 +79,7 @@ run_install() { sh -c "$1"; }
 # Files an install created outside the dependency folder, as a sorted list.
 outside_state() {
   [ -n "$gitdir" ] || return 0
-  git status --porcelain --ignored 2>/dev/null | grep -v -E '(^|/)node_modules/?$' | sort || true
+  git status --porcelain --ignored 2>/dev/null | grep -v -E '[ /]node_modules/?$' | sort || true
 }
 
 # ---------------------------------------------------------------- node adapter
