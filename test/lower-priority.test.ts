@@ -47,4 +47,18 @@ describe("lower-priority extension", () => {
         });
         await expect(startSession()).resolves.toBeUndefined();
     });
+
+    it("sets TEST_WORKERS=2 when unset, even with PI_NICE=0", async () => {
+        vi.stubEnv("TEST_WORKERS", undefined as unknown as string);
+        delete process.env.TEST_WORKERS;
+        vi.stubEnv("PI_NICE", "0");
+        await startSession();
+        expect(process.env.TEST_WORKERS).toBe("2");
+    });
+
+    it("keeps an existing TEST_WORKERS", async () => {
+        vi.stubEnv("TEST_WORKERS", "8");
+        await startSession();
+        expect(process.env.TEST_WORKERS).toBe("8");
+    });
 });

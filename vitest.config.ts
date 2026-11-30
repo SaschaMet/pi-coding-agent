@@ -6,6 +6,8 @@ export default defineConfig({
     include: ["test/**/*.test.ts"],
     setupFiles: ["./test/setup/isolate-agent-dir.ts"],
     isolate: true,
+    // Layer 1 of the load cap: unset keeps vitest defaults.
+    ...(process.env.TEST_WORKERS ? { maxWorkers: Number(process.env.TEST_WORKERS) } : {}),
     restoreMocks: true,
     clearMocks: true,
     coverage: {
