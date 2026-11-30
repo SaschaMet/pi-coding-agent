@@ -22,6 +22,27 @@ import {
 	loadTrustedDirectories,
 	isWithinTrustedDirectory,
 } from "./lib/trust-loader.ts";
+import type * as GuardCore from "../security/guard-core.ts";
+import type * as PolicyModule from "../security/policy.ts";
+
+type Refusal = (toolName: string, input: Record<string, unknown>, cwd: string) => string | undefined;
+
+// security-guard refuses credential paths on its own; asking about them here only offers a "Yes" that
+// cannot work. If the policy cannot load, the prompt stays (security-guard then blocks every call).
+async function loadSecurityRefusal(): Promise<Refusal> {
+	try {
+		const [core, policyModule] = await Promise.all([
+			import(new URL("../security/guard-core.ts", import.meta.url).href) as Promise<typeof GuardCore>,
+			import(new URL("../security/policy.ts", import.meta.url).href) as Promise<typeof PolicyModule>,
+		]);
+		return (tool, input, cwd) => {
+			const result = core.evaluateToolCall({ tool, input, cwd, home: os.homedir() }, policyModule.policy);
+			return result.decision === "deny" ? result.reason : undefined;
+		};
+	} catch {
+		return () => undefined;
+	}
+}
 
 const READ_BOUNDARY_GUARD_REGISTERED = Symbol.for(
 	"pi.extensions.read-boundary-guard.registered",
@@ -78,6 +99,7 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 	// Grants live in memory only, so a restart or a new session asks again.
 	const fileGrants = new Map<string, Access>();
 	const dirGrants: string[] = [];
+	const securityRefusal = loadSecurityRefusal();
 	pi.on("session_start", async () => {
 		fileGrants.clear();
 		dirGrants.length = 0;
@@ -146,6 +168,14 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 			if (isWithinTrustedDirectory(resolvedTarget, dirGrants)) return undefined;
 			const fileGrant = fileGrants.get(resolvedTarget);
 			if (fileGrant === "write" || fileGrant === access) return undefined;
+
+			let refused: string | undefined;
+			try {
+				refused = (await securityRefusal)(event.toolName, event.input as Record<string, unknown>, currentCwd);
+			} catch {
+				refused = undefined;
+			}
+			if (refused) return { block: true, reason: refused };
 
 			const reason = `Path '${inputPath}' is outside the current working directory and requires approval.`;
 			if (!ctx.hasUI) {

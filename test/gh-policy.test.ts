@@ -1,0 +1,349 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { parseAllowlist } from "../.pi/security/git-write-allowlist.ts";
+import { checkGhArgs } from "../.pi/security/gh-policy.ts";
+import { CRASHING_CLIS, DECIDED_EXIT_1, runLauncherWithCli } from "./helpers/guard-launcher.ts";
+import { canSandboxExec, runWithUnstattableOutput } from "./helpers/unstattable-output.ts";
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
+const cliPath = path.join(repoRoot, ".pi/security/gh-guard-cli.ts");
+const guardPath = path.join(repoRoot, ".pi/bin/gh-guard");
+
+const LISTED = "SaschaMet/pi-coding-agent";
+const listed = () => parseAllowlist(JSON.stringify({ write: [LISTED] }));
+const check = (line: string[]) => checkGhArgs(line, listed);
+const allowed = (line: string[]) => {
+	const d = check(line);
+	expect(d.allow, `${line.join(" ")} → ${d.allow ? "" : d.reason}`).toBe(true);
+	if (d.allow) expect(d.argv).toEqual(line);
+};
+const refused = (line: string[], reason?: RegExp) => {
+	const d = check(line);
+	expect(d.allow, line.join(" ")).toBe(false);
+	if (!d.allow && reason) expect(d.reason, line.join(" ")).toMatch(reason);
+};
+
+describe("gh reads", () => {
+	it("allows reads on any repo with -R, and the account-free reads", () => {
+		allowed(["pr", "list", "-R", "someone/else", "--state", "open", "--json", "number,title"]);
+		allowed(["pr", "view", "12", "-R", "someone/else", "--comments"]);
+		allowed(["pr", "diff", "12", "--repo=someone/else"]);
+		allowed(["pr", "checks", "12", "-Rsomeone/else"]);
+		allowed(["issue", "view", "1", "-R", "o/r"]);
+		allowed(["issue", "list", "-R", "o/r", "-L", "5"]);
+		allowed(["run", "list", "-R", "o/r"]);
+		allowed(["run", "view", "123", "-R", "o/r", "--log-failed"]);
+		allowed(["workflow", "list", "-R", "o/r"]);
+		allowed(["release", "list", "-R", "o/r"]);
+		allowed(["label", "list", "-R", "o/r"]);
+		allowed(["repo", "view", "o/r"]);
+		allowed(["repo", "list", "SaschaMet"]);
+		allowed(["search", "prs", "--author", "x", "fix"]);
+		allowed(["status"]);
+		allowed(["auth", "status"]);
+		allowed(["api", "repos/o/r"]);
+		allowed(["api", "repos/o/r/pulls", "--paginate", "-q", ".[].number"]);
+		allowed(["api", "https://api.github.com/repos/o/r"]);
+		allowed(["api", "graphql", "-f", "query=query { viewer { login } }"]);
+		allowed(["--version"]);
+	});
+
+	it("refuses repo-scoped commands without -R, with a hint", () => {
+		refused(["pr", "list"], /-R owner\/repo/);
+		refused(["issue", "view", "1"], /-R owner\/repo/);
+		refused(["repo", "view"], /owner\/repo/);
+	});
+
+	it("refuses a repo on another host", () => {
+		refused(["pr", "list", "-R", "ghe.example.com/o/r"], /github\.com/);
+		refused(["api", "repos/o/r", "--hostname", "ghe.example.com"], /github\.com/);
+	});
+});
+
+describe("gh hard refusals", () => {
+	it("refuses token, account, extension and admin commands", () => {
+		const lines = [
+			["auth", "token"],
+			["auth", "status", "-t"],
+			["auth", "status", "--show-token"],
+			["auth", "git-credential", "get"],
+			["auth", "login"],
+			["auth", "logout"],
+			["auth", "refresh"],
+			["extension", "install", "x"],
+			["alias", "set", "x", "y"],
+			["config", "set", "editor", "vim"],
+			["ssh-key", "add", "k.pub"],
+			["gpg-key", "add", "k"],
+			["repo", "create", "x"],
+			["repo", "fork", "o/r"],
+			["repo", "delete", LISTED],
+			["repo", "rename", "x", "-R", LISTED],
+			["repo", "archive", LISTED],
+			["repo", "edit", LISTED, "--visibility", "public"],
+			["gist", "create", "f"],
+			["org", "list"],
+			["project", "list"],
+			["codespace", "list"],
+			["api", "--verbose", "repos/o/r"],
+			["browse"],
+			["frobnicate"],
+		];
+		for (const line of lines) refused(line);
+	});
+
+	it("names the git alternative for clone and checkout, and refuses the other admin writes on listed repos", () => {
+		refused(["repo", "clone", LISTED], /git clone/);
+		refused(["pr", "checkout", "3", "-R", LISTED], /git fetch origin pull\/<n>\/head/);
+		for (const line of [
+			["repo", "deploy-key", "add", "k.pub", "-R", LISTED],
+			["secret", "set", "X", "-R", LISTED],
+			["variable", "set", "X", "-R", LISTED],
+			["issue", "transfer", "1", "o/other", "-R", LISTED],
+			["issue", "delete", "1", "-R", LISTED],
+			["label", "create", "x", "-R", LISTED],
+			["release", "upload", "v1", "a.zip", "-R", LISTED],
+			["release", "delete", "v1", "-R", LISTED],
+			["run", "delete", "1", "-R", LISTED],
+			["workflow", "disable", "ci", "-R", LISTED],
+			["cache", "delete", "--all", "-R", LISTED],
+		]) {
+			refused(line, /not enabled/);
+		}
+	});
+});
+
+describe("gh writes", () => {
+	it("passes writes on a listed repo unchanged", () => {
+		allowed(["issue", "comment", "1", "-R", LISTED, "-b", "x"]);
+		allowed(["pr", "create", "-R", LISTED, "--head", "feature", "--title", "t", "--body-file", "-"]);
+		allowed(["pr", "comment", "3", "--repo", "saschamet/PI-coding-agent", "--body-file", "-"]);
+		allowed(["pr", "merge", "3", "-R", LISTED, "--squash", "--delete-branch"]);
+		allowed(["issue", "create", "-R", LISTED, "-t", "x", "-F", "-"]);
+		allowed(["issue", "close", "1", "-R", LISTED, "-r", "completed"]);
+		allowed(["run", "rerun", "42", "-R", LISTED, "--failed"]);
+		allowed(["workflow", "run", "ci.yml", "-R", LISTED, "-f", "x=1"]);
+		allowed(["release", "create", "v1.0.0", "-R", LISTED, "--generate-notes"]);
+		allowed(["api", "-X", "POST", `repos/${LISTED}/issues`, "-f", "title=x"]);
+		allowed(["api", `repos/${LISTED}/pulls/3/comments/9/replies`, "-f", "body=ok"]);
+		allowed(["api", "-X", "PATCH", `/repos/${LISTED}/issues/1`, "-f", "state=closed"]);
+	});
+
+	it("refuses writes to a repo that is not listed", () => {
+		refused(["issue", "comment", "1", "-R", "SaschaMet/other", "-b", "x"], /write to saschamet\/other is not in the write allowlist/);
+		refused(["api", "-X", "POST", "repos/SaschaMet/other/issues", "-f", "title=x"], /not in the write allowlist/);
+	});
+
+	it("refuses writes when the allowlist is missing", () => {
+		const d = checkGhArgs(["issue", "comment", "1", "-R", LISTED, "-b", "x"], () => parseAllowlist(undefined));
+		expect(d.allow).toBe(false);
+		if (!d.allow) expect(d.reason).toMatch(/pi-git-write\.json is missing/);
+	});
+
+	it("refuses a URL as a write target, naming the -R form", () => {
+		refused(["pr", "comment", `https://github.com/${LISTED}/pull/1`, "-b", "x"], /-R owner\/repo <number>/);
+		refused(["issue", "comment", `https://github.com/c/d/issues/1`, "-R", LISTED, "-b", "x"], /-R owner\/repo <number>/);
+	});
+
+	it("reads file input only from stdin", () => {
+		refused(["issue", "comment", "1", "-R", LISTED, "--body-file", "hosts.yml"], /use - \(stdin\)/);
+		refused(["issue", "comment", "1", "-R", LISTED, "-F", "notes.md"], /use - \(stdin\)/);
+		refused(["issue", "comment", "1", "-R", LISTED, "--body-file=hosts.yml"], /use - \(stdin\)/);
+		refused(["pr", "create", "-R", LISTED, "--head", "b", "-T", "tpl.md"]);
+		refused(["pr", "comment", "1", "-R", LISTED, "--attach", "a.png"]);
+		refused(["release", "create", "v1", "-R", LISTED, "-F", "notes.md"], /use - \(stdin\)/);
+		refused(["release", "create", "v1", "asset.zip", "-R", LISTED]);
+		refused(["workflow", "run", "ci.yml", "-R", LISTED, "-F", "x=@secret.txt"]);
+		refused(["api", "-X", "POST", `repos/${LISTED}/issues`, "--input", "body.json"], /use - \(stdin\)/);
+		refused(["api", "-X", "POST", `repos/${LISTED}/issues`, "-F", "title=@hosts.yml"]);
+		allowed(["api", "-X", "POST", `repos/${LISTED}/issues`, "--input", "-"]);
+	});
+
+	it("refuses flags the subcommand table does not list", () => {
+		refused(["issue", "comment", "1", "-R", LISTED, "--editor"]);
+		refused(["pr", "create", "-R", LISTED, "--head", "b", "--web"]);
+		refused(["pr", "merge", "3", "-R", LISTED, "--admin"]);
+		refused(["pr", "list", "-R", "o/r", "--nope"]);
+		refused(["issue", "comment", "1", "-R", LISTED, "-bx", "-e"]);
+	});
+
+	it("limits gh api writes to issues and pulls of a listed repo", () => {
+		for (const line of [
+			["api", "-X", "DELETE", `repos/${LISTED}`],
+			["api", "-X", "PATCH", `repos/${LISTED}`, "-f", "visibility=public"],
+			["api", "-X", "POST", `repos/${LISTED}/transfer`, "-f", "new_owner=x"],
+			["api", "-X", "POST", `repos/${LISTED}/keys`, "-f", "key=x"],
+			["api", "-X", "POST", `repos/${LISTED}/hooks`, "-f", "x=y"],
+			["api", "-X", "PUT", `repos/${LISTED}/collaborators/x`],
+			["api", "-X", "POST", `https://api.github.com/repos/${LISTED}/issues`, "-f", "title=x"],
+			["api", "-X", "POST", `repos/${LISTED}/issues/../../keys`],
+			["api", "-X", "POST", `repos/${LISTED}/issues%2F..%2Fkeys`],
+			["api", "-X", "POST", "repos/{owner}/{repo}/issues", "-f", "title=x"],
+			["api", "-f", "x=y", "user/keys"],
+			["api", "-X", "GET", "-H", "X-HTTP-Method-Override: DELETE", `repos/${LISTED}`],
+		]) {
+			refused(line);
+		}
+		refused(["api", "https://example.com/x"]);
+	});
+
+	it("refuses GraphQL writes and file-fed queries", () => {
+		refused(["api", "graphql", "-f", "query=mutation { addStar(input: {}) { clientMutationId } }"], /mutation/);
+		refused(["api", "/graphql", "-X", "GET", "-f", "query=mutation { x }"], /mutation/);
+		refused(["api", "graphql", "-f", "query=MUTATION{x}"], /mutation/);
+		refused(["api", "graphql", "-F", "query=@q.graphql"]);
+		refused(["api", "graphql", "--input", "-"]);
+	});
+});
+
+describe("gh-guard-cli.ts and the launcher", () => {
+	it("refuses with exit 126 before running gh", () => {
+		const res = spawnSync(process.execPath, [cliPath, "--", "auth", "token"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: "/nonexistent-home" } });
+		expect(res.status).toBe(126);
+		expect(res.stderr.trim()).toMatch(/^gh refused: /);
+		expect(res.stdout).toBe("");
+	});
+
+	it("refuses when the policy module cannot be loaded", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-guard-lone-"));
+		try {
+			fs.copyFileSync(cliPath, path.join(dir, "gh-guard-cli.ts"));
+			const res = spawnSync(process.execPath, [path.join(dir, "gh-guard-cli.ts"), "--", "status"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: "/nonexistent-home" } });
+			expect(res.status).toBe(126);
+			expect(res.stderr.trim()).toMatch(/^gh refused: checker failed/);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	// An agent can set HOME and PATH for the gh call; a fake home must not supply the allowlist, and gh must
+	// not find a planted git first. A fake gh binary records what it received.
+	it("ignores the caller's HOME for the allowlist and gives gh a fixed HOME and PATH", async () => {
+		const { childEnv, allowlistHome } = await import("../.pi/security/gh-guard-cli.ts");
+		const env = childEnv({ HOME: "/tmp/fake", PATH: "/tmp/evil:/usr/bin", GH_TOKEN: "x", BASH_ENV: "/tmp/e", LANG: "C" });
+		expect(env.HOME).toBe(os.userInfo().homedir);
+		expect(env.PATH).toBe("/opt/homebrew/bin:/usr/bin:/bin");
+		expect(env.GH_TOKEN).toBeUndefined();
+		expect(env.BASH_ENV).toBeUndefined();
+		expect(env.LANG).toBe("C");
+		for (const key of ["core.askPass", "credential.helper", "gpg.program", "core.pager", "core.editor"]) {
+			expect(Object.entries(env).some(([k, v]) => k.startsWith("GIT_CONFIG_KEY_") && v === key), key).toBe(true);
+		}
+		expect(allowlistHome()).toBe(os.userInfo().homedir);
+	});
+
+	it("runs gh in the caller's folder only when it can list it", async () => {
+		const { workingDir, childEnv } = await import("../.pi/security/gh-guard-cli.ts");
+		const listable = fs.mkdtempSync(path.join(os.tmpdir(), "gh-wd-"));
+		try {
+			expect(workingDir(listable)).toBe(listable);
+			fs.chmodSync(listable, 0);
+			expect(workingDir(listable)).toBe("/");
+		} finally {
+			fs.chmodSync(listable, 0o700);
+			fs.rmdirSync(listable);
+		}
+		expect(workingDir(undefined)).toBe("/");
+		expect(workingDir("relative/dir")).toBe("/");
+		// Go's os.Getwd trusts PWD after a stat, so gh finds its folder even where getcwd is denied.
+		expect(childEnv({ PI_GUARD_CWD: "/x" }, "/repo").PWD).toBe("/repo");
+		expect(childEnv({ PI_GUARD_CWD: "/x" }, "/repo").PI_GUARD_CWD).toBeUndefined();
+	});
+
+	it("knows it is the entry point even when realpath cannot resolve argv[1]", async () => {
+		const { isEntryPoint } = await import("../.pi/security/gh-guard-cli.ts");
+		expect(isEntryPoint("/gone/security/gh-guard-cli.ts", "/agent/security/gh-guard-cli.ts")).toBe(true);
+		expect(isEntryPoint("/gone/vitest.mjs", "/agent/security/gh-guard-cli.ts")).toBe(false);
+		expect(isEntryPoint(undefined, "/agent/security/gh-guard-cli.ts")).toBe(false);
+	});
+
+	it("launcher is executable and runs the CLI with an empty PATH", () => {
+		expect(fs.statSync(guardPath).mode & 0o777).toBe(0o755);
+		const text = fs.readFileSync(guardPath, "utf8");
+		expect(text).toMatch(/security\/gh-guard-cli\.ts/);
+		// The one capture is node's verdict line, a bash feature; any other $( could hide a coreutils call.
+		expect(text).not.toMatch(/dirname|command -v|\$\((?!"\$node" "\$cli")/);
+		const res = spawnSync("/bin/bash", [guardPath, "auth", "token"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+		expect(res.status).toBe(126);
+		expect(res.stderr.trim()).toMatch(/^gh refused: /);
+	});
+
+	// node dies on uv_cwd when the sandbox cannot read the caller's folder, so it always starts in /; the
+	// CLI hands gh the caller's folder only if it can list it (gh needs it for `pr create`).
+	it("launcher starts node in / and passes the caller's folder on", () => {
+		const lines = fs.readFileSync(guardPath, "utf8").split("\n");
+		const pass = lines.findIndex((l) => l === 'export PI_GUARD_CWD="$PWD"');
+		const cd = lines.findIndex((l) => l === "cd / || exit 126");
+		expect(pass).toBeGreaterThan(-1);
+		expect(cd).toBeGreaterThan(pass);
+		expect(cd).toBeLessThan(lines.findIndex((l) => l.includes('"$node" "$cli" -- "$@"')));
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-cwd-"));
+		try {
+			// Enter first, then drop all access: a spawn cannot start inside a folder it cannot enter.
+			const script = 'cd "$1" && /bin/chmod 0 "$1" && shift && exec /bin/bash "$@"';
+			const res = spawnSync("/bin/bash", ["-c", script, "_", dir, guardPath, "auth", "token"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+			expect(res.status).toBe(126);
+			expect(res.stderr).toMatch(/gh refused: /);
+		} finally {
+			fs.chmodSync(dir, 0o700);
+			fs.rmdirSync(dir);
+		}
+	});
+
+	// node aborts at start-up (exit 134, no message) when fstat fails on fd 0-2 with anything but EBADF;
+	// the gh sandbox cannot stat a file the caller redirected output to (`gh api ... > out.json`).
+	it.skipIf(!canSandboxExec())("launcher works when the sandbox cannot stat the caller's output file", () => {
+		const res = runWithUnstattableOutput(["/bin/bash", guardPath, "auth", "token"], { PATH: "", HOME: process.env.HOME ?? "" });
+		expect(res.output).not.toMatch(/Native stack trace/);
+		expect(res.status).toBe(126);
+		expect(res.output.trim()).toMatch(/^gh refused: /);
+	});
+
+	it("runs gh on the caller's stdio, which the launcher moved to fd 3-5", async () => {
+		const { callerStdio, childEnv } = await import("../.pi/security/gh-guard-cli.ts");
+		expect(callerStdio({ PI_GUARD_STDIO_MOVED: "1" })).toEqual({ stdio: [3, 4, 5], errFd: 5 });
+		expect(callerStdio({})).toEqual({ stdio: "inherit", errFd: 2 });
+		expect(childEnv({ PI_GUARD_STDIO_MOVED: "1" }).PI_GUARD_STDIO_MOVED).toBeUndefined();
+	});
+
+	// A checker that dies before its verdict would leave the caller with no message (node's stderr is
+	// /dev/null); a verdict's exit code, the real gh's included, must pass through unchanged.
+	it("launcher turns a checker crash into a refusal and passes a decided exit code through", () => {
+		for (const [kind, source] of Object.entries(CRASHING_CLIS)) {
+			const res = runLauncherWithCli(guardPath, "gh", source, ["auth", "token"]);
+			expect(res.status, kind).toBe(126);
+			expect(res.stderr.trim(), kind).toMatch(/^gh refused: checker crashed \(exit (134|1)\)$/);
+		}
+		const ran = runLauncherWithCli(guardPath, "gh", DECIDED_EXIT_1, ["auth", "token"]);
+		expect(ran.status).toBe(1);
+		expect(ran.stderr).not.toMatch(/refused/);
+	});
+
+	it("launcher still refuses when the caller closed stdin, stdout or stderr", () => {
+		for (const close of ["<&-", ">&-", "2>&-"]) {
+			const res = spawnSync("/bin/bash", ["-c", `/bin/bash "$@" ${close}`, "_", guardPath, ...["auth", "token"]], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+			expect(res.status, close).toBe(126);
+			// With stderr closed the exit code is all the caller gets.
+			if (close !== "2>&-") expect(res.stderr.trim(), close).toMatch(/^gh refused: /);
+		}
+	});
+
+	it("CLI tells the launcher it reached a verdict (fd 6) before it refuses or runs gh", () => {
+		const res = spawnSync(process.execPath, [cliPath, "--", ...["auth", "token"]], {
+			encoding: "utf8",
+			timeout: 20_000,
+			env: { PATH: "", HOME: "/nonexistent-home", PI_GUARD_STDIO_MOVED: "1" },
+			stdio: ["ignore", "ignore", "ignore", "ignore", "ignore", "pipe", "pipe"],
+		});
+		expect(res.status).toBe(126);
+		expect(String(res.output[5])).toMatch(/^gh refused: /);
+		expect(String(res.output[6])).toBe("decided\n");
+		const text = fs.readFileSync(cliPath, "utf8");
+		const run = text.indexOf("spawnSync(gh, decision.argv");
+		expect(run).toBeGreaterThan(-1);
+		expect(text.lastIndexOf("markDecided();", run)).toBeGreaterThan(text.indexOf("function main("));
+	});
+});

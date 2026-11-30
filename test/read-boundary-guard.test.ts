@@ -425,8 +425,9 @@ describe("read boundary guard", () => {
 		readBoundaryGuardExtension(pi as any);
 		const handlers = pi.handlers.get("tool_call") ?? [];
 
+		// Not a credential name: security-guard's paths are blocked before the trust check.
 		const result = await handlers[0](
-			{ toolName: "read", input: { path: "../secrets/passwords.txt" } },
+			{ toolName: "read", input: { path: "../untrusted/notes.txt" } },
 			{ hasUI: false, cwd: path.join(tmp, "other") },
 		);
 		expect(result?.block).toBe(true);

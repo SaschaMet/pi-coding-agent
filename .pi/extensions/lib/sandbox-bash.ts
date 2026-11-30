@@ -1,5 +1,8 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import type { WriteAllowlist } from "../../security/git-write-allowlist.ts";
 import { policy } from "../../security/policy.ts";
 import { expandProfilePath, type PiLocalGrants } from "./extension-helpers.ts";
 
@@ -818,7 +821,7 @@ export type SessionRole = "lead" | "worker";
 /**
  * Sockets the session's bash may connect to. One switch for a lead and a worker (WB_WORKER=1);
  * the Orca spec extends it. This spec grants only cmux's socket, which both roles need to signal.
- * Never the SSH agent: pushes stay with the human.
+ * Never the SSH agent: only the ssh command sandbox reaches it (sshAgentAccess).
  */
 export function sessionSockets(
 	_role: SessionRole,
@@ -827,6 +830,166 @@ export function sessionSockets(
 ): string[] {
 	const cmux = env.CMUX_SOCKET_PATH;
 	return cmux && path.isAbsolute(cmux) && exists(cmux) ? [cmux] : [];
+}
+
+export interface SshAgentAccess {
+	/** The agent socket the ssh command sandbox binds, by its real path; absent when none was found. */
+	socket?: string;
+	/** Denied to the session: macOS nono leaves pathname sockets open while the network is open. */
+	deny: string[];
+}
+
+export interface SshAgentIo {
+	launchctlGetenv(): string | undefined;
+	/** Owned `Listeners` sockets under the launchd folders, real paths. */
+	listLaunchdSockets(): string[];
+	isOwnedSocket(p: string): boolean;
+	realpath(p: string): string;
+	/** Other agents the ssh config or a known agent app offers (IdentityAgent); denied to the session only. */
+	configAgents?(): string[];
+}
+
+// Agent apps whose socket sits at a fixed path, so an IdentityAgent line for another host still finds them.
+const KNOWN_AGENT_SOCKETS = [
+	"Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+	"Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh",
+];
+
+/** The absolute IdentityAgent sockets in `ssh -G` output; `none`, `SSH_AUTH_SOCK` and relative values name no file. */
+export function identityAgentsFromSshG(output: string, home: string): string[] {
+	const found: string[] = [];
+	for (const line of output.split("\n")) {
+		const match = /^identityagent\s+(.+)$/i.exec(line.trim());
+		if (!match) continue;
+		const value = match[1].trim().replace(/^"(.*)"$/, "$1");
+		const expanded = value.startsWith("~/") ? path.join(home, value.slice(2)) : value;
+		if (path.isAbsolute(expanded)) found.push(expanded);
+	}
+	return found;
+}
+
+const LAUNCHD_SOCKET = /^\/private\/(var\/run|tmp)\/com\.apple\.launchd\.[A-Za-z0-9]+\/Listeners$/;
+
+export const defaultSshAgentIo: SshAgentIo = {
+	launchctlGetenv() {
+		const run = spawnSync("/bin/launchctl", ["getenv", "SSH_AUTH_SOCK"], { encoding: "utf8", timeout: 2000 });
+		return run.status === 0 ? run.stdout.trim() || undefined : undefined;
+	},
+	listLaunchdSockets() {
+		const found: string[] = [];
+		for (const dir of ["/private/var/run", "/private/tmp"]) {
+			let names: string[] = [];
+			try {
+				names = fs.readdirSync(dir);
+			} catch {
+				continue;
+			}
+			for (const name of names) {
+				const sock = path.join(dir, name, "Listeners");
+				if (LAUNCHD_SOCKET.test(sock) && this.isOwnedSocket(sock)) found.push(sock);
+			}
+		}
+		return found;
+	},
+	isOwnedSocket(p) {
+		try {
+			const st = fs.lstatSync(p);
+			return st.isSocket() && st.uid === process.getuid?.();
+		} catch {
+			return false;
+		}
+	},
+	realpath(p) {
+		try {
+			return fs.realpathSync(p);
+		} catch {
+			return p;
+		}
+	},
+	configAgents() {
+		const home = os.homedir();
+		const run = spawnSync("/usr/bin/ssh", ["-G", "github.com"], { encoding: "utf8", timeout: 2000 });
+		const named = run.status === 0 ? identityAgentsFromSshG(run.stdout, home) : [];
+		return [...named, ...KNOWN_AGENT_SOCKETS.map((p) => path.join(home, p))];
+	},
+};
+
+/**
+ * macOS: which SSH agent socket the ssh command sandbox gets, and which sockets the session must not reach.
+ * The socket comes from SSH_AUTH_SOCK, then `launchctl getenv` (Orca-started Pi has no SSH_AUTH_SOCK), then
+ * the single owned launchd socket. Every owned launchd agent folder is denied, chosen or not.
+ */
+export function sshAgentAccess(env: NodeJS.ProcessEnv, io: SshAgentIo = defaultSshAgentIo): SshAgentAccess {
+	const usable = (p: string | undefined) => (p && path.isAbsolute(p) && io.isOwnedSocket(p) ? io.realpath(p) : undefined);
+	const launchd = io.listLaunchdSockets().map((p) => io.realpath(p));
+	const socket = usable(env.SSH_AUTH_SOCK) ?? usable(io.launchctlGetenv()) ?? (launchd.length === 1 ? launchd[0] : undefined);
+	// A launchd folder holds only the agent socket, so the folder goes; any other socket goes by its exact path.
+	const denyOf = (sock: string) => (LAUNCHD_SOCKET.test(sock) ? path.dirname(sock) : sock);
+	// Resolve first: an IdentityAgent is often a symlink (~/.1password/agent.sock), and lstat sees the link.
+	const others = (io.configAgents?.() ?? []).map((p) => io.realpath(p)).filter((p) => io.isOwnedSocket(p));
+	const deny = [...new Set([...(socket ? [denyOf(socket)] : []), ...launchd.map(denyOf), ...others.map(denyOf)])];
+	return socket ? { socket, deny } : { deny };
+}
+
+export interface SshKeyIo {
+	realpath(p: string): string;
+	/** Entries of one folder; `file` is true only for a regular file (not a symlink or folder). */
+	list(dir: string): Array<{ name: string; file: boolean }>;
+	/** Link count and first bytes (as text) of one file. */
+	inspect(p: string): { nlink: number; head: string };
+}
+
+export const defaultSshKeyIo: SshKeyIo = {
+	realpath: (p) => fs.realpathSync(p),
+	list: (dir) => fs.readdirSync(dir, { withFileTypes: true }).map((e) => ({ name: e.name, file: e.isFile() })),
+	inspect(p) {
+		const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+		try {
+			const buf = Buffer.alloc(32);
+			const n = fs.readSync(fd, buf, 0, buf.length, 0);
+			return { nlink: fs.fstatSync(fd).nlink, head: buf.subarray(0, n).toString("latin1") };
+		} finally {
+			fs.closeSync(fd);
+		}
+	},
+};
+
+// OpenSSH public key lines start with the key type: ssh-ed25519, ssh-rsa, ecdsa-sha2-*, sk-ssh-*/sk-ecdsa-*.
+const PUBLIC_KEY_HEAD = /^(ssh-|ecdsa-|sk-)/;
+
+/**
+ * macOS: the public keys the ssh command sandbox may read. ssh matches an IdentityFile to its agent key
+ * through the .pub; without it a per-host key (`Host github-business`) is never offered. Only regular
+ * `*.pub` files that read like a public key and have one link: a symlink, a hard link or a misnamed file
+ * could be a private key, and nothing else in the folder is public.
+ */
+export function sshPublicKeys(home: string, io: SshKeyIo = defaultSshKeyIo): string[] {
+	try {
+		const dir = io.realpath(path.join(home, ".ssh"));
+		return io
+			.list(dir)
+			.filter((e) => e.file && e.name.endsWith(".pub"))
+			.map((e) => path.join(dir, e.name))
+			.filter((p) => {
+				try {
+					const { nlink, head } = io.inspect(p);
+					return nlink === 1 && PUBLIC_KEY_HEAD.test(head);
+				} catch {
+					return false;
+				}
+			});
+	} catch {
+		return [];
+	}
+}
+
+/** The /sandbox line for the gh and ssh guards. Missing and broken allowlists differ: one is a choice, one a mistake. */
+export function gitGuardSummary(platform: NodeJS.Platform, agent: SshAgentAccess | undefined, list: WriteAllowlist): string {
+	if (platform !== "darwin") return "Git guards: none (gh and git push stay human steps on Linux)";
+	const socket = agent?.socket ? `agent socket ${agent.socket}` : "no agent socket";
+	let state = /is missing$/.test(list.ok ? "" : list.reason) ? "missing" : "invalid";
+	if (list.ok) state = `${list.repos.size} ${list.repos.size === 1 ? "repo" : "repos"}`;
+	return `Git guards: ssh (${socket}), gh; write allowlist: ${state}`;
 }
 
 // The base profile's deny_vars strips these (*TOKEN*, *_KEY); set_vars is applied after filtering,
@@ -1072,6 +1235,10 @@ export interface SessionProfileInput {
 	realTmpdir?: string;
 	/** Paths a lead gave itself with sandbox_grant; real paths, checked by checkLeadGrant. */
 	leadGrants?: readonly LeadGrant[];
+	/** macOS: the SSH agent socket for the ssh command sandbox, and the sockets denied to the session. */
+	sshAgent?: SshAgentAccess;
+	/** macOS: real paths of the public keys (sshPublicKeys), readable by the ssh command sandbox only. */
+	sshPublicKeys?: readonly string[];
 }
 
 type Json = Record<string, unknown>;
@@ -1176,6 +1343,44 @@ function addLeadGrants(profile: Json, filesystem: Json, grants: readonly LeadGra
 	}
 }
 
+// The deny is what keeps session bash off the agent; the socket goes only into an existing ssh policy.
+// The guard launchers find node under $HOME/.nvm and the CLIs read the allowlist from the user's home. A
+// caller's HOME must not reach them, and nono does not expand "$HOME" in set_vars, so the real path goes in.
+function addGuardHome(profile: Json): void {
+	const overrides = profile.platform_overrides;
+	const commands = isPlainObject(overrides) && isPlainObject(overrides.macos) && isPlainObject(overrides.macos.command_policies) ? overrides.macos.command_policies.commands : undefined;
+	for (const name of ["gh", "ssh"]) {
+		const policy = isPlainObject(commands) ? commands[name] : undefined;
+		const session = isPlainObject(policy) && isPlainObject(policy.from) ? policy.from.session : undefined;
+		if (!isPlainObject(session) || !isPlainObject(session.sandbox)) continue;
+		const environment = child(session.sandbox, "environment");
+		environment.set_vars = { ...(isPlainObject(environment.set_vars) ? environment.set_vars : {}), HOME: os.userInfo().homedir };
+	}
+}
+
+function addSshAgent(profile: Json, filesystem: Json, agent: SshAgentAccess): void {
+	appendList(filesystem, "deny", agent.deny);
+	const overrides = profile.platform_overrides;
+	const commands = isPlainObject(overrides) && isPlainObject(overrides.macos) && isPlainObject(overrides.macos.command_policies) ? overrides.macos.command_policies.commands : undefined;
+	const ssh = isPlainObject(commands) ? commands.ssh : undefined;
+	const session = isPlainObject(ssh) && isPlainObject(ssh.from) ? ssh.from.session : undefined;
+	if (!agent.socket || !isPlainObject(session) || !isPlainObject(session.sandbox)) return;
+	const sandbox = session.sandbox;
+	appendList(sandbox, "unix_socket_bind", [agent.socket]);
+	const environment = child(sandbox, "environment");
+	environment.set_vars = { ...(isPlainObject(environment.set_vars) ? environment.set_vars : {}), SSH_AUTH_SOCK: agent.socket };
+}
+
+// Only the ssh command sandbox: session bash never sees a key file, public or not.
+function addSshPublicKeys(profile: Json, keys: readonly string[]): void {
+	const overrides = profile.platform_overrides;
+	const commands = isPlainObject(overrides) && isPlainObject(overrides.macos) && isPlainObject(overrides.macos.command_policies) ? overrides.macos.command_policies.commands : undefined;
+	const ssh = isPlainObject(commands) ? commands.ssh : undefined;
+	const session = isPlainObject(ssh) && isPlainObject(ssh.from) ? ssh.from.session : undefined;
+	if (!isPlainObject(session) || !isPlainObject(session.sandbox)) return;
+	appendList(session.sandbox, "fs_read_file", keys);
+}
+
 /** The profile one session runs with: pi-bash.json plus this session's grants. Returns a new object. */
 export function buildSessionProfile(base: Json, input: SessionProfileInput): Json {
 	const profile = structuredClone(base);
@@ -1193,6 +1398,9 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	appendList(filesystem, "allow", input.extraAllow);
 	appendList(filesystem, "unix_socket", input.sockets);
 	if (input.orca) addOrcaAccess(profile, filesystem, input.orca, input.platform);
+	if (input.platform === "darwin") addGuardHome(profile);
+	if (input.platform === "darwin" && input.sshAgent) addSshAgent(profile, filesystem, input.sshAgent);
+	if (input.platform === "darwin" && input.sshPublicKeys?.length) addSshPublicKeys(profile, input.sshPublicKeys);
 	if (input.platform === "darwin") addSeatbeltRules(profile, input);
 	addLeadGrants(profile, filesystem, input.leadGrants ?? [], input.platform);
 	if (input.platform === "linux" && input.access === "readwrite" && input.secretsEnvDir) {

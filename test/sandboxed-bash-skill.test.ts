@@ -41,6 +41,20 @@ describe("sandboxed-bash skill", () => {
         expect(text).toContain("~/.config/nono/pi-local.json");
     });
 
+    it("names the gh and ssh guards, their refusals and the human-owned write allowlist", () => {
+        const { text } = readSkill();
+        expect(text).toContain("gh refused: <reason>");
+        expect(text).toContain("ssh refused: <reason>");
+        expect(text).toContain("~/.config/nono/pi-git-write.json");
+        expect(text).toContain("-R owner/repo");
+        expect(text).toContain("--body-file -");
+        expect(text).not.toContain("No tokens, no SSH agent, no binding");
+        // HTTPS remotes stay human steps; the skill must not send agents to rewrite them.
+        expect(text).toContain("Only SSH remotes go through `ssh-guard`");
+        expect(text).toContain("do not rewrite the remote");
+        expect(text.toLowerCase()).not.toContain("insteadof");
+    });
+
     it("names the temp folders and the one shared read rule", () => {
         const { text } = readSkill();
         expect(text).toContain("/tmp");

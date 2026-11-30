@@ -14,6 +14,7 @@ import {
 	type ExtensionContext,
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
+import type * as AllowlistModule from "../security/git-write-allowlist.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { runGitWorktree } from "./lib/git-worktree.ts";
 import {
@@ -46,6 +47,9 @@ import {
 	type SessionProfileInput,
 	sameRealPath,
 	sessionSockets,
+	sshAgentAccess,
+	sshPublicKeys,
+	gitGuardSummary,
 	tmpDotenvDir,
 	startFolderAccess,
 	versionAtLeast,
@@ -391,6 +395,9 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			realTmpdir: tmpDotenvDir(process.platform, canonicalPath(os.tmpdir()), canonicalPath(ctx.cwd)),
 			secretsEnvDir: process.platform === "linux" ? path.join(home, ".secrets", "env", path.basename(ctx.cwd)) : undefined,
 			commandPresent: (name) => commandOnPath(name, process.env.PATH ?? ""),
+			// Read here, outside the sandbox: Orca-started Pi has no SSH_AUTH_SOCK, launchctl still knows it.
+			sshAgent: process.platform === "darwin" ? sshAgentAccess(process.env) : undefined,
+			sshPublicKeys: process.platform === "darwin" ? sshPublicKeys(home) : undefined,
 		};
 
 		const roots = profileWritableRoots(buildSessionProfile(base, input), { cwd: ctx.cwd, home, tmpdir: os.tmpdir() }, access);
@@ -727,6 +734,10 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			}
 			const s = state;
 			const access: WorkdirAccess = s.input.access;
+			// Dynamic import: a missing module must only spoil this line, never stop the sandbox from loading.
+			const allowlist = await import(new URL("../security/git-write-allowlist.ts", import.meta.url).href)
+				.then((m: typeof AllowlistModule) => m.readAllowlist(os.homedir()))
+				.catch(() => ({ ok: false as const, reason: "git-write-allowlist.ts could not be loaded" }));
 			const localPaths = piLocalPaths(s.local);
 			const lines = [
 				`Sandbox active (nono ${s.version}: ${s.nonoPath})`,
@@ -739,6 +750,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 				s.docker.ok ? `Docker config: rendered (${s.docker.detail})` : `Docker config: not rendered: ${s.docker.detail}`,
 				...leadGrantLines(s.input.leadGrants ?? []),
 				`Git write-protect: ${s.input.gitRules.length > 0 ? `${s.input.gitRules.length} rules (macOS)` : "none"}`,
+				gitGuardSummary(process.platform, s.input.sshAgent, allowlist),
 				"Denied path? nono why --self --path <path> --op read",
 			];
 			ctx.ui.notify(lines.join("\n"), "info");
