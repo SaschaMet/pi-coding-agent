@@ -838,6 +838,13 @@ export interface OrcaRuntimeAccess {
 	/** Unix socket (or named pipe) the CLI connects to; "" when Orca is not listening on one. */
 	socket: string;
 	setVars: Record<string, string>;
+	/** Linux: the launcher folder and each orcad-artifacts/<platform> holding runtimes/; read and run, never write. */
+	linuxCli?: OrcaLinuxCli;
+}
+
+export interface OrcaLinuxCli {
+	cliDir: string;
+	platformDirs: string[];
 }
 
 export function orcaUserDataDir(env: NodeJS.ProcessEnv, home: string, platform: NodeJS.Platform = process.platform): string {
@@ -894,10 +901,31 @@ function unixSocketEndpoint(meta: unknown): string {
 	return pick(meta.transport);
 }
 
-const defaultOrcaIo = {
-	readText: (p: string): string => fs.readFileSync(p, "utf8"),
-	exists: (p: string): boolean => fs.existsSync(p),
+interface OrcaIo {
+	readText: (p: string) => string;
+	exists: (p: string) => boolean;
+	listDir?: (p: string) => string[];
+}
+
+const defaultOrcaIo: OrcaIo = {
+	readText: (p) => fs.readFileSync(p, "utf8"),
+	exists: (p) => fs.existsSync(p),
+	listDir: (p) => fs.readdirSync(p),
 };
+
+// On Linux the orca launcher lives in Orca's data folder and starts a bundled node; Landlock read
+// cannot run either, so they need a command policy. Orca names the platform folder, so it is found.
+function findLinuxCli(dataDir: string, io: OrcaIo): OrcaLinuxCli | undefined {
+	const cliDir = path.join(dataDir, "cli");
+	const artifacts = path.join(dataDir, "orcad-artifacts");
+	if (!io.exists(path.join(cliDir, "bin", "orca")) || !io.exists(artifacts) || !io.listDir) return undefined;
+	const platformDirs = io
+		.listDir(artifacts)
+		.map((name) => path.join(artifacts, name))
+		.filter((dir) => io.exists(path.join(dir, "runtimes")))
+		.sort();
+	return platformDirs.length > 0 ? { cliDir, platformDirs } : undefined;
+}
 
 /**
  * What a lead session's bash needs to run the orca CLI. Undefined for any other session, when Orca
@@ -907,11 +935,13 @@ export function orcaRuntimeAccess(
 	env: NodeJS.ProcessEnv,
 	cwd: string,
 	home: string,
-	io: { readText: (p: string) => string; exists: (p: string) => boolean } = defaultOrcaIo,
+	io: OrcaIo = defaultOrcaIo,
+	platform: NodeJS.Platform = process.platform,
 ): OrcaRuntimeAccess | undefined {
 	try {
 		if (!orcaLeadSession(env, cwd, home)) return undefined;
-		const metadataFile = path.join(orcaUserDataDir(env, home), "orca-runtime.json");
+		const dataDir = orcaUserDataDir(env, home, platform);
+		const metadataFile = path.join(dataDir, "orca-runtime.json");
 		if (!io.exists(metadataFile)) return undefined;
 		const meta: unknown = JSON.parse(io.readText(metadataFile));
 		if (!isPlainObject(meta)) return undefined;
@@ -924,7 +954,10 @@ export function orcaRuntimeAccess(
 			// nono expands $VAR and ~ in set_vars values; skipping is the fail-closed answer.
 			if (value && !value.includes("$") && !value.startsWith("~")) setVars[name] = value;
 		}
-		return { metadataFile, socket, setVars };
+		const linuxCli = platform === "linux" ? findLinuxCli(dataDir, io) : undefined;
+		// Orca sets ORCA_CLI_COMMAND to the launcher's full path, and the policy matches by name only.
+		if (linuxCli) setVars.ORCA_CLI_COMMAND = "orca";
+		return linuxCli ? { metadataFile, socket, setVars, linuxCli } : { metadataFile, socket, setVars };
 	} catch {
 		return undefined;
 	}
@@ -1063,6 +1096,28 @@ export function commandOnPath(name: string, pathVar: string): boolean {
 	});
 }
 
+// The command sandbox inherits none of the session's system grants, so the loader and DNS files are listed here.
+function orcaCommandSandbox(orca: OrcaRuntimeAccess, cli: OrcaLinuxCli): Json {
+	return {
+		fs_read: [cli.cliDir, ...cli.platformDirs, "/lib", "/lib64", "/usr/lib", "/etc/ssl"],
+		fs_read_file: [orca.metadataFile, "/etc/ld.so.cache", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"],
+		exec_paths: [path.join(cli.cliDir, "bin", "orca"), ...cli.platformDirs.map((dir) => path.join(dir, "runtimes"))],
+		...(orca.socket ? { unix_socket_bind: [orca.socket] } : {}),
+		environment: { allow_vars: ["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "ORCA_*"] },
+	};
+}
+
+function addOrcaAccess(profile: Json, filesystem: Json, orca: OrcaRuntimeAccess, platform: NodeJS.Platform): void {
+	appendList(filesystem, "read_file", [orca.metadataFile]);
+	if (orca.socket) appendList(filesystem, "unix_socket", [orca.socket]);
+	if (platform === "linux" && orca.linuxCli) {
+		const commands = child(child(child(child(profile, "platform_overrides"), "linux"), "command_policies"), "commands");
+		commands.orca = { from: { session: { sandbox: orcaCommandSandbox(orca, orca.linuxCli) } } };
+	}
+	const environment = child(profile, "environment");
+	environment.set_vars = { ...(isPlainObject(environment.set_vars) ? environment.set_vars : {}), ...orca.setVars };
+}
+
 /** The profile one session runs with: pi-bash.json plus this session's grants. Returns a new object. */
 export function buildSessionProfile(base: Json, input: SessionProfileInput): Json {
 	const profile = structuredClone(base);
@@ -1079,12 +1134,7 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	for (const [field, entries] of Object.entries(input.local?.filesystem ?? {})) appendList(filesystem, field, entries ?? []);
 	appendList(filesystem, "allow", input.extraAllow);
 	appendList(filesystem, "unix_socket", input.sockets);
-	if (input.orca) {
-		appendList(filesystem, "read_file", [input.orca.metadataFile]);
-		if (input.orca.socket) appendList(filesystem, "unix_socket", [input.orca.socket]);
-		const environment = child(profile, "environment");
-		environment.set_vars = { ...(isPlainObject(environment.set_vars) ? environment.set_vars : {}), ...input.orca.setVars };
-	}
+	if (input.orca) addOrcaAccess(profile, filesystem, input.orca, input.platform);
 	if (input.platform === "darwin") appendList(profile, "unsafe_macos_seatbelt_rules", input.gitRules);
 	if (input.platform === "linux" && input.access === "readwrite" && input.secretsEnvDir) {
 		const sandbox = child(child(child(child(child(child(child(child(profile, "platform_overrides"), "linux"), "command_policies"), "commands"), "docker"), "from"), "session"), "sandbox");

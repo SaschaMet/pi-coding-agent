@@ -1917,6 +1917,97 @@ describe("buildSessionProfile with Orca access", () => {
 	});
 });
 
+describe("Orca command policy on Linux", () => {
+	const data = "/home/a/.config/orca";
+	const meta = `${data}/orca-runtime.json`;
+	const sock = `${data}/o-1.sock`;
+	const launcher = `${data}/cli/bin/orca`;
+	const artifacts = `${data}/orcad-artifacts`;
+	const leadEnv = { ORCA_PANE_KEY: "pane1", ORCA_USER_DATA_PATH: data } as NodeJS.ProcessEnv;
+	const linuxIo = (opts: { launcher?: boolean; platforms?: Record<string, boolean>; socket?: boolean } = {}) => {
+		const platforms = opts.platforms ?? { "linux-x64-glibc": true };
+		const files = new Set([meta, artifacts]);
+		if (opts.socket !== false) files.add(sock);
+		if (opts.launcher !== false) files.add(launcher);
+		for (const [name, hasRuntimes] of Object.entries(platforms)) if (hasRuntimes) files.add(`${artifacts}/${name}/runtimes`);
+		return {
+			readText: () => JSON.stringify({ transports: [{ kind: "unix", endpoint: sock }] }),
+			exists: (p: string) => files.has(p),
+			listDir: (p: string) => (p === artifacts ? Object.keys(platforms) : []),
+		};
+	};
+	const access = (io = linuxIo(), env = leadEnv, platform: NodeJS.Platform = "linux") => orcaRuntimeAccess(env, "/c", "/home/a", io, platform);
+	const input = { access: "readwrite" as const, platform: "linux" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [] };
+	const base = {
+		extends: "default",
+		filesystem: { allow: ["$TMPDIR"] },
+		platform_overrides: { linux: { command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["/usr/bin"] } } } } } } } },
+	};
+	const policy = (orca: ReturnType<typeof access>) => (buildSessionProfile(base, { ...input, orca }) as any).platform_overrides.linux.command_policies.commands.orca;
+
+	it("matches the shape proven on the server: read and run Orca's CLI, never write it", () => {
+		const orca = access();
+		expect(orca?.linuxCli).toEqual({ cliDir: `${data}/cli`, platformDirs: [`${artifacts}/linux-x64-glibc`] });
+		expect(orca?.setVars.ORCA_CLI_COMMAND).toBe("orca");
+		expect(policy(orca)).toEqual({
+			from: {
+				session: {
+					sandbox: {
+						fs_read: [`${data}/cli`, `${artifacts}/linux-x64-glibc`, "/lib", "/lib64", "/usr/lib", "/etc/ssl"],
+						fs_read_file: [meta, "/etc/ld.so.cache", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"],
+						exec_paths: [launcher, `${artifacts}/linux-x64-glibc/runtimes`],
+						unix_socket_bind: [sock],
+						environment: { allow_vars: ["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "ORCA_*"] },
+					},
+				},
+			},
+		});
+	});
+
+	it("lists every platform folder that holds runtimes, sorted, and skips the others", () => {
+		const orca = access(linuxIo({ platforms: { "linux-x64-musl": true, "linux-arm64-glibc": true, tmp: false } }));
+		expect(orca?.linuxCli?.platformDirs).toEqual([`${artifacts}/linux-arm64-glibc`, `${artifacts}/linux-x64-musl`]);
+		const sandbox = policy(orca).from.session.sandbox;
+		expect(sandbox.exec_paths).toEqual([launcher, `${artifacts}/linux-arm64-glibc/runtimes`, `${artifacts}/linux-x64-musl/runtimes`]);
+	});
+
+	it("adds no policy and keeps ORCA_CLI_COMMAND untouched without the launcher, without runtimes, or off Linux", () => {
+		for (const orca of [access(linuxIo({ launcher: false })), access(linuxIo({ platforms: { "linux-x64-glibc": false } })), access(linuxIo(), leadEnv, "darwin")]) {
+			expect(orca?.metadataFile).toBe(meta);
+			expect(orca?.linuxCli).toBeUndefined();
+			expect(orca?.setVars.ORCA_CLI_COMMAND).toBeUndefined();
+			expect(policy(orca)).toBeUndefined();
+		}
+		const mac = buildSessionProfile(base, { ...input, platform: "darwin", orca: access() }) as any;
+		expect(mac.platform_overrides.linux.command_policies.commands.orca).toBeUndefined();
+	});
+
+	it("never puts an Orca path in a write list and leaves the docker policy alone", () => {
+		const out = buildSessionProfile(base, { ...input, orca: access() }) as any;
+		const writeKeys = new Set(["allow", "write", "allow_file", "write_file", "fs_write", "fs_write_file"]);
+		const offenders: string[] = [];
+		const walk = (value: unknown, key = ""): void => {
+			if (Array.isArray(value)) {
+				if (writeKeys.has(key)) for (const entry of value) if (JSON.stringify(entry).includes("orca")) offenders.push(`${key}: ${JSON.stringify(entry)}`);
+				for (const entry of value) walk(entry);
+			} else if (value && typeof value === "object") {
+				for (const [k, v] of Object.entries(value)) walk(v, k);
+			}
+		};
+		walk(out);
+		expect(offenders).toEqual([]);
+		expect(out.platform_overrides.linux.command_policies.commands.docker).toEqual(base.platform_overrides.linux.command_policies.commands.docker);
+	});
+
+	it("binds no socket when Orca has none", () => {
+		expect(policy(access(linuxIo({ socket: false }))).from.session.sandbox).not.toHaveProperty("unix_socket_bind");
+	});
+
+	it("gives a dispatch worker no policy", () => {
+		expect(access(linuxIo(), { ...leadEnv, ORCA_TERMINAL_HANDLE: "structworker_1" })).toBeUndefined();
+	});
+});
+
 describe("orcaRuntimeAccess for sealed workers (AC7)", () => {
 	const io = { readText: () => JSON.stringify({ authToken: "T", transports: [{ kind: "unix", endpoint: "/o.sock" }] }), exists: () => true };
 	it("gives a dispatch worker nothing, even with valid metadata and a lead signal", () => {
@@ -1977,5 +2068,89 @@ describe("sandbox-bash extension: Orca runtime grant", () => {
 		expect(probes).toBe(2);
 		expect(s.lastStatus()).toBe("sandbox: nono");
 		expect(s.profile().filesystem.unix_socket ?? []).not.toContain(sock);
+		// The per-command refresh must not put back the grant the probe just rejected.
+		expect(s.text(await s.run("echo hi"))).toContain("hi");
+		expect(probes).toBe(2);
+		expect(s.profile().filesystem.unix_socket ?? []).not.toContain(sock);
+		expect(await s.sandboxReport()).toContain("Orca runtime: rejected by probe");
+	});
+
+	it("probes a changed grant before using it and remembers a rejected one", async () => {
+		installFakeNono();
+		const { meta } = orcaRuntime();
+		const s = setup();
+		await s.start();
+		const original = s.fake.exec;
+		let probes = 0;
+		let failProbes = true;
+		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
+			if (command === "/bin/bash") {
+				probes++;
+				if (failProbes) return { stdout: "", stderr: "refused", code: 1, killed: false };
+			}
+			return original(command, args, opts);
+		});
+		const moveSocket = (name: string) => {
+			const sock = path.join(scratch, name);
+			fs.writeFileSync(sock, "");
+			fs.writeFileSync(meta, JSON.stringify({ transports: [{ kind: "unix", endpoint: sock }] }));
+			return sock;
+		};
+
+		const second = moveSocket("o2.sock");
+		expect(s.text(await s.run("echo one"))).toContain("one");
+		expect(probes).toBe(1);
+		expect(s.profile().filesystem.read_file ?? []).not.toContain(meta);
+		expect(JSON.stringify(s.profile())).not.toContain(second);
+
+		expect(s.text(await s.run("echo two"))).toContain("two");
+		expect(probes).toBe(1);
+
+		failProbes = false;
+		const third = moveSocket("o3.sock");
+		expect(s.text(await s.run("echo three"))).toContain("three");
+		expect(probes).toBe(2);
+		expect(s.profile().filesystem.unix_socket).toContain(third);
+		expect(s.profile().filesystem.read_file).toContain(meta);
+
+		// A pass clears the memory: the once-rejected grant is probed again instead of keeping the old one.
+		failProbes = true;
+		expect(moveSocket("o2.sock")).toBe(second);
+		expect(s.text(await s.run("echo four"))).toContain("four");
+		expect(probes).toBe(3);
+		expect(JSON.stringify(s.profile())).not.toContain(third);
+		expect(s.profile().filesystem.read_file ?? []).not.toContain(meta);
+	});
+
+	it("treats a probe that cannot run as a rejection and keeps bash working", async () => {
+		installFakeNono();
+		const { meta } = orcaRuntime();
+		const s = setup();
+		await s.start();
+		const original = s.fake.exec;
+		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
+			if (command === "/bin/bash") throw new Error("spawn failed");
+			return original(command, args, opts);
+		});
+		const sock = path.join(scratch, "o5.sock");
+		fs.writeFileSync(sock, "");
+		fs.writeFileSync(meta, JSON.stringify({ transports: [{ kind: "unix", endpoint: sock }] }));
+		expect(s.text(await s.run("echo alive"))).toContain("alive");
+		expect(s.profile().filesystem.read_file ?? []).not.toContain(meta);
+		expect(await s.sandboxReport()).toContain("Orca runtime: rejected by probe");
+	});
+
+	it("reports the orca command policy for a Linux lead", async () => {
+		installFakeNono();
+		const { meta } = orcaRuntime();
+		const data = path.dirname(meta);
+		fs.mkdirSync(path.join(data, "cli", "bin"), { recursive: true });
+		fs.writeFileSync(path.join(data, "cli", "bin", "orca"), "#!/bin/sh\n");
+		fs.mkdirSync(path.join(data, "orcad-artifacts", "linux-x64-glibc", "runtimes"), { recursive: true });
+		const s = setup();
+		await withPlatform("linux", () => s.start());
+		const sandbox = s.profile().platform_overrides.linux.command_policies.commands.orca.from.session.sandbox;
+		expect(sandbox.exec_paths).toEqual([path.join(data, "cli", "bin", "orca"), path.join(data, "orcad-artifacts", "linux-x64-glibc", "runtimes")]);
+		expect(await s.sandboxReport()).toContain(" + orca command policy)");
 	});
 });

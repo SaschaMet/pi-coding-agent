@@ -80,6 +80,8 @@ type State =
 			local?: PiLocalGrants;
 			docker: { ok: boolean; detail: string };
 			warnings: string[];
+			/** JSON of the Orca access a probe refused; not retried until the access changes. */
+			rejectedOrca?: string;
 	  };
 type Active = Extract<State, { kind: "active" }>;
 
@@ -88,6 +90,13 @@ const piLocalPath = defaultPiLocalPath;
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+function orcaSummary(s: Active): string {
+	const orca = s.input.orca;
+	if (!orca) return s.rejectedOrca ? "rejected by probe" : "none";
+	const socket = orca.socket ? ` + ${orca.socket}` : ", no socket";
+	return `lead (${orca.metadataFile}${socket}${orca.linuxCli ? " + orca command policy" : ""})`;
 }
 
 function blockedMessage(reason: string): string {
@@ -204,7 +213,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		label: "bash (sandboxed)",
 		promptGuidelines: [...(inner.promptGuidelines ?? []), GUIDELINE],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const current = refreshPointerLiterals(refreshOrcaAccess(checkProfileFile(await currentState(), ctx), ctx), ctx);
+			const current = refreshPointerLiterals(await refreshOrcaAccess(checkProfileFile(await currentState(), ctx), ctx), ctx);
 			if (current.kind === "blocked") throw new Error(blockedMessage(current.reason));
 			return counted(() => inner.execute(toolCallId, params, signal, onUpdate, ctx));
 		},
@@ -263,7 +272,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("user_bash", async (_event, ctx) => {
-		const current = refreshPointerLiterals(refreshOrcaAccess(checkProfileFile(await currentState(), ctx), ctx), ctx);
+		const current = refreshPointerLiterals(await refreshOrcaAccess(checkProfileFile(await currentState(), ctx), ctx), ctx);
 		if (current.kind === "off") return undefined;
 		if (current.kind === "active") return { operations: sandboxedOperations(current) };
 		const reason = current.kind === "blocked" ? current.reason : "sandbox not ready";
@@ -376,7 +385,9 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 
 		const runProbe = () => pi.exec("/bin/bash", ["-c", wrapCommand("true", profilePath, nonoPath)], { cwd: ctx.cwd, timeout: PROBE_TIMEOUT_MS });
 		let probe = await runProbe();
+		let rejectedOrca: string | undefined;
 		if (probe.code !== 0 && input.orca) {
+			rejectedOrca = JSON.stringify(input.orca);
 			// Orca may have died between resolving its socket and this probe, leaving a dead socket in the
 			// profile; retry once without the grant so the session still gets bash.
 			input = { ...input, orca: undefined };
@@ -409,6 +420,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			local,
 			docker,
 			warnings,
+			rejectedOrca,
 		};
 	}
 
@@ -451,7 +463,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 
 	// Orca restarting renames its socket and rewrites its metadata. Runs for every session shape
 	// because the pointer refresh above returns early outside a git checkout.
-	function refreshOrcaAccess(snapshot: State, ctx: ExtensionContext | undefined): State {
+	async function refreshOrcaAccess(snapshot: State, ctx: ExtensionContext | undefined): Promise<State> {
 		if (snapshot.kind !== "active") return snapshot;
 		let current: Active = snapshot;
 		if (state !== snapshot) {
@@ -459,11 +471,22 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			current = state;
 		}
 		const orca = orcaRuntimeAccess(process.env, current.cwd, os.homedir());
-		if (JSON.stringify(orca) === JSON.stringify(current.input.orca)) return current;
+		const key = JSON.stringify(orca);
+		if (key === JSON.stringify(current.input.orca)) return current;
+		if (orca && key === current.rejectedOrca) return current;
+		// Same rule as start: a grant nono refuses (or a probe that cannot run) is dropped so bash keeps
+		// working; only orca fails. A passing probe clears the memory, so a later rejection starts fresh.
+		const accepted = !orca || (await probeProfile(current, { ...current.input, orca }).catch(() => false));
+		// Other commands may have refreshed git rules or Orca access during the probe; build on the latest.
+		if (state !== current) {
+			if (state.kind !== "active" || state.profilePath !== current.profilePath) return blocked("sandbox is restarting");
+			current = state;
+		}
 		try {
-			const input = { ...current.input, orca };
+			const input = { ...current.input, orca: accepted ? orca : undefined };
+			const rejectedOrca = accepted ? (orca ? undefined : current.rejectedOrca) : key;
 			writeProfile(current.profilePath, current.base, input);
-			state = { ...current, input };
+			state = { ...current, input, rejectedOrca };
 			return state;
 		} catch (error) {
 			state = blocked(`cannot refresh Orca access: ${errorMessage(error)}`);
@@ -485,6 +508,18 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		state = blocked(`profile file missing: ${current.profilePath}; restart pi`);
 		if (ctx) report(ctx);
 		return state;
+	}
+
+	// A sibling file, so commands keep running on the live profile until the new one has passed.
+	async function probeProfile(active: Active, input: SessionProfileInput): Promise<boolean> {
+		const probePath = `${active.profilePath}.probe`;
+		try {
+			writeProfile(probePath, active.base, input);
+			const probe = await pi.exec("/bin/bash", ["-c", wrapCommand("true", probePath, active.nonoPath)], { cwd: active.cwd, timeout: PROBE_TIMEOUT_MS });
+			return probe.code === 0;
+		} finally {
+			fs.rmSync(probePath, { force: true });
+		}
 	}
 
 	function report(ctx: ExtensionContext): void {
@@ -537,7 +572,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 				`Profile: ${s.profilePath}`,
 				access === "none" ? `Project access: no project access (${s.accessReason ?? s.cwd})` : `Project access: read-write (${s.cwd})`,
 				`Unix sockets: ${s.input.sockets.join(", ") || "(none)"}`,
-				`Orca runtime: ${s.input.orca ? `lead (${s.input.orca.metadataFile}${s.input.orca.socket ? ` + ${s.input.orca.socket}` : ", no socket"})` : "none"}`,
+				`Orca runtime: ${orcaSummary(s)}`,
 				s.local ? `pi-local.json: loaded ${s.localFile}` : `pi-local.json: not present (${s.localFile})`,
 				...localPaths.map((p) => `  ${p}`),
 				s.docker.ok ? `Docker config: rendered (${s.docker.detail})` : `Docker config: not rendered: ${s.docker.detail}`,
