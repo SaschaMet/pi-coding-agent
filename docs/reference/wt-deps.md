@@ -16,6 +16,7 @@ Date: 2026-11-30. Goal: fewer new files per worktree. Microsoft Defender scans e
 
 ## Node adapter
 - Lockfile picks the manager: `package-lock.json` (npm ci), `pnpm-lock.yaml`, `bun.lock`/`bun.lockb`, `yarn.lock` v1. Two managers, or yarn berry: skipped.
+- Node is found on PATH, else in the newest `~/.nvm` version, Homebrew or `/usr/local` (agent and Orca setup shells are non-interactive and often lack nvm); if absent the adapter skips. Never keyed on an unknown node.
 - Key = sha256(lockfile + node major + platform) (+ manager name unless npm). Native addons differ per node major, so it is in the key.
 - Cases, in order: real `node_modules` → no-op. Link into our cache for this key → no-op. Link into our cache for another key → drop the link only. Foreign link → untouched.
 - Not shared (ensure mode runs the normal install; hook mode does nothing): `workspaces`, `pnpm-workspace.yaml`, `lerna.json`, `file:`/`link:`/`portal:`/`workspace:` dependencies. Reason: a workspace package is a link back into the checkout; a shared tree would import another checkout's source.
