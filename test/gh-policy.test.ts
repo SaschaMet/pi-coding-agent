@@ -199,6 +199,62 @@ describe("gh writes", () => {
 	});
 });
 
+// One gh account per GitHub owner: the guard picks the config folder from the repo the call targets.
+describe("gh account per owner", () => {
+	const none = () => parseAllowlist(JSON.stringify({ write: [] }));
+	const repoOf = (argv: string[]) => {
+		const d = checkGhArgs(argv, none);
+		if (!d.allow) throw new Error(d.reason);
+		return d.repo;
+	};
+
+	it("names the repo each allowed call targets, or none", () => {
+		expect(repoOf(["pr", "list", "-R", "GrueneErde/Shopware"])).toBe("grueneerde/shopware");
+		expect(repoOf(["repo", "view", "grueneerde/shopware"])).toBe("grueneerde/shopware");
+		expect(repoOf(["api", "repos/grueneerde/shopware/pulls/1"])).toBe("grueneerde/shopware");
+		expect(repoOf(["api", "/repos/grueneerde/shopware"])).toBe("grueneerde/shopware");
+		expect(repoOf(["api", "https://api.github.com/repos/grueneerde/shopware/pulls"])).toBe("grueneerde/shopware");
+		expect(repoOf(["api", "graphql", "-f", "query=query { viewer { login } }"])).toBeUndefined();
+		expect(repoOf(["api", "user"])).toBeUndefined();
+		expect(repoOf(["search", "prs", "x"])).toBeUndefined();
+	});
+
+	it("reads the owner -> gh config folder map, and rejects a bad one", () => {
+		const ok = parseAllowlist(JSON.stringify({ write: ["a/b"], ghConfig: { GrueneErde: "/x/shopware/.gh" } }));
+		expect(ok.ok && ok.ghConfig.get("grueneerde")).toBe("/x/shopware/.gh");
+		const plain = parseAllowlist(JSON.stringify({ write: [] }));
+		expect(plain.ok && plain.ghConfig.size).toBe(0);
+		// Only a folder named .gh: Pi's file tools refuse every .gh path, so the token stays out of their reach.
+		for (const ghConfig of [{ a: "rel/.gh" }, { "a b": "/x/.gh" }, ["/x/.gh"], { a: 1 }, "x", { a: "/x/gh-work" }, { a: "/x/.gh/" }]) {
+			expect(parseAllowlist(JSON.stringify({ write: [], ghConfig })).ok, JSON.stringify(ghConfig)).toBe(false);
+		}
+	});
+
+	// gh uses a URL's repo over -R, and GitHub may resolve `..`: the account must match the repo gh calls.
+	it("refuses calls whose real target could differ from the repo that picks the account", () => {
+		for (const argv of [
+			["pr", "view", "https://github.com/other/r/pull/1", "-R", "acme/x"],
+			["issue", "view", "https://github.com/other/r/issues/1", "-R", "acme/x"],
+			["api", "repos/acme/x/../../other/r"],
+			["api", "repos/acme/x/%2e%2e/other"],
+			["api", "repos//acme/x"],
+			["api", "repos/acme/x/{owner}"],
+			["api", "https://api.github.com/repos/acme/x/../../other/r"],
+		]) {
+			expect(checkGhArgs(argv, none).allow, argv.join(" ")).toBe(false);
+		}
+	});
+
+	it("sets GH_CONFIG_DIR only for a mapped owner", async () => {
+		const { ghConfigEnv } = await import("../.pi/security/gh-guard-cli.ts");
+		const list = parseAllowlist(JSON.stringify({ write: [], ghConfig: { grueneerde: "/x/.gh" } }));
+		expect(ghConfigEnv("grueneerde/shopware", list)).toEqual({ GH_CONFIG_DIR: "/x/.gh" });
+		expect(ghConfigEnv("saschamet/pi-coding-agent", list)).toEqual({});
+		expect(ghConfigEnv(undefined, list)).toEqual({});
+		expect(ghConfigEnv("grueneerde/shopware", { ok: false, reason: "broken" })).toEqual({});
+	});
+});
+
 describe("gh-guard-cli.ts and the launcher", () => {
 	it("refuses with exit 126 before running gh", () => {
 		const res = spawnSync(process.execPath, [cliPath, "--", "auth", "token"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: "/nonexistent-home" } });

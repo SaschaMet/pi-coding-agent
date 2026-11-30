@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readAllowlist } from "../.pi/security/git-write-allowlist.ts";
 import { defaultBaseProfilePath, defaultPiLocalPath, loadPiLocal } from "../.pi/extensions/lib/extension-helpers.ts";
 import {
 	buildSessionProfile,
@@ -16,6 +17,7 @@ import {
 	sessionSockets,
 	sshAgentAccess,
 	sshPublicKeys,
+	ghConfigDirs,
 	startFolderAccess,
 	tmpDotenvDir,
 } from "../.pi/extensions/lib/sandbox-bash.ts";
@@ -52,6 +54,7 @@ function main(): void {
 		realTmpdir: tmpDotenvDir(process.platform, canonicalPath(os.tmpdir()), canonicalPath(cwd)),
 		sshAgent: process.platform === "darwin" ? sshAgentAccess(process.env) : undefined,
 		sshPublicKeys: process.platform === "darwin" ? sshPublicKeys(home) : undefined,
+		ghConfigDirs: process.platform === "darwin" ? ghConfigDirs(readAllowlist(os.userInfo().homedir)).dirs : undefined,
 	};
 	const profile = buildSessionProfile(base, input);
 	// Only the guard command policies move to the staging copy; the session part stays as Pi renders it.
