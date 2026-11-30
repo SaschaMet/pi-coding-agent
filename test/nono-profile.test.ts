@@ -637,6 +637,17 @@ describe("scripts/git-guards-e2e.sh", () => {
 		expect(text.slice(deploy)).toMatch(/cp -p "\$REPO_ROOT\/\.pi\/\$f" "\$HOME\/\.pi\/agent\/\$f"/);
 	});
 
+	// docker-guard had the same node fstat abort; the script stages, checks and deploys it with the others.
+	it("checks docker-guard with redirected output through nono and deploys it only with the others", () => {
+		for (const check of ["DK1 docker version into a file", "DK2 docker ps into a file", "DK3 docker run --privileged refused", "DK4 docker refusal into a file"]) {
+			expect(text, check).toContain(`"${check}`);
+		}
+		expect(text).toMatch(/--render-docker-config --out "\$STAGE\/sandbox-run\/docker-config"/);
+		const deploy = text.slice(text.indexOf('if [ "$DEPLOY" = 1 ]'));
+		expect(deploy).toContain("bin/docker-guard");
+		expect(deploy).toContain("security/docker-guard-cli.ts");
+	});
+
 	it("probes writes only where nothing can change: dry-run pushes, issue 999999999, a missing branch or repo", () => {
 		expect(text).not.toMatch(/issue comment 1 /);
 		expect(text).not.toMatch(/issues\/1\//);

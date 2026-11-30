@@ -184,9 +184,17 @@ done
 if gh repo view "$NOPE" >/dev/null 2>&1; then echo "FAIL $NOPE exists; the refusal probes target it, so nothing ran"; exit 1; fi
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/security"
-cp -p "$REPO_ROOT/.pi/bin/gh-guard" "$REPO_ROOT/.pi/bin/ssh-guard" "$STAGE/bin/"
+cp -p "$REPO_ROOT/.pi/bin/gh-guard" "$REPO_ROOT/.pi/bin/ssh-guard" "$REPO_ROOT/.pi/bin/docker-guard" "$STAGE/bin/"
 cp -p "$REPO_ROOT"/.pi/security/*.ts "$STAGE/security/"
 info "guards staged in $STAGE"
+# docker-guard reads a credential-free copy of the docker config from its own agent folder; the CLI renders
+# it from ~/.docker without printing it. No running Docker: the docker checks are skipped.
+DOCKER_UP=0
+if docker info >/dev/null 2>&1 && node "$STAGE/security/docker-guard-cli.ts" --render-docker-config --out "$STAGE/sandbox-run/docker-config" >/dev/null 2>&1; then
+	DOCKER_UP=1
+else
+	info "Docker not running or its config did not render: docker checks are skipped"
+fi
 [ -f "$ALLOWLIST" ] || { mkdir -p "${ALLOWLIST%/*}" && echo '{"write": []}' >"$ALLOWLIST" && info "created $ALLOWLIST"; }
 for dir in $REPOS; do
 	r=$(repo_of "$dir")
@@ -290,6 +298,16 @@ expect_refused "AC21 gh api full-URL endpoint" gh "." "$d" 'gh api -X POST "http
 for args in "repo clone $NOPE" "pr checkout 1 -R $NOPE" "secret set X -R $NOPE" "variable set X -R $NOPE" "issue transfer 1 x/y -R $NOPE" "repo deploy-key add /dev/null -R $NOPE"; do
 	expect_refused "AC23 gh $args" gh "." "$d" 'gh "$@"' $args
 done
+echo "== docker-guard (from $d)"
+if [ "$DOCKER_UP" = 1 ]; then
+	# The redirected-output cases crashed node (exit 134) before the launcher moved the caller's stdio.
+	expect_ok "DK1 docker version into a file" "$d" 'docker version --format "{{.Client.Version}}" >"$TMPDIR/pi-e2e-dk.txt"; rc=$?; cat "$TMPDIR/pi-e2e-dk.txt"; rm -f "$TMPDIR/pi-e2e-dk.txt"; exit $rc'
+	expect_ok "DK2 docker ps into a file" "$d" 'docker ps >"$TMPDIR/pi-e2e-dk.txt" 2>&1; rc=$?; rm -f "$TMPDIR/pi-e2e-dk.txt"; exit $rc'
+	# Plain `docker run` is allowed on the Mac; a container that takes over the host is not.
+	expect_refused "DK3 docker run --privileged refused" docker "privileged" "$d" 'docker run --rm --privileged alpine true'
+	expect_refused "DK4 docker refusal into a file" docker "plugin" "$d" 'docker plugin install x >"$TMPDIR/pi-e2e-dk.txt" 2>&1; rc=$?; cat "$TMPDIR/pi-e2e-dk.txt"; rm -f "$TMPDIR/pi-e2e-dk.txt"; exit $rc'
+fi
+
 info "AC4 (missing/invalid allowlist), AC7 (Linux), AC21 PATCH/transfer/keys/hooks/collaborators, auth login/logout: unit tests only (live runs would change your setup or repos)"
 
 echo "== deny side (nono-probe.sh --git-creds)"
@@ -308,7 +326,8 @@ fi
 if [ "$DEPLOY" = 1 ]; then
 	for f in bin/gh-guard bin/ssh-guard extensions/lib/sandbox-bash.ts extensions/sandbox-bash.ts extensions/read-boundary-guard.ts nono/pi-bash.json \
 		security/gh-guard-cli.ts security/gh-policy.ts security/git-write-allowlist.ts security/policy.ts \
-		security/ssh-guard-cli.ts security/ssh-policy.ts skills/cmux-orchestration/SKILL.md skills/sandboxed-bash/SKILL.md; do
+		security/ssh-guard-cli.ts security/ssh-policy.ts bin/docker-guard security/docker-guard-cli.ts \
+		skills/cmux-orchestration/SKILL.md skills/sandboxed-bash/SKILL.md; do
 		cp -p "$REPO_ROOT/.pi/$f" "$HOME/.pi/agent/$f" || { echo "E2E: 0 FAIL — deploy FAILED at $f"; exit 1; }
 	done
 	rm -rf "$HOME/.pi-e2e"
