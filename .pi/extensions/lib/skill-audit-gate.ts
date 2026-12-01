@@ -965,8 +965,8 @@ const SKILL_ROOT_MARKERS = [
 
 // Review F9: a token under npm/node_modules that resolves outside every root is package
 // code (dist files, manifests) the package-patch workflow and reviews must read. The
-// marker still fails closed for globs; skill-dir markers keep the escape refusal.
-const ESCAPE_MARKERS = SKILL_ROOT_MARKERS.filter((marker) => marker !== "npm/node_modules");
+// marker still fails closed for globs; skill-dir markers keep the escape refusal, and
+// review 2 L2 carves the audit-folder marker out for the read-only git/cat allowlist.
 
 /** Splits on whitespace and strips quote pairs, so quoted paths still surface as tokens. */
 export function tokenizeCommand(command: string): string[] {
@@ -983,17 +983,37 @@ function stripShellNoise(token: string): string {
 		.replace(/[;,|&]+$/, "");
 }
 
+/** Any shell metacharacter disqualifies the read-only allowlist: only a single,
+ * plain command may name the ledger folder (review 2 L2). */
+const SHELL_METACHARS = /[;&|<>`]|\$\(/;
+
+/**
+ * L2 (review 2): `git add|diff|status|log|show` and `cat` need to name the ledger
+ * folder (F9 — the ledger is readable and committable by git); every write-shaped or
+ * compound form stays refused. `git add` stages bytes without modifying them.
+ */
+function readOnlyLedgerCommand(command: string): boolean {
+	if (SHELL_METACHARS.test(command)) return false;
+	const tokens = tokenizeCommand(command);
+	const first = tokens[0];
+	if (first === undefined) return false;
+	if (first === "cat") return true;
+	return first === "git" && ["add", "diff", "status", "log", "show"].includes(tokens[1] ?? "");
+}
+
 /**
  * One bash command, one verdict. Every token is resolved against the session cwd and
  * classified, so paths reach the gate through symlinks or a custom agent dir even without
  * a literal marker. Markers still decide the two fail-closed rules: a glob that names a
  * skill root cannot be resolved, and a marker token that escapes every root is refused.
- * The ledger and skill-import.json are untouchable from bash (AC10, M4). No
+ * The ledger and skill-import.json are untouchable from bash (AC10, M4), except for a
+ * single read-only git or cat command naming the ledger folder (L2). No
  * ancestor-content check runs here (review 2 M5): it blocked repo-wide read-only
  * commands like `git add .` while rg / git grep slipped past anyway — a documented
  * residual; the grep tool keeps the content rule.
  */
 export function bashCommandReason(state: GateState, command: string): string | undefined {
+	const ledgerReadable = readOnlyLedgerCommand(command);
 	for (const rawToken of tokenizeCommand(command)) {
 		const token = toPosix(rawToken);
 		const hasMarker = SKILL_ROOT_MARKERS.some((marker) => token.includes(marker));
@@ -1003,7 +1023,7 @@ export function bashCommandReason(state: GateState, command: string): string | u
 		const cleaned = stripShellNoise(token);
 		if (cleaned === "") continue;
 		const resolved = resolveInputPath(cleaned, state.repoRoot);
-		if (isProtectedAuditPath(state, resolved)) {
+		if (!ledgerReadable && isProtectedAuditPath(state, resolved)) {
 			return `bash token '${rawToken}' reaches the skill-audit trust folder; it is written by ${STANDALONE_PLACES[0]} only`;
 		}
 		const cls = classifyInState(state, resolved);
@@ -1017,7 +1037,12 @@ export function bashCommandReason(state: GateState, command: string): string | u
 			const verdict = verifyRootChildren(state, cls.root);
 			if (!verdict.ok) return verdict.reason;
 		} else if (cls.kind === "outside") {
-			if (ESCAPE_MARKERS.some((marker) => token.includes(marker))) {
+			const markers = SKILL_ROOT_MARKERS.filter((marker) => token.includes(marker));
+			// npm/node_modules markers stay allowed (F9 package code); the rest escape-
+			// fail-closed — unless a read-only git/cat command names only the ledger folder (L2).
+			const escaped = markers.filter((marker) => marker !== "npm/node_modules");
+			const ledgerOnly = escaped.length > 0 && escaped.every((marker) => marker === ".pi/skill-audit");
+			if (escaped.length > 0 && !(ledgerReadable && ledgerOnly)) {
 				return `bash token '${rawToken}' names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
 			}
 		}

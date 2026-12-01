@@ -1035,7 +1035,6 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 			"mv .pi/skill-audit x",
 			"ln -s /tmp/f .pi/skill-audit",
 			"rm .pi/skill-audit/ledger.json.lock",
-			`cat ${projectLedgerPath(repo)}`,
 		]) {
 			const result = await toolCall(pi, "bash", { command: target }, ctx);
 			expect(result?.block, target).toBe(true);
@@ -1044,9 +1043,11 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		expect(caseEdit?.block).toBe(true);
 		const folderWrite = await toolCall(pi, "write", { path: path.join(repo, ".pi", "skill-audit"), content: "x" }, ctx);
 		expect(folderWrite?.block).toBe(true);
-		// Reading the ledger does no harm (F9): verdicts are reported to the model anyway.
+		// Reading the ledger does no harm (F9, L2): verdicts are reported to the model
+		// anyway, and a single cat or read-only git command may name the folder.
 		const readLedger = await toolCall(pi, "read", { path: projectLedgerPath(repo) }, ctx);
 		expect(readLedger).toBeUndefined();
+		expect(await toolCall(pi, "bash", { command: `cat ${projectLedgerPath(repo)}` }, ctx)).toBeUndefined();
 		// M4: skill-import.json decides which ledger counts — a write that rewrites it
 		// can promote a repo's own forged ledger, so it is protected like the folder.
 		const configWrite = await toolCall(pi, "write", { path: path.join(agentDir, "skill-import.json"), content: "{\"libraryRepo\":\"/tmp\"}" }, ctx);
@@ -1412,6 +1413,45 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 			expect(exploded?.block).toBe(true);
 			expect(exploded?.reason).toContain("loader exploded");
 		});
+	});
+
+	it("L2: single read-only git commands and cat may name the ledger folder", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const command of [
+			"git add .pi/skill-audit/ledger.json",
+			"git diff -- .pi/skill-audit",
+			"git status",
+			"git log",
+			"git show HEAD:.pi/skill-audit/ledger.json",
+			"cat .pi/skill-audit/ledger.json",
+		]) {
+			expect(await toolCall(pi, "bash", { command }, ctx), command).toBeUndefined();
+		}
+		// Anything compound or redirected keeps the refusal.
+		for (const command of [
+			"cat .pi/skill-audit/ledger.json; touch x",
+			"git add .pi/skill-audit/ledger.json && echo done",
+			"git diff -- .pi/skill-audit > out.txt",
+			"cat .pi/skill-audit/ledger.json | grep key",
+			"echo $(cat .pi/skill-audit/ledger.json)",
+		]) {
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block, command).toBe(true);
+		}
+		// Every other ledger write stays refused (write tool, redirections, removal).
+		for (const command of [
+			"echo x > .pi/skill-audit/ledger.json",
+			"touch .pi/skill-audit/other.json",
+			"rm .pi/skill-audit/ledger.json.lock",
+			"mv .pi/skill-audit x",
+		]) {
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block, command).toBe(true);
+		}
+		// The allowlist is about the ledger: an unaudited skill folder still blocks.
+		const skillBlock = await toolCall(pi, "bash", { command: "git add .pi/skills/unaudited" }, ctx);
+		expect(skillBlock?.block).toBe(true);
 	});
 
 	it("tools without path arguments and unknown tools pass", async () => {
