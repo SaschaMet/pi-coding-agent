@@ -14,7 +14,7 @@ import {
 	treeHash,
 } from "../.pi/extensions/lib/skill-import.ts";
 import {
-	auditExemption,
+	auditTurnActive,
 	hashSkillFolder,
 	loadGateState,
 	verifySkill,
@@ -81,10 +81,12 @@ function setup(overrides: Overrides = {}) {
 	const notifications: string[] = [];
 	const confirm = vi.fn(overrides.confirm ?? (async () => true));
 	const input = vi.fn(overrides.input ?? (async () => undefined));
+	const sessionManager: object = {};
 	const ctx = {
 		cwd,
 		hasUI: overrides.hasUI ?? true,
 		isIdle: () => overrides.idle ?? true,
+		sessionManager,
 		ui: {
 			notify: (message: string) => {
 				notifications.push(message);
@@ -168,6 +170,17 @@ afterEach(() => {
 });
 
 describe("skill-import: staging and audit start", () => {
+	it("install registers the audit turn for the command's session only (F1)", async () => {
+		makeDemo();
+		const env = setup();
+		await run(env, demo);
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(true);
+		// Another session in the same process never inherits the turn.
+		expect(auditTurnActive({})).toBe(false);
+		await settle(env, "Verdict: PASS");
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(false);
+	});
+
 	it("stages byte-identical copies, skips .git, leaves the source alone, sends one message", async () => {
 		makeDemo();
 		const mtimes = () =>
@@ -751,7 +764,7 @@ describe("skill-import: reaudit", () => {
 		expect(env.pi.sentUserMessages[0]).toContain(dir);
 		expect(env.pi.sentUserMessages[0]).toContain(currentHash);
 		expect((env.pi as any).activeTools).toEqual(["read", "grep", "find", "ls"]);
-		expect(auditExemption().active).toBe(true);
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(true);
 		await settle(env, "Report\nVerdict: PASS");
 
 		expect(env.confirm).toHaveBeenCalledTimes(1);
@@ -776,7 +789,7 @@ describe("skill-import: reaudit", () => {
 		expect((env.pi as any).activeTools).toEqual(["read", "bash", "write", "edit", "grep", "find", "ls"]);
 		// AC15: the skill loads again.
 		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), dir).ok).toBe(true);
-		expect(auditExemption().active).toBe(false);
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(false);
 	});
 
 	it("reaudit refuses when the folder changed after the audit", async () => {
@@ -798,7 +811,7 @@ describe("skill-import: reaudit", () => {
 		expect(ledger[0].treeSha256).toBe(staleHash);
 		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), dir).ok).toBe(false);
 		expect((env.pi as any).activeTools).toEqual(["read", "bash", "write", "edit", "grep", "find", "ls"]);
-		expect(auditExemption().active).toBe(false);
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(false);
 		expect(env.confirm).toHaveBeenCalledTimes(1);
 	});
 
@@ -852,11 +865,13 @@ describe("skill-import: reaudit", () => {
 		skillImportExtension(pi as any);
 		const notifications: string[] = [];
 		const confirm = vi.fn(async () => true);
+		const sessionManager: object = {};
 		const ctx = {
 			cwd,
 			hasUI: true,
 			mode: "tui",
 			isIdle: () => true,
+			sessionManager,
 			ui: {
 				notify: (message: string) => notifications.push(message),
 				confirm,
@@ -864,8 +879,8 @@ describe("skill-import: reaudit", () => {
 			},
 		};
 		await (pi as any).commands.get("skill-import")!.handler("--reaudit demo-skill", ctx);
-		// Set directly, before any prompt-text recognition could run.
-		expect(auditExemption().active).toBe(true);
+		// Registered at command time, bound to this session only.
+		expect(auditTurnActive(sessionManager)).toBe(true);
 
 		const during: unknown[] = [];
 		for (const handler of pi.handlers.get("tool_call") ?? []) {
@@ -892,7 +907,7 @@ describe("skill-import: reaudit", () => {
 
 		for (const handler of pi.handlers.get("message_end") ?? []) await handler(assistant("Verdict: PASS"), ctx);
 		for (const handler of pi.handlers.get("agent_settled") ?? []) await handler({ aborted: false }, ctx);
-		expect(auditExemption().active).toBe(false);
+		expect(auditTurnActive(sessionManager)).toBe(false);
 
 		const other = path.join(cwd, ".pi", "skills", "other");
 		write(path.join(other, "SKILL.md"), skillMdFor("other"));
@@ -947,7 +962,7 @@ describe("skill-import: audit-all", () => {
 		expect(env.pi.sentUserMessages).toHaveLength(1);
 		expect(env.pi.sentUserMessages[0]).toContain(alpha);
 		expect((env.pi as any).activeTools).toEqual(["read", "grep", "find", "ls"]);
-		expect(auditExemption().active).toBe(true);
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(true);
 		await turn(env, "Report\nVerdict: PASS");
 		expect(env.pi.sentUserMessages).toHaveLength(2);
 		expect(env.pi.sentUserMessages[1]).toContain(blocked);
@@ -972,7 +987,7 @@ describe("skill-import: audit-all", () => {
 		expect(verifySkill(state, alpha).ok).toBe(true);
 		expect(verifySkill(state, blocked).ok).toBe(false);
 		expect((env.pi as any).activeTools).toEqual(["read", "bash", "write", "edit", "grep", "find", "ls"]);
-		expect(auditExemption().active).toBe(false);
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(false);
 	});
 
 	it("audit-all: identical bytes reuse verdict", async () => {
@@ -1006,7 +1021,7 @@ describe("skill-import: audit-all", () => {
 		expect(env.confirm).toHaveBeenCalledTimes(1);
 		expect(fs.existsSync(path.join(cwd, ".pi", "skill-audit"))).toBe(false);
 		expect((env.pi as any).activeTools).toEqual(["read", "bash", "write", "edit", "grep", "find", "ls"]);
-		expect(auditExemption().active).toBe(false);
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(false);
 		expect(env.notifications.at(-1)).toContain("declined");
 		expect(env.notifications.join("\n")).toContain("nothing written");
 	});
@@ -1021,7 +1036,7 @@ describe("skill-import: audit-all", () => {
 		expect(env.confirm).not.toHaveBeenCalled();
 		expect(fs.existsSync(path.join(cwd, ".pi", "skill-audit"))).toBe(false);
 		expect((env.pi as any).activeTools).toEqual(["read", "bash", "write", "edit", "grep", "find", "ls"]);
-		expect(auditExemption().active).toBe(false);
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(false);
 		expect(env.notifications.at(-1)).toContain("aborted");
 	});
 
@@ -1069,7 +1084,7 @@ describe("skill-import: audit-all", () => {
 		expect(text).toMatch(/unparsable|unreadable/);
 		expect(env.pi.sentUserMessages).toHaveLength(0);
 		expect(env.setActiveTools).not.toHaveBeenCalled();
-		expect(auditExemption().active).toBe(false);
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(false);
 	});
 });
 

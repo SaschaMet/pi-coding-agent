@@ -35,7 +35,7 @@ import {
     type Verdict,
 } from "./lib/skill-import.ts";
 import {
-    auditExemption,
+    endAuditTurn,
     hashSkillFile,
     hashSkillFolder,
     ledgerKeyOf,
@@ -43,6 +43,7 @@ import {
     loadLedger,
     projectLedgerPath,
     skillRoots,
+    startAuditTurn as registerAuditTurn,
     upsertLedgerEntries,
     verifyPath,
     type LedgerEntry,
@@ -74,6 +75,8 @@ type PendingImport = {
     libraryRepo: string;
     /** Tool list to put back; set only while the audit turn runs with the narrowed set. */
     savedTools: string[] | undefined;
+    /** The session that owns this import; the audit-turn exemption is bound to it (F1). */
+    session: object | undefined;
     auditing: boolean;
     auditPrompt: string;
     /** True once the runtime reports the run that carries `auditPrompt`. */
@@ -230,8 +233,16 @@ export default function skillImport(pi: ExtensionAPI): void {
         }
     };
 
+    // The session that owns the running audit turn; the exemption is bound to it (F1).
+    let auditSession: object | undefined;
+
     const clearAuditExemption = (): void => {
-        auditExemption().active = false;
+        // Callers clear `pending` first, so the session is kept here: ending the turn
+        // disarms only the session that started it, never another session's reads.
+        if (auditSession !== undefined) {
+            endAuditTurn(auditSession);
+            auditSession = undefined;
+        }
     };
 
     const discardPending = (): void => {
@@ -255,9 +266,6 @@ export default function skillImport(pi: ExtensionAPI): void {
         if (!pending?.auditing) return;
         if (event.messageType === "user" && event.prompt === pending.auditPrompt) {
             pending.auditStarted = true;
-            // Set directly, the moment the turn starts: the audit turn is exempt even
-            // before the gate's own prompt-text recognition could run.
-            auditExemption().active = true;
             return;
         }
         if (!pending.auditStarted) {
@@ -279,12 +287,15 @@ export default function skillImport(pi: ExtensionAPI): void {
         ctx.ui.notify(`skill-import rejected: ${reason}`, "warning");
     };
 
-    /** One read-only audit turn: narrowed tools, the shared exemption, the prompt. */
+    /** One read-only audit turn: narrowed tools, the session-bound exemption, the prompt. */
     const startAuditTurn = (current: PendingImport, prompt: string): void => {
         current.auditPrompt = prompt;
         current.auditStarted = false;
         current.assistantText = "";
-        auditExemption().active = true;
+        if (current.session !== undefined) {
+            registerAuditTurn(current.session, prompt);
+            auditSession = current.session;
+        }
         pi.sendUserMessage(prompt);
     };
 
@@ -698,6 +709,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                     mode: { kind: "reaudit", subject },
                     libraryRepo,
                     savedTools: [...pi.getActiveTools()],
+                    session: ctx.sessionManager,
                     auditing: false,
                     auditPrompt: "",
                     auditStarted: false,
@@ -730,6 +742,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                     mode: run,
                     libraryRepo,
                     savedTools: [...pi.getActiveTools()],
+                    session: ctx.sessionManager,
                     auditing: false,
                     auditPrompt: "",
                     auditStarted: false,
@@ -787,6 +800,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                 mode: { kind: "install", staged, target: parsed.target, source, commit: provenance.commit },
                 libraryRepo,
                 savedTools: [...pi.getActiveTools()],
+                session: ctx.sessionManager,
                 auditing: false,
                 auditPrompt,
                 auditStarted: false,
@@ -794,7 +808,9 @@ export default function skillImport(pi: ExtensionAPI): void {
             };
             pi.setActiveTools([...auditTools]);
             pending.auditing = true;
-            pi.sendUserMessage(auditPrompt);
+            // Install mode goes through the same session-bound registration (review F1):
+            // a bare sendUserMessage here would leave the audit turn unregistered.
+            startAuditTurn(pending, auditPrompt);
         },
     });
 }

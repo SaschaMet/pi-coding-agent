@@ -764,41 +764,46 @@ export function bashCommandReason(state: GateState, command: string): string | u
 	return undefined;
 }
 
-// --- Audit-turn exemption (AC11) -----------------------------------------------
+// --- Audit-turn exemption (AC11, review F1/F8) --------------------------------
 
-const AUDIT_EXEMPTION_KEY = Symbol.for("pi.extensions.skill-audit-gate.audit-exemption");
+const AUDIT_TURNS_KEY = Symbol.for("pi.extensions.skill-audit-gate.audit-turns");
 
-export type AuditExemption = { active: boolean };
+export type AuditTurns = WeakMap<object, { prompt: string }>;
 
 /**
- * Shared in-process marker for an active `/skill-import` audit turn, keyed with
- * `Symbol.for` like skill-import's registration guard so any module in this process
- * reads and writes the same object. The gate sets it when it recognizes the audit
- * prompt; the `/skill-import` rework may set it directly. Process-wide on purpose: the
- * audit turn narrows tools to read/grep/find/ls, so no subagent session can run beside
- * it, and `agent_settled`/`session_start` always clear it.
+ * The sessions holding an active `/skill-import` audit turn, keyed by the session
+ * manager object. Shared through `Symbol.for` like the registration guards so
+ * skill-import and the gate agree on one registry per process. Only skill-import
+ * writes it (`startAuditTurn`); a pi-subagents child owns a different session
+ * manager and never inherits a turn, whatever prompt text it carries.
  */
-export function auditExemption(): AuditExemption {
+export function auditTurns(): AuditTurns {
 	const holder = globalThis as Record<PropertyKey, unknown>;
-	const existing = holder[AUDIT_EXEMPTION_KEY];
-	if (existing !== null && typeof existing === "object" && "active" in (existing as object)) {
-		return existing as AuditExemption;
-	}
-	const created: AuditExemption = { active: false };
-	holder[AUDIT_EXEMPTION_KEY] = created;
+	const existing = holder[AUDIT_TURNS_KEY];
+	if (existing instanceof WeakMap) return existing as AuditTurns;
+	const created: AuditTurns = new WeakMap();
+	holder[AUDIT_TURNS_KEY] = created;
 	return created;
 }
 
-/**
- * Recognizes the audit prompts `/skill-import` sends — staged imports and in-place
- * re-audit/audit-all turns — independent of name, folder, or tree hash.
- */
-export function looksLikeAuditPrompt(text: string): boolean {
-	const head =
-		text.startsWith('Audit the staged skill "') || text.startsWith('Audit the installed skill "');
-	if (!head) return false;
-	const runLine =
-		text.includes("\nRun the skill-audit skill on the staging folder.\n") ||
-		text.includes("\nRun the skill-audit skill on the skill folder.\n");
-	return runLine && text.includes("\nYou have read-only tools (read, grep, find, ls) for this turn.\n");
+/** Registers one audit turn for one session; the gate matches `event.prompt` against it. */
+export function startAuditTurn(session: object, prompt: string): void {
+	auditTurns().set(session, { prompt });
+}
+
+/** Ends the audit turn for one session: settle, abort, reject, session_start. */
+export function endAuditTurn(session: object): void {
+	auditTurns().delete(session);
+}
+
+/** Whether tool calls in this session run under the audit-turn read exemption. */
+export function auditTurnActive(session: object | undefined): boolean {
+	return session !== undefined && auditTurns().has(session);
+}
+
+/** The prompt filter's check: this exact prompt starts this session's registered turn. */
+export function auditTurnPromptMatches(session: object | undefined, prompt: string): boolean {
+	if (session === undefined) return false;
+	const entry = auditTurns().get(session);
+	return entry !== undefined && entry.prompt === prompt;
 }

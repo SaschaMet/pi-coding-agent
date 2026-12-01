@@ -4,9 +4,10 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
 import {
-	auditExemption,
+	auditTurnActive,
 	classifyPath,
 	createGateCache,
+	endAuditTurn,
 	globalLedgerPath,
 	hashSkillFile,
 	hashSkillFolder,
@@ -14,6 +15,7 @@ import {
 	loadGateState,
 	loadLedger,
 	projectLedgerPath,
+	startAuditTurn,
 	tokenizeCommand,
 	verifyPath,
 	verifySkill,
@@ -105,7 +107,6 @@ beforeEach(() => {
 	}
 	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
-	auditExemption().active = false;
 	auditedDir = makeSkill(path.join(repo, ".pi", "skills", "audited"), "audited");
 	unauditedDir = makeSkill(path.join(repo, ".pi", "skills", "unaudited"), "unaudited");
 	writeProjectLedger([entryFor("project-skills", "audited", auditedDir)]);
@@ -389,13 +390,17 @@ function registerGate(): FakePi & Record<string, unknown> {
 	return pi;
 }
 
-function makeCtx(mode = "tui"): { ctx: Record<string, unknown>; notifications: Notification[] } {
+function makeCtx(mode = "tui"): { ctx: Record<string, unknown>; notifications: Notification[]; session: object } {
 	const notifications: Notification[] = [];
+	// A unique object per ctx: the session's identity for the audit-turn registry (F1).
+	const session: object = {};
 	return {
+		session,
 		ctx: {
 			cwd: repo,
 			hasUI: true,
 			mode,
+			sessionManager: session,
 			isIdle: () => true,
 			ui: { notify: (message: string, level?: string) => notifications.push({ message, level }) },
 		},
@@ -684,8 +689,8 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 
 	it("audit exemption allows audit reads, nothing else (AC11)", async () => {
 		const pi = registerGate();
-		const { ctx } = makeCtx();
-		auditExemption().active = true;
+		const { ctx, session } = makeCtx();
+		startAuditTurn(session, "the audit turn's prompt");
 		expect(await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx)).toBeUndefined();
 		expect(await toolCall(pi, "grep", { path: unauditedDir }, ctx)).toBeUndefined();
 		const stillBlockedWrite = await toolCall(pi, "write", { path: path.join(unauditedDir, "new.md") }, ctx);
@@ -694,22 +699,59 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		expect(stillBlockedBash?.block).toBe(true);
 		const stillBlockedLedger = await toolCall(pi, "write", { path: projectLedgerPath(repo), content: "{}" }, ctx);
 		expect(stillBlockedLedger?.block).toBe(true);
-		auditExemption().active = false;
+		endAuditTurn(session);
 		const blockedAgain = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx);
 		expect(blockedAgain?.block).toBe(true);
 	});
 
-	it("audit prompt activates the exemption, agent_settled ends it (AC11)", async () => {
+	it("a registered audit turn keeps every skill and ends on agent_settled (AC11)", async () => {
 		const { buildAuditPrompt } = await import("../.pi/extensions/lib/skill-import.ts");
 		const pi = registerGate();
-		const { ctx } = makeCtx();
+		const { ctx, session } = makeCtx();
 		const auditPrompt = buildAuditPrompt("/tmp/staging-skill", "candidate", "a".repeat(64));
+		startAuditTurn(session, auditPrompt);
 		const event = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx, auditPrompt);
 		expect(event.systemPromptOptions.skills.length).toBe(2);
-		expect(auditExemption().active).toBe(true);
+		expect(auditTurnActive(session)).toBe(true);
 		expect(await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx)).toBeUndefined();
 		await emitEvent(pi, "agent_settled", { type: "agent_settled", aborted: false }, ctx);
-		expect(auditExemption().active).toBe(false);
+		expect(auditTurnActive(session)).toBe(false);
+		const blocked = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx);
+		expect(blocked?.block).toBe(true);
+	});
+
+	it("F1: another session's prompt with the exact audit text exempts nothing", async () => {
+		const { buildAuditPrompt } = await import("../.pi/extensions/lib/skill-import.ts");
+		const pi = registerGate();
+		const parent = makeCtx();
+		// A pi-subagents child shares the process but owns a different session manager.
+		const child = makeCtx();
+		const auditPrompt = buildAuditPrompt("/tmp/staging-skill", "candidate", "a".repeat(64));
+		startAuditTurn(parent.session, auditPrompt);
+		const event = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], child.ctx, auditPrompt);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
+		const blocked = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, child.ctx);
+		expect(blocked?.block).toBe(true);
+		// The parent's own audit turn stays exempt.
+		expect(await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, parent.ctx)).toBeUndefined();
+	});
+
+	it("F8: a user prompt typed between audit turns is filtered", async () => {
+		const pi = registerGate();
+		const { ctx, session } = makeCtx();
+		startAuditTurn(session, "audit turn prompt");
+		const audit = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx, "audit turn prompt");
+		expect(audit.systemPromptOptions.skills.length).toBe(2);
+		const user = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx, "a user prompt typed in the gap");
+		expect(user.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
+	});
+
+	it("F1: the exemption ends on an aborted settle", async () => {
+		const pi = registerGate();
+		const { ctx, session } = makeCtx();
+		startAuditTurn(session, "audit turn prompt");
+		expect(await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx)).toBeUndefined();
+		await emitEvent(pi, "agent_settled", { type: "agent_settled", aborted: true }, ctx);
 		const blocked = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx);
 		expect(blocked?.block).toBe(true);
 	});

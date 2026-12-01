@@ -9,12 +9,13 @@ import {
 import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
 import { NAME_PATTERN } from "./lib/skill-import.ts";
 import {
-	auditExemption,
+	auditTurnActive,
+	auditTurnPromptMatches,
 	bashCommandReason,
 	createGateCache,
+	endAuditTurn,
 	isLedgerPath,
 	loadGateState,
-	looksLikeAuditPrompt,
 	verifyPath,
 	verifySkillByName,
 	type GateState,
@@ -60,24 +61,17 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	const stateFor = (ctx: ExtensionContext): GateState =>
 		loadGateState(ctx.cwd, agentDir, os.homedir(), cache);
 
-	pi.on("session_start", async () => {
+	pi.on("session_start", async (_event, ctx: ExtensionContext) => {
 		notified = false;
-		// The shared audit-turn marker is process-wide; an explicit reset keeps a stale
-		// marker from disarming a fresh session.
-		auditExemption().active = false;
+		// A session boundary ends any audit turn registered for that session (F1).
+		if (ctx.sessionManager !== undefined) endAuditTurn(ctx.sessionManager);
 	});
 
 	pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
 		try {
-			if (event.messageType === "user" && looksLikeAuditPrompt(event.prompt)) {
-				// /skill-import's audit turn (read-only tools): the audit must be able to read
-				// the skill-audit skill and the folders under audit. Ends on agent_settled.
-				auditExemption().active = true;
-				return;
-			}
-			if (auditExemption().active) {
-				// /skill-import set the shared marker directly (reaudit / audit-all turns): the
-				// audit turn must see every skill, including an unaudited skill-audit itself.
+			if (event.messageType === "user" && auditTurnPromptMatches(ctx.sessionManager, event.prompt)) {
+				// /skill-import registered this exact prompt for this session (read-only tools):
+				// the audit must see every skill, including an unaudited skill-audit itself (AC11, F1).
 				return;
 			}
 			const state = stateFor(ctx);
@@ -124,9 +118,10 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("agent_settled", async () => {
-		// The audit turn ends with the run, whatever its outcome (AC11).
-		auditExemption().active = false;
+	pi.on("agent_settled", async (_event, ctx: ExtensionContext) => {
+		// The audit turn ends with the run, whatever its outcome (AC11); only this session's
+		// turn is touched, so a child session never disarms a parent's or its own (F1).
+		if (ctx.sessionManager !== undefined) endAuditTurn(ctx.sessionManager);
 	});
 
 	pi.on("tool_call", async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
@@ -149,8 +144,8 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 					reason: `skill-audit-gate: ${resolved} is the skill-audit ledger; only /skill-import writes it`,
 				};
 			}
-			if (READ_TOOLS.has(event.toolName) && auditExemption().active) {
-				// AC11: the audit turn reads skill folders with read-only tools.
+			if (READ_TOOLS.has(event.toolName) && auditTurnActive(ctx.sessionManager)) {
+				// AC11: this session's audit turn reads skill folders with read-only tools.
 				return undefined;
 			}
 			const verdict: VerifyResult = verifyPath(state, inputPath);
