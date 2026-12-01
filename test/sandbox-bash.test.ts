@@ -330,16 +330,21 @@ describe("buildSessionProfile", () => {
 			expect(rules.every((r) => /^\(deny file-(write\*|link) \(regex #"\^/.test(r))).toBe(true);
 		});
 
-		it("denies the cwd .pi entry itself, any case, and nothing else named .pi", () => {
-			for (const p of [`${cwd}/.pi`, `${cwd}/.PI`]) expect(denied("file-write*", p), p).toBe(true);
+		it("denies every .pi entry at any depth under cwd (F1), any case, and no other .pi", () => {
+			for (const p of [
+				`${cwd}/.pi`,
+				`${cwd}/.PI`,
+				`${cwd}/.worktrees/x/.pi`,
+				`${cwd}/.worktrees/x/.PI`,
+				`${cwd}/sub/.pi`,
+				`${cwd}/a/b/c/.pi`,
+			]) expect(denied("file-write*", p), p).toBe(true);
 			for (const p of [
 				"/private/var/T/x/.pi",
 				"/private/tmp/repo/.pi",
-				`${cwd}/.worktrees/x/.pi`,
-				`${cwd}/sub/.pi`,
+				"/Users/me/Projects/axbyc/.pi",
 				`${cwd}/.pix`,
 				`${cwd}/.pi/skills/a/SKILL.md`,
-				"/Users/me/Projects/axbyc/.pi",
 			]) expect(denied("file-write*", p), p).toBe(false);
 		});
 
