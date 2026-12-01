@@ -207,12 +207,7 @@ function dockerSandbox(policies: CommandPolicies | undefined): CommandSandbox {
 function seatbeltRegex(rule: string): RegExp {
 	const m = rule.match(/\(regex #"(.*)"\)\)$/);
 	if (!m) throw new Error(`no regex in rule: ${rule}`);
-	const pattern = m[1] as string;
-	// Seatbelt's engine honors ICU-style inline flags like (?i); JavaScript needs the
-	// constructor flag instead, so a leading inline flag becomes the RegExp flag.
-	const inline = /^\(\?([a-z])\)/.exec(pattern);
-	if (inline) return new RegExp(pattern.slice(inline[0].length), inline[1]);
-	return new RegExp(pattern);
+	return new RegExp(m[1] as string);
 }
 
 describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
@@ -480,25 +475,46 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 	// reach it without a tool_call, so the seatbelt profile must deny writes into the whole
 	// `.pi/skill-audit` folder, case-insensitively (an APFS forge spells it `Skill-Audit`).
 	// Write-only (F9): git needs to read the ledger to commit it, and reading does no harm.
-	it("denies writes into .pi/skill-audit case-insensitively, and reads stay open (AC17, F2, F9)", () => {
+	// Review 2 H2/U1: bracket classes only — the ICU-style `(?i)` flag is unverified against
+	// the Seatbelt engine, so no rule may rely on it; `file-link` blocks hardlink writes
+	// into the folder; and the `.pi` entry itself is denied, so `mv .pi .px` cannot move
+	// the trust store aside.
+	it("denies writes, links, and renames around .pi/skill-audit with bracket-class rules (AC17, F2, F9, H2, U1)", () => {
 		const profile = loadProfile();
-		const rule = (profile.platform_overrides?.macos?.unsafe_macos_seatbelt_rules ?? []).find((r) => r.includes("skill-audit"));
-		expect(rule).toBeDefined();
+		const rules = (profile.platform_overrides?.macos?.unsafe_macos_seatbelt_rules ?? []).filter(
+			(r) => r.includes("skill-audit") || r.includes("[pP][iI]"),
+		);
+		// No inline flags anywhere: every case variant is a spelled-out character class.
+		expect((profile.platform_overrides?.macos?.unsafe_macos_seatbelt_rules ?? []).join("\n")).not.toContain("(?i)");
+		// The literal rule strings, asserted as written (U1).
+		expect(rules).toEqual([
+			'(deny file-write* (regex #"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]$"))',
+			'(deny file-write* (regex #"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]/"))',
+			'(deny file-link (regex #"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]$"))',
+			'(deny file-link (regex #"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]/"))',
+			'(deny file-write* (regex #"/\\.[pP][iI]$"))',
+		]);
 		// A seatbelt rule is macOS-only: it lives in the macos override, not the base list,
 		// so a Linux render never carries a (deny file-write* rule.
 		expect((profile.unsafe_macos_seatbelt_rules ?? []).join("\n")).not.toContain("skill-audit");
-		expect(rule as string).toContain("(deny file-write*");
-		expect(rule as string).not.toContain("file-read");
-		const rx = seatbeltRegex(rule as string);
+		expect(rules.join("\n")).not.toContain("file-read");
+		// The patterns match what they must, as plain regexes.
+		const folder = new RegExp("/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]$");
+		const inside = new RegExp("/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]/");
+		for (const p of ["/p/.pi/skill-audit", "/p/.pi/Skill-Audit", "/p/sub/.pi/SKILL-AUDIT"]) expect(folder.test(p), p).toBe(true);
 		for (const p of [
 			"/p/.pi/skill-audit/ledger.json",
-			"/p/.pi/skill-audit",
 			"/p/.pi/Skill-Audit/ledger.json",
 			"/p/sub/.pi/skill-audit/other.json",
 			"/p/sub/.pi/SKILL-AUDIT/ledger.json.lock",
-		]) expect(rx.test(p), p).toBe(true);
-		for (const p of ["/p/.pi/skill-auditx", "/p/.pi/skill-audit.json", "/p/x.pi/skill-audit/ledger.json", "/p/.pi/env-audit/ledger.json"])
-			expect(rx.test(p), p).toBe(false);
+		]) expect(inside.test(p), p).toBe(true);
+		for (const p of ["/p/.pi/skill-auditx", "/p/.pi/skill-audit.json", "/p/x.pi/skill-audit/ledger.json", "/p/.pi/env-audit/ledger.json"]) {
+			expect(folder.test(p) || inside.test(p), p).toBe(false);
+		}
+		// H2: the `.pi` entry itself is denied — a rename cannot move the store aside.
+		const piEntry = new RegExp("/\\.[pP][iI]$");
+		for (const p of ["/p/.pi", "/p/.PI", "/p/x/.pi"]) expect(piEntry.test(p), p).toBe(true);
+		for (const p of ["/p/.pix", "/p/.pi/skill-audit", "/p/x.pi", "/p/pi"]) expect(piEntry.test(p), p).toBe(false);
 		// Linux (OQ5): filesystem.deny cannot be write-only (Landlock is allow-only; nono
 		// refuses deny-within-grant as a hard error), so no Linux deny entry exists — reads
 		// must stay allowed there too, and the gate's own token rule blocks writes.

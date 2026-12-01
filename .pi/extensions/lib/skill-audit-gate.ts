@@ -202,6 +202,9 @@ function ledgerGuardError(ledgerPath: string): string | undefined {
 		const fileStat = fs.lstatSync(ledgerPath);
 		if (fileStat.isSymbolicLink()) return `the ledger file is a symlink (${ledgerPath})`;
 		if (!fileStat.isFile()) return `the ledger file is not a regular file (${ledgerPath})`;
+		// H2 (review 2): a second hard link means the store's bytes are writable through
+		// another name; refuse instead of trusting a file someone can swap in place.
+		if (fileStat.nlink > 1) return `the ledger file has ${fileStat.nlink} hard links (${ledgerPath})`;
 		const realFile = fs.realpathSync.native(ledgerPath);
 		const realDir = fs.realpathSync.native(dir);
 		if (realFile !== realDir && !realFile.startsWith(realDir + path.sep)) {

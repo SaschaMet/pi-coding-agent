@@ -281,6 +281,16 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect("error" in state).toBe(true);
 	});
 
+	it("loadLedger: a hardlinked ledger file fails closed (H2)", () => {
+		const link = path.join(repo, ".pi", "skill-audit", "hardlink.json");
+		fs.linkSync(projectLedgerPath(repo), link);
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("error" in state).toBe(true);
+		if ("error" in state) expect(state.error).toContain("link");
+		fs.rmSync(link);
+		expect("entries" in loadLedger(projectLedgerPath(repo))).toBe(true);
+	});
+
 	it("loadLedger: valid entries → map", () => {
 		const state = loadLedger(projectLedgerPath(repo));
 		expect("entries" in state).toBe(true);

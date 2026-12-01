@@ -85,7 +85,11 @@
   "platform_overrides": {
     "macos": {
       "unsafe_macos_seatbelt_rules": [
-        "(deny file-write* (regex #\"(?i)/\\.pi/skill-audit(/|$)\"))"
+        "(deny file-write* (regex #\"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]$\"))",
+        "(deny file-write* (regex #\"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]/\"))",
+        "(deny file-link (regex #\"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]$\"))",
+        "(deny file-link (regex #\"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]/\"))",
+        "(deny file-write* (regex #\"/\\.[pP][iI]$\"))"
       ],
       "command_policies": {
         "commands": {
