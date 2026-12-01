@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
 import {
+	auditExemption,
 	classifyPath,
 	createGateCache,
 	globalLedgerPath,
@@ -18,7 +20,9 @@ import {
 	writeLedgerAtomic,
 	type GateState,
 	type LedgerEntry,
+	type VerifyResult,
 } from "../.pi/extensions/lib/skill-audit-gate.ts";
+import { createFakePi, type FakePi } from "./helpers/fake-pi.ts";
 
 const SKILL_MD = (name: string) =>
 	`---\nname: ${name}\ndescription: test skill for the audit gate\n---\n\n# ${name}\n\nbody\n`;
@@ -101,6 +105,7 @@ beforeEach(() => {
 	}
 	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
+	auditExemption().active = false;
 	auditedDir = makeSkill(path.join(repo, ".pi", "skills", "audited"), "audited");
 	unauditedDir = makeSkill(path.join(repo, ".pi", "skills", "unaudited"), "unaudited");
 	writeProjectLedger([entryFor("project-skills", "audited", auditedDir)]);
@@ -200,6 +205,7 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		const verdict = verifySkill(freshState(), auditedDir);
 		expect(verdict.ok).toBe(false);
 		expect(verdict.reason).toContain(projectLedgerPath(repo));
+		expect(verdict.ledgerError).toBe(true);
 		const unverified = verifySkill(freshState(), unauditedDir);
 		expect(unverified.ok).toBe(false);
 	});
@@ -367,5 +373,148 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(isLedgerPath(state, projectLedgerPath(repo))).toBe(true);
 		expect(isLedgerPath(state, globalLedgerPath(agentDir))).toBe(true);
 		expect(isLedgerPath(state, path.join(repo, ".pi", "skills", "audited", "SKILL.md"))).toBe(false);
+	});
+});
+
+// --- Step 3: prompt filter ------------------------------------------------------
+
+type Notification = { message: string; level?: string };
+
+function registerGate(): FakePi & Record<string, unknown> {
+	const pi = createFakePi();
+	skillAuditGateExtension(pi as never);
+	return pi;
+}
+
+function makeCtx(mode = "tui"): { ctx: Record<string, unknown>; notifications: Notification[] } {
+	const notifications: Notification[] = [];
+	return {
+		ctx: {
+			cwd: repo,
+			hasUI: true,
+			mode,
+			isIdle: () => true,
+			ui: { notify: (message: string, level?: string) => notifications.push({ message, level }) },
+		},
+		notifications,
+	};
+}
+
+function skillObject(name: string): Record<string, unknown> {
+	return {
+		name,
+		description: "test",
+		filePath: path.join(repo, ".pi", "skills", name, "SKILL.md"),
+		baseDir: path.join(repo, ".pi", "skills", name),
+		sourceInfo: {},
+		disableModelInvocation: false,
+	};
+}
+
+async function emitStart(
+	pi: FakePi,
+	skills: Record<string, unknown>[],
+	ctx: Record<string, unknown>,
+	prompt = "hello",
+): Promise<{ systemPromptOptions: { skills: Record<string, unknown>[] } }> {
+	const event = {
+		type: "before_agent_start",
+		messageType: "user",
+		prompt,
+		systemPrompt: "rendered prompt",
+		systemPromptOptions: { skills },
+	};
+	for (const handler of pi.handlers.get("before_agent_start") ?? []) await handler(event, ctx);
+	return event;
+}
+
+async function emitEvent(pi: FakePi, event: string, payload: Record<string, unknown>, ctx: Record<string, unknown>): Promise<unknown[]> {
+	const results: unknown[] = [];
+	for (const handler of pi.handlers.get(event) ?? []) results.push(await handler(payload, ctx));
+	return results;
+}
+
+describe("skill-audit-gate prompt filter (step 3)", () => {
+	it("before_agent_start: drops unaudited, keeps audited (AC1)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const event = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
+		expect(notifications.length).toBe(1);
+		expect(notifications[0]!.message).toContain("unaudited");
+		expect(notifications[0]!.message).toContain("/skill-import");
+		expect(notifications[0]!.level).toBe("warning");
+	});
+
+	it("before_agent_start: one notify per session, reset by session_start (AC1)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		await emitStart(pi, [skillObject("unaudited")], ctx);
+		await emitStart(pi, [skillObject("unaudited")], ctx);
+		expect(notifications.length).toBe(1);
+		await emitEvent(pi, "session_start", {}, ctx);
+		await emitStart(pi, [skillObject("unaudited")], ctx);
+		expect(notifications.length).toBe(2);
+	});
+
+	it("missing ledger: drops all + notify names the ledger path (AC2)", async () => {
+		fs.rmSync(projectLedgerPath(repo));
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const event = await emitStart(pi, [skillObject("audited")], ctx);
+		expect(event.systemPromptOptions.skills).toEqual([]);
+		expect(notifications.length).toBe(1);
+		expect(notifications[0]!.message).toContain(projectLedgerPath(repo));
+		expect(notifications[0]!.level).toBe("error");
+	});
+
+	it("unparsable ledger: drops all (AC2)", async () => {
+		write(projectLedgerPath(repo), "{ broken");
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const event = await emitStart(pi, [skillObject("audited")], ctx);
+		expect(event.systemPromptOptions.skills).toEqual([]);
+		expect(notifications.length).toBe(1);
+		expect(notifications[0]!.level).toBe("error");
+	});
+
+	it("audited library skill stays, unaudited library skill drops (AC6 root coverage in the prompt)", async () => {
+		const libAudited = makeSkill(path.join(repo, ".pi", "skill-library", "lib-a"), "lib-a");
+		const libUnaudited = makeSkill(path.join(repo, ".pi", "skill-library", "lib-b"), "lib-b");
+		writeProjectLedger([
+			entryFor("project-skills", "audited", auditedDir),
+			entryFor("library", "lib-a", libAudited),
+		]);
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const skills = [
+			skillObject("audited"),
+			{ ...skillObject("x"), name: "lib-a", filePath: path.join(libAudited, "SKILL.md"), baseDir: libAudited },
+			{ ...skillObject("x"), name: "lib-b", filePath: path.join(libUnaudited, "SKILL.md"), baseDir: libUnaudited },
+		];
+		const event = await emitStart(pi, skills, ctx);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited", "lib-a"]);
+	});
+
+	it("subagent session (print mode) filters silently (AC23)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx("print");
+		const event = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
+		expect(notifications).toEqual([]);
+	});
+
+	it("custom (non-user) agent starts are filtered too", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const event = {
+			type: "before_agent_start",
+			messageType: "custom",
+			message: { customType: "x", content: "y" },
+			systemPrompt: "s",
+			systemPromptOptions: { skills: [skillObject("unaudited")] },
+		};
+		for (const handler of pi.handlers.get("before_agent_start") ?? []) await handler(event, ctx);
+		expect(event.systemPromptOptions.skills).toEqual([]);
 	});
 });

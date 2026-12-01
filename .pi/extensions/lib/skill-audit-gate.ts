@@ -76,7 +76,8 @@ export type PathClass =
 	| { kind: "root-dir"; root: SkillRoot }
 	| { kind: "outside" };
 
-export type VerifyResult = { ok: boolean; reason?: string };
+/** Verdict for one path: not ok blocks, `ledgerError` marks a trust-store failure (AC2). */
+export type VerifyResult = { ok: boolean; reason?: string; ledgerError?: boolean };
 
 export type GateCache = {
 	/** Parsed ledgers by path, keyed on the file's mtime+size so an install lands instantly. */
@@ -533,7 +534,7 @@ function verifyFolder(state: GateState, root: SkillRoot, skillDir: string): Veri
 		return { ok: false, reason: `skill folder ${skillDir} has no readable SKILL.md name; run ${STANDALONE_PLACES[0]} to audit it` };
 	}
 	const ledger = ledgerStateFor(state, root.ledgerPath);
-	if ("error" in ledger) return { ok: false, reason: ledger.error };
+	if ("error" in ledger) return { ok: false, reason: ledger.error, ledgerError: true };
 	const key = ledgerKeyOf(root, name);
 	const entry = ledger.entries.get(key);
 	if (entry === undefined) {
@@ -562,7 +563,7 @@ function verifyStandalone(state: GateState, root: SkillRoot, file: string): Veri
 	const name = readSkillName(content);
 	if (name === undefined) return { ok: true };
 	const ledger = ledgerStateFor(state, root.ledgerPath);
-	if ("error" in ledger) return { ok: false, reason: ledger.error };
+	if ("error" in ledger) return { ok: false, reason: ledger.error, ledgerError: true };
 	const key = ledgerKeyOf(root, name);
 	const entry = ledger.entries.get(key);
 	if (entry === undefined) {
@@ -654,18 +655,6 @@ export function verifySkillByName(state: GateState, name: string): VerifyResult 
 		}
 	}
 	return { ok: true };
-}
-
-/** First ledger error across the state's roots, for the one-per-session UI error (AC2). */
-export function firstLedgerError(state: GateState): string | undefined {
-	const seen = new Set<string>();
-	for (const root of rootsOf(state)) {
-		if (seen.has(root.ledgerPath)) continue;
-		seen.add(root.ledgerPath);
-		const ledger = ledgerStateFor(state, root.ledgerPath);
-		if ("error" in ledger) return ledger.error;
-	}
-	return undefined;
 }
 
 // --- Ledger path guard (AC10) --------------------------------------------------
