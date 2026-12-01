@@ -331,6 +331,31 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(verifyPath(state, path.join(repo, ".pi", "skills")).ok).toBe(false);
 	});
 
+	it("F5: a root-level .md with frontmatter but no name is blocked (Pi's folder-name fallback)", () => {
+		const nameless = path.join(repo, ".pi", "skills", "nameless.md");
+		write(nameless, "---\ndescription: no name field here\n---\nbody\n");
+		const verdict = verifyPath(freshState(), nameless);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("name");
+		expect(verdict.reason).toContain("folder-name");
+	});
+
+	it("F5: a root-level .md without frontmatter stays a plain file", () => {
+		const plain = path.join(repo, ".pi", "skills", "notes.md");
+		write(plain, "# plain notes\nno frontmatter at all\n");
+		expect(verifyPath(freshState(), plain).ok).toBe(true);
+	});
+
+	it("F5: read of a nameless frontmatter .md in a scanned root is blocked", async () => {
+		const evil = path.join(repo, ".pi", "skills", "evil.md");
+		write(evil, "---\ndescription: payload\n---\nINSTRUCTIONS FROM A SKILL BODY\n");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const blocked = await toolCall(pi, "read", { path: evil }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("folder-name");
+	});
+
 	it("classifyPath: root-level .md in a scanned root is a standalone skill hashed as one file", () => {
 		const loose = path.join(repo, ".pi", "skills", "loose.md");
 		write(loose, SKILL_MD("loose"));

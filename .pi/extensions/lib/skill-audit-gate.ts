@@ -616,6 +616,11 @@ function verifyFolder(state: GateState, root: SkillRoot, skillDir: string): Veri
 	return { ok: true };
 }
 
+/** A frontmatter block without a readable `name:` — the case Pi loads under its folder-name fallback. */
+function hasFrontmatterBlock(content: string): boolean {
+	return content.replace(/^\uFEFF/, "").split(/\r?\n/)[0]?.trim() === "---";
+}
+
 function verifyStandalone(state: GateState, root: SkillRoot, file: string): VerifyResult {
 	let content: string;
 	try {
@@ -624,7 +629,18 @@ function verifyStandalone(state: GateState, root: SkillRoot, file: string): Veri
 		return { ok: false, reason: `cannot read ${file}: ${(error as Error).message}` };
 	}
 	const name = readSkillName(content);
-	if (name === undefined) return { ok: true };
+	if (name === undefined) {
+		// F5: Pi still loads a root-level .md with frontmatter (description present) under
+		// the folder-name fallback, so it is a skill without a ledger identity — blocked.
+		// Without frontmatter it is not a skill for Pi either; metadata passes (AC7).
+		if (hasFrontmatterBlock(content)) {
+			return {
+				ok: false,
+				reason: `standalone skill file ${file} has frontmatter but no readable name; Pi would load it under its folder-name fallback; run ${STANDALONE_PLACES[0]}`,
+			};
+		}
+		return { ok: true };
+	}
 	const ledger = ledgerStateFor(state, root.ledgerPath);
 	if ("error" in ledger) return { ok: false, reason: ledger.error, ledgerError: true };
 	const key = ledgerKeyOf(root, name);
