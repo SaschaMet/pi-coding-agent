@@ -471,6 +471,25 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		for (const p of ["/p/.env", "/p/.env.local", "/p/.env.example.local"]) expect(allowRx.test(p)).toBe(false);
 	});
 
+	// The ledger is the gate's trust store (AC17): bash writes happen outside tool_call reach,
+	// so the sandbox profile must deny them. Reads are denied too — the gate reports verdicts
+	// to the model, bash never needs the file (spec accepts that).
+	it("denies the skill-audit ledger read and write (AC17, macOS seatbelt + filesystem.deny)", () => {
+		const profile = loadProfile();
+		const ledger = (profile.unsafe_macos_seatbelt_rules ?? []).find((r) => r.includes("skill-audit"));
+		expect(ledger).toBeDefined();
+		const rule = ledger as string;
+		expect(rule).toContain("(deny file-read-data file-write*");
+		const rx = seatbeltRegex(rule);
+		for (const p of ["/p/.pi/skill-audit/ledger.json", "/p/sub/.pi/skill-audit/ledger.json"]) expect(rx.test(p), p).toBe(true);
+		for (const p of ["/p/.pi/skill-audit/ledger.json.bak", "/p/.pi/skill-audit/other.json", "/p/x.pi/skill-audit/ledger.json"])
+			expect(rx.test(p), p).toBe(false);
+		// Linux entry (spec OQ5): schema-accepted per nono profile guide "Denying specific
+		// project files"; runtime effect unverified on Linux — Landlock cannot deny a child
+		// of the granted workdir without supervised mode, which this profile keeps off.
+		expect((profile.filesystem?.deny ?? []).map(entryPath)).toContain("$WORKDIR/.pi/skill-audit/ledger.json");
+	});
+
 	it("strips secret-named variables but keeps the cmux variables workers need", () => {
 		const env = loadProfile().environment;
 		expect(env?.case_insensitive_vars).toBe(true);
