@@ -786,54 +786,96 @@ describe("sync-pi-config", () => {
 		expect(fs.existsSync(path.join(globalSkill, "SKILL.md"))).toBe(false);
 	});
 
-	it("pull keeps local-only skill-library and skills folders that hold a skill-import record", () => {
-		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-imported-pull-keep-");
+	// A valid ledger entry the sync-side preservation is keyed on; the hash is never
+	// checked by sync, only the key's presence.
+	function ledgerEntry(kind: "library" | "project-skills", name: string): Record<string, unknown> {
+		return {
+			key: `${kind}:${name}`,
+			name,
+			locationKind: kind,
+			treeSha256: "a".repeat(64),
+			verdict: "PASS",
+			auditedAt: "2026-12-01T00:00:00.000Z",
+			source: "https://example.com/upstream.git",
+			commit: null,
+			approvedBy: "human-dialog",
+		};
+	}
+
+	it("pull keeps ledgered skill folders", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-ledgered-pull-keep-");
 		const imported = path.join(localPiDir, "skill-library", "imp");
 		const own = path.join(localPiDir, "skills", "own");
-		writeJson(path.join(imported, ".skill-import.json"), { name: "imp" });
-		fs.mkdirSync(path.join(imported, "references"), { recursive: true });
+		fs.mkdirSync(imported, { recursive: true });
 		fs.writeFileSync(path.join(imported, "SKILL.md"), "---\nname: imp\n---\n", "utf-8");
-		fs.writeFileSync(path.join(imported, "references", "a.md"), "# a\n", "utf-8");
-		writeJson(path.join(own, ".skill-import.json"), { name: "own" });
+		fs.mkdirSync(own, { recursive: true });
 		fs.writeFileSync(path.join(own, "SKILL.md"), "---\nname: own\n---\n", "utf-8");
+		const entries = [ledgerEntry("library", "imp"), ledgerEntry("project-skills", "own")];
+		writeJson(path.join(localPiDir, "skill-audit", "ledger.json"), { schema: 1, entries });
+		// The global copy mirrors the project ledger, as after a push.
+		writeJson(path.join(globalAgentDir, "skill-audit", "ledger.json"), { schema: 1, entries });
 
 		const result = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
 
 		expect(result.deleted).toEqual([]);
-		expect(fs.existsSync(path.join(imported, ".skill-import.json"))).toBe(true);
 		expect(fs.existsSync(path.join(imported, "SKILL.md"))).toBe(true);
-		expect(fs.existsSync(path.join(imported, "references", "a.md"))).toBe(true);
-		expect(fs.existsSync(path.join(own, ".skill-import.json"))).toBe(true);
 		expect(fs.existsSync(path.join(own, "SKILL.md"))).toBe(true);
 	});
 
-	it("pull still deletes a local-only skill-library folder without a skill-import record", () => {
-		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-imported-pull-plain-");
+	it("pull deletes unledgered skill folders, even when a ledger exists", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-unledgered-pull-");
 		const plain = path.join(localPiDir, "skill-library", "plain");
 		fs.mkdirSync(plain, { recursive: true });
 		fs.writeFileSync(path.join(plain, "SKILL.md"), "plain\n", "utf-8");
+		writeJson(path.join(localPiDir, "skill-audit", "ledger.json"), {
+			schema: 1,
+			entries: [ledgerEntry("library", "other")],
+		});
 
 		const result = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
 
-		expect(result.deleted).toEqual(["skill-library/plain/SKILL.md"]);
+		// The unledgered folder goes; the local-only ledger itself syncs as a normal file,
+		// so a pull without a global mirror deletes it too (restore it with git checkout).
+		expect(result.deleted).toEqual(["skill-audit/ledger.json", "skill-library/plain/SKILL.md"]);
 		expect(fs.existsSync(path.join(plain, "SKILL.md"))).toBe(false);
+		expect(fs.existsSync(path.join(localPiDir, "skill-audit", "ledger.json"))).toBe(false);
 	});
 
-	it("push copies an imported skill, including its skill-import record, to global", () => {
-		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-imported-push-");
+	it("corrupt ledger aborts sync before any delete (AC18)", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-corrupt-ledger-");
+		const plain = path.join(localPiDir, "skill-library", "plain");
+		fs.mkdirSync(plain, { recursive: true });
+		fs.writeFileSync(path.join(plain, "SKILL.md"), "plain\n", "utf-8");
+		fs.mkdirSync(path.join(globalAgentDir, "skills", "only-global"), { recursive: true });
+		fs.writeFileSync(path.join(globalAgentDir, "skills", "only-global", "SKILL.md"), "global\n", "utf-8");
+		fs.mkdirSync(path.join(localPiDir, "skill-audit"), { recursive: true });
+		fs.writeFileSync(path.join(localPiDir, "skill-audit", "ledger.json"), "{not json", "utf-8");
+
+		expect(() => syncManagedPiDirectory("pull", localPiDir, globalAgentDir)).toThrow(
+			/skill-audit ledger/,
+		);
+		// The abort lands before any copy and before any delete.
+		expect(fs.existsSync(path.join(plain, "SKILL.md"))).toBe(true);
+		expect(fs.existsSync(path.join(localPiDir, "skills", "only-global"))).toBe(false);
+	});
+
+	it("push copies a ledgered skill and the audit ledger to global", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-ledgered-push-");
 		const imported = path.join(localPiDir, "skill-library", "imp");
-		writeJson(path.join(imported, ".skill-import.json"), { name: "imp" });
+		fs.mkdirSync(imported, { recursive: true });
 		fs.writeFileSync(path.join(imported, "SKILL.md"), "---\nname: imp\n---\n", "utf-8");
+		writeJson(path.join(localPiDir, "skill-audit", "ledger.json"), {
+			schema: 1,
+			entries: [ledgerEntry("library", "imp")],
+		});
 
 		const result = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
 
 		expect(result.updated.sort()).toEqual([
-			"skill-library/imp/.skill-import.json",
+			"skill-audit/ledger.json",
 			"skill-library/imp/SKILL.md",
 		]);
-		expect(
-			fs.existsSync(path.join(globalAgentDir, "skill-library", "imp", ".skill-import.json")),
-		).toBe(true);
+		expect(fs.existsSync(path.join(globalAgentDir, "skill-audit", "ledger.json"))).toBe(true);
 	});
 
 	it("keeps a global skill-import.json on push and never copies it into the project on pull", () => {

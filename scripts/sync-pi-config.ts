@@ -4,6 +4,7 @@ import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { loadLedger } from "../.pi/extensions/lib/skill-audit-gate.ts";
 
 export type Mode = "pull" | "push";
 type SyncOptions = { dryRun?: boolean };
@@ -393,27 +394,41 @@ function removeDirectoryIfExists(dirPath: string, dryRun: boolean): boolean {
 	return true;
 }
 
-const SKILL_IMPORT_RECORD_FILE = ".skill-import.json";
 const SKILL_FOLDER_PARENTS = ["skill-library", "skills"];
 
-// True when relativePath sits inside a skill folder that holds a /skill-import record.
-function isImportedSkillPath(root: string, relativePath: string): boolean {
+// The audit ledger's keys, read once per run: a pull keeps the skill folders the ledger
+// covers, so a skill the project audited never disappears for lack of a global twin.
+function loadLedgeredSkillKeys(piDir: string): ReadonlySet<string> | { error: string } {
+	const ledgerPath = path.join(piDir, "skill-audit", "ledger.json");
+	if (!fs.existsSync(ledgerPath)) return new Set<string>();
+	const loaded = loadLedger(ledgerPath);
+	if ("error" in loaded) {
+		return { error: `the skill-audit ledger is unreadable, aborting sync: ${loaded.error}` };
+	}
+	return new Set(loaded.entries.keys());
+}
+
+// True when relativePath sits inside a skill folder the audit ledger covers (D9).
+function isLedgeredSkillPath(
+	ledgerKeys: ReadonlySet<string>,
+	relativePath: string,
+): boolean {
 	const parts = relativePath.split(path.sep).join("/").split("/");
 	if (parts.length < 3 || !SKILL_FOLDER_PARENTS.includes(parts[0])) return false;
-	const skillDir = path.join(root, parts[0], parts[1]);
-	return fs.existsSync(path.join(skillDir, SKILL_IMPORT_RECORD_FILE));
+	const kind = parts[0] === "skills" ? "project-skills" : "library";
+	return ledgerKeys.has(`${kind}:${parts[1]}`);
 }
 
 function isPreservedTargetOnlyRelativePath(
 	mode: Mode,
 	relativePath: string,
-	targetRoot: string,
+	ledgeredSkillKeys: ReadonlySet<string>,
 ): boolean {
 	if (mode === "pull" && isExtensionsRelativePath(relativePath)) return true;
 	if (mode === "push" && getExtensionDirectoryName(relativePath) !== undefined)
 		return true;
-	// A skill installed by /skill-import may not exist globally yet; a pull must not delete it.
-	if (mode === "pull" && isImportedSkillPath(targetRoot, relativePath)) return true;
+	// A skill the audit ledger covers may exist only locally; a pull must not delete it.
+	if (mode === "pull" && isLedgeredSkillPath(ledgeredSkillKeys, relativePath)) return true;
 	return relativePath === MCP_RELATIVE_PATH;
 }
 
@@ -487,6 +502,14 @@ export function syncManagedPiDirectory(
 } {
 	const sourceRoot = mode === "push" ? localPiDir : globalAgentDir;
 	const targetRoot = mode === "push" ? globalAgentDir : localPiDir;
+	// Fail closed: a pull deletes target-only files and prunes folders, so an unreadable
+	// ledger aborts the run before anything is copied or deleted (AC18).
+	let ledgeredSkillKeys: ReadonlySet<string> = new Set<string>();
+	if (mode === "pull") {
+		const keys = loadLedgeredSkillKeys(targetRoot);
+		if ("error" in keys) throw new Error(keys.error);
+		ledgeredSkillKeys = keys;
+	}
 	if (!dryRun) ensureDir(targetRoot);
 	const directoriesRemoved = pruneLocalExtensionDirectoriesThatExistGlobally(
 		localPiDir,
@@ -524,7 +547,7 @@ export function syncManagedPiDirectory(
 	for (const targetRelativePath of listRelativeFilesRecursive(targetRoot)) {
 		if (sourceSet.has(targetRelativePath)) continue;
 		if (underPruned(targetRelativePath)) continue;
-		if (isPreservedTargetOnlyRelativePath(mode, targetRelativePath, targetRoot)) continue;
+		if (isPreservedTargetOnlyRelativePath(mode, targetRelativePath, ledgeredSkillKeys)) continue;
 		const targetPath = path.join(targetRoot, targetRelativePath);
 		if (removeFileIfExists(targetPath, dryRun)) deleted.push(targetRelativePath);
 	}
