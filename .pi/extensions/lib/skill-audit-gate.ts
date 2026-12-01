@@ -824,9 +824,11 @@ export function verifyAncestorPath(state: GateState, resolved: string): VerifyRe
 
 /**
  * The verdict for one loaded skill file (the prompt filter and `/skill:` expansion):
- * a skill Pi loaded from outside every audited root — settings `skills:` paths, git
- * packages, `--skill`, `resources_discover` — cannot be audited there, so it is not ok
- * (review F4; default deny).
+ * only the two classes the ledger can key and hash — a skill folder or a standalone
+ * root-level `.md` in a scanned root — can be ok (review F4, review 2 M2). Anything
+ * else (settings `skills:` paths, git packages, `--skill`, a root-level file in an
+ * unscanned root, a root dir) cannot be audited where it sits, so it is not ok
+ * (default deny).
  */
 export function verifyLoadedSkillFile(state: GateState, filePath: string): VerifyResult {
 	const cls = classifyInState(state, resolveInputPath(filePath, state.repoRoot));
@@ -834,6 +836,12 @@ export function verifyLoadedSkillFile(state: GateState, filePath: string): Verif
 		return {
 			ok: false,
 			reason: `skill file ${filePath} sits outside every audited skill root; move it under a root and run ${STANDALONE_PLACES[0]}`,
+		};
+	}
+	if (cls.kind !== "skill-folder" && cls.kind !== "standalone-skill") {
+		return {
+			ok: false,
+			reason: `skill file ${filePath} is not an audited skill folder or standalone skill; move it under a scanned skill root and run ${STANDALONE_PLACES[0]}`,
 		};
 	}
 	return verifyPath(state, filePath);

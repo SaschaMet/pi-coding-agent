@@ -145,6 +145,28 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(verifyLoadedSkillFile(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
 	});
 
+	it("M2: only skill folders and standalone skills can be ok as loaded skills", () => {
+		// Pi loads any explicit .md path from settings `skills:` — even a root-level file
+		// in the library root, a class the gate cannot key or hash (that root is not
+		// scanned), so it must not pass the prompt filter (review 2 M2).
+		const rogue = path.join(repo, ".pi", "skill-library", "x3.md");
+		write(rogue, SKILL_MD("x3"));
+		const verdict = verifyLoadedSkillFile(freshState(), rogue);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("x3");
+		// The two auditable classes still verify.
+		const loose = path.join(repo, ".pi", "skills", "loose.md");
+		write(loose, SKILL_MD("loose"));
+		const looseHash = hashSkillFile(loose);
+		if ("error" in looseHash) throw new Error(looseHash.error);
+		writeProjectLedger([
+			entryFor("project-skills", "audited", auditedDir),
+			{ ...entryFor("project-skills", "loose", auditedDir), treeSha256: looseHash.treeSha256 },
+		]);
+		expect(verifyLoadedSkillFile(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+		expect(verifyLoadedSkillFile(freshState(), loose).ok).toBe(true);
+	});
+
 	it("F10: the ledger lock refuses a second writer and is always released", () => {
 		// Short budget: the refusal path must retry, not hang the suite for the full 5 s.
 		const savedWait = ledgerLockSettings.waitMs;
