@@ -10,6 +10,7 @@ describe("package scripts", () => {
 
         expect(packageJson.scripts.agent).toBe("tsx src/main.ts");
         expect(packageJson.scripts.dev).toBe("tsx watch src/main.ts");
+        expect(packageJson.scripts["worktree:gc"]).toBe("bash scripts/worktree-gc.sh");
         expect(packageJson.scripts["agent:sandbox"]).toBeUndefined();
         expect(packageJson.scripts["dev:sandbox"]).toBeUndefined();
     });
