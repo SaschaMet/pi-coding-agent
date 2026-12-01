@@ -22,10 +22,12 @@ Restore: copy `docs/reference/ui-config/zentui.json` to `~/.pi/agent/` and `my-d
 
 ## Package patches
 
-`pi-compact-tools` and `pi-lens` have no setting for three things, so patches in `.pi/patches/` change them. The `package-patches` extension re-applies them after updates; see `.pi/skills/package-patches/SKILL.md`.
+Some installed packages have no setting for a behavior we need, so patches in `.pi/patches/` change them. The `package-patches` extension re-applies them after updates; see `.pi/skills/package-patches/SKILL.md`.
 
+- `pi-compact-tools/diff-tint`: stronger red/green diff row tints.
 - `pi-compact-tools/thinking-color`: thinking headings use `thinkingText`.
 - `pi-compact-tools/working-row`: drops the `Thinking…` / `Preparing tools…` label so Zentui owns the working row.
-- `pi-lens/lsp-status-text`: footer shows `LSP Active`, not the server list.
+- `pi-lens/declaration-walk-ignore`: the declaration-file walk skips folders that `.gitignore` or the pi-lens ignore setting exclude.
+- `@tintinweb/pi-subagents/prompt-forwarding`: subagents forward the read guard's question to the parent's pane.
 
 Check state: `npm run pi:package-patches -- check`.
