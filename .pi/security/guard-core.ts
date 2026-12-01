@@ -17,6 +17,13 @@ export const PATH_KEYS = ["path", "file_path", "filePath", "notebook_path"] as c
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
 // Glob-valued inputs only get the .env check: listing *.pem is not reading it.
 const GLOB_KEYS: Record<string, string[]> = { grep: ["glob"], find: ["pattern"], glob: ["pattern"] };
+// Bridges serve tools as mcp__<server>__<tool> (claude-bridge: mcp__custom-tools__bash); the rules follow the tool.
+const MCP_TOOL_RE = /^mcp__.+__([^_].*)$/;
+
+export function canonicalToolName(name: string): string {
+	const lower = name.toLowerCase();
+	return MCP_TOOL_RE.exec(lower)?.[1] ?? lower;
+}
 
 const ALLOW: Decision = { decision: "allow" };
 const deny = (reason: string): Decision => ({ decision: "deny", reason });
@@ -874,11 +881,14 @@ export function checkPolicy(policy: Policy): void {
 	if (probe.decision !== "deny") throw new Error("policy check failed: reading .env is not denied");
 }
 
-export function evaluateToolCall(call: ToolCall, policy: Policy): Decision {
-	const tool = call.tool.toLowerCase();
+export function evaluateToolCall(original: ToolCall, policy: Policy): Decision {
+	const tool = canonicalToolName(original.tool);
+	// The shell checks read call.tool (bash or powershell rules), so they get the canonical name too.
+	const call = tool === original.tool ? original : { ...original, tool };
 	if (SHELL_TOOLS.has(tool)) {
 		const command = call.input.command;
-		return typeof command === "string" ? evaluateShellCommand(command, call, policy) : ALLOW;
+		// A shell call whose command cannot be read is not checked, so it fails closed.
+		return typeof command === "string" ? evaluateShellCommand(command, call, policy) : deny("Shell call without a command string.");
 	}
 
 	for (const key of PATH_KEYS) {

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import securityGuardExtension from "../.pi/extensions/security-guard.ts";
+import { canonicalToolName, evaluateToolCall } from "../.pi/security/guard-core.ts";
 import { policy } from "../.pi/security/policy.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 import { fakeSecrets, promptCases, scanCostCases, toolCases, type ToolCase } from "./fixtures/security/cases.ts";
@@ -237,5 +238,37 @@ describe("security policy", () => {
 			expect(entry.source).not.toMatch(/^\(\?[a-zA-Z]+\)/);
 			expect(() => new RegExp(entry.source, (entry as { flags?: string }).flags)).not.toThrow();
 		}
+	});
+});
+
+describe("MCP tool names", () => {
+	const decide = (tool: string, input: Record<string, unknown>) =>
+		evaluateToolCall({ tool, input, cwd: repos.feature, home: os.homedir() }, policy).decision;
+
+	it("reduces mcp__<server>__<tool> to the tool, in lower case", () => {
+		expect(canonicalToolName("mcp__custom-tools__Bash")).toBe("bash");
+		expect(canonicalToolName("Bash")).toBe("bash");
+		expect(canonicalToolName("mcp__a__b__bash")).toBe("bash");
+		expect(canonicalToolName("mcp__x")).toBe("mcp__x");
+		expect(canonicalToolName("mcp__srv__")).toBe("mcp__srv__");
+	});
+
+	it("checks a bridged shell tool of any server as a shell", () => {
+		expect(decide("mcp__custom-tools__bash", { command: "cat .env" })).toBe("deny");
+		expect(decide("mcp__custom-tools__bash", { command: "cat ~/.ssh/id_rsa" })).toBe("deny");
+		expect(decide("mcp__custom-tools__bash", { command: "git push --force origin x" })).toBe("deny");
+		expect(decide("mcp__custom-tools__bash", { command: "ls" })).toBe("allow");
+		expect(decide("mcp__custom-tools__powershell", { command: "Get-Content .env" })).toBe("deny");
+		expect(decide("mcp__other-server__bash", { command: "cat .env" })).toBe("deny");
+	});
+
+	it("checks bridged glob and path inputs like the tools they serve", () => {
+		expect(decide("mcp__custom-tools__grep", { pattern: "x", glob: ".env*" })).toBe("deny");
+		expect(decide("mcp__custom-tools__read", { path: ".env" })).toBe("deny");
+	});
+
+	it("denies a shell call without a command string", () => {
+		expect(decide("bash", {})).toBe("deny");
+		expect(decide("mcp__custom-tools__bash", { command: ["cat", ".env"] })).toBe("deny");
 	});
 });

@@ -81,6 +81,21 @@ describe("PI and Claude adapters agree", () => {
 	});
 });
 
+// claude-bridge serves Pi's tools to Claude Code as mcp__custom-tools__<tool>, with Pi's own input keys.
+describe("Claude hook CLI checks bridged tool names like the tools they serve", () => {
+	it.each(toolCases.map((c) => [c.name, c] as const))("%s", (_name, testCase) => {
+		const cli = runCli({
+			hook_event_name: "PreToolUse",
+			tool_name: `mcp__custom-tools__${testCase.tool}`,
+			tool_input: testCase.input,
+			cwd: repos[testCase.branch ?? "feature"],
+		});
+		const cliDecision = cli.status === 2 ? "deny" : cli.status === 0 ? "allow" : `exit ${cli.status}`;
+		expect(cliDecision).toBe(testCase.expect);
+		if (cliDecision === "deny") expect(cli.stderr.trim()).toBeTruthy();
+	});
+});
+
 describe("Claude hook CLI fails closed", () => {
 	it("exits 2 with a reason when the policy is missing", () => {
 		const copy = path.join(scratch, "broken");

@@ -144,6 +144,7 @@ One policy for PI, Claude Code, and git on this machine. History, decisions, and
 
 - `.pi/security/policy.ts` holds the rules as data. `guard-core.ts` evaluates them. It is pure and runs under plain `node`.
 - Adapters: the PI extension `security-guard.ts`, the Claude hook `guard-cli.ts`, and the git pre-commit hook (`guard-cli.ts pre-commit`, reached through `git-hooks/dispatch`).
+- Tool names: an MCP tool `mcp__<server>__<tool>` is checked as `<tool>`, in both adapters. Through claude-bridge Pi's guard checks the call as `bash` first; the Claude hook now checks `mcp__custom-tools__bash` too. A shell call without a string `command` is denied. Known limit: `mcp__custom-tools__codemode` runs JavaScript that can call tools; the hook sees only the `codemode` call, not the calls inside it.
 - Install: sync ships the files to `~/.pi/agent/security/`. The human runs the one-time git and Claude commands in `scripts/sync-pi-config.md`. Sync never writes global git config or `~/.claude/settings.json`.
 
 What it blocks:
