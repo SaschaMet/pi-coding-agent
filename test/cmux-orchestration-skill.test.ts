@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { checkCmuxSurface } from "../.pi/extensions/lib/tool-guards.ts";
+import { checkCmuxSurface } from "../.pi/extensions/lib/cmux-guard.ts";
 
 const skillDir = path.join(process.cwd(), ".pi", "skills", "cmux-orchestration");
 const skillPath = path.join(skillDir, "SKILL.md");

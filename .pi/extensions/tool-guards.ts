@@ -5,10 +5,10 @@ import type {
     ToolCallEventResult,
     ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
+import { checkCmuxSurface } from "./lib/cmux-guard.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import {
     callKey,
-    checkCmuxSurface,
     checkRepeat,
     emptyRepeatState,
     isReadonlySession,
