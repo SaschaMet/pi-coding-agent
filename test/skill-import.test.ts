@@ -1071,6 +1071,41 @@ describe("skill-import: audit-all", () => {
 		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), path.join(pkgDir, "skills", "demo-pkg")).ok).toBe(true);
 	});
 
+	// M6 (review 2): cwd counts as the library repo when it is a git worktree of it —
+	// the worktree's `.git` file plus its gitdir's `commondir`, parsed without a git process.
+	function useCwdAsWorktreeOfLibraryRepo(): string {
+		write(path.join(lib, ".git", "HEAD"), "ref: refs/heads/main\n");
+		const gitdir = path.join(lib, ".git", "worktrees", "wt");
+		write(path.join(gitdir, "commondir"), "../..\n");
+		write(path.join(cwd, ".git"), `gitdir: ${gitdir}\n`);
+		write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: lib }));
+		return gitdir;
+	}
+
+	it("M6: --reaudit is not refused inside a worktree of the library repo", async () => {
+		useCwdAsWorktreeOfLibraryRepo();
+		plainSkill(path.join(cwd, ".pi", "skills", "demo-skill"), "demo-skill");
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+		expect(env.notifications.join("\n")).not.toContain("refused");
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+	});
+
+	it("M6: --audit-all in a worktree writes the worktree's own ledger, not the library repo's", async () => {
+		useCwdAsWorktreeOfLibraryRepo();
+		plainSkill(path.join(cwd, ".pi", "skills", "alpha"), "alpha");
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all");
+		expect(env.notifications.join("\n")).not.toContain("refused");
+		await turn(env, "Verdict: PASS");
+		// The dialog names the ledger the entries will land in.
+		expect(env.confirm.mock.calls[0][1]).toContain(path.join(cwd, ".pi", "skill-audit", "ledger.json"));
+		const entries = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "skill-audit", "ledger.json"), "utf8")).entries;
+		expect(entries.map((entry: any) => entry.key)).toEqual(["project-skills:alpha"]);
+		expect(fs.existsSync(path.join(lib, ".pi", "skill-audit", "ledger.json"))).toBe(false);
+		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), path.join(cwd, ".pi", "skills", "alpha")).ok).toBe(true);
+	});
+
 	it("audit-all: notifies and does nothing when every skill already verifies", async () => {
 		useCwdAsLibraryRepo();
 		const good = path.join(cwd, ".pi", "skills", "good");

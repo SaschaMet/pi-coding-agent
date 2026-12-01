@@ -35,6 +35,7 @@ import {
     type Verdict,
 } from "./lib/skill-import.ts";
 import {
+    countsAsLibraryRepo,
     endAuditTurn,
     hashSkillFile,
     hashSkillFolder,
@@ -42,7 +43,6 @@ import {
     loadGateState,
     loadLedger,
     projectLedgerPath,
-    realPathOrNull,
     skillRoots,
     startAuditTurn as registerAuditTurn,
     upsertLedgerEntries,
@@ -74,6 +74,9 @@ type PendingImport = {
         | { kind: "reaudit"; subject: SkillSubject }
         | { kind: "audit-all"; subjects: SkillSubject[]; rows: AuditRow[]; audited: Map<string, { verdict: Verdict | undefined; files: StagedFile[] }>; cursor: number; skipped: string[] };
     libraryRepo: string;
+    /** Where ledger entries land: the library repo for installs, cwd for in-place
+     *  reaudits and batches — a worktree writes its own git-tracked ledger (M6). */
+    ledgerRoot: string;
     /** Tool list to put back; set only while the audit turn runs with the narrowed set. */
     savedTools: string[] | undefined;
     /** The session that owns this import; the audit-turn exemption is bound to it (F1). */
@@ -173,9 +176,9 @@ function kindLabel(subject: SkillSubject): string {
 }
 
 /** The ONE dialog table: name, kind, verdict, tree hash, flagged scripts/binaries, source (D7). */
-function auditAllSummary(run: AuditAllMode, writableCount: number, libraryRepo: string): string {
+function auditAllSummary(run: AuditAllMode, writableCount: number, ledgerRoot: string): string {
     const lines = [
-        `Verdict table for ${run.rows.length} skill(s); approving writes ${writableCount} PASS/REVIEW ledger entries to ${projectLedgerPath(libraryRepo)}.`,
+        `Verdict table for ${run.rows.length} skill(s); approving writes ${writableCount} PASS/REVIEW ledger entries to ${projectLedgerPath(ledgerRoot)}.`,
         "",
         ...run.rows.map((row) => {
             const flagged = row.files.filter((file) => file.flags.length > 0).length;
@@ -203,7 +206,6 @@ function reauditSummary(subject: SkillSubject, verdict: "PASS" | "REVIEW"): stri
 
 /** The `--audit-all` run mode: the subject queue, per-skill verdict rows, and reuse-by-hash state. */
 type AuditAllMode = Extract<PendingImport["mode"], { kind: "audit-all" }>;
-
 type AuditRow = { subject: SkillSubject; verdict: Verdict | undefined; files: StagedFile[] };
 
 function pendingLabel(pending: PendingImport): string {
@@ -330,13 +332,13 @@ export default function skillImport(pi: ExtensionAPI): void {
         pending = undefined;
         clearAuditExemption();
         try {
-            upsertLedgerEntries(current.libraryRepo, [entryFor(subject, verdict)]);
+            upsertLedgerEntries(current.ledgerRoot, [entryFor(subject, verdict)]);
         } catch (error) {
             ctx.ui.notify(`skill-import failed: ${(error as Error).message}`, "error");
             return;
         }
         ctx.ui.notify(
-            `skill-import: reaudited ${subject.name}; ledger entry ${subject.key} written to ${projectLedgerPath(current.libraryRepo)}`,
+            `skill-import: reaudited ${subject.name}; ledger entry ${subject.key} written to ${projectLedgerPath(current.ledgerRoot)}`,
             "info",
         );
     };
@@ -467,7 +469,7 @@ export default function skillImport(pi: ExtensionAPI): void {
         try {
             approved = await ctx.ui.confirm(
                 `Write ledger entries for ${writable.length} skill(s)?`,
-                auditAllSummary(run, writable.length, current.libraryRepo),
+                auditAllSummary(run, writable.length, current.ledgerRoot),
             );
         } catch {
             approved = false;
@@ -492,13 +494,13 @@ export default function skillImport(pi: ExtensionAPI): void {
             entries.push(entryFor(row.subject, row.verdict === "PASS" ? "PASS" : "REVIEW"));
         }
         try {
-            upsertLedgerEntries(current.libraryRepo, entries);
+            upsertLedgerEntries(current.ledgerRoot, entries);
         } catch (error) {
             ctx.ui.notify(`skill-import failed: ${(error as Error).message}`, "error");
             return;
         }
         ctx.ui.notify(
-            `skill-import: wrote ${entries.length} ledger entries to ${projectLedgerPath(current.libraryRepo)}`,
+            `skill-import: wrote ${entries.length} ledger entries to ${projectLedgerPath(current.ledgerRoot)}`,
             "info",
         );
         notifyNotWritten();
@@ -698,15 +700,14 @@ export default function skillImport(pi: ExtensionAPI): void {
             const parsed = parseArgs(args);
             if (isError(parsed)) return refuse(ctx, parsed.error);
             if (parsed.mode !== "install") {
-                // F10: subjects come from ctx.cwd's roots while entries land in the library
-                // repo's ledger; running anywhere else would record keys no repo verifies
-                // against. Refused up front: no audit turn, no tool narrowing.
-                const realCwd = realPathOrNull(ctx.cwd);
-                const realLibrary = realPathOrNull(libraryRepo);
-                if (realCwd === undefined || realLibrary === undefined || realCwd !== realLibrary) {
+                // F10/M6: subjects come from ctx.cwd's roots while entries land in cwd's own
+                // ledger; cwd must be the library repo or one of its git worktrees, else
+                // the entries would record keys no checkout verifies against. Refused up
+                // front: no audit turn, no tool narrowing.
+                if (!countsAsLibraryRepo(ctx.cwd, libraryRepo)) {
                     return refuse(
                         ctx,
-                        `--reaudit/--audit-all run only inside the library repo (${libraryRepo}); this session's cwd is ${ctx.cwd} — cd into the library repo first`,
+                        `--reaudit/--audit-all run only inside the library repo (${libraryRepo}) or one of its git worktrees; this session's cwd is ${ctx.cwd} — cd into the library repo first`,
                     );
                 }
             }
@@ -722,6 +723,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                 pending = {
                     mode: { kind: "reaudit", subject },
                     libraryRepo,
+                    ledgerRoot: ctx.cwd,
                     savedTools: [...pi.getActiveTools()],
                     session: ctx.sessionManager,
                     auditing: false,
@@ -755,6 +757,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                 pending = {
                     mode: run,
                     libraryRepo,
+                    ledgerRoot: ctx.cwd,
                     savedTools: [...pi.getActiveTools()],
                     session: ctx.sessionManager,
                     auditing: false,
@@ -813,6 +816,7 @@ export default function skillImport(pi: ExtensionAPI): void {
             pending = {
                 mode: { kind: "install", staged, target: parsed.target, source, commit: provenance.commit },
                 libraryRepo,
+                ledgerRoot: libraryRepo,
                 savedTools: [...pi.getActiveTools()],
                 session: ctx.sessionManager,
                 auditing: false,

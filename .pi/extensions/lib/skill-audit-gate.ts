@@ -111,18 +111,62 @@ export function globalLedgerPath(agentDir: string): string {
 /**
  * Which ledger verifies project-side roots (D1, review F2): the project ledger only
  * when the repo IS the library repo from `<agentDir>/skill-import.json` (realpath
- * equality, so symlinked spellings agree); every other cwd — and a missing,
- * unreadable or invalid config — trusts the global ledger only. A repo that creates
- * `.pi/skill-audit/` on its own changes nothing.
+ * equality, so symlinked spellings agree) or one of its git worktrees; every other
+ * cwd — and a missing, unreadable or invalid config — trusts the global ledger only.
+ * A repo that creates `.pi/skill-audit/` on its own changes nothing.
  */
 function projectLedgerFor(repoRoot: string, agentDir: string): string {
 	const config = readConfig(agentDir);
 	if (isError(config)) return globalLedgerPath(agentDir);
-	const realRepo = realPathOrNull(repoRoot);
-	const realLibrary = realPathOrNull(config.libraryRepo);
-	return realRepo !== undefined && realRepo === realLibrary
+	return countsAsLibraryRepo(repoRoot, config.libraryRepo)
 		? projectLedgerPath(repoRoot)
 		: globalLedgerPath(agentDir);
+}
+
+/**
+ * Whether cwd counts as the library repo (M6, review 2): the repo itself (realpath
+ * equality) or a git worktree of it — the same git common dir, parsed from the
+ * worktree's `.git` file without running git. Each checkout then uses its own
+ * git-tracked `.pi/skill-audit/ledger.json`, so a branch's ledger travels with its
+ * checkout and `--audit-all` can bootstrap before a merge.
+ */
+export function countsAsLibraryRepo(repoRoot: string, libraryRepo: string): boolean {
+	const realRepo = realPathOrNull(repoRoot);
+	const realLibrary = realPathOrNull(libraryRepo);
+	if (realRepo === undefined || realLibrary === undefined) return false;
+	if (realRepo === realLibrary) return true;
+	return isWorktreeOf(realRepo, realLibrary);
+}
+
+/**
+ * A worktree's `.git` is a file `gitdir: <path>`; the gitdir's `commondir` file names
+ * the main repository's `.git`. Pure fs, any parse failure answers false (fail closed
+ * to the global ledger, never to a forged project one).
+ */
+function isWorktreeOf(repoRoot: string, realLibrary: string): boolean {
+	let gitdir: string;
+	try {
+		const entry = path.join(repoRoot, ".git");
+		if (!fs.lstatSync(entry).isFile()) return false;
+		const match = /^gitdir:\s*(.+)$/.exec(fs.readFileSync(entry, "utf8").trim());
+		if (match === null) return false;
+		const raw = match[1]!.trim();
+		if (raw === "") return false;
+		gitdir = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(repoRoot, raw);
+	} catch {
+		return false;
+	}
+	let common: string;
+	try {
+		const raw = fs.readFileSync(path.join(gitdir, "commondir"), "utf8").trim();
+		if (raw === "") return false;
+		common = path.resolve(gitdir, raw);
+	} catch {
+		return false;
+	}
+	const realCommon = realPathOrNull(common);
+	const realLibraryGit = realPathOrNull(path.join(realLibrary, ".git"));
+	return realCommon !== undefined && realCommon === realLibraryGit;
 }
 
 export function realPathOrNull(p: string): string | undefined {

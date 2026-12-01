@@ -507,6 +507,73 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(verdict.ledgerError).toBe(true);
 	});
 
+	// M6 (review 2): cwd counts as the library repo when it is the repo or one of its git
+	// worktrees — same git common dir parsed from the worktree's `.git` file, no git process.
+	// Each checkout then verifies against its own git-tracked `.pi/skill-audit/ledger.json`.
+	describe("M6: a git worktree of the library repo uses its own ledger", () => {
+		function worktreeFixture(): { main: string; wt: string; gitdir: string } {
+			const main = path.join(base, "main");
+			const wt = path.join(base, "wt");
+			write(path.join(main, ".git", "HEAD"), "ref: refs/heads/main\n");
+			const gitdir = path.join(main, ".git", "worktrees", "wt");
+			write(path.join(gitdir, "commondir"), "../..\n");
+			write(path.join(wt, ".git"), `gitdir: ${gitdir}\n`);
+			write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: main }));
+			return { main, wt, gitdir };
+		}
+
+		it("the worktree's own ledger verifies; the main repo's does not leak in", () => {
+			const { main, wt } = worktreeFixture();
+			const wtSkill = makeSkill(path.join(wt, ".pi", "skills", "audited"), "audited");
+			writeGlobalLedger([]);
+			// The main repo holds an entry for the same key: it must not count in the worktree.
+			write(path.join(main, ".pi", "skill-audit", "ledger.json"),
+				`${JSON.stringify({ schema: 1, entries: [entryFor("project-skills", "audited", wtSkill)] }, null, 2)}\n`);
+			const state = loadGateState(wt, agentDir, home);
+			const verdict = verifyPath(state, path.join(wtSkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("unavailable");
+			expect(verdict.reason).toContain(path.join(wt, ".pi", "skill-audit"));
+			// The worktree's own git-tracked ledger verifies it.
+			write(path.join(wt, ".pi", "skill-audit", "ledger.json"),
+				`${JSON.stringify({ schema: 1, entries: [entryFor("project-skills", "audited", wtSkill)] }, null, 2)}\n`);
+			expect(verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md")).ok).toBe(true);
+		});
+
+		it("a broken worktree pointer falls back to the global ledger (fail closed)", () => {
+			const { wt, gitdir } = worktreeFixture();
+			const wtSkill = makeSkill(path.join(wt, ".pi", "skills", "audited"), "audited");
+			writeGlobalLedger([entryFor("project-skills", "audited", wtSkill)]);
+			const cases: string[] = [
+				"not a gitdir line at all", // unparseable .git file
+			`gitdir: ${path.join(base, "no-such-gitdir")}\n`, // gitdir missing on disk
+			"gitdir: relative-and-unparseable\u0000\n", // control character
+		];
+			for (const text of cases) {
+				write(path.join(wt, ".git"), text);
+				const verdict = verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md"));
+			expect(verdict.ok, text.slice(0, 30)).toBe(true);
+			}
+			// A gitdir without a commondir file is unresolvable too.
+			write(path.join(wt, ".git"), `gitdir: ${gitdir}\n`);
+			fs.rmSync(path.join(gitdir, "commondir"));
+			expect(verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md")).ok).toBe(true);
+		});
+
+		it("a commondir pointing at another repo's .git does not count", () => {
+			const other = path.join(base, "other");
+			write(path.join(other, ".git", "HEAD"), "ref: refs/heads/main\n");
+			const { wt, gitdir } = worktreeFixture();
+			const wtSkill = makeSkill(path.join(wt, ".pi", "skills", "audited"), "audited");
+			writeGlobalLedger([]);
+			// The worktree belongs to `other`, not to the library repo.
+			write(path.join(gitdir, "commondir"), `${path.join(other, ".git")}\n`);
+			const verdict = verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("not audited");
+		});
+	});
+
 	it("writeLedgerAtomic: sorts entries, leaves no temp file, round-trips", () => {
 		const bDir = makeSkill(path.join(repo, ".pi", "skills", "b-skill"), "b-skill");
 		const aDir = makeSkill(path.join(repo, ".pi", "skills", "a-skill"), "a-skill");
