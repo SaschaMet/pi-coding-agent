@@ -27,7 +27,7 @@ describe("pi-subagents prompt contract (AC12)", () => {
 	});
 });
 
-const SAVED_ENV = ["PATH", "PI_CODING_AGENT_DIR", "TMPDIR", "PI_NONO_PROFILE", "PI_NONO_LOCAL", "WB_WORKER", "CMUX_PI_HOOKS_DISABLED", "ORCA_BOT_TOOLS_TOKEN", "ORCA_TERMINAL_HANDLE"] as const;
+const SAVED_ENV = ["PATH", "PI_CODING_AGENT_DIR", "TMPDIR", "PI_NONO_PROFILE", "PI_NONO_LOCAL", "WB_WORKER", "CMUX_PI_HOOKS_DISABLED", "ORCA_TERMINAL_HANDLE"] as const;
 
 describe("sandbox_grant in a real pi-subagents child session (AC12)", () => {
 	const saved: Record<string, string | undefined> = {};
@@ -39,7 +39,7 @@ describe("sandbox_grant in a real pi-subagents child session (AC12)", () => {
 	beforeEach(() => {
 		for (const name of SAVED_ENV) saved[name] = process.env[name];
 		dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sbx-subagent-")));
-		for (const name of ["WB_WORKER", "CMUX_PI_HOOKS_DISABLED", "ORCA_BOT_TOOLS_TOKEN", "ORCA_TERMINAL_HANDLE"]) delete process.env[name];
+		for (const name of ["WB_WORKER", "CMUX_PI_HOOKS_DISABLED", "ORCA_TERMINAL_HANDLE"]) delete process.env[name];
 		// pi-subagents reads the agent dir from the environment when it builds a child loader.
 		process.env.PI_CODING_AGENT_DIR = path.join(dir, "agent");
 		process.env.TMPDIR = path.join(dir, "tmp");

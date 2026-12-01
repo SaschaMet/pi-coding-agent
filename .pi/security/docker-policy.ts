@@ -119,6 +119,26 @@ function pathCheck(p: string, ctx: Ctx, what: string): DockerDecision {
 	return hostPathInside(p, ctx) ? ALLOW : refuse(`${what} ${p} is outside the project folder`);
 }
 
+// The sandbox denies writes to these folders because code planted there runs later outside it. The
+// daemon runs outside the sandbox, so a bind mount of one would be a write path around that rule.
+// Mounting the whole project still passes: refusing it would break everyday Docker use.
+const PROTECTED_DIRS = [".git", ".pi", ".claude"];
+
+// Macs ignore case on disk, so compare lowercased; the path is already resolved (.. and symlinks).
+function inProtectedDir(p: string, ctx: Ctx): string | undefined {
+	const resolved = ctx.real(path.resolve(ctx.cwd, p)).toLowerCase();
+	const work = ctx.workdir.toLowerCase();
+	return PROTECTED_DIRS.find((d) => within(resolved, path.posix.join(work, d)));
+}
+
+// A host path that a mount exposes to the container: inside the workdir and outside the protected folders.
+function mountCheck(p: string, ctx: Ctx, what: string): DockerDecision {
+	const r = pathCheck(p, ctx, what);
+	if (!r.allow) return r;
+	const dir = inProtectedDir(p, ctx);
+	return dir ? refuse(`${what} ${p} is inside the project's protected ${dir} folder`) : ALLOW;
+}
+
 const NAMED_VOLUME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
 // -v src:dst[:opts] — a named or anonymous volume, or a bind whose source must stay in the workdir.
@@ -128,14 +148,14 @@ function checkVolume(spec: string, ctx: Ctx): DockerDecision {
 	const src = parts[0];
 	if (!src) return refuse(`volume ${spec} has no source`);
 	if (NAMED_VOLUME.test(src)) return ALLOW;
-	return pathCheck(src, ctx, "bind source");
+	return mountCheck(src, ctx, "bind source");
 }
 
 // The daemon passes a volume device to mount(2) as is and resolves a relative one against its own
 // cwd (/), so only an absolute device inside the workdir is safe.
 function checkDevice(device: string, ctx: Ctx, what: string): DockerDecision {
 	if (!path.isAbsolute(device)) return refuse(`${what} device ${device} must be an absolute path inside the project folder`);
-	return pathCheck(device, ctx, `${what} device`);
+	return mountCheck(device, ctx, `${what} device`);
 }
 
 const MOUNT_KEYS = new Set([
@@ -161,7 +181,7 @@ function checkMount(spec: string, ctx: Ctx): DockerDecision {
 			if (opt !== -1 && value.slice(0, opt) === "device") devices.push(value.slice(opt + 1));
 		}
 	}
-	if (type === "bind") return source ? pathCheck(source, ctx, "bind source") : refuse("--mount type=bind has no source");
+	if (type === "bind") return source ? mountCheck(source, ctx, "bind source") : refuse("--mount type=bind has no source");
 	if (type === "volume") {
 		for (const d of devices) {
 			const r = checkDevice(d, ctx, "--mount volume-opt");
@@ -268,7 +288,7 @@ function cp(args: string[], ctx: Ctx): DockerDecision {
 	if (p.positionals.length !== 2) return refuse("docker cp needs a source and a destination");
 	const hostSide = p.positionals.filter((x) => !/^[^/.][^:]*:/.test(x));
 	if (hostSide.length !== 1) return refuse("docker cp needs exactly one container side");
-	return hostSide[0] === "-" ? ALLOW : pathCheck(hostSide[0], ctx, "docker cp host path");
+	return hostSide[0] === "-" ? ALLOW : mountCheck(hostSide[0], ctx, "docker cp host path");
 }
 
 function volume(args: string[], ctx: Ctx): DockerDecision {
@@ -432,7 +452,7 @@ function checkServiceVolumes(volumes: unknown, where: string, ctx: Ctx): DockerD
 		let r = ALLOW;
 		if (typeof vol === "string") r = checkVolume(vol, ctx);
 		else if (isRecord(vol) && vol.type === "bind") {
-			r = typeof vol.source === "string" ? pathCheck(vol.source, ctx, `${where}: bind source`) : refuse(`${where}: bind has no source`);
+			r = typeof vol.source === "string" ? mountCheck(vol.source, ctx, `${where}: bind source`) : refuse(`${where}: bind has no source`);
 		} else if (isRecord(vol) && vol.type !== "volume" && vol.type !== "tmpfs") r = refuse(`${where}: volume type ${String(vol.type)} is not allowed`);
 		if (!r.allow) return r;
 	}

@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -38,7 +38,6 @@ import {
 	linkedWorktreeGitWrites,
 	loadPiLocal,
 	NONO_MIN_VERSION,
-	orcaRuntimeAccess,
 	type PiLocalGrants,
 	parseNonoVersion,
 	piLocalPaths,
@@ -94,8 +93,6 @@ type State =
 			local?: PiLocalGrants;
 			docker: { ok: boolean; detail: string };
 			warnings: string[];
-			/** JSON of the Orca access a probe refused; not retried until the access changes. */
-			rejectedOrca?: string;
 	  };
 type Active = Extract<State, { kind: "active" }>;
 
@@ -116,13 +113,6 @@ function grantResult(text: string, grantPath: string) {
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
-}
-
-function orcaSummary(s: Active): string {
-	const orca = s.input.orca;
-	if (!orca) return s.rejectedOrca ? "rejected by probe" : "none";
-	const socket = orca.socket ? ` + ${orca.socket}` : ", no socket";
-	return `lead (${orca.metadataFile}${socket}${orca.linuxCli ? " + orca command policy" : ""})`;
 }
 
 function blockedMessage(reason: string): string {
@@ -169,17 +159,29 @@ function sandboxEnv(env: NodeJS.ProcessEnv | undefined, linkedWorktree: boolean)
 }
 
 // Runs outside the sandbox at session start; the CLI prints the output folder only, never the config.
-function renderDockerConfig(): { ok: boolean; detail: string } {
+// Async so the event loop keeps running while a whole Node process starts; it never rejects.
+function renderDockerConfig(): Promise<{ ok: boolean; detail: string }> {
 	const cli = path.join(getAgentDir(), "security", "docker-guard-cli.ts");
-	if (!fs.existsSync(cli)) return { ok: false, detail: `${cli} missing` };
-	const result = spawnSync(process.execPath, [cli, "--render-docker-config"], {
-		encoding: "utf8",
-		timeout: PROBE_TIMEOUT_MS,
-		stdio: ["ignore", "pipe", "pipe"],
+	if (!fs.existsSync(cli)) return Promise.resolve({ ok: false, detail: `${cli} missing` });
+	return new Promise((resolve) => {
+		const child = execFile(
+			process.execPath,
+			[cli, "--render-docker-config"],
+			{ encoding: "utf8", timeout: PROBE_TIMEOUT_MS },
+			(error, stdout, stderr) => {
+				if (error) {
+					const code = (error as NodeJS.ErrnoException & { code?: unknown }).code;
+					const killed = (error as { killed?: boolean }).killed;
+					if (typeof code === "number") resolve({ ok: false, detail: `exit ${code}: ${String(stderr ?? "").trim().slice(0, 200)}` });
+					else if (killed) resolve({ ok: false, detail: `exit signal: ${String(stderr ?? "").trim().slice(0, 200)}` });
+					else resolve({ ok: false, detail: error.message });
+					return;
+				}
+				resolve({ ok: true, detail: String(stdout ?? "").trim() });
+			},
+		);
+		child.stdin?.end();
 	});
-	if (result.error) return { ok: false, detail: result.error.message };
-	if (result.status !== 0) return { ok: false, detail: `exit ${result.status ?? "signal"}: ${(result.stderr ?? "").trim().slice(0, 200)}` };
-	return { ok: true, detail: (result.stdout ?? "").trim() };
 }
 
 // Dynamic import: a broken module must not stop bash; it reads as "no allowlist" (no writes, no extra accounts).
@@ -396,19 +398,18 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		// Per-owner gh accounts from the human's write-allowlist file: gh may read them, session bash may not.
 		const ghConfig = process.platform === "darwin" ? ghConfigDirs(await loadAllowlist()) : { dirs: [], missing: [] };
 		for (const folder of ghConfig.missing) warnings.push(`gh account folder ${folder} (ghConfig) is missing: that owner's gh calls run logged out`);
-		let input: SessionProfileInput = {
+		const input: SessionProfileInput = {
 			access,
 			platform: process.platform,
-			// cmux's socket for both roles; Orca's socket is granted separately and to leads only.
+			// cmux's socket for both roles.
 			sockets: sessionSockets(process.env.WB_WORKER === "1" ? "worker" : "lead", process.env),
-			orca: orcaRuntimeAccess(process.env, ctx.cwd, home),
 			local,
 			extraAllow,
 			gitRules,
 			realTmpdir: tmpDotenvDir(process.platform, canonicalPath(os.tmpdir()), canonicalPath(ctx.cwd)),
 			secretsEnvDir: process.platform === "linux" ? path.join(home, ".secrets", "env", path.basename(ctx.cwd)) : undefined,
 			commandPresent: (name) => commandOnPath(name, process.env.PATH ?? ""),
-			// Read here, outside the sandbox: Orca-started Pi has no SSH_AUTH_SOCK, launchctl still knows it.
+			// Read here, outside the sandbox: a Pi started from the Dock has no SSH_AUTH_SOCK, launchctl still knows it.
 			sshAgent: process.platform === "darwin" ? sshAgentAccess(process.env) : undefined,
 			sshPublicKeys: process.platform === "darwin" ? sshPublicKeys(home) : undefined,
 			ghConfigDirs: ghConfig.dirs,
@@ -432,22 +433,15 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		writeProfile(profilePath, base, input);
 
 		const runProbe = () => pi.exec("/bin/bash", ["-c", wrapCommand("true", profilePath, nonoPath)], { cwd: ctx.cwd, timeout: PROBE_TIMEOUT_MS });
-		let probe = await runProbe();
-		let rejectedOrca: string | undefined;
-		if (probe.code !== 0 && input.orca) {
-			rejectedOrca = JSON.stringify(input.orca);
-			// Orca may have died between resolving its socket and this probe, leaving a dead socket in the
-			// profile; retry once without the grant so the session still gets bash.
-			input = { ...input, orca: undefined };
-			writeProfile(profilePath, base, input);
-			probe = await runProbe();
-		}
+		// Started before the probe so the Node start-up overlaps it; bash stays inactive until both settle.
+		const dockerRender = renderDockerConfig();
+		const probe = await runProbe();
 		if (probe.code !== 0) {
 			fs.rmSync(profilePath, { force: true });
 			return blocked(`nono probe failed (exit ${probe.code}): ${probe.stderr.trim().slice(0, 200)}`);
 		}
 
-		const docker = renderDockerConfig();
+		const docker = await dockerRender;
 		if (!docker.ok) warnings.push(`docker config not rendered (${docker.detail}); docker calls report NEEDS_HUMAN until it is`);
 
 		return {
@@ -468,7 +462,6 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			local,
 			docker,
 			warnings,
-			rejectedOrca,
 		};
 	}
 
@@ -509,42 +502,6 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	// Orca restarting renames its socket and rewrites its metadata. Runs for every session shape
-	// because the pointer refresh above returns early outside a git checkout.
-	async function refreshOrcaAccess(snapshot: State, ctx: ExtensionContext | undefined): Promise<State> {
-		if (snapshot.kind !== "active") return snapshot;
-		let current: Active = snapshot;
-		if (state !== snapshot) {
-			if (state.kind !== "active" || state.profilePath !== snapshot.profilePath) return blocked("sandbox is restarting");
-			current = state;
-		}
-		const orca = orcaRuntimeAccess(process.env, current.cwd, os.homedir());
-		const key = JSON.stringify(orca);
-		if (key === JSON.stringify(current.input.orca)) return current;
-		if (orca && key === current.rejectedOrca) return current;
-		// Same rule as start: a grant nono refuses (or a probe that cannot run) is dropped so bash keeps
-		// working; only orca fails. A passing probe clears the memory, so a later rejection starts fresh.
-		const accepted = !orca || (await probeProfile(current, { ...current.input, orca }).catch(() => false));
-		// Other commands may have refreshed git rules or Orca access during the probe; build on the latest.
-		if (state !== current) {
-			if (state.kind !== "active" || state.profilePath !== current.profilePath) return blocked("sandbox is restarting");
-			current = state;
-		}
-		try {
-			const input = { ...current.input, orca: accepted ? orca : undefined };
-			// A passing probe clears the memory; a missing access keeps it; a failed probe records this one.
-			let rejectedOrca = accepted ? undefined : key;
-			if (accepted && !orca) rejectedOrca = current.rejectedOrca;
-			writeProfile(current.profilePath, current.base, input);
-			state = { ...current, input, rejectedOrca };
-			return state;
-		} catch (error) {
-			state = blocked(`cannot refresh Orca access: ${errorMessage(error)}`);
-			if (ctx) report(ctx);
-			return state;
-		}
-	}
-
 	function removeProfileFile(): void {
 		if (state.kind === "active") fs.rmSync(state.profilePath, { force: true });
 	}
@@ -571,10 +528,6 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		} finally {
 			fs.rmSync(probePath, { force: true });
 		}
-	}
-
-	async function probeProfile(active: Active, input: SessionProfileInput): Promise<boolean> {
-		return (await probeProfileCode(active, input)) === 0;
 	}
 
 	const realPath = (p: string) => fs.realpathSync.native(p);
@@ -610,8 +563,8 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	async function refreshed(ctx: ExtensionContext | undefined): Promise<State> {
-		// Lead grants last: the Orca refresh may await a probe, and a link swapped meanwhile must not reach nono.
-		return refreshLeadGrants(refreshPointerLiterals(await refreshOrcaAccess(checkProfileFile(await currentState(), ctx), ctx), ctx), ctx);
+		// Lead grants last, so a link swapped during the earlier steps must not reach nono.
+		return refreshLeadGrants(refreshPointerLiterals(checkProfileFile(await currentState(), ctx), ctx), ctx);
 	}
 
 	// Only the footer: report() would repeat the start warnings.
@@ -647,8 +600,6 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		const home = os.homedir();
 		const lead = leadEvidence({
 			env: process.env,
-			cwd: ctx.cwd,
-			home,
 			hasUI: ctx.hasUI,
 			mode: ctx.mode,
 			tools: safely(() => pi.getAllTools(), []),
@@ -691,7 +642,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		name: "sandbox_grant",
 		label: "sandbox grant (lead only)",
 		description:
-			"Lead only. Call only for a path named in an `Operation not permitted` you just read and the task needs. Access is read by default; ask for write only when that error came from a write. Bash-only, until the session ends. macOS: a write grant names one git checkout (or a folder inside it) under ~/Projects or ~/orca/workspaces; .git, .pi and .claude inside it stay read-only. Linux: read and write only inside ~/server; refused if the folder holds a plain dotenv file, or (write) a .git, .pi or .claude; re-checked before every command; a write grant ends after 60 minutes. Linux: a read grant cannot run files there; a write grant can.",
+			"Lead only. Call only for a path named in an `Operation not permitted` you just read and the task needs. Access is read by default; ask for write only when that error came from a write. Bash-only, until the session ends. macOS: a write grant names one git checkout (or a folder inside it) under ~/Projects; .git, .pi and .claude inside it stay read-only. Linux: read and write only inside ~/server; refused if the folder holds a plain dotenv file, or (write) a .git, .pi or .claude; re-checked before every command; a write grant ends after 60 minutes. Linux: a read grant cannot run files there; a write grant can.",
 		promptGuidelines: ["Call sandbox_grant only for a path named in an `Operation not permitted` you just read and that the task needs; use access write only for a write that failed. A grant is reachable from bash only."],
 		executionMode: "sequential",
 		parameters: Type.Object(
@@ -759,7 +710,6 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 				`Profile: ${s.profilePath}`,
 				access === "none" ? `Project access: no project access (${s.accessReason ?? s.cwd})` : `Project access: read-write (${s.cwd})`,
 				`Unix sockets: ${s.input.sockets.join(", ") || "(none)"}`,
-				`Orca runtime: ${orcaSummary(s)}`,
 				s.local ? `pi-local.json: loaded ${s.localFile}` : `pi-local.json: not present (${s.localFile})`,
 				...localPaths.map((p) => `  ${p}`),
 				s.docker.ok ? `Docker config: rendered (${s.docker.detail})` : `Docker config: not rendered: ${s.docker.detail}`,
@@ -770,5 +720,11 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			];
 			ctx.ui.notify(lines.join("\n"), "info");
 		},
+	});
+
+	// Last statement of the factory: the bash tool and user_bash are replaced by now, and Pi drops this
+	// subscription if the factory throws before here, so the fail-safe extension sees "not loaded".
+	pi.events.on("sandbox-bash:loaded", (reply) => {
+		(reply as { loaded?: boolean }).loaded = true;
 	});
 }

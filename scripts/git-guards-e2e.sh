@@ -9,8 +9,7 @@
 # `nono run`, and prints PASS/FAIL/INFO per check. Output is redacted; no file content is printed.
 # With --deploy, and only when nothing failed, it copies the guard files to ~/.pi/agent and runs smoke.
 #
-# Test repos (override with E2E_REPOS="dir1 dir2"): a shopware worktree and the pi-coding-agent main
-# checkout. Each repo must be in ~/.config/nono/pi-git-write.json; the script adds a missing one.
+# Test repos (override with E2E_REPOS="dir1 dir2"): the pi-coding-agent main checkout by default. Each repo must be in ~/.config/nono/pi-git-write.json; the script adds a missing one.
 # Writes are probes that cannot change anything: dry-run pushes, comments on issue 999999999, and a PR
 # from a branch that does not exist.
 set -u
@@ -35,7 +34,7 @@ LOG=$WORK/log
 ALLOWLIST=$HOME/.config/nono/pi-git-write.json
 UNLISTED=saschamet/open-web-ui
 NOPE=SaschaMet/pi-e2e-does-not-exist
-REPOS=${E2E_REPOS:-"$HOME/orca/workspaces/shopware/SHOP-433 $HOME/Projects/Private/pi-coding-agent"}
+REPOS=${E2E_REPOS:-"$HOME/Projects/Private/pi-coding-agent"}
 FAILS=0
 PASSES=0
 SKIPS=0

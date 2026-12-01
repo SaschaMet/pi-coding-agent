@@ -447,7 +447,7 @@ EOF
 		skip "docker plugin install refused by docker-guard (docker not on PATH)"
 	fi
 
-	# Not a gate: workers start through `wb spawn`, outside the lead's bash.
+	# Not a gate: workers start outside the lead's bash.
 	if run_limited 15 nono -s run --profile "$PROBE_PROFILE" --allow-cwd -- true >/dev/null 2>&1; then
 		info "nested nono run works"
 	else
