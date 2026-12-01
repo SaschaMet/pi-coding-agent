@@ -42,7 +42,7 @@ done
 [ "${WT_DEPS_DISABLE:-}" = 1 ] && exit 0
 cd "$TARGET" 2>/dev/null || exit 0
 
-# Agent and Orca setup shells are often non-interactive, so nvm never ran and
+# Agent setup shells are often non-interactive, so nvm never ran and
 # `node` is missing from PATH. Without it the cache key cannot include the node
 # major, and one key for every node version would mix native addons. Look in the
 # usual install dirs, newest nvm version first; if still absent, do nothing.

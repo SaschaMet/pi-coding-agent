@@ -1,6 +1,8 @@
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+  // Tests never take values from a dotenv file; reading one is denied in the bash sandbox and stops vitest at start.
+  envDir: false,
   test: {
     environment: "node",
     include: ["test/**/*.test.ts"],

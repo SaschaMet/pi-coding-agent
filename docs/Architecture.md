@@ -16,20 +16,18 @@ Structural overview of the system. Read before any change to understand componen
 | Component | Location | Responsibility |
 | --- | --- | --- |
 | Application Entry | `src/main.ts` | PI runtime bootstrap: session creation, service wiring, extension binding, interactive mode launch |
-| Environment Loading | `src/env.ts` | `.env` file parsing and `process.env` injection (no-op for existing keys) |
-| Secrets Management | `src/secrets.ts` | Scoped secret resolution: checks `process.env` first, then falls back to cached `.env` parsing |
 | Session Events | `src/session-established-event.ts` | Type augmentation for `session_established` events (new/resume) emitted by the extension runner |
 | PI Configuration | `.pi/` | Project-local PI settings, skills, agents, extensions, and documentation |
 | Subagent Roles | `.pi/agents/` | Role definitions for `@tintinweb/pi-subagents` (generic-readonly, generic-worker, copywriter, etc.) |
 | Skills | `.pi/skills/` | Project-local agent skills (`create-spec`, `code-review`, `create-plan`, `graphify`, `init-project`, `add-coding-standard`, …) |
-| Quality-Gate Extensions | `.pi/extensions/` | Tool-layer guardrail extensions: `gates` (workflow gates), `read/write-boundary-guard` (path boundaries), `model-whitelist`, `subagent-delegation-policy`, `rtk` (token-saving bash rewrite), `tools`, `debug`; shared helpers in `lib/` |
+| Quality-Gate Extensions | `.pi/extensions/` | Tool-layer guardrail extensions: `gates` (workflow gates), `read/write-boundary-guard` (path boundaries), `subagent-delegation-policy`, `rtk` (token-saving bash rewrite), `tools`, `debug`; shared helpers in `lib/` |
 | Config Sync | `scripts/sync-pi-config.ts` | Bidirectional sync of `.pi/` ↔ `~/.pi/agent/` with exclusions, managed-extension pruning, and `SYSTEM.md → CLAUDE.md` copy |
 | Headroom | `headroom-compose.yml`, `scripts/headroom-up.sh` | Docker-based token-optimization service started before agent runs |
 | PII redaction | `.pi/local-packages/pii-redaction.ts`, `presidio-compose.yml`, `scripts/presidio-up.sh` | Reversible PII tags on every model request via a local Presidio analyzer (en + de); see `docs/reference/pii-redaction.md` |
 | Hindsight | `hindsight-compose.yml`, `scripts/hindsight-up.sh`, `.pi/extensions/hindsight-repo.ts`, `.pi/extensions/hindsight-personal.ts` | Memory server in Docker (`127.0.0.1:8888`, API token); per-repo banks via the official package, personal bank via `hindsight-personal.ts`; see `docs/reference/hindsight.md` |
 | Smoke Check | `scripts/smoke.ts` | Extension/resource discovery smoke check (`npm run smoke`) |
-| Tests | `test/` | Unit and integration tests covering guards, secrets, sync, delegation, and quality gates; `helpers/fake-pi.ts` fake runtime |
-| Documentation | `docs/` | Architecture overview and reference docs (implementation workflow, startup perf, trust.json) |
+| Tests | `test/` | Unit and integration tests covering guards, sync, delegation, and quality gates; `helpers/fake-pi.ts` fake runtime |
+| Documentation | `docs/` | Architecture overview and reference docs (implementation workflow, startup perf) |
 
 ## Dependency Direction
 
@@ -38,15 +36,12 @@ src/main.ts
 ├── @earendil-works/pi-coding-agent (SessionManager, createAgentSession*, InteractiveMode, getAgentDir)
 └── src/session-established-event.ts (type-only import)
 
-src/secrets.ts
-└── src/env.ts (parseEnvFile — utility chain; not imported by main.ts yet)
-
 src/session-established-event.ts
 └── @earendil-works/pi-coding-agent (SessionContext type for the event augmentation)
 
 .pi/extensions/*.ts
 ├── @earendil-works/pi-coding-agent (ExtensionAPI, tool/message event types)
-└── .pi/extensions/lib/* (shared helpers: gate-checks, spec-scope, trust-loader, …)
+└── .pi/extensions/lib/* (shared helpers: gate-checks, spec-scope, …)
 
 test/*
 ├── src/* (tested modules)

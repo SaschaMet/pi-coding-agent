@@ -354,134 +354,30 @@ describe("read boundary guard", () => {
 		expect(allowed).toBeUndefined();
 	});
 
-	it("allows access to paths under trusted directories from trust.json", async () => {
+	it("ignores .pi/trust.json: the agent could write that file and grant itself the path", async () => {
 		const tmp = fs.mkdtempSync(
 			path.join(FIXTURES, "pi-read-boundary-trust-"),
 		);
-		const trustedDir = path.join(tmp, "trusted");
-		fs.mkdirSync(trustedDir, { recursive: true });
+		const listedDir = path.join(tmp, "trusted");
+		fs.mkdirSync(listedDir, { recursive: true });
+		fs.mkdirSync(path.join(tmp, "other", ".pi"), { recursive: true });
 		fs.mkdirSync(path.join(tmp, ".pi"), { recursive: true });
-		fs.writeFileSync(
-			path.join(tmp, ".pi", "trust.json"),
-			JSON.stringify({ trustedDirectories: [trustedDir] }),
-		);
+		const trust = JSON.stringify({ trustedDirectories: [listedDir] });
+		fs.writeFileSync(path.join(tmp, ".pi", "trust.json"), trust);
+		fs.writeFileSync(path.join(tmp, "other", ".pi", "trust.json"), trust);
 
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
 		const handlers = pi.handlers.get("tool_call") ?? [];
 
-		const readResult = await handlers[0](
-			{ toolName: "read", input: { path: "../trusted/file.txt" } },
-			{ hasUI: false, cwd: path.join(tmp, "other") },
-		);
-		expect(readResult).toBeUndefined();
-
-		const writeResult = await handlers[0](
-			{
-				toolName: "write",
-				input: { path: "../trusted/new-file.txt", content: "x" },
-			},
-			{ hasUI: false, cwd: path.join(tmp, "other") },
-		);
-		expect(writeResult).toBeUndefined();
-	});
-
-	it("allows access to paths deeply nested under trusted directories", async () => {
-		const tmp = fs.mkdtempSync(
-			path.join(FIXTURES, "pi-read-boundary-trust-nested-"),
-		);
-		const trustedDir = path.join(tmp, "trusted");
-		fs.mkdirSync(path.join(trustedDir, "deep", "nested"), { recursive: true });
-		fs.mkdirSync(path.join(tmp, ".pi"), { recursive: true });
-		fs.writeFileSync(
-			path.join(tmp, ".pi", "trust.json"),
-			JSON.stringify({ trustedDirectories: [trustedDir] }),
-		);
-
-		const pi = createFakePi();
-		readBoundaryGuardExtension(pi as any);
-		const handlers = pi.handlers.get("tool_call") ?? [];
-
-		const result = await handlers[0](
-			{ toolName: "read", input: { path: "../trusted/deep/nested/file.txt" } },
-			{ hasUI: false, cwd: path.join(tmp, "other") },
-		);
-		expect(result).toBeUndefined();
-	});
-
-	it("blocks access when path is outside trusted directory", async () => {
-		const tmp = fs.mkdtempSync(
-			path.join(FIXTURES, "pi-read-boundary-trust-outside-"),
-		);
-		const trustedDir = path.join(tmp, "trusted");
-		fs.mkdirSync(trustedDir, { recursive: true });
-		fs.mkdirSync(path.join(tmp, ".pi"), { recursive: true });
-		fs.writeFileSync(
-			path.join(tmp, ".pi", "trust.json"),
-			JSON.stringify({ trustedDirectories: [trustedDir] }),
-		);
-
-		const pi = createFakePi();
-		readBoundaryGuardExtension(pi as any);
-		const handlers = pi.handlers.get("tool_call") ?? [];
-
-		// Not a credential name: security-guard's paths are blocked before the trust check.
-		const result = await handlers[0](
-			{ toolName: "read", input: { path: "../untrusted/notes.txt" } },
-			{ hasUI: false, cwd: path.join(tmp, "other") },
-		);
-		expect(result?.block).toBe(true);
-		expect(result?.reason).toContain("requires approval");
-	});
-
-	it("blocks access when trust.json is missing", async () => {
-		const tmp = fs.mkdtempSync(
-			path.join(FIXTURES, "pi-read-boundary-no-trust-"),
-		);
-		fs.mkdirSync(path.join(tmp, ".pi"), { recursive: true });
-
-		const pi = createFakePi();
-		readBoundaryGuardExtension(pi as any);
-		const handlers = pi.handlers.get("tool_call") ?? [];
-
-		const result = await handlers[0](
-			{ toolName: "read", input: { path: "../outside.txt" } },
-			{ hasUI: false, cwd: tmp },
-		);
-		expect(result?.block).toBe(true);
-		expect(result?.reason).toContain("requires approval");
-	});
-
-	it("still blocks global PI directory writes even with trust.json", async () => {
-		const tmp = fs.mkdtempSync(
-			path.join(FIXTURES, "pi-read-boundary-trust-pi-"),
-		);
-		// Trust an ancestor of the global agent dir (not the agent dir itself) —
-		// the same "trust is broader than the readonly root" shape as trusting
-		// the whole home directory that contains `~/.pi/agent`.
-		const trustedAncestor = path.dirname(globalAgentDirForTest());
-		fs.mkdirSync(path.join(tmp, ".pi"), { recursive: true });
-		fs.writeFileSync(
-			path.join(tmp, ".pi", "trust.json"),
-			JSON.stringify({ trustedDirectories: [trustedAncestor] }),
-		);
-
-		const pi = createFakePi();
-		readBoundaryGuardExtension(pi as any);
-		const handlers = pi.handlers.get("tool_call") ?? [];
-
-		const result = await handlers[0](
-			{
-				toolName: "write",
-				input: {
-					path: path.join(globalAgentDirForTest(), "settings.json"),
-					content: "x",
-				},
-			},
-			{ hasUI: false, cwd: tmp },
-		);
-		expect(result?.block).toBe(true);
-		expect(result?.reason).toContain("read-only global PI directory");
+		for (const call of [
+			{ toolName: "read", input: { path: "../trusted/notes.txt" } },
+			{ toolName: "write", input: { path: "../trusted/new-file.txt", content: "x" } },
+		]) {
+			const result = await handlers[0](call, { hasUI: false, cwd: path.join(tmp, "other") });
+			expect(result?.block).toBe(true);
+			expect(result?.reason).toContain("requires approval");
+		}
 	});
 });
 

@@ -73,8 +73,9 @@ Decision order:
 3. Path inside the working directory: pass.
 4. Path inside a system temp folder (`/tmp`, `/var/tmp`, `$TMPDIR`, the macOS per-user folder), any of these tools: pass.
 5. Path inside the bash read reach (project, caches, macOS `~/Projects` and vault, `pi-local.json` read paths), read-only tools: pass.
-6. Path inside a trusted directory from `.pi/trust.json`: pass. See [`trust.json.md`](trust.json.md).
-7. Otherwise: ask the user (Yes/No). Without a UI: block.
+6. Otherwise: ask the user (Yes/No). Without a UI: block.
+
+No project file widens this. A `.pi/trust.json` allowlist existed until 2026-11-30 and is now ignored: the agent can write inside the project, so it could have granted itself any path. Standing reach is the human-owned `~/.config/nono/pi-local.json` (reads); writes outside the project always ask.
 
 Temp folders always count as temp, also when the working directory is inside one. A path that symlinks out of temp keeps its normal rule.
 
@@ -388,7 +389,6 @@ Each behavior above is pinned by a test. Change a guard only together with its t
 - `test/read-boundary-guard.test.ts`
 - `test/write-boundary-guard.test.ts`
 - `test/spec-scope.test.ts`
-- `test/trust-loader.test.ts`
 - `test/subagent-delegation-policy.test.ts`
 - `test/security-guard.test.ts`
 - `test/security-parity.test.ts`

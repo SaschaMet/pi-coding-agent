@@ -8,10 +8,10 @@ Project-local PI coding agent "parity stack". A git-tracked config + runtime tha
 
 ## Ownership
 
-- `src/` — local PI runtime bootstrap (entry, env, secrets, session event).
+- `src/` — local PI runtime bootstrap (entry, session event).
 - `.pi/` — project-local PI config: settings, skills, agents, extensions, docs. Source of truth for global parity; synced via `scripts/sync-pi-config.ts`.
 - `scripts/` — dev utilities: config sync, smoke check, Docker headroom.
-- `test/` — unit/integration tests for guards, secrets, sync, delegation.
+- `test/` — unit/integration tests for guards, sync, delegation.
 - `docs/` — architecture + reference docs.
 
 ## Local Contracts
@@ -45,7 +45,7 @@ Durable rules (communication, safety, research, the 10-step coding workflow, com
 
 ## Child DOX Index
 
-- [src/AGENTS.md](src/AGENTS.md) — PI runtime bootstrap (entry, env, secrets, session event)
+- [src/AGENTS.md](src/AGENTS.md) — PI runtime bootstrap (entry, session event)
 - [.pi/AGENTS.md](.pi/AGENTS.md) — project-local PI config (settings, skills, agents, extensions)
 - [scripts/AGENTS.md](scripts/AGENTS.md) — dev utilities (config sync, smoke, headroom)
 - [test/AGENTS.md](test/AGENTS.md) — test conventions (vitest + fake-PI harness)
