@@ -9,7 +9,7 @@ import { createFakePi } from "./helpers/fake-pi.ts";
 // set matches a synced global agent dir without ever touching the real ~/.pi/agent.
 const ROLES_FIXTURE = JSON.stringify({
 	roles: {
-		lead: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
+		lead: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: [{ model: "zai/z-ai/glm-5.3", thinking: "high" }, { model: "iqRouter/grunt", thinking: "high" }] },
 		review: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
 		implementation: { model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" } },
 		research: { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low", fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
@@ -82,6 +82,16 @@ describe("model roles guard", () => {
 		expect(result?.block).not.toBe(true);
 	});
 
+	it("allows an Agent model that is the second entry of a fallback array", async () => {
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { model: "iqRouter/grunt" });
+		const first = await callAgent(handler, { model: "zai/z-ai/glm-5.3" });
+
+		expect(result?.block).not.toBe(true);
+		expect(first?.block).not.toBe(true);
+	});
+
 	it("allows an Agent model that is a configured role model", async () => {
 		const handler = registeredHandler();
 
@@ -120,6 +130,8 @@ describe("model roles guard", () => {
 		expect(withModel?.reason).toMatch(/invalid/);
 		expect(withModel?.reason).toMatch(/model-roles\.json/);
 		expect(withModel?.reason).toMatch(/pi:sync-global/);
+		// a session keeps the validator it loaded at start, so a sync alone does not help it
+		expect(withModel?.reason).toMatch(/restart/i);
 		expect(withoutModel?.block).not.toBe(true);
 	});
 

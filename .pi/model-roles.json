@@ -1,9 +1,78 @@
 {
-  "roles": {
-    "lead": { "model": "claude-bridge/claude-opus-5-5", "thinking": "medium", "fallback": { "model": "iqRouter/grunt", "thinking": "high" } },
-    "review": { "model": "claude-bridge/claude-opus-5-5", "thinking": "medium", "fallback": { "model": "iqRouter/grunt", "thinking": "high" } },
-    "implementation": { "model": "openrouter/z-ai/glm-5.3", "thinking": "medium", "fallback": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" } },
-    "research": { "model": "openrouter/z-ai/glm-5.3-flash", "thinking": "low", "fallback": { "model": "claude-bridge/claude-haiku-5-5", "thinking": "low" } },
-    "copywriter": { "model": "openrouter/z-ai/glm-5.3", "thinking": "medium" }
-  }
+    "roles": {
+        "orchestrator": {
+            "model": "claude-bridge/claude-fable-5-2",
+            "thinking": "medium"
+        },
+        "lead": {
+            "model": "claude-bridge/claude-opus-5-5",
+            "thinking": "medium",
+            "fallback": [
+                {
+                    "model": "zai/glm-5.3",
+                    "thinking": "high"
+                },
+                {
+                    "model": "iqRouter/grunt",
+                    "thinking": "high"
+                }
+            ]
+        },
+        "review": {
+            "model": "claude-bridge/claude-opus-5-5",
+            "thinking": "medium",
+            "fallback": [
+                {
+                    "model": "zai/glm-5.3",
+                    "thinking": "high"
+                },
+                {
+                    "model": "iqRouter/grunt",
+                    "thinking": "high"
+                }
+            ]
+        },
+        "implementation": {
+            "model": "zai/glm-5.3",
+            "thinking": "medium",
+            "fallback": [
+                {
+                    "model": "claude-bridge/claude-sonnet-5-5",
+                    "thinking": "medium"
+                },
+                {
+                    "model": "iqRouter/grunt",
+                    "thinking": "medium"
+                }
+            ]
+        },
+        "research": {
+            "model": "zai/glm-5.3-flash",
+            "thinking": "low",
+            "fallback": [
+                {
+                    "model": "claude-bridge/claude-haiku-5-5",
+                    "thinking": "medium"
+                },
+                {
+                    "model": "iqRouter/grunt",
+                    "thinking": "medium"
+                }
+            ]
+        },
+        "copywriter": [
+            {
+                "model": "zai/glm-5.3",
+                "thinking": "medium"
+            },
+            {
+                "model": "claude-bridge/claude-sonnet-5-5",
+                "thinking": "medium"
+            },
+            {
+                "model": "iqRouter/grunt",
+                "thinking": "medium"
+            }
+        ]
+    }
 }

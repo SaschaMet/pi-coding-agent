@@ -67,7 +67,7 @@ WORKER_MODEL="$(~/.pi/agent/bin/model-role -- review)"           # review, grill
 WORKER_MODEL="$(~/.pi/agent/bin/model-role -- research)"         # lookup research; --thinking medium when it feeds a doc
 ```
 
-**Fallback:** only when the worker fails to boot or its model backend errors (e.g. 503 busy, unknown model), respawn that worker once on the role's fallback, `$(~/.pi/agent/bin/model-role -- <role> --fallback)`, and tell the user. If the fallback fails too, report and ask.
+**Fallback:** only when the worker fails to boot or its model backend errors (e.g. 503 busy, unknown model), respawn that worker on the role's fallbacks in order (`$(~/.pi/agent/bin/model-role -- <role> --fallback 1)`, then `--fallback 2`, and so on), one respawn per fallback, and report each respawn to the user. When the list is used up (the command exits 1 with `no fallback <n>`), stop and report. The rule itself is in **Model roles** in `SYSTEM.md`.
 
 **Private sessions:** when this session runs with `--private` (or the user says the work is private), append `--private` to every worker boot command: `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model "$WORKER_MODEL" --private`. Workers are separate processes and start with redaction off. Start the analyzer first with `npm run presidio:up`. In the pi-coding-agent repo, `CMUX_PI_HOOKS_DISABLED=1 npm run agent:private -- --new-session` is the equivalent.
 
@@ -92,7 +92,7 @@ Helper panes (Logs/Browser) join the same grid with `new-pane --workspace "$CMUX
 **New workspace only on the user's explicit request** (a separate sidebar tab): a guard blocks agents from creating one, because it opens outside the caller's workspace and its sidebar group. Ask the user to run it; with `.cmux/cmux.json` in the current directory, the command is in `references/roster-workspace.md`. Otherwise use the split recipe above.
 
 To boot agents other than the roster (e.g. `claude`, `codex`, `gemini`, `pi`): split the caller workspace (recipe above; `new-split` returns the new surface ref) and `cmux send` the agent CLI name into each surface; a `pi` worker gets the `CMUX_PI_HOOKS_DISABLED=1` prefix from the worker boot command. Boot Claude Code workers as `claude --permission-mode auto`: a bare `claude` starts in manual mode and asks before every shell command, so the worker stalls on its first command and never signals. Never use `bypassPermissions`: auto mode still stops risky actions, so keep the prompt watcher running.
-Claude Code workers: pass `--model <role model id>` (the part after `claude-bridge/` in the role's model or fallback, per Model roles) and use the role's thinking level.
+Claude Code workers: pass `--model <role model id>` (the part after `claude-bridge/` in the first `claude-bridge/` id of `model-role -- <role> --chain`, per Model roles) and use the role's thinking level.
 
 **Launcher rule (sandbox grants):** start another Pi only through a launcher that sets a worker marker, as the worker boot command does with `CMUX_PI_HOOKS_DISABLED=1`. A hand-started Pi is a lead and can give itself read paths with `sandbox_grant`; whoever started it is responsible. A worker's `NEEDS_LEAD: <path> read` line means you grant yourself the path and run the command yourself; grants never cross sessions.
 

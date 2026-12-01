@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prints a role's model for any repo: model-role <role> [--fallback] [--thinking <level>] [--json] [--file <path>]
+# Prints a role's model for any repo: model-role <role> [--fallback [n]] [--chain] [--thinking <level>] [--json] [--file <path>]
 set -euo pipefail
 # The synced copy is the one the human installed; a checkout's own copy is used only before the first sync, so no file inside a repository can choose what the command prints.
 cli=$HOME/.pi/agent/bin/model-role.ts

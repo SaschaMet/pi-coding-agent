@@ -18,7 +18,7 @@ const MODEL_ROLES_FIXTURE = `${JSON.stringify(
         roles: {
             lead: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
             review: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
-            implementation: { model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" } },
+            implementation: { model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }, { model: "iqRouter/grunt", thinking: "medium" }] },
             research: { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low", fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
             copywriter: { model: "openrouter/z-ai/glm-5.3", thinking: "medium" },
         },
@@ -84,7 +84,9 @@ describe("subagent delegation policy extension", () => {
         expect(policy).toContain(".pi/SYSTEM.md");
         expect(policy).toContain("implementation `openrouter/z-ai/glm-5.3` medium");
         expect(policy).toContain("review `claude-bridge/claude-opus-5-5` medium");
-        expect(policy).toContain("fallback `claude-bridge/claude-sonnet-5-5`");
+        expect(policy).toContain("(fallbacks `claude-bridge/claude-sonnet-5-5`, then `iqRouter/grunt`)");
+        expect(policy).not.toContain("fall back once");
+        expect(policy).toContain("in order");
         expect(policy).toContain("research `openrouter/z-ai/glm-5.3-flash` low");
         expect(policy).toContain("fallback `claude-bridge/claude-haiku-5-5`");
         expect(policy).toContain("never from memory or task text");
