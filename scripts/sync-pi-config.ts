@@ -41,6 +41,9 @@ const EXCLUDED_TOP_LEVEL_PATHS = new Set([
 	// A push that deletes them kills bash in every running sandboxed session.
 	"sandbox-run",
 	"sandbox.json",
+	// pi-subagents per-machine runtime settings (e.g. showModel display flags),
+	// written by the extension at runtime — never mirrored in either direction.
+	"subagents.json",
 ]);
 // Extension directories containing this marker file are considered
 // system-managed and will be pruned from local during sync.

@@ -920,6 +920,24 @@ describe("sync-pi-config", () => {
 		expect(fs.existsSync(path.join(globalAgentDir, "zentui.json"))).toBe(true);
 	});
 
+	it("does not mirror pi-subagents per-machine settings in either direction", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-subagents-state-");
+		fs.writeFileSync(
+			path.join(globalAgentDir, "subagents.json"),
+			"{\n  \"showModel\": true\n}\n",
+			"utf-8",
+		);
+
+		const push = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(push.updated).toEqual([]);
+		expect(push.deleted).toEqual([]);
+		expect(fs.existsSync(path.join(globalAgentDir, "subagents.json"))).toBe(true);
+
+		const pull = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+		expect(pull.updated).toEqual([]);
+		expect(fs.existsSync(path.join(localPiDir, "subagents.json"))).toBe(false);
+	});
+
 	it("does not delete target-only compact-tools notice markers during push", () => {
 		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-notices-");
 		fs.mkdirSync(path.join(globalAgentDir, "compact-tools-notices"), { recursive: true });
