@@ -4,12 +4,12 @@ Local work contract for `test/`. Parent contracts above still bind; this file co
 
 ## Purpose
 
-Vitest unit + integration suites for guards, secrets, sync, delegation policy, spec scope, trust loading, agent config, and package scripts. Uses a fake-PI harness to exercise extensions without a live runtime.
+Vitest unit + integration suites for guards, sync, delegation policy, spec scope, trust loading, agent config, and package scripts. Uses a fake-PI harness to exercise extensions without a live runtime.
 
 ## Ownership
 
 - `helpers/fake-pi.ts` — `createFakePi()`: the fake PI runtime (`exec`, event bus) for extension tests. Canonical test double.
-- One file per feature: `gates`, `read-boundary-guard`, `write-boundary-guard`, `spec-scope`, `trust-loader`, `subagent-delegation-policy`, `sync-pi-config`, `secrets`, `agent-config`, `package-scripts`, `add-coding-standard-quality-guard`.
+- One file per feature: `gates`, `read-boundary-guard`, `write-boundary-guard`, `spec-scope`, `subagent-delegation-policy`, `sync-pi-config`, `agent-config`, `package-scripts`, `add-coding-standard-quality-guard`.
 
 ## Local Contracts
 

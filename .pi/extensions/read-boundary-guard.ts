@@ -18,10 +18,6 @@ import {
 	resolveInputPath,
 	resolvePathWithRealAncestor,
 } from "./lib/extension-helpers.ts";
-import {
-	loadTrustedDirectories,
-	isWithinTrustedDirectory,
-} from "./lib/trust-loader.ts";
 import type * as GuardCore from "../security/guard-core.ts";
 import type * as PolicyModule from "../security/policy.ts";
 
@@ -158,14 +154,11 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 			)
 				return undefined;
 
-			// Check .pi/trust.json for whitelisted directories
-			const trustedDirs = loadTrustedDirectories(currentCwd);
-			if (isWithinTrustedDirectory(resolvedTarget, trustedDirs))
-				return undefined;
-
+			// No allowlist file inside the project: the agent can write there, so it could grant
+			// itself any path. Standing reach comes from the human-owned nono files only.
 			// A write grant covers reads of the same file; a read grant never covers writes.
 			const access: Access = MUTATING_TOOLS.has(event.toolName) ? "write" : "read";
-			if (isWithinTrustedDirectory(resolvedTarget, dirGrants)) return undefined;
+			if (dirGrants.some((dir) => isWithinRoot(resolvedTarget, dir))) return undefined;
 			const fileGrant = fileGrants.get(resolvedTarget);
 			if (fileGrant === "write" || fileGrant === access) return undefined;
 
