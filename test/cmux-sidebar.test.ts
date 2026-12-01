@@ -15,6 +15,7 @@ const ENV_KEYS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID"] as
 const WORKING_ARGS = ["set-status", STATE_KEY, "working", "--icon", "sparkle", "--color", "#ff9500"];
 const NEEDS_INPUT_ARGS = ["set-status", STATE_KEY, "needs input", "--icon", "bell.fill", "--color", "#ff3b30"];
 const IDLE_ARGS = ["set-status", STATE_KEY, "idle", "--icon", "moon.zzz", "--color", "#8e8e93"];
+const DONE_ARGS = ["set-status", STATE_KEY, "done", "--icon", "checkmark.circle.fill", "--color", "#34c759"];
 const TREE_ARGS = ["tree", "--workspace", WORKSPACE_ID, "--json"];
 const tabsArgs = (text: string): string[] => [
     "set-status",
@@ -174,25 +175,26 @@ describe("cmux sidebar pills", () => {
             expect(argsOf(execSpy)).toEqual([WORKING_ARGS]);
         });
 
-        it("AC1: agent_end sets idle via set-status and never clears the pill", async () => {
+        it("AC1: agent_end sets done via set-status and never clears the pill", async () => {
             enterCmux();
             const pi = register();
             const execSpy = mockExec(pi, () => "");
+            await fire(pi, "session_start");
             await fire(pi, "agent_start");
             execSpy.mockClear();
             await fire(pi, "agent_end");
-            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS]);
+            expect(stateCalls(execSpy)).toEqual([DONE_ARGS]);
             expect(argsOf(execSpy).some((a) => a[0] === "clear-status")).toBe(false);
         });
 
-        it("AC1: walks idle → working → needs input → working → idle over one run", async () => {
+        it("AC1: walks idle → working → needs input → working → done over one run", async () => {
             enterCmux();
             const pi = register();
             const execSpy = mockExec(pi, () => "");
             for (const event of ["session_start", "agent_start", "ui_prompt_start", "ui_prompt_end", "agent_end"] as const) {
                 await fire(pi, event);
             }
-            expect(stateCalls(execSpy).map((a) => a[2])).toEqual(["idle", "working", "needs input", "working", "idle"]);
+            expect(stateCalls(execSpy).map((a) => a[2])).toEqual(["idle", "working", "needs input", "working", "done"]);
         });
     });
 
@@ -201,6 +203,8 @@ describe("cmux sidebar pills", () => {
             enterCmux();
             const pi = register();
             const execSpy = mockExec(pi, () => "");
+            // The pill owner must exist: shutdown only cleans up an active session.
+            await fire(pi, "session_start");
             await fire(pi, "session_shutdown");
             expect(execSpy).toHaveBeenCalledWith("cmux", ["clear-status", STATE_KEY], OPTS);
             expect(execSpy).toHaveBeenCalledWith(
@@ -213,8 +217,12 @@ describe("cmux sidebar pills", () => {
         it("AC2: the session_shutdown promise resolves only after both clear-status calls ran", async () => {
             enterCmux();
             const pi = register();
+            // The pill owner must exist: shutdown only cleans up an active session.
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start");
+            execSpy.mockClear();
             const releases: Array<() => void> = [];
-            const execSpy = vi.spyOn(pi, "exec").mockImplementation(
+            execSpy.mockImplementation(
                 () =>
                     new Promise((resolve) => {
                         releases.push(() => resolve(OK_EXEC));
@@ -733,6 +741,16 @@ describe("cmux sidebar pills", () => {
             expect(config.sidebar?.showBranchDirectory).toBe(false);
             expect(config.sidebar?.pathLastSegmentOnly).toBe(true);
             expect(doc).toContain("showAgentActivity");
+        });
+
+        it("AC5: the pill table lists the subagent states and the count rule", () => {
+            const doc = fs.readFileSync(path.join(__dirname, "..", "docs", "reference", "cmux-sidebar.md"), "utf8");
+            expect(doc).toContain("| `pi-<surface id>` | `agents (N)` | `person.2.fill` | `#0a84ff` |");
+            expect(doc).toContain("| `pi-<surface id>` | `done` | `checkmark.circle.fill` | `#34c759` |");
+            expect(doc).toContain("| `pi-<surface id>` | `failed` | `xmark.circle.fill` | `#ff3b30` |");
+            expect(doc).toMatch(/\| `idle` \| `moon\.zzz` \| `#8e8e93` \| Session start; your typed input/);
+            expect(doc).toContain("counts running (not queued) agents");
+            expect(doc).toContain("resets on session start or reload");
         });
     });
 });

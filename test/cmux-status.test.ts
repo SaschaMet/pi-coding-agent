@@ -21,24 +21,49 @@ function enterCmux(): void {
 
 type Fake = ReturnType<typeof createFakePi>;
 
-/** Register the extension on a fresh fake pi. */
+/** Register the extension on a fresh fake pi carrying a live event bus. */
 function register(): Fake {
     const pi = createFakePi();
+    // The fake ships a no-op `events` stub; the subagent lifecycle channels
+    // need a bus the test can emit on.
+    const handlers = new Map<string, Array<(data: unknown) => void>>();
+    pi.events = {
+        on: (channel: string, handler: (data: unknown) => void) => {
+            handlers.set(channel, [...(handlers.get(channel) ?? []), handler]);
+        },
+        off: () => undefined,
+        emit: (channel: string, data: unknown) => {
+            for (const handler of handlers.get(channel) ?? []) handler(data);
+        },
+    };
     cmuxStatusExtension(asExtensionAPI(pi));
     return pi;
 }
 
 async function fire(
     pi: Fake,
-    event: "agent_start" | "agent_end" | "ui_prompt_start" | "ui_prompt_end",
+    event: "session_start" | "agent_start" | "agent_end" | "ui_prompt_start" | "ui_prompt_end" | "input",
     mode: string,
+    payload: Record<string, unknown> = {},
 ): Promise<void> {
     const handlers = pi.handlers.get(event) ?? [];
     expect(handlers.length).toBe(1);
-    await handlers[0]({ type: event }, { mode, hasUI: false });
+    await handlers[0]({ type: event, ...payload }, { mode, hasUI: false });
     // exec calls may be chained onto a serial queue; let it drain
     await new Promise((resolve) => setTimeout(resolve, 0));
 }
+
+/** Emits one event on the fake's bus; the stub type erases the real signature. */
+async function emitEvent(pi: Fake, channel: string, payload: Record<string, unknown>): Promise<void> {
+    (pi.events as { emit: (channel: string, data: unknown) => void }).emit(channel, payload);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** Every set-status call for the state pill, in order. */
+const stateCalls = (execSpy: { mock: { calls: readonly unknown[][] } }): string[][] =>
+    execSpy.mock.calls
+        .map(([, args]) => args as string[])
+        .filter((args) => args[0] === "set-status" && args[1] === `pi-${SURFACE_ID}`);
 
 const WORKING_ARGS = [
     "set-status",
@@ -59,6 +84,17 @@ const NEEDS_INPUT_ARGS = [
     "#ff3b30",
 ];
 const IDLE_ARGS = ["set-status", `pi-${SURFACE_ID}`, "idle", "--icon", "moon.zzz", "--color", "#8e8e93"];
+const DONE_ARGS = ["set-status", `pi-${SURFACE_ID}`, "done", "--icon", "checkmark.circle.fill", "--color", "#34c759"];
+const FAILED_ARGS = ["set-status", `pi-${SURFACE_ID}`, "failed", "--icon", "xmark.circle.fill", "--color", "#ff3b30"];
+const agentsArgs = (count: number): string[] => [
+    "set-status",
+    `pi-${SURFACE_ID}`,
+    `agents (${count})`,
+    "--icon",
+    "person.2.fill",
+    "--color",
+    "#0a84ff",
+];
 const OPTS = { timeout: 3000 };
 
 describe("cmux-status extension", () => {
@@ -87,12 +123,13 @@ describe("cmux-status extension", () => {
         expect(execSpy).toHaveBeenCalledWith("cmux", WORKING_ARGS, { timeout: 3000 });
     });
 
-    it("sets the per-pane badge to idle on agent_end in tui mode", async () => {
+    it("sets the per-pane badge to done on agent_end in tui mode", async () => {
         enterCmux();
         const pi = register();
         const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+        await fire(pi, "session_start", "tui");
         await fire(pi, "agent_end", "tui");
-        expect(execSpy).toHaveBeenCalledWith("cmux", IDLE_ARGS, { timeout: 3000 });
+        expect(execSpy).toHaveBeenCalledWith("cmux", DONE_ARGS, { timeout: 3000 });
         expect(execSpy.mock.calls.some(([, a]) => (a as string[])[0] === "clear-status")).toBe(false);
     });
 
@@ -212,19 +249,20 @@ describe("cmux-status extension", () => {
         it("runs execs serially: the second waits for the first", async () => {
             enterCmux();
             const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
             let release: (v: typeof OK_EXEC) => void = () => {};
-            const execSpy = vi
-                .spyOn(pi, "exec")
-                .mockImplementationOnce(
-                    () => new Promise<typeof OK_EXEC>((resolve) => (release = resolve)),
-                )
-                .mockResolvedValue(OK_EXEC);
+            execSpy.mockImplementationOnce(
+                () => new Promise<typeof OK_EXEC>((resolve) => (release = resolve)),
+            );
             await fire(pi, "agent_start", "tui");
             await fire(pi, "agent_end", "tui");
-            expect(execSpy).toHaveBeenCalledTimes(1);
+            // session_start sent idle and read the branch; the working write hangs.
+            expect(execSpy).toHaveBeenCalledTimes(3);
             release(OK_EXEC);
             await new Promise((resolve) => setTimeout(resolve, 0));
-            expect(execSpy).toHaveBeenNthCalledWith(2, "cmux", IDLE_ARGS, OPTS);
+            expect(execSpy).toHaveBeenCalledTimes(4);
+            expect(execSpy).toHaveBeenNthCalledWith(4, "cmux", DONE_ARGS, OPTS);
         });
 
         it("restores the working badge on ui_prompt_end", async () => {
@@ -248,10 +286,11 @@ describe("cmux-status extension", () => {
             expect(execSpy).not.toHaveBeenCalled();
         });
 
-        it("ends idle when agent_end precedes ui_prompt_end", async () => {
+        it("ends done when agent_end precedes ui_prompt_end", async () => {
             enterCmux();
             const pi = register();
             const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
             await fire(pi, "agent_start", "tui");
             await fire(pi, "ui_prompt_start", "tui");
             await fire(pi, "agent_end", "tui");
@@ -259,7 +298,7 @@ describe("cmux-status extension", () => {
             const badge = execSpy.mock.calls
                 .map(([, a]) => a as string[])
                 .filter((a) => a[1] === `pi-${SURFACE_ID}`);
-            expect(badge[badge.length - 1]).toEqual(IDLE_ARGS);
+            expect(badge[badge.length - 1]).toEqual(DONE_ARGS);
         });
 
         it("stays silent for prompt events in print mode", async () => {
@@ -277,6 +316,179 @@ describe("cmux-status extension", () => {
             cmuxStatusExtension(asExtensionAPI(pi));
             expect(pi.handlers.get("ui_prompt_start")?.length).toBe(1);
             expect(pi.handlers.get("ui_prompt_end")?.length).toBe(1);
+        });
+    });
+
+    describe("subagent pills", () => {
+        it("shows agents (1) on agent_end while one subagent runs", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await fire(pi, "agent_start", "tui");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            await fire(pi, "agent_end", "tui");
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, WORKING_ARGS, agentsArgs(1)]);
+        });
+
+        it("counts every running subagent and waits for the last one", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await fire(pi, "agent_start", "tui");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            await emitEvent(pi, "subagents:started", { id: "b" });
+            await fire(pi, "agent_end", "tui");
+            await emitEvent(pi, "subagents:completed", { id: "a" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, WORKING_ARGS, agentsArgs(2), agentsArgs(1)]);
+            await emitEvent(pi, "subagents:completed", { id: "b" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, WORKING_ARGS, agentsArgs(2), agentsArgs(1), DONE_ARGS]);
+        });
+
+        it("shows done when the last running subagent completes", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await fire(pi, "agent_start", "tui");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            await fire(pi, "agent_end", "tui");
+            await emitEvent(pi, "subagents:completed", { id: "a" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, WORKING_ARGS, agentsArgs(1), DONE_ARGS]);
+        });
+
+        it("shows failed when the last running subagent fails", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await fire(pi, "agent_start", "tui");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            await fire(pi, "agent_end", "tui");
+            await emitEvent(pi, "subagents:failed", { id: "a" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, WORKING_ARGS, agentsArgs(1), FAILED_ARGS]);
+        });
+
+        it("a typed reply turns done into idle", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await fire(pi, "agent_start", "tui");
+            await fire(pi, "agent_end", "tui");
+            await fire(pi, "input", "tui", { text: "thanks", source: "interactive" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, WORKING_ARGS, DONE_ARGS, IDLE_ARGS]);
+        });
+
+        it("a typed reply turns failed into idle and forgets the failure", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            await emitEvent(pi, "subagents:failed", { id: "a" });
+            await fire(pi, "input", "tui", { text: "retry", source: "interactive" });
+            // The forgotten failure settles into done, not failed.
+            await emitEvent(pi, "subagents:completed", { id: "unrelated" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, agentsArgs(1), FAILED_ARGS, IDLE_ARGS, DONE_ARGS]);
+        });
+
+        it("a typed reply forgets a failure while agents still run", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await fire(pi, "agent_start", "tui");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            await emitEvent(pi, "subagents:started", { id: "b" });
+            await fire(pi, "agent_end", "tui");
+            await emitEvent(pi, "subagents:failed", { id: "a" });
+            await fire(pi, "input", "tui", { text: "ack", source: "interactive" });
+            await emitEvent(pi, "subagents:completed", { id: "b" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, WORKING_ARGS, agentsArgs(2), agentsArgs(1), DONE_ARGS]);
+        });
+
+        it("extension-sourced input (the completion nudge) does not clear done", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await fire(pi, "agent_start", "tui");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            await fire(pi, "agent_end", "tui");
+            await emitEvent(pi, "subagents:completed", { id: "a" });
+            await fire(pi, "input", "tui", { text: "background agent finished", source: "extension" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, WORKING_ARGS, agentsArgs(1), DONE_ARGS]);
+        });
+
+        it("subagent events during a run do not overwrite working or needs input", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await fire(pi, "agent_start", "tui");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            await emitEvent(pi, "subagents:completed", { id: "a" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, WORKING_ARGS]);
+            execSpy.mockClear();
+            await fire(pi, "ui_prompt_start", "tui");
+            await emitEvent(pi, "subagents:failed", { id: "a" });
+            expect(stateCalls(execSpy)).toEqual([NEEDS_INPUT_ARGS]);
+        });
+
+        it("writes nothing in print mode (subagent child sessions)", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "print");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            await emitEvent(pi, "subagents:failed", { id: "a" });
+            expect(execSpy).not.toHaveBeenCalled();
+        });
+
+        it("ignores subagents:created: queued agents are not counted", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await emitEvent(pi, "subagents:created", { id: "queued" });
+            await fire(pi, "agent_end", "tui");
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, DONE_ARGS]);
+        });
+
+        it("ignores a subagent event without an id", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await emitEvent(pi, "subagents:started", {});
+            await emitEvent(pi, "subagents:completed", {});
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, DONE_ARGS]);
+        });
+
+        it("settle sends no second write for an unchanged label", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            // An end event for an unknown id leaves the count at one.
+            await emitEvent(pi, "subagents:completed", { id: "unrelated" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, agentsArgs(1)]);
+        });
+
+        it("session_start resets the running set and the failure", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await emitEvent(pi, "subagents:started", { id: "a" });
+            await emitEvent(pi, "subagents:failed", { id: "a" });
+            await fire(pi, "session_start", "tui", { reason: "reload" });
+            expect(stateCalls(execSpy)).toEqual([IDLE_ARGS, agentsArgs(1), FAILED_ARGS, IDLE_ARGS]);
+            await fire(pi, "agent_end", "tui");
+            expect(stateCalls(execSpy).at(-1)).toEqual(DONE_ARGS);
         });
     });
 
@@ -301,6 +513,12 @@ describe("cmux-status extension", () => {
             const handlers = pi.handlers.get(event) ?? [];
             expect(handlers.length).toBe(1);
             await handlers[0]({ type: event, ...payload }, { mode, hasUI: false });
+            await vi.advanceTimersByTimeAsync(0);
+        };
+
+        /** Emits one subagent event on the fake's bus, then drains the queue. */
+        const emitSubagent = async (pi: Fake, channel: string, payload: Record<string, unknown>): Promise<void> => {
+            (pi.events as { emit: (channel: string, data: unknown) => void }).emit(channel, payload);
             await vi.advanceTimersByTimeAsync(0);
         };
 
@@ -333,6 +551,16 @@ describe("cmux-status extension", () => {
             expect(stateTexts(execSpy)).toEqual(["idle", "working", "working"]);
         });
 
+        it("re-sends the agents (N) state while subagents run", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "session_start", "tui");
+            await emitSubagent(pi, "subagents:started", { id: "a" });
+            await vi.advanceTimersByTimeAsync(REASSERT_MS);
+            expect(stateTexts(execSpy)).toEqual(["idle", "agents (1)", "agents (1)"]);
+        });
+
         it("stops re-asserting after session shutdown", async () => {
             enterCmux();
             const pi = register();
@@ -345,6 +573,22 @@ describe("cmux-status extension", () => {
             execSpy.mockClear();
             await vi.advanceTimersByTimeAsync(3 * REASSERT_MS);
             expect(execSpy).not.toHaveBeenCalled();
+        });
+
+        it("a print-mode child's shutdown does not stop the owner's reassert", async () => {
+            enterCmux();
+            const piA = register();
+            const execSpyA = vi.spyOn(piA, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(piA, "session_start", "tui");
+            expect(stateTexts(execSpyA)).toEqual(["idle"]);
+            // A subagent child session in the same process binds the cached
+            // module in print mode and shuts down long after it ends.
+            const piB = register();
+            const execSpyB = vi.spyOn(piB, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(piB, "session_shutdown", "print");
+            expect(execSpyB).not.toHaveBeenCalled();
+            await vi.advanceTimersByTimeAsync(REASSERT_MS);
+            expect(stateTexts(execSpyA)).toEqual(["idle", "idle"]);
         });
 
         it("restarts a single tick on reload instead of doubling", async () => {

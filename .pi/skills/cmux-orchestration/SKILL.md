@@ -57,7 +57,7 @@ Compare against the requested model. On mismatch: report it, do not silently acc
 
 ## Boot the Team
 
-**Worker boot command: `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model "$WORKER_MODEL"`.** It works in any repo. `CMUX_PI_HOOKS_DISABLED=1` turns off cmux's own pi hook for the worker: otherwise a worker whose last message ends in `?` shows "Needs input" in the shared workspace while the orchestrator still runs. The worker's `cmux-status` pill still shows working / needs input / idle. `--no-session` keeps the worker's session unsaved, so it cannot resume the orchestrator's session. `npm run agent` and `--new-session` exist only in the pi-coding-agent repo: elsewhere npm fails with `ENOENT` and `pi` rejects `--new-session`.
+**Worker boot command: `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model "$WORKER_MODEL"`.** It works in any repo. `CMUX_PI_HOOKS_DISABLED=1` turns off cmux's own pi hook for the worker: otherwise a worker whose last message ends in `?` shows "Needs input" in the shared workspace while the orchestrator still runs. The worker's `cmux-status` pill still shows working / needs input / agents (N) / done / failed / idle. `--no-session` keeps the worker's session unsaved, so it cannot resume the orchestrator's session. `npm run agent` and `--new-session` exist only in the pi-coding-agent repo: elsewhere npm fails with `ENOENT` and `pi` rejects `--new-session`.
 
 **Model default: each worker boots on its role model from **Model roles** in `SYSTEM.md`, unless the user or the repo's `AGENTS.md` names another model.** Set `WORKER_MODEL` per worker:
 
