@@ -7,7 +7,6 @@ import {
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
-import { NAME_PATTERN } from "./lib/skill-import.ts";
 	import {
 	auditTurnActive,
 	auditTurnPromptMatches,
@@ -19,7 +18,6 @@ import { NAME_PATTERN } from "./lib/skill-import.ts";
 	verifyAncestorPath,
 	verifyLoadedSkillFile,
 	verifyPath,
-	verifySkillByName,
 	type GateState,
 	type VerifyResult,
 } from "./lib/skill-audit-gate.ts";
@@ -179,8 +177,23 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 			const text = event.text;
 			if (typeof text !== "string" || !text.startsWith("/skill:")) return { action: "continue" };
 			const name = text.slice("/skill:".length).split(/\s+/)[0] ?? "";
-			if (name === "" || !NAME_PATTERN.test(name)) return { action: "continue" };
-			const verdict = verifySkillByName(stateFor(ctx), name);
+			if (name === "") return { action: "continue" };
+			// F6: resolve through pi.getCommands() — the lookup Pi itself expands by
+			// (types.d.ts getCommands(): SlashCommandInfo[]; agent-session.js maps every loaded
+			// skill to {name: "skill:<n>", source: "skill", sourceInfo}). The loaded file
+			// decides, whatever its folder, name case, or nesting.
+			const commands = pi.getCommands();
+			const match = commands.find((command) => command.name === `skill:${name}` && command.source === "skill");
+			if (match === undefined) {
+				// No loaded skill carries this name: Pi passes the text through as text.
+				return { action: "continue" };
+			}
+			const filePath = match.sourceInfo?.path;
+			if (typeof filePath !== "string" || filePath === "") {
+				notify(ctx, `skill-audit-gate: /skill:${name} refused: the skill command carries no file path`, "error");
+				return { action: "handled" };
+			}
+			const verdict = verifyLoadedSkillFile(stateFor(ctx), filePath);
 			if (verdict.ok) return { action: "continue" };
 			notify(ctx, `skill-audit-gate: /skill:${name} refused: ${verdict.reason}`, "error");
 			return { action: "handled" };

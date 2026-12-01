@@ -970,8 +970,20 @@ async function sendInput(pi: FakePi, text: string, ctx: Record<string, unknown>)
 }
 
 describe("skill-audit-gate /skill: block (step 5)", () => {
+	// F6: the gate resolves /skill:<name> the way Pi does — through the loaded command
+	// (getCommands: {name: "skill:<n>", source: "skill", sourceInfo.path}) — not a root scan.
+	function withSkillCommands(pi: FakePi, ...entries: { name: string; path: string; source?: string; omitPath?: boolean }[]): void {
+		(pi as unknown as Record<string, unknown>).getCommands = () =>
+			entries.map((e) => ({
+				name: `skill:${e.name}`,
+				source: e.source ?? "skill",
+				sourceInfo: e.omitPath ? {} : { path: e.path },
+			}));
+	}
+
 	it("input: /skill:unaudited → handled (AC12)", async () => {
 		const pi = registerGate();
+		withSkillCommands(pi, { name: "unaudited", path: path.join(unauditedDir, "SKILL.md") });
 		const { ctx, notifications } = makeCtx();
 		const result = await sendInput(pi, "/skill:unaudited", ctx);
 		expect(result).toEqual({ action: "handled" });
@@ -983,6 +995,7 @@ describe("skill-audit-gate /skill: block (step 5)", () => {
 
 	it("input: /skill:unaudited with args → handled (AC12)", async () => {
 		const pi = registerGate();
+		withSkillCommands(pi, { name: "unaudited", path: path.join(unauditedDir, "SKILL.md") });
 		const { ctx } = makeCtx();
 		const result = await sendInput(pi, "/skill:unaudited do something now", ctx);
 		expect(result).toEqual({ action: "handled" });
@@ -990,32 +1003,71 @@ describe("skill-audit-gate /skill: block (step 5)", () => {
 
 	it("input: /skill:audited → continue (AC13)", async () => {
 		const pi = registerGate();
+		withSkillCommands(pi, { name: "audited", path: path.join(auditedDir, "SKILL.md") });
 		const { ctx, notifications } = makeCtx();
 		const result = await sendInput(pi, "/skill:audited", ctx);
 		expect(result).toEqual({ action: "continue" });
 		expect(notifications).toEqual([]);
 	});
 
-	it("input: /skill:unknown and non-skill text → continue (AC12 pass-through)", async () => {
+	it("input: /skill:unknown, non-skill text, and a name no skill holds → continue (AC12 pass-through)", async () => {
 		const pi = registerGate();
 		const { ctx, notifications } = makeCtx();
-		for (const text of ["/skill:never-heard-of-it", "plain question", "/other-command", "what about /skill: mid-sentence"]) {
+		for (const text of ["/skill:never-heard-of-it", "plain question", "/other-command", "what about /skill: mid-sentence", "/skill:NotAName!", "/skill:"]) {
 			const result = await sendInput(pi, text, ctx);
 			expect(result, text).toEqual({ action: "continue" });
 		}
 		expect(notifications).toEqual([]);
 	});
 
-	it("input: invalid skill names continue (Pi passes them through)", async () => {
+	it("F6: an invalid-case loaded name is refused, not passed through", async () => {
 		const pi = registerGate();
+		const rogueDir = path.join(repo, ".pi", "skills", "rogue-case");
+		makeSkill(rogueDir, "Foo"); // Pi only warns about the name; it still loads the skill
+		withSkillCommands(pi, { name: "Foo", path: path.join(rogueDir, "SKILL.md") });
 		const { ctx } = makeCtx();
-		expect(await sendInput(pi, "/skill:NotAName!", ctx)).toEqual({ action: "continue" });
-		expect(await sendInput(pi, "/skill:", ctx)).toEqual({ action: "continue" });
+		expect(await sendInput(pi, "/skill:Foo", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("F6: folder/name mismatch resolves through the loaded file", async () => {
+		const pi = registerGate();
+		const dir = path.join(repo, ".pi", "skills", "a");
+		write(path.join(dir, "SKILL.md"), SKILL_MD("b")); // name: b, folder: a
+		withSkillCommands(pi, { name: "b", path: path.join(dir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:b", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("F6: a nested folder resolves through the loaded file", async () => {
+		const pi = registerGate();
+		const dir = path.join(repo, ".pi", "skills", "group", "b");
+		makeSkill(dir, "b");
+		withSkillCommands(pi, { name: "b", path: path.join(dir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:b", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("F6: a command entry whose file sits outside every root is refused (F4)", async () => {
+		const pi = registerGate();
+		const rogueDir = path.join(base, "elsewhere", "rogue");
+		makeSkill(rogueDir, "rogue");
+		withSkillCommands(pi, { name: "rogue", path: path.join(rogueDir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:rogue", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("F6: a command entry without a file path is a lookup failure → handled", async () => {
+		const pi = registerGate();
+		withSkillCommands(pi, { name: "unaudited", path: "", omitPath: true });
+		const { ctx, notifications } = makeCtx();
+		expect(await sendInput(pi, "/skill:unaudited", ctx)).toEqual({ action: "handled" });
+		expect(notifications[0]!.message).toContain("/skill:unaudited");
 	});
 
 	it("input: missing ledger → /skill: blocked, error names the ledger path (AC2)", async () => {
 		fs.rmSync(projectLedgerPath(repo));
 		const pi = registerGate();
+		withSkillCommands(pi, { name: "audited", path: path.join(auditedDir, "SKILL.md") });
 		const { ctx, notifications } = makeCtx();
 		const result = await sendInput(pi, "/skill:audited", ctx);
 		expect(result).toEqual({ action: "handled" });
@@ -1023,9 +1075,14 @@ describe("skill-audit-gate /skill: block (step 5)", () => {
 	});
 
 	it("input: library and global skill names resolve live (AC12 across roots)", async () => {
-		makeSkill(path.join(repo, ".pi", "skill-library", "libskill"), "libskill");
-		makeSkill(path.join(agentDir, "skills", "gskill2"), "gskill2");
+		const libSkill = makeSkill(path.join(repo, ".pi", "skill-library", "libskill"), "libskill");
+		const globalSkill = makeSkill(path.join(agentDir, "skills", "gskill2"), "gskill2");
 		const pi = registerGate();
+		withSkillCommands(
+			pi,
+			{ name: "libskill", path: path.join(libSkill, "SKILL.md") },
+			{ name: "gskill2", path: path.join(globalSkill, "SKILL.md") },
+		);
 		const { ctx } = makeCtx();
 		expect(await sendInput(pi, "/skill:libskill", ctx)).toEqual({ action: "handled" });
 		expect(await sendInput(pi, "/skill:gskill2", ctx)).toEqual({ action: "handled" });
@@ -1033,6 +1090,7 @@ describe("skill-audit-gate /skill: block (step 5)", () => {
 
 	it("input: never transforms text", async () => {
 		const pi = registerGate();
+		withSkillCommands(pi, { name: "unaudited", path: path.join(unauditedDir, "SKILL.md") });
 		const { ctx } = makeCtx();
 		const result = await sendInput(pi, "/skill:unaudited", ctx);
 		expect((result as { action?: string })?.action).not.toBe("transform");
@@ -1041,14 +1099,13 @@ describe("skill-audit-gate /skill: block (step 5)", () => {
 
 	it("input: subagent session (print mode) still handled, without notify (AC23)", async () => {
 		const pi = registerGate();
+		withSkillCommands(pi, { name: "unaudited", path: path.join(unauditedDir, "SKILL.md") });
 		const { ctx, notifications } = makeCtx("print");
 		const result = await sendInput(pi, "/skill:unaudited", ctx);
 		expect(result).toEqual({ action: "handled" });
 		expect(notifications).toEqual([]);
 	});
 });
-
-// --- Static no-bypass check (AC20) ----------------------------------------------
 
 describe("skill-audit-gate static checks", () => {
 	it("no bypass identifiers in the gate files (AC20)", () => {
