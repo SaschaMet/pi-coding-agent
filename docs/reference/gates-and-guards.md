@@ -285,7 +285,7 @@ Rollback: delete `.pi/extensions/sandbox-bash.ts` (and its global copy), or star
 
 ## Tool guards (`tool-guards.ts`)
 
-Logic in `lib/tool-guards.ts`. Runs on every model.
+Logic in `lib/tool-guards.ts` (repeat guard, read-only bash filter) and `lib/cmux-guard.ts` (cmux check). Runs on every model.
 
 ### Repeat guard
 
@@ -311,7 +311,7 @@ Logic in `lib/tool-guards.ts`. Runs on every model.
 - Why: each bash call is a fresh shell, so a variable set in an earlier call is empty, and `cmux send --surface ""` types into the user's focused pane.
 - Heredoc bodies are skipped before the check. Blocked: a heredoc with no end tag, a `cmux send` inside a heredoc body, and here-strings (`<<<`).
 
-Rollback: delete `tool-guards.ts` and `lib/tool-guards.ts`, then `npm run pi:sync-global`.
+Rollback: delete `tool-guards.ts`, `lib/tool-guards.ts` and `lib/cmux-guard.ts`, then `npm run pi:sync-global`.
 
 ## Degenerate output (`degenerate-output.ts`)
 
