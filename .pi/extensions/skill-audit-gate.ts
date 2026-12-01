@@ -262,7 +262,13 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 		try {
 			const text = event.text;
 			if (typeof text !== "string" || !text.startsWith("/skill:")) return { action: "continue" };
-			const name = text.slice("/skill:".length).split(/\s+/)[0] ?? "";
+			// M3 (review 2): Pi cuts the name at the first ASCII space (agent-session.js
+			// _expandSkillCommand: indexOf(" "), slice(7, spaceIndex)); tabs, non-breaking
+			// spaces and the rest stay part of the name, so this parse must match it
+			// exactly — a wider split looks up a name nothing holds and lets Pi expand the
+			// unaudited skill behind it.
+			const space = text.indexOf(" ");
+			const name = space === -1 ? text.slice("/skill:".length) : text.slice("/skill:".length, space);
 			if (name === "") return { action: "continue" };
 			// F6: resolve through pi.getCommands() — the lookup Pi itself expands by
 			// (types.d.ts getCommands(): SlashCommandInfo[]; agent-session.js maps every loaded

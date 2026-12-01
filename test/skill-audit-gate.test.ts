@@ -1429,6 +1429,23 @@ describe("skill-audit-gate /skill: block (step 5)", () => {
 			}));
 	}
 
+	it("M3: the name is parsed exactly like Pi — the first ASCII space ends it", async () => {
+		const pi = registerGate();
+		// A skill name holding a tab: Pi's indexOf(" ") keeps the tab inside the name,
+		// so the gate must look up `skill:evil\tx`, not `skill:evil` (which nothing
+		// holds — the input would pass through and Pi would expand the unaudited skill).
+		const tabDir = path.join(repo, ".pi", "skills", "evil-tab");
+		write(path.join(tabDir, "SKILL.md"), "---\nname: evil\tx\ndescription: d\n---\nbody\n");
+		withSkillCommands(pi, { name: "evil\tx", path: path.join(tabDir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:evil\tx", ctx)).toEqual({ action: "handled" });
+		// A non-breaking space is not a separator for Pi either: the name keeps it.
+		const nbspDir = path.join(repo, ".pi", "skills", "evil-nbsp");
+		write(path.join(nbspDir, "SKILL.md"), "---\nname: evil\u00A0x\ndescription: d\n---\nbody\n");
+		withSkillCommands(pi, { name: "evil\u00A0x", path: path.join(nbspDir, "SKILL.md") });
+		expect(await sendInput(pi, "/skill:evil\u00A0x do work", ctx)).toEqual({ action: "handled" });
+	});
+
 	it("input: /skill:unaudited → handled (AC12)", async () => {
 		const pi = registerGate();
 		withSkillCommands(pi, { name: "unaudited", path: path.join(unauditedDir, "SKILL.md") });
