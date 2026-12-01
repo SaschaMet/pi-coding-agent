@@ -471,53 +471,17 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		for (const p of ["/p/.env", "/p/.env.local", "/p/.env.example.local"]) expect(allowRx.test(p)).toBe(false);
 	});
 
-	// The ledger folder is the gate's trust store (AC17, review F2): sandboxed bash writes
-	// reach it without a tool_call, so the seatbelt profile must deny writes into the whole
-	// `.pi/skill-audit` folder, case-insensitively (an APFS forge spells it `Skill-Audit`).
-	// Write-only (F9): git needs to read the ledger to commit it, and reading does no harm.
-	// Review 2 H2/U1: bracket classes only — the ICU-style `(?i)` flag is unverified against
-	// the Seatbelt engine, so no rule may rely on it; `file-link` blocks hardlink writes
-	// into the folder; and the `.pi` entry itself is denied, so `mv .pi .px` cannot move
-	// the trust store aside.
-	it("denies writes, links, and renames around .pi/skill-audit with bracket-class rules (AC17, F2, F9, H2, U1)", () => {
+	// The ledger folder is the gate's trust store (AC17, review F2). Review 3 N2: its seatbelt
+	// denies are rendered per session from the real cwd (auditSeatbeltRules), never as static
+	// profile regexes: `/\\.pi$` matched every `.pi` on the machine and broke sandboxed
+	// `npm test` fixtures in tmp, `git clone` and `git worktree add`.
+	it("carries no static .pi or skill-audit seatbelt rule (N2)", () => {
 		const profile = loadProfile();
-		const rules = (profile.platform_overrides?.macos?.unsafe_macos_seatbelt_rules ?? []).filter(
-			(r) => r.includes("skill-audit") || r.includes("[pP][iI]"),
-		);
-		// No inline flags anywhere: every case variant is a spelled-out character class.
-		expect((profile.platform_overrides?.macos?.unsafe_macos_seatbelt_rules ?? []).join("\n")).not.toContain("(?i)");
-		// The literal rule strings, asserted as written (U1).
-		expect(rules).toEqual([
-			'(deny file-write* (regex #"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]$"))',
-			'(deny file-write* (regex #"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]/"))',
-			'(deny file-link (regex #"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]$"))',
-			'(deny file-link (regex #"/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]/"))',
-			'(deny file-write* (regex #"/\\.[pP][iI]$"))',
-		]);
-		// A seatbelt rule is macOS-only: it lives in the macos override, not the base list,
-		// so a Linux render never carries a (deny file-write* rule.
-		expect((profile.unsafe_macos_seatbelt_rules ?? []).join("\n")).not.toContain("skill-audit");
-		expect(rules.join("\n")).not.toContain("file-read");
-		// The patterns match what they must, as plain regexes.
-		const folder = new RegExp("/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]$");
-		const inside = new RegExp("/\\.[pP][iI]/[sS][kK][iI][lL][lL]-[aA][uU][dD][iI][tT]/");
-		for (const p of ["/p/.pi/skill-audit", "/p/.pi/Skill-Audit", "/p/sub/.pi/SKILL-AUDIT"]) expect(folder.test(p), p).toBe(true);
-		for (const p of [
-			"/p/.pi/skill-audit/ledger.json",
-			"/p/.pi/Skill-Audit/ledger.json",
-			"/p/sub/.pi/skill-audit/other.json",
-			"/p/sub/.pi/SKILL-AUDIT/ledger.json.lock",
-		]) expect(inside.test(p), p).toBe(true);
-		for (const p of ["/p/.pi/skill-auditx", "/p/.pi/skill-audit.json", "/p/x.pi/skill-audit/ledger.json", "/p/.pi/env-audit/ledger.json"]) {
-			expect(folder.test(p) || inside.test(p), p).toBe(false);
-		}
-		// H2: the `.pi` entry itself is denied — a rename cannot move the store aside.
-		const piEntry = new RegExp("/\\.[pP][iI]$");
-		for (const p of ["/p/.pi", "/p/.PI", "/p/x/.pi"]) expect(piEntry.test(p), p).toBe(true);
-		for (const p of ["/p/.pix", "/p/.pi/skill-audit", "/p/x.pi", "/p/pi"]) expect(piEntry.test(p), p).toBe(false);
-		// Linux (OQ5): filesystem.deny cannot be write-only (Landlock is allow-only; nono
-		// refuses deny-within-grant as a hard error), so no Linux deny entry exists — reads
-		// must stay allowed there too, and the gate's own token rule blocks writes.
+		const all = [...(profile.unsafe_macos_seatbelt_rules ?? []), ...(profile.platform_overrides?.macos?.unsafe_macos_seatbelt_rules ?? [])].join("\n");
+		expect(all).not.toContain("skill-audit");
+		expect(all).not.toContain("[pP][iI]");
+		expect(all).not.toContain("(?i)");
+		// Linux (OQ5): filesystem.deny cannot be write-only, so no Linux deny entry exists either.
 		expect((profile.filesystem?.deny ?? []).map(entryPath).join("\n")).not.toContain("skill-audit");
 	});
 

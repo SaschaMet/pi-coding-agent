@@ -52,6 +52,7 @@ import {
 	ghConfigRenameRisks,
 	gitGuardSummary,
 	tmpDotenvDir,
+	auditSeatbeltRules,
 	startFolderAccess,
 	versionAtLeast,
 	type WorkdirAccess,
@@ -395,6 +396,15 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			gitRules = rules;
 		}
 
+		// N2: the skill-audit trust store's denies come from this session's real cwd, not a static
+		// profile regex that would also hit every `.pi` in temp and every clone.
+		let auditRules: string[] = [];
+		if (process.platform === "darwin") {
+			const rules = auditSeatbeltRules(canonicalPath(ctx.cwd), canonicalPath(getAgentDir()));
+			if (rules) auditRules = rules;
+			else warnings.push(`skill-audit seatbelt rules skipped: ${ctx.cwd} or the agent dir holds a quote or line break; the gate's token rule still guards the trust store`);
+		}
+
 		// Per-owner gh accounts from the human's write-allowlist file: gh may read them, session bash may not.
 		const ghConfig = process.platform === "darwin" ? ghConfigDirs(await loadAllowlist()) : { dirs: [], missing: [] };
 		for (const folder of ghConfig.missing) warnings.push(`gh account folder ${folder} (ghConfig) is missing: that owner's gh calls run logged out`);
@@ -406,6 +416,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			local,
 			extraAllow,
 			gitRules,
+			auditRules,
 			realTmpdir: tmpDotenvDir(process.platform, canonicalPath(os.tmpdir()), canonicalPath(ctx.cwd)),
 			secretsEnvDir: process.platform === "linux" ? path.join(home, ".secrets", "env", path.basename(ctx.cwd)) : undefined,
 			commandPresent: (name) => commandOnPath(name, process.env.PATH ?? ""),
