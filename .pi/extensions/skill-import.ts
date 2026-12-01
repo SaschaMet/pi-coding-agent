@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
     getAgentDir,
@@ -6,35 +7,71 @@ import {
     type ExtensionCommandContext,
     type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { expandHomePath, isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { expandHomePath, isShadowedProjectCopy, isWithinRoot } from "./lib/extension-helpers.ts";
 import {
     AUDIT_TOOLS,
     buildAuditPrompt,
+    buildInPlaceAuditPrompt,
     findCollision,
+    inspectSkillFile,
+    inspectSkillFolder,
     installStaged,
     isError,
     libraryDirOf,
+    NAME_PATTERN,
     parseArgs,
     parseVerdict,
     readConfig,
     readGitProvenance,
+    readSkillName,
     sanitizeSource,
     removeStaging,
     stageSkill,
     stagingRoot,
     USAGE,
+    type StagedFile,
     type StagedSkill,
     type Target,
+    type Verdict,
 } from "./lib/skill-import.ts";
+import {
+    auditExemption,
+    hashSkillFile,
+    hashSkillFolder,
+    ledgerKeyOf,
+    loadGateState,
+    loadLedger,
+    projectLedgerPath,
+    skillRoots,
+    upsertLedgerEntries,
+    verifyPath,
+    type LedgerEntry,
+    type SkillRoot,
+} from "./lib/skill-audit-gate.ts";
 
 const SKILL_IMPORT_REGISTERED = Symbol.for("pi.extensions.skill-import.registered");
 
-type PendingImport = {
-    staged: StagedSkill;
-    libraryRepo: string;
-    target: Target;
+/** One installed skill found in a gate root, with everything the audit and the entry need. */
+type SkillSubject = {
+    root: SkillRoot;
+    /** The skill folder, or the standalone root-level `.md` file itself. */
+    dir: string;
+    standalone: boolean;
+    name: string;
+    key: string;
+    treeSha256: string;
+    files: StagedFile[];
     source: string;
     commit: string | null;
+    prior: LedgerEntry | null;
+};
+
+type PendingImport = {
+    mode:
+        | { kind: "install"; staged: StagedSkill; target: Target; source: string; commit: string | null }
+        | { kind: "reaudit"; subject: SkillSubject }
+        | { kind: "audit-all"; subjects: SkillSubject[]; rows: AuditRow[]; audited: Map<string, { verdict: Verdict | undefined; files: StagedFile[] }>; cursor: number; skipped: string[] };
+    libraryRepo: string;
     /** Tool list to put back; set only while the audit turn runs with the narrowed set. */
     savedTools: string[] | undefined;
     auditing: boolean;
@@ -57,6 +94,125 @@ function messageText(message: unknown): string {
         .join("\n");
 }
 
+function isDirectory(dir: string): boolean {
+    try {
+        return fs.statSync(dir).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
+function isFile(p: string): boolean {
+    try {
+        return fs.statSync(p).isFile();
+    } catch {
+        return false;
+    }
+}
+
+/** Ledger entries of one root, loaded once per run; a missing file is an empty ledger. */
+function loadRootLedgers(
+    roots: SkillRoot[],
+): Map<string, Map<string, LedgerEntry>> | { error: string } {
+    const ledgers = new Map<string, Map<string, LedgerEntry>>();
+    for (const root of roots) {
+        if (ledgers.has(root.ledgerPath)) continue;
+        if (!fs.existsSync(root.ledgerPath)) {
+            ledgers.set(root.ledgerPath, new Map());
+            continue;
+        }
+        const loaded = loadLedger(root.ledgerPath);
+        if ("error" in loaded) {
+            return { error: `the skill-audit ledger is unreadable, refusing to audit: ${loaded.error}` };
+        }
+        ledgers.set(root.ledgerPath, loaded.entries);
+    }
+    return ledgers;
+}
+
+/**
+ * Where a skill with no prior entry came from, for the dialog and the entry: the repo's
+ * git provenance for skills under the session repo, npm coordinates for package skills,
+ * and an honest `global` label for copies whose origin nothing on this machine records.
+ */
+function provenanceFor(root: SkillRoot, dir: string, prior: LedgerEntry | null, repoRoot: string): { source: string; commit: string | null } {
+    if (prior !== null) return { source: prior.source, commit: prior.commit };
+    if (root.kind === "package") return { source: `npm:${root.pkg!.name}@${root.pkg!.version}`, commit: null };
+    if (isWithinRoot(dir, repoRoot)) {
+        const provenance = readGitProvenance(repoRoot);
+        return { source: provenance.source ?? "local", commit: provenance.commit };
+    }
+    return { source: "global", commit: null };
+}
+
+function entryFor(subject: SkillSubject, verdict: "PASS" | "REVIEW"): LedgerEntry {
+    return {
+        key: subject.key,
+        name: subject.name,
+        locationKind:
+            subject.root.kind === "package"
+                ? `package:${subject.root.pkg!.name}@${subject.root.pkg!.version}`
+                : subject.root.kind,
+        treeSha256: subject.treeSha256,
+        verdict,
+        auditedAt: new Date().toISOString(),
+        source: subject.source,
+        commit: subject.commit,
+        approvedBy: "human-dialog",
+    };
+}
+
+function kindLabel(subject: SkillSubject): string {
+    return subject.root.kind === "package"
+        ? `package:${subject.root.pkg!.name}@${subject.root.pkg!.version}`
+        : subject.root.kind;
+}
+
+/** The ONE dialog table: name, kind, verdict, tree hash, flagged scripts/binaries, source (D7). */
+function auditAllSummary(run: AuditAllMode, writableCount: number, libraryRepo: string): string {
+    const lines = [
+        `Verdict table for ${run.rows.length} skill(s); approving writes ${writableCount} PASS/REVIEW ledger entries to ${projectLedgerPath(libraryRepo)}.`,
+        "",
+        ...run.rows.map((row) => {
+            const flagged = row.files.filter((file) => file.flags.length > 0).length;
+            return `${row.subject.name}  ${kindLabel(row.subject)}  ${row.verdict ?? "NO VERDICT"}  ${row.subject.treeSha256}  flagged:${flagged}  ${row.subject.source}`;
+        }),
+    ];
+    const blocks = run.rows.filter((row) => row.verdict === "BLOCK").length;
+    if (blocks > 0) lines.push("", `${blocks} BLOCK skill(s) get no ledger entry.`);
+    return lines.join("\n");
+}
+
+function reauditSummary(subject: SkillSubject, verdict: "PASS" | "REVIEW"): string {
+    const flagged = subject.files.filter((file) => file.flags.length > 0);
+    return [
+        `Verdict: ${verdict}`,
+        `Skill: ${subject.name}`,
+        `Tree hash: ${subject.treeSha256}`,
+        `Source: ${subject.source}`,
+        `Commit: ${subject.commit ?? "unknown"}`,
+        `Files: ${subject.files.length} files`,
+        `Flagged: ${flagged.length > 0 ? flagged.map((file) => `${file.relPath} [${file.flags.join(", ")}]`).join("; ") : "none"}`,
+        `Ledger entry: ${subject.key}${subject.prior !== null ? " (replaces the current entry)" : ""}`,
+    ].join("\n");
+}
+
+/** The `--audit-all` run mode: the subject queue, per-skill verdict rows, and reuse-by-hash state. */
+type AuditAllMode = Extract<PendingImport["mode"], { kind: "audit-all" }>;
+
+type AuditRow = { subject: SkillSubject; verdict: Verdict | undefined; files: StagedFile[] };
+
+function pendingLabel(pending: PendingImport): string {
+    switch (pending.mode.kind) {
+        case "install":
+            return pending.mode.staged.name;
+        case "reaudit":
+            return pending.mode.subject.name;
+        case "audit-all":
+            return "audit-all";
+    }
+}
+
 export default function skillImport(pi: ExtensionAPI): void {
     if (isShadowedProjectCopy(import.meta.url)) return;
     const guardPi = pi as ExtensionAPI & Record<PropertyKey, unknown>;
@@ -74,9 +230,14 @@ export default function skillImport(pi: ExtensionAPI): void {
         }
     };
 
+    const clearAuditExemption = (): void => {
+        auditExemption().active = false;
+    };
+
     const discardPending = (): void => {
         restoreTools();
-        if (pending) removeStaging(pending.staged.stagingDir);
+        clearAuditExemption();
+        if (pending?.mode.kind === "install") removeStaging(pending.mode.staged.stagingDir);
         pending = undefined;
     };
 
@@ -94,6 +255,9 @@ export default function skillImport(pi: ExtensionAPI): void {
         if (!pending?.auditing) return;
         if (event.messageType === "user" && event.prompt === pending.auditPrompt) {
             pending.auditStarted = true;
+            // Set directly, the moment the turn starts: the audit turn is exempt even
+            // before the gate's own prompt-text recognition could run.
+            auditExemption().active = true;
             return;
         }
         if (!pending.auditStarted) {
@@ -108,54 +272,409 @@ export default function skillImport(pi: ExtensionAPI): void {
     });
 
     const reject = (ctx: ExtensionContext, reason: string): void => {
-        if (pending) removeStaging(pending.staged.stagingDir);
+        if (pending?.mode.kind === "install") removeStaging(pending.mode.staged.stagingDir);
+        restoreTools();
+        clearAuditExemption();
         pending = undefined;
         ctx.ui.notify(`skill-import rejected: ${reason}`, "warning");
     };
 
-    pi.on("agent_settled", async (event, ctx: ExtensionContext) => {
-        if (!pending?.auditing) return;
-        // Tools come back before any dialog or reject, so no path leaves the session read-only.
-        restoreTools();
-        const current = pending;
-        if (!current.auditStarted) return reject(ctx, "audit never started");
-        const verdict = event.aborted ? undefined : parseVerdict(current.assistantText);
-        if (verdict !== "PASS" && verdict !== "REVIEW") {
-            return reject(ctx, event.aborted ? "aborted" : (verdict ?? "no verdict"));
-        }
-        if (!ctx.hasUI) return reject(ctx, "no interactive session for approval");
+    /** One read-only audit turn: narrowed tools, the shared exemption, the prompt. */
+    const startAuditTurn = (current: PendingImport, prompt: string): void => {
+        current.auditPrompt = prompt;
+        current.auditStarted = false;
+        current.assistantText = "";
+        auditExemption().active = true;
+        pi.sendUserMessage(prompt);
+    };
 
+    const settleReaudit = async (
+        current: PendingImport,
+        mode: { kind: "reaudit"; subject: SkillSubject },
+        verdict: "PASS" | "REVIEW",
+        ctx: ExtensionContext,
+    ): Promise<void> => {
+        const subject = mode.subject;
         let approved = false;
         try {
-            approved = await ctx.ui.confirm(`Install skill ${current.staged.name}?`, summary(current, verdict));
+            approved = await ctx.ui.confirm(`Re-audit skill ${subject.name}?`, reauditSummary(subject, verdict));
+        } catch {
+            approved = false;
+        }
+        if (!approved) return reject(ctx, "declined");
+
+        // The hash is taken again after the audit: the folder must be exactly the bytes
+        // the dialog showed, or nothing is written (AC15).
+        const rehashed = subject.standalone ? hashSkillFile(subject.dir) : hashSkillFolder(subject.dir);
+        if ("error" in rehashed || rehashed.treeSha256 !== subject.treeSha256) {
+            pending = undefined;
+            clearAuditExemption();
+            ctx.ui.notify(
+                `skill-import refused: ${subject.name} changed after the audit; nothing written — re-run /skill-import --reaudit ${subject.name}`,
+                "error",
+            );
+            return;
+        }
+        pending = undefined;
+        clearAuditExemption();
+        try {
+            upsertLedgerEntries(current.libraryRepo, [entryFor(subject, verdict)]);
+        } catch (error) {
+            ctx.ui.notify(`skill-import failed: ${(error as Error).message}`, "error");
+            return;
+        }
+        ctx.ui.notify(
+            `skill-import: reaudited ${subject.name}; ledger entry ${subject.key} written to ${projectLedgerPath(current.libraryRepo)}`,
+            "info",
+        );
+    };
+
+    const settleImport = async (
+        current: PendingImport,
+        mode: { kind: "install"; staged: StagedSkill; target: Target; source: string; commit: string | null },
+        verdict: "PASS" | "REVIEW",
+        ctx: ExtensionContext,
+    ): Promise<void> => {
+        const { staged, target, source, commit } = mode;
+        const { libraryRepo } = current;
+        let approved = false;
+        try {
+            approved = await ctx.ui.confirm(`Install skill ${staged.name}?`, summary(mode, libraryRepo, verdict));
         } catch {
             approved = false;
         }
         if (!approved) return reject(ctx, "declined");
 
         const result = installStaged({
-            staged: current.staged,
-            libraryRepo: current.libraryRepo,
-            target: current.target,
-            source: current.source,
-            commit: current.commit,
+            staged,
+            libraryRepo,
+            target,
+            source,
+            commit,
             verdict,
         });
-        removeStaging(current.staged.stagingDir);
+        removeStaging(staged.stagingDir);
         pending = undefined;
+        clearAuditExemption();
         if (isError(result)) {
             ctx.ui.notify(`skill-import failed: ${result.error}`, "error");
             return;
         }
-        ctx.ui.notify(nextSteps(current, result.installedDir), "info");
+        // The ledger entry lands right after the rename, with the hash the dialog
+        // showed: the only record of the approval is the one the gate verifies (D1, D7).
+        const kind = target === "skills" ? "project-skills" : "library";
+        const entry: LedgerEntry = {
+            key: `${kind}:${staged.name}`,
+            name: staged.name,
+            locationKind: kind,
+            treeSha256: staged.treeSha256,
+            verdict,
+            auditedAt: new Date().toISOString(),
+            source,
+            commit,
+            approvedBy: "human-dialog",
+        };
+        try {
+            upsertLedgerEntries(libraryRepo, [entry]);
+        } catch (error) {
+            ctx.ui.notify(
+                `skill-import failed: the ledger entry was not written (${(error as Error).message}); ${staged.name} stays blocked until /skill-import --reaudit ${staged.name}`,
+                "error",
+            );
+            return;
+        }
+        ctx.ui.notify(nextSteps(current, mode, result.installedDir), "info");
+    };
+
+    /** Drives the next audit turn; a byte-identical skill reuses the verdict without a turn. */
+    const advanceAuditAll = async (current: PendingImport, run: AuditAllMode, ctx: ExtensionContext): Promise<void> => {
+        while (run.cursor < run.subjects.length) {
+            const next = run.subjects[run.cursor]!;
+            const reused = run.audited.get(next.treeSha256);
+            if (reused !== undefined) {
+                run.rows.push({ subject: next, verdict: reused.verdict, files: reused.files });
+                run.cursor += 1;
+                continue;
+            }
+            startAuditTurn(current, buildInPlaceAuditPrompt(next.dir, next.name, next.treeSha256));
+            return;
+        }
+        await finishAuditAll(current, run, ctx);
+    };
+
+    const settleAuditAllTurn = async (
+        current: PendingImport,
+        run: AuditAllMode,
+        verdict: Verdict | undefined,
+        aborted: boolean,
+        ctx: ExtensionContext,
+    ): Promise<void> => {
+        if (aborted) {
+            // Cancel or abort anywhere: nothing written, tools restored, exemption cleared.
+            discardPending();
+            ctx.ui.notify("skill-import aborted: audit-all cancelled, nothing written", "warning");
+            return;
+        }
+        const subject = run.subjects[run.cursor]!;
+        run.audited.set(subject.treeSha256, { verdict, files: subject.files });
+        run.rows.push({ subject, verdict, files: subject.files });
+        run.cursor += 1;
+        await advanceAuditAll(current, run, ctx);
+    };
+
+    const finishAuditAll = async (current: PendingImport, run: AuditAllMode, ctx: ExtensionContext): Promise<void> => {
+        // Tools come back before any dialog, so no path leaves the session read-only.
+        restoreTools();
+        const writable = run.rows.filter((row) => row.verdict === "PASS" || row.verdict === "REVIEW");
+        const notWritten = run.rows.filter((row) => row.verdict !== "PASS" && row.verdict !== "REVIEW");
+        const notifyNotWritten = (): void => {
+            const lines = [
+                ...notWritten.map(
+                    (row) =>
+                        `  ${row.verdict === "BLOCK" ? "BLOCK" : "NO VERDICT"} — ${row.subject.name} (${row.subject.key}); fix or remove it, then re-run /skill-import --audit-all`,
+                ),
+                ...run.skipped.map((line) => `  unauditable — ${line}`),
+            ];
+            if (lines.length > 0) {
+                ctx.ui.notify(["skill-import: no ledger entry for the following skills:", ...lines].join("\n"), "warning");
+            }
+        };
+        if (writable.length === 0) {
+            pending = undefined;
+            clearAuditExemption();
+            notifyNotWritten();
+            return;
+        }
+        if (!ctx.hasUI) {
+            pending = undefined;
+            clearAuditExemption();
+            ctx.ui.notify("skill-import rejected: no interactive session for approval", "warning");
+            return;
+        }
+        let approved = false;
+        try {
+            approved = await ctx.ui.confirm(
+                `Write ledger entries for ${writable.length} skill(s)?`,
+                auditAllSummary(run, writable.length, current.libraryRepo),
+            );
+        } catch {
+            approved = false;
+        }
+        pending = undefined;
+        clearAuditExemption();
+        if (!approved) {
+            ctx.ui.notify("skill-import declined: nothing written", "warning");
+            return;
+        }
+        const entries: LedgerEntry[] = [];
+        for (const row of writable) {
+            // Re-hash after the audit: the folder must be exactly the bytes the table showed.
+            const rehashed = row.subject.standalone ? hashSkillFile(row.subject.dir) : hashSkillFolder(row.subject.dir);
+            if ("error" in rehashed || rehashed.treeSha256 !== row.subject.treeSha256) {
+                ctx.ui.notify(
+                    `skill-import refused: ${row.subject.name} changed after its audit; nothing written — re-run /skill-import --audit-all`,
+                    "error",
+                );
+                return;
+            }
+            entries.push(entryFor(row.subject, row.verdict === "PASS" ? "PASS" : "REVIEW"));
+        }
+        try {
+            upsertLedgerEntries(current.libraryRepo, entries);
+        } catch (error) {
+            ctx.ui.notify(`skill-import failed: ${(error as Error).message}`, "error");
+            return;
+        }
+        ctx.ui.notify(
+            `skill-import: wrote ${entries.length} ledger entries to ${projectLedgerPath(current.libraryRepo)}`,
+            "info",
+        );
+        notifyNotWritten();
+    };
+
+    pi.on("agent_settled", async (event, ctx: ExtensionContext) => {
+        if (!pending?.auditing) return;
+        const current = pending;
+        if (!current.auditStarted) return reject(ctx, "audit never started");
+        const verdict = event.aborted ? undefined : parseVerdict(current.assistantText);
+        if (current.mode.kind === "audit-all") {
+            await settleAuditAllTurn(current, current.mode, verdict, event.aborted, ctx);
+            return;
+        }
+        restoreTools();
+        if (verdict !== "PASS" && verdict !== "REVIEW") {
+            return reject(ctx, event.aborted ? "aborted" : (verdict ?? "no verdict"));
+        }
+        if (!ctx.hasUI) return reject(ctx, "no interactive session for approval");
+        if (current.mode.kind === "install") {
+            await settleImport(current, current.mode, verdict, ctx);
+        } else {
+            await settleReaudit(current, current.mode, verdict, ctx);
+        }
     });
+
+    /** Resolves `--reaudit <name>` to one folder across every root; refuses missing/ambiguous names. */
+    const resolveReauditSubject = (repoRoot: string, agentDir: string, name: string): SkillSubject | { error: string } => {
+        const home = os.homedir();
+        const roots = skillRoots(repoRoot, agentDir, home);
+        const candidates: Array<{ root: SkillRoot; dir: string; standalone: boolean }> = [];
+        for (const root of roots) {
+            const folder = path.join(root.root, name);
+            if (isDirectory(folder)) candidates.push({ root, dir: folder, standalone: false });
+            if (root.scanned) {
+                let names: string[];
+                try {
+                    names = fs.readdirSync(root.root);
+                } catch {
+                    continue;
+                }
+                for (const child of names) {
+                    if (!child.endsWith(".md")) continue;
+                    const file = path.join(root.root, child);
+                    if (!isFile(file)) continue;
+                    let skillName: string | undefined;
+                    try {
+                        skillName = readSkillName(fs.readFileSync(file, "utf8"));
+                    } catch {
+                        skillName = undefined;
+                    }
+                    if (skillName === name) candidates.push({ root, dir: file, standalone: true });
+                }
+            }
+        }
+        if (candidates.length === 0) {
+            return { error: `no installed skill named "${name}" found in any skill root\n${USAGE}` };
+        }
+        const ledgers = loadRootLedgers(roots);
+        if ("error" in ledgers) return ledgers;
+        const subjects: SkillSubject[] = [];
+        for (const candidate of candidates) {
+            let skillName: string | undefined;
+            try {
+                // A standalone candidate IS the SKILL.md; a folder's sits inside it.
+                skillName = readSkillName(
+                    fs.readFileSync(candidate.standalone ? candidate.dir : path.join(candidate.dir, "SKILL.md"), "utf8"),
+                );
+            } catch {
+                skillName = undefined;
+            }
+            if (skillName === undefined) {
+                return { error: `${candidate.dir} has no readable SKILL.md name\n${USAGE}` };
+            }
+            if (skillName !== name) {
+                return { error: `${candidate.dir} holds skill "${skillName}", not "${name}"\n${USAGE}` };
+            }
+            if (!NAME_PATTERN.test(skillName)) {
+                return { error: `skill name in ${candidate.dir} must match ${NAME_PATTERN}\n${USAGE}` };
+            }
+            const key = ledgerKeyOf(candidate.root, skillName);
+            const inspected = candidate.standalone ? inspectSkillFile(candidate.dir) : inspectSkillFolder(candidate.dir);
+            if (isError(inspected)) return { error: inspected.error };
+            const prior = ledgers.get(candidate.root.ledgerPath)?.get(key) ?? null;
+            const { source, commit } = provenanceFor(candidate.root, candidate.dir, prior, repoRoot);
+            subjects.push({
+                root: candidate.root,
+                dir: candidate.dir,
+                standalone: candidate.standalone,
+                name: skillName,
+                key,
+                treeSha256: inspected.treeSha256,
+                files: inspected.files,
+                source,
+                commit,
+                prior,
+            });
+        }
+        const keys = new Set(subjects.map((subject) => subject.key));
+        if (keys.size > 1) {
+            return {
+                error: `ambiguous: "${name}" lives under different ledger keys (${[...keys].join(", ")}) at ${subjects.map((subject) => subject.dir).join(", ")}\n${USAGE}`,
+            };
+        }
+        if (new Set(subjects.map((subject) => subject.treeSha256)).size > 1) {
+            return {
+                error: `ambiguous: the copies of "${name}" differ in bytes at ${subjects.map((subject) => subject.dir).join(", ")}\n${USAGE}`,
+            };
+        }
+        // Byte-identical copies (a synced mirror) are one skill: one key, one hash decides.
+        return subjects[0]!;
+    };
+
+    /** Every skill in every root the gate would block: no valid entry (missing, hash mismatch, or a version change). */
+    const enumerateSubjects = (repoRoot: string, agentDir: string): { subjects: SkillSubject[]; skipped: string[] } | { error: string } => {
+        const home = os.homedir();
+        const roots = skillRoots(repoRoot, agentDir, home);
+        const ledgers = loadRootLedgers(roots);
+        if ("error" in ledgers) return ledgers;
+        const state = loadGateState(repoRoot, agentDir, home);
+        const subjects: SkillSubject[] = [];
+        const skipped: string[] = [];
+        const consider = (root: SkillRoot, dir: string, standalone: boolean): void => {
+            let name: string | undefined;
+            try {
+                name = readSkillName(fs.readFileSync(standalone ? dir : path.join(dir, "SKILL.md"), "utf8"));
+            } catch {
+                name = undefined;
+            }
+            if (name === undefined) {
+                // A plain root-level `.md` without a frontmatter name is not a skill; a folder
+                // with no readable name cannot be keyed, audited, or verified.
+                if (!standalone) skipped.push(`${dir}: no readable skill name`);
+                return;
+            }
+            if (!NAME_PATTERN.test(name)) {
+                skipped.push(`${dir}: skill name must match ${NAME_PATTERN}`);
+                return;
+            }
+            const inspected = standalone ? inspectSkillFile(dir) : inspectSkillFolder(dir);
+            if (isError(inspected)) {
+                skipped.push(`${dir}: ${inspected.error}`);
+                return;
+            }
+            if (verifyPath(state, dir).ok) return;
+            const key = ledgerKeyOf(root, name);
+            const prior = ledgers.get(root.ledgerPath)?.get(key) ?? null;
+            const { source, commit } = provenanceFor(root, dir, prior, repoRoot);
+            subjects.push({
+                root,
+                dir,
+                standalone,
+                name,
+                key,
+                treeSha256: inspected.treeSha256,
+                files: inspected.files,
+                source,
+                commit,
+                prior,
+            });
+        };
+        for (const root of roots) {
+            if (isFile(path.join(root.root, "SKILL.md"))) {
+                // The root itself is one skill (loader rule: a directory holding SKILL.md).
+                consider(root, root.root, false);
+                continue;
+            }
+            let names: string[];
+            try {
+                names = fs.readdirSync(root.root).sort();
+            } catch {
+                continue;
+            }
+            for (const child of names) {
+                const full = path.join(root.root, child);
+                if (isDirectory(full)) consider(root, full, false);
+                else if (root.scanned && child.endsWith(".md") && isFile(full)) consider(root, full, true);
+            }
+        }
+        return { subjects, skipped };
+    };
 
     pi.registerCommand("skill-import", {
         description: "Stage, audit, and install a new skill into the skill library",
         handler: async (args: string, ctx: ExtensionCommandContext) => {
             if (!ctx.hasUI) return refuse(ctx, "needs an interactive session for approval");
             if (!ctx.isIdle()) return refuse(ctx, "agent is busy");
-            if (pending) return refuse(ctx, `import of ${pending.staged.name} is still pending`);
+            if (pending) return refuse(ctx, `import of ${pendingLabel(pending)} is still pending`);
 
             const config = readConfig(getAgentDir());
             if (isError(config)) return refuse(ctx, config.error);
@@ -166,6 +685,62 @@ export default function skillImport(pi: ExtensionAPI): void {
 
             const parsed = parseArgs(args);
             if (isError(parsed)) return refuse(ctx, parsed.error);
+
+            const catalogue = new Set(pi.getAllTools().map((tool) => tool.name));
+            const auditTools = AUDIT_TOOLS.filter((name) => catalogue.has(name));
+            if (auditTools.length === 0) return refuse(ctx, "no read-only tools available for the audit");
+
+            const agentDir = getAgentDir();
+            if (parsed.mode === "reaudit") {
+                const subject = resolveReauditSubject(ctx.cwd, agentDir, parsed.name);
+                if ("error" in subject) return refuse(ctx, subject.error);
+                pending = {
+                    mode: { kind: "reaudit", subject },
+                    libraryRepo,
+                    savedTools: [...pi.getActiveTools()],
+                    auditing: false,
+                    auditPrompt: "",
+                    auditStarted: false,
+                    assistantText: "",
+                };
+                pi.setActiveTools([...auditTools]);
+                pending.auditing = true;
+                startAuditTurn(pending, buildInPlaceAuditPrompt(subject.dir, subject.name, subject.treeSha256));
+                return;
+            }
+            if (parsed.mode === "audit-all") {
+                const enumeration = enumerateSubjects(ctx.cwd, agentDir);
+                if ("error" in enumeration) return refuse(ctx, enumeration.error);
+                if (enumeration.subjects.length === 0) {
+                    ctx.ui.notify(
+                        "skill-import: nothing to audit — every installed skill already verifies against the ledger",
+                        "info",
+                    );
+                    return;
+                }
+                const run: AuditAllMode = {
+                    kind: "audit-all",
+                    subjects: enumeration.subjects,
+                    rows: [],
+                    audited: new Map(),
+                    cursor: 0,
+                    skipped: enumeration.skipped,
+                };
+                pending = {
+                    mode: run,
+                    libraryRepo,
+                    savedTools: [...pi.getActiveTools()],
+                    auditing: false,
+                    auditPrompt: "",
+                    auditStarted: false,
+                    assistantText: "",
+                };
+                pi.setActiveTools([...auditTools]);
+                pending.auditing = true;
+                await advanceAuditAll(pending, run, ctx);
+                return;
+            }
+
             const sourceDir = path.resolve(ctx.cwd, expandHomePath(parsed.sourcePath));
             if (!isDirectory(sourceDir)) return refuse(ctx, `not a directory: ${sourceDir}\n${USAGE}`);
 
@@ -186,10 +761,6 @@ export default function skillImport(pi: ExtensionAPI): void {
             if (parsed.target === "skills" && !isLocal) {
                 return refuse(ctx, "third-party skills go to the library only");
             }
-
-            const catalogue = new Set(pi.getAllTools().map((tool) => tool.name));
-            const auditTools = AUDIT_TOOLS.filter((name) => catalogue.has(name));
-            if (auditTools.length === 0) return refuse(ctx, "no read-only tools available for the audit");
 
             const staged = stageSkill(sourceDir, stagingRoot());
             if (isError(staged)) return refuse(ctx, staged.error);
@@ -213,11 +784,8 @@ export default function skillImport(pi: ExtensionAPI): void {
 
             const auditPrompt = buildAuditPrompt(staged.stagingDir, staged.name, staged.treeSha256);
             pending = {
-                staged,
+                mode: { kind: "install", staged, target: parsed.target, source, commit: provenance.commit },
                 libraryRepo,
-                target: parsed.target,
-                source,
-                commit: provenance.commit,
                 savedTools: [...pi.getActiveTools()],
                 auditing: false,
                 auditPrompt,
@@ -231,43 +799,31 @@ export default function skillImport(pi: ExtensionAPI): void {
     });
 }
 
-function isDirectory(dir: string): boolean {
-    try {
-        return fs.statSync(dir).isDirectory();
-    } catch {
-        return false;
-    }
-}
-
-function summary(pending: PendingImport, verdict: "PASS" | "REVIEW"): string {
-    const { staged } = pending;
+function summary(mode: { kind: "install"; staged: StagedSkill; target: Target; source: string; commit: string | null }, libraryRepo: string, verdict: "PASS" | "REVIEW"): string {
+    const { staged, target, source, commit } = mode;
     const flagged = staged.files.filter((file) => file.flags.length > 0);
     return [
         `Verdict: ${verdict}`,
         `Skill: ${staged.name}`,
         `Tree hash: ${staged.treeSha256}`,
-        `Source: ${pending.source}`,
-        `Commit: ${pending.commit ?? "unknown"}`,
+        `Source: ${source}`,
+        `Commit: ${commit ?? "unknown"}`,
         `Files: ${staged.files.length} files`,
         `Flagged: ${flagged.length > 0 ? flagged.map((file) => `${file.relPath} [${file.flags.join(", ")}]`).join("; ") : "none"}`,
-        `Installs to: ${targetPath(pending.libraryRepo, pending.target, staged.name)}`,
+        `Installs to: ${path.join(libraryDirOf(libraryRepo, target), staged.name)}`,
     ].join("\n");
 }
 
-function nextSteps(pending: PendingImport, installedDir: string): string {
-    const { name } = pending.staged;
+function nextSteps(current: PendingImport, mode: { kind: "install"; staged: StagedSkill; target: Target }, installedDir: string): string {
+    const { name } = mode.staged;
     return [
         `skill-import: installed ${name} at ${installedDir}`,
         "Next steps (you):",
-        ...(pending.target === "library"
+        ...(mode.target === "library"
             ? [`  1. Add an index row to .pi/skill-library/AGENTS.md, for example: | <topic> | \`${name}\` |`]
             : []),
         "  2. Check the relative links inside the skill resolve against its own folder.",
-        `  3. Review the files, then commit them in ${pending.libraryRepo}.`,
+        "  3. Review the files and the new ledger entry, then commit them in " + `${current.libraryRepo}.`,
         "  4. Run `npm run pi:sync-global` in a normal terminal, then restart pi.",
     ].join("\n");
-}
-
-function targetPath(libraryRepo: string, target: Target, name: string): string {
-    return path.join(libraryDirOf(libraryRepo, target), name);
 }

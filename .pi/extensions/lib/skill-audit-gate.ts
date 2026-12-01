@@ -230,6 +230,22 @@ export function writeLedgerAtomic(repoRoot: string, entries: LedgerEntry[]): voi
 	}
 }
 
+/**
+ * The import's ledger write: merges entries into the repo's ledger, replacing by key.
+ * A missing ledger starts empty (day-one bootstrap); an unreadable one refuses the
+ * write rather than replacing evidence of corruption. One atomic write, one format.
+ */
+export function upsertLedgerEntries(repoRoot: string, entries: LedgerEntry[]): void {
+	const file = projectLedgerPath(repoRoot);
+	const loaded: LedgerState = fs.existsSync(file)
+		? loadLedger(file)
+		: { entries: new Map<string, LedgerEntry>() };
+	if ("error" in loaded) throw new Error(loaded.error);
+	const merged = new Map(loaded.entries);
+	for (const entry of entries) merged.set(entry.key, entry);
+	writeLedgerAtomic(repoRoot, [...merged.values()]);
+}
+
 // --- Skill roots and classification ------------------------------------------
 
 function packageCandidates(npmModulesDir: string, name: string): string[] {
@@ -522,7 +538,8 @@ function skillNameOfFolder(skillDir: string): string | undefined {
 	}
 }
 
-function ledgerKeyOf(root: SkillRoot, name: string): string {
+/** Ledger key for one skill under a root: the identity install and gate share (D1, D10). */
+export function ledgerKeyOf(root: SkillRoot, name: string): string {
 	if (root.kind === "package") return `package:${root.pkg!.name}@${root.pkg!.version}:${name}`;
 	return `${root.kind}:${name}`;
 }
@@ -773,13 +790,15 @@ export function auditExemption(): AuditExemption {
 }
 
 /**
- * Recognizes the audit prompt PR #4's `/skill-import` sends (`buildAuditPrompt` shape),
- * independent of name, staging dir, or tree hash.
+ * Recognizes the audit prompts `/skill-import` sends — staged imports and in-place
+ * re-audit/audit-all turns — independent of name, folder, or tree hash.
  */
 export function looksLikeAuditPrompt(text: string): boolean {
-	return (
-		text.startsWith('Audit the staged skill "') &&
-		text.includes("\nRun the skill-audit skill on the staging folder.\n") &&
-		text.includes("\nYou have read-only tools (read, grep, find, ls) for this turn.\n")
-	);
+	const head =
+		text.startsWith('Audit the staged skill "') || text.startsWith('Audit the installed skill "');
+	if (!head) return false;
+	const runLine =
+		text.includes("\nRun the skill-audit skill on the staging folder.\n") ||
+		text.includes("\nRun the skill-audit skill on the skill folder.\n");
+	return runLine && text.includes("\nYou have read-only tools (read, grep, find, ls) for this turn.\n");
 }

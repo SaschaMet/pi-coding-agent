@@ -75,6 +75,11 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 				auditExemption().active = true;
 				return;
 			}
+			if (auditExemption().active) {
+				// /skill-import set the shared marker directly (reaudit / audit-all turns): the
+				// audit turn must see every skill, including an unaudited skill-audit itself.
+				return;
+			}
 			const state = stateFor(ctx);
 			const keep: typeof event.systemPromptOptions.skills = [];
 			const blocked: string[] = [];

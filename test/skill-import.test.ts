@@ -5,16 +5,25 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import skillImportExtension from "../.pi/extensions/skill-import.ts";
+import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
 import {
+	parseArgs,
 	parseVerdict,
 	readGitProvenance,
 	readSkillName,
 	treeHash,
 } from "../.pi/extensions/lib/skill-import.ts";
+import {
+	auditExemption,
+	hashSkillFolder,
+	loadGateState,
+	verifySkill,
+} from "../.pi/extensions/lib/skill-audit-gate.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
 const SKILL_MD = "---\nname: demo-skill\ndescription: demo\n---\n# Demo\n";
 const SHA = "a".repeat(40);
+const skillMdFor = (name: string) => `---\nname: ${name}\ndescription: ${name}\n---\n# ${name}\n`;
 
 let root: string;
 let demo: string;
@@ -115,6 +124,21 @@ async function settle(env: ReturnType<typeof setup>, text: string | undefined, a
 
 function snapshotDirs(...dirs: string[]): Record<string, string[]> {
 	return Object.fromEntries(dirs.map((dir) => [dir, fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []]));
+}
+
+function hashOf(dir: string): string {
+	const hashed = hashSkillFolder(dir);
+	if ("error" in hashed) throw new Error(hashed.error);
+	return hashed.treeSha256;
+}
+
+function useCwdAsLibraryRepo(): void {
+	write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: cwd }));
+	fs.mkdirSync(path.join(cwd, ".pi", "skill-library"), { recursive: true });
+}
+
+function readLedgerEntries(): Array<Record<string, unknown>> {
+	return JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "skill-audit", "ledger.json"), "utf8")).entries;
 }
 
 beforeEach(() => {
@@ -383,11 +407,25 @@ describe("skill-import: staging and audit start", () => {
 		expect(stagingFolders()).toEqual([]);
 	});
 
-	it("uses no process, network, or exec APIs", () => {
+		it("uses no process, network, or exec APIs", () => {
 		const forbidden = /child_process|pi\.exec|fetch\(|https?\.request/;
 		for (const file of [".pi/extensions/skill-import.ts", ".pi/extensions/lib/skill-import.ts"]) {
 			expect(fs.readFileSync(path.join(process.cwd(), file), "utf8")).not.toMatch(forbidden);
 		}
+	});
+
+	it("leaves no .skill-import.json marker anywhere under .pi (AC20)", () => {
+		const offenders: string[] = [];
+		const walk = (dir: string) => {
+			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+				if (entry.isSymbolicLink()) continue;
+				const full = path.join(dir, entry.name);
+				if (entry.isDirectory()) walk(full);
+				else if (entry.name === ".skill-import.json") offenders.push(full);
+			}
+		};
+		walk(path.join(process.cwd(), ".pi"));
+		expect(offenders).toEqual([]);
 	});
 });
 
@@ -407,6 +445,31 @@ describe("skill-import: pure helpers", () => {
 			.update(`a\0${a.sha256}\nb\0${b.sha256}\n`)
 			.digest("hex");
 		expect(treeHash([b, a])).toBe(expected);
+	});
+
+	it("parses --reaudit and --audit-all as their own modes", () => {
+		expect(parseArgs("--reaudit demo-skill")).toEqual({ mode: "reaudit", name: "demo-skill" });
+		expect(parseArgs('--reaudit "demo-skill"')).toEqual({ mode: "reaudit", name: "demo-skill" });
+		expect(parseArgs("--reaudit=demo-skill")).toEqual({ mode: "reaudit", name: "demo-skill" });
+		expect(parseArgs(" --audit-all ")).toEqual({ mode: "audit-all" });
+		expect(parseArgs(demo)).toEqual({ mode: "install", sourcePath: demo, target: "library" });
+		expect(parseArgs(`${demo} --target skills`)).toEqual({ mode: "install", sourcePath: demo, target: "skills" });
+	});
+
+	it("rejects mode flags mixed with each other or a source path", () => {
+		for (const args of [
+			"--reaudit",
+			"--reaudit=",
+			"--reaudit Bad_Name",
+			"--reaudit a b",
+			"--audit-all x",
+			"--reaudit demo-skill --audit-all",
+			"--audit-all --reaudit demo-skill",
+			`${demo} --audit-all`,
+			`${demo} --reaudit demo-skill`,
+		]) {
+			expect(parseArgs(args)).toEqual({ error: expect.stringContaining("Usage: /skill-import") });
+		}
 	});
 });
 
@@ -504,7 +567,7 @@ describe("skill-import: verdict and install", () => {
 		expect(fs.existsSync(staged)).toBe(false);
 	});
 
-	it("installs staged bytes plus a record on yes, cleans up, and writes nothing under cwd", async () => {
+	it("install writes ledger entry, no marker", async () => {
 		const env = await startAudit();
 		const staged = path.join(os.tmpdir(), "pi-skill-import", stagingFolders()[0]);
 		const stagedBytes = new Map(
@@ -515,18 +578,25 @@ describe("skill-import: verdict and install", () => {
 
 		const dest = path.join(lib, ".pi", "skill-library", "demo-skill");
 		for (const [rel, bytes] of stagedBytes) expect(fs.readFileSync(path.join(dest, rel))).toEqual(bytes);
-		const record = JSON.parse(fs.readFileSync(path.join(dest, ".skill-import.json"), "utf8"));
-		expect(record).toMatchObject({
-			schema: 1,
+		// No marker: the installed folder stays byte-identical to the staged tree, so its
+		// hash matches the ledger entry (D1).
+		expect(fs.readdirSync(dest).includes(".skill-import.json")).toBe(false);
+		expect(hashSkillFolder(dest)).toEqual({ treeSha256: hash });
+		const ledger = JSON.parse(fs.readFileSync(path.join(lib, ".pi", "skill-audit", "ledger.json"), "utf8"));
+		expect(ledger.schema).toBe(1);
+		expect(ledger.entries).toHaveLength(1);
+		expect(ledger.entries[0]).toMatchObject({
+			key: "library:demo-skill",
 			name: "demo-skill",
-			source: "https://github.com/o/r.git",
-			commit: SHA,
+			locationKind: "library",
 			treeSha256: hash,
 			verdict: "PASS",
-			target: "library",
+			source: "https://github.com/o/r.git",
+			commit: SHA,
+			approvedBy: "human-dialog",
 		});
-		expect(new Date(record.importedAt).toISOString()).toBe(record.importedAt);
-		expect(JSON.stringify(record)).not.toContain(root);
+		expect(new Date(ledger.entries[0].auditedAt).toISOString()).toBe(ledger.entries[0].auditedAt);
+		expect(JSON.stringify(ledger)).not.toContain(root);
 		expect(stagingFolders()).toEqual([]);
 		expect(fs.readdirSync(cwd)).toEqual([]);
 		expect(fs.readdirSync(path.join(lib, ".pi", "skill-library")).filter((n) => n.startsWith("."))).toEqual([]);
@@ -534,11 +604,12 @@ describe("skill-import: verdict and install", () => {
 		for (const part of ["index", "link", "commit", "npm run pi:sync-global"]) expect(note).toContain(part);
 	});
 
-	it("leaves everything unchanged and deletes staging on no", async () => {
+	it("leaves everything unchanged, writes no ledger, and deletes staging on no", async () => {
 		const env = await startAudit({ confirm: async () => false });
 		const before = libDirs();
 		await settle(env, "Verdict: REVIEW");
 		expect(libDirs()).toEqual(before);
+		expect(fs.existsSync(path.join(lib, ".pi", "skill-audit"))).toBe(false);
 		expect(stagingFolders()).toEqual([]);
 		expect(env.notifications.at(-1)).toContain("declined");
 	});
@@ -627,6 +698,381 @@ describe("skill-import: verdict and install", () => {
 	});
 });
 
+describe("skill-import: reaudit", () => {
+	function makeSkillFolder(dir: string, name: string, options: { script?: boolean } = {}): { staleHash: string; currentHash: string } {
+		write(path.join(dir, "SKILL.md"), skillMdFor(name));
+		if (options.script) write(path.join(dir, "scripts", "run.sh"), "echo hi\n", 0o644);
+		const staleHash = hashOf(dir);
+		// The edit that leaves the ledger entry stale (AC15: an edited, hash-mismatched skill).
+		write(path.join(dir, "SKILL.md"), `${skillMdFor(name)}\nAn edit the ledger has not seen.\n`);
+		return { staleHash, currentHash: hashOf(dir) };
+	}
+
+	function writeStaleLedger(name: string, staleHash: string): void {
+		write(
+			path.join(cwd, ".pi", "skill-audit", "ledger.json"),
+			`${JSON.stringify(
+				{
+					schema: 1,
+					entries: [
+						{
+							key: `project-skills:${name}`,
+							name,
+							locationKind: "project-skills",
+							treeSha256: staleHash,
+							verdict: "PASS",
+							auditedAt: "2026-11-01T00:00:00.000Z",
+							source: "https://example.com/old.git",
+							commit: null,
+							approvedBy: "human-dialog",
+						},
+						],
+				},
+				null,
+				2,
+			)}\n`,
+		);
+	}
+
+	function setupReaudit(): string {
+		useCwdAsLibraryRepo();
+		return path.join(cwd, ".pi", "skills", "demo-skill");
+	}
+
+	it("reaudit replaces entry after dialog", async () => {
+		const dir = setupReaudit();
+		const { staleHash, currentHash } = makeSkillFolder(dir, "demo-skill", { script: true });
+		writeStaleLedger("demo-skill", staleHash);
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+
+		// One read-only audit turn on the installed folder, in place.
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+		expect(env.pi.sentUserMessages[0]).toContain(dir);
+		expect(env.pi.sentUserMessages[0]).toContain(currentHash);
+		expect((env.pi as any).activeTools).toEqual(["read", "grep", "find", "ls"]);
+		expect(auditExemption().active).toBe(true);
+		await settle(env, "Report\nVerdict: PASS");
+
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		const [title, message] = env.confirm.mock.calls[0];
+		expect(title).toContain("demo-skill");
+		for (const part of ["Verdict: PASS", currentHash, "project-skills:demo-skill", "https://example.com/old.git", "scripts/run.sh"]) {
+			expect(message).toContain(part);
+		}
+		const ledger = readLedgerEntries();
+		expect(ledger).toHaveLength(1);
+		expect(ledger[0]).toMatchObject({
+			key: "project-skills:demo-skill",
+			name: "demo-skill",
+			treeSha256: currentHash,
+			verdict: "PASS",
+			source: "https://example.com/old.git",
+			commit: null,
+			approvedBy: "human-dialog",
+		});
+		expect(ledger[0].treeSha256).not.toBe(staleHash);
+		expect(new Date(String(ledger[0].auditedAt)).toISOString()).toBe(ledger[0].auditedAt);
+		expect((env.pi as any).activeTools).toEqual(["read", "bash", "write", "edit", "grep", "find", "ls"]);
+		// AC15: the skill loads again.
+		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), dir).ok).toBe(true);
+		expect(auditExemption().active).toBe(false);
+	});
+
+	it("reaudit refuses when the folder changed after the audit", async () => {
+		const dir = setupReaudit();
+		const { staleHash } = makeSkillFolder(dir, "demo-skill");
+		writeStaleLedger("demo-skill", staleHash);
+		const env = setup({
+			confirm: async () => {
+				write(path.join(dir, "SKILL.md"), `${skillMdFor("demo-skill")}\nTampered after the audit.\n`);
+				return true;
+			},
+		});
+		await run(env, "--reaudit demo-skill");
+		await settle(env, "Verdict: PASS");
+
+		expect(env.notifications.at(-1)).toContain("changed after the audit");
+		const ledger = readLedgerEntries();
+		expect(ledger).toHaveLength(1);
+		expect(ledger[0].treeSha256).toBe(staleHash);
+		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), dir).ok).toBe(false);
+		expect((env.pi as any).activeTools).toEqual(["read", "bash", "write", "edit", "grep", "find", "ls"]);
+		expect(auditExemption().active).toBe(false);
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+	});
+
+	it("reaudit rejects BLOCK without a dialog and keeps the stale entry", async () => {
+		const dir = setupReaudit();
+		const { staleHash } = makeSkillFolder(dir, "demo-skill");
+		writeStaleLedger("demo-skill", staleHash);
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+		await settle(env, "Verdict: BLOCK");
+		expect(env.confirm).not.toHaveBeenCalled();
+		expect(readLedgerEntries()[0].treeSha256).toBe(staleHash);
+		expect(env.notifications.at(-1)).toContain("rejected: BLOCK");
+	});
+
+	it("refuses --reaudit for a name no root holds", async () => {
+		useCwdAsLibraryRepo();
+		const env = setup();
+		await run(env, "--reaudit nope");
+		const text = env.notifications.join("\n");
+		expect(text).toContain("nope");
+		expect(text).toMatch(/no installed skill/i);
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(env.setActiveTools).not.toHaveBeenCalled();
+	});
+
+	it("refuses --reaudit when the name is ambiguous across roots", async () => {
+		useCwdAsLibraryRepo();
+		const skills = path.join(cwd, ".pi", "skills", "demo-skill");
+		const library = path.join(cwd, ".pi", "skill-library", "demo-skill");
+		makeSkillFolder(skills, "demo-skill");
+		write(path.join(library, "SKILL.md"), `${skillMdFor("demo-skill")}\nDifferent bytes.\n`);
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+		const text = env.notifications.join("\n");
+		expect(text).toContain("ambiguous");
+		expect(text).toContain(skills);
+		expect(text).toContain(library);
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+	});
+
+	it("reaudit: audit reads pass under the shared exemption, which ends on agent_settled (AC11)", async () => {
+		const dir = setupReaudit();
+		const { currentHash } = makeSkillFolder(dir, "demo-skill");
+		const pi = createFakePi();
+		(pi as any).getAllTools = () =>
+			["read", "bash", "write", "edit", "grep", "find", "ls"].map((name) => ({ name }));
+		(pi as any).activeTools.splice(0, 0, "read", "bash", "write", "edit", "grep", "find", "ls");
+		// Registration order matches the extensions directory: the gate loads first.
+		skillAuditGateExtension(pi as any);
+		skillImportExtension(pi as any);
+		const notifications: string[] = [];
+		const confirm = vi.fn(async () => true);
+		const ctx = {
+			cwd,
+			hasUI: true,
+			mode: "tui",
+			isIdle: () => true,
+			ui: {
+				notify: (message: string) => notifications.push(message),
+				confirm,
+				input: async () => undefined,
+			},
+		};
+		await (pi as any).commands.get("skill-import")!.handler("--reaudit demo-skill", ctx);
+		// Set directly, before any prompt-text recognition could run.
+		expect(auditExemption().active).toBe(true);
+
+		const during: unknown[] = [];
+		for (const handler of pi.handlers.get("tool_call") ?? []) {
+			during.push(await handler({ toolName: "read", input: { path: path.join(dir, "SKILL.md") } }, ctx));
+		}
+		expect(during.every((r) => !(r as { block?: boolean } | undefined)?.block)).toBe(true);
+
+		// The audit turn's prompt keeps every skill, including unaudited ones (day one).
+		const event = {
+			messageType: "user",
+			prompt: (pi as any).sentUserMessages.at(-1),
+			systemPromptOptions: {
+				skills: [
+					{
+						name: "skill-audit",
+						baseDir: path.join(cwd, ".pi", "skills", "skill-audit"),
+						filePath: path.join(cwd, ".pi", "skills", "skill-audit", "SKILL.md"),
+					},
+				],
+			},
+		};
+		for (const handler of pi.handlers.get("before_agent_start") ?? []) await handler(event, ctx);
+		expect(event.systemPromptOptions.skills).toHaveLength(1);
+
+		for (const handler of pi.handlers.get("message_end") ?? []) await handler(assistant("Verdict: PASS"), ctx);
+		for (const handler of pi.handlers.get("agent_settled") ?? []) await handler({ aborted: false }, ctx);
+		expect(auditExemption().active).toBe(false);
+
+		const other = path.join(cwd, ".pi", "skills", "other");
+		write(path.join(other, "SKILL.md"), skillMdFor("other"));
+		const after: unknown[] = [];
+		for (const handler of pi.handlers.get("tool_call") ?? []) {
+			after.push(await handler({ toolName: "read", input: { path: path.join(other, "SKILL.md") } }, ctx));
+		}
+		expect(after.some((r) => (r as { block?: boolean } | undefined)?.block)).toBe(true);
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(readLedgerEntries()[0]?.treeSha256).toBe(currentHash);
+	});
+});
+
+describe("skill-import: audit-all", () => {
+	async function turn(env: ReturnType<typeof setup>, text: string | undefined, aborted = false) {
+		const prompt = env.pi.sentUserMessages.at(-1);
+		if (prompt !== undefined) await emit(env, "before_agent_start", { messageType: "user", prompt });
+		if (text !== undefined) await emit(env, "message_end", assistant(text));
+		await emit(env, "agent_settled", { aborted });
+	}
+
+	function plainSkill(dir: string, name: string, options: { script?: boolean } = {}): void {
+		write(path.join(dir, "SKILL.md"), skillMdFor(name));
+		if (options.script) write(path.join(dir, "scripts", "run.sh"), "echo hi\n", 0o644);
+	}
+
+	function validEntry(name: string, kind: string, dir: string): Record<string, unknown> {
+		return {
+			key: `${kind}:${name}`,
+			name,
+			locationKind: kind,
+			treeSha256: hashOf(dir),
+			verdict: "PASS",
+			auditedAt: "2026-11-01T00:00:00.000Z",
+			source: "https://example.com/upstream.git",
+			commit: null,
+			approvedBy: "human-dialog",
+		};
+	}
+
+	it("audit-all: one dialog, BLOCK not written", async () => {
+		useCwdAsLibraryRepo();
+		const alpha = path.join(cwd, ".pi", "skills", "alpha");
+		const blocked = path.join(cwd, ".pi", "skills", "blocked-one");
+		plainSkill(alpha, "alpha", { script: true });
+		plainSkill(blocked, "blocked-one");
+		const alphaHash = hashOf(alpha);
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all");
+
+		// One read-only audit turn per skill, sequentially.
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+		expect(env.pi.sentUserMessages[0]).toContain(alpha);
+		expect((env.pi as any).activeTools).toEqual(["read", "grep", "find", "ls"]);
+		expect(auditExemption().active).toBe(true);
+		await turn(env, "Report\nVerdict: PASS");
+		expect(env.pi.sentUserMessages).toHaveLength(2);
+		expect(env.pi.sentUserMessages[1]).toContain(blocked);
+		await turn(env, "Verdict: BLOCK");
+
+		// One confirm dialog with the full verdict table (D7 columns).
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		const [title, message] = env.confirm.mock.calls[0];
+		expect(title).toContain("1");
+		for (const part of ["alpha", "blocked-one", "PASS", "BLOCK", alphaHash, "flagged:1", "project-skills", "Verdict"]) {
+			expect(message).toContain(part);
+		}
+		const entries = readLedgerEntries();
+		expect(entries.map((entry) => entry.key)).toEqual(["project-skills:alpha"]);
+		expect(entries[0]).toMatchObject({ name: "alpha", verdict: "PASS", approvedBy: "human-dialog", treeSha256: alphaHash });
+		expect(new Date(String(entries[0].auditedAt)).toISOString()).toBe(entries[0].auditedAt);
+		// BLOCK rows are listed for fixing, never written.
+		const text = env.notifications.join("\n");
+		expect(text).toContain("blocked-one");
+		expect(text).toContain("BLOCK");
+		const state = loadGateState(cwd, agentDir, os.homedir());
+		expect(verifySkill(state, alpha).ok).toBe(true);
+		expect(verifySkill(state, blocked).ok).toBe(false);
+		expect((env.pi as any).activeTools).toEqual(["read", "bash", "write", "edit", "grep", "find", "ls"]);
+		expect(auditExemption().active).toBe(false);
+	});
+
+	it("audit-all: identical bytes reuse verdict", async () => {
+		useCwdAsLibraryRepo();
+		const project = path.join(cwd, ".pi", "skills", "twin");
+		const library = path.join(cwd, ".pi", "skill-library", "twin");
+		plainSkill(project, "twin");
+		plainSkill(library, "twin");
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all");
+		await turn(env, "Verdict: PASS");
+
+		// One audit turn covers both byte-identical copies.
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		const message = env.confirm.mock.calls[0][1] as string;
+		expect(message).toContain("twin");
+		expect(readLedgerEntries().map((entry) => entry.key).sort()).toEqual(["library:twin", "project-skills:twin"]);
+		const state = loadGateState(cwd, agentDir, os.homedir());
+		expect(verifySkill(state, project).ok).toBe(true);
+		expect(verifySkill(state, library).ok).toBe(true);
+	});
+
+	it("audit-all: cancel writes nothing and restores tools", async () => {
+		useCwdAsLibraryRepo();
+		plainSkill(path.join(cwd, ".pi", "skills", "alpha"), "alpha");
+		const env = setup({ confirm: async () => false });
+		await run(env, "--audit-all");
+		await turn(env, "Verdict: PASS");
+
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		expect(fs.existsSync(path.join(cwd, ".pi", "skill-audit"))).toBe(false);
+		expect((env.pi as any).activeTools).toEqual(["read", "bash", "write", "edit", "grep", "find", "ls"]);
+		expect(auditExemption().active).toBe(false);
+		expect(env.notifications.at(-1)).toContain("declined");
+		expect(env.notifications.join("\n")).toContain("nothing written");
+	});
+
+	it("audit-all: an aborted run writes nothing and restores tools", async () => {
+		useCwdAsLibraryRepo();
+		plainSkill(path.join(cwd, ".pi", "skills", "alpha"), "alpha");
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all");
+		await turn(env, "Verdict: PASS", true);
+
+		expect(env.confirm).not.toHaveBeenCalled();
+		expect(fs.existsSync(path.join(cwd, ".pi", "skill-audit"))).toBe(false);
+		expect((env.pi as any).activeTools).toEqual(["read", "bash", "write", "edit", "grep", "find", "ls"]);
+		expect(auditExemption().active).toBe(false);
+		expect(env.notifications.at(-1)).toContain("aborted");
+	});
+
+	it("audit-all: picks up a package skill under its versioned key (AC19, D10)", async () => {
+		useCwdAsLibraryRepo();
+		const pkgDir = path.join(cwd, ".pi", "npm", "node_modules", "test-pkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "test-pkg", version: "1.0.0", pi: { skills: ["skills"] } }));
+		plainSkill(path.join(pkgDir, "skills", "demo-pkg"), "demo-pkg");
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all");
+		await turn(env, "Verdict: PASS");
+
+		const entries = readLedgerEntries();
+		expect(entries.map((entry) => entry.key)).toEqual(["package:test-pkg@1.0.0:demo-pkg"]);
+		expect(entries[0]).toMatchObject({ source: "npm:test-pkg@1.0.0", verdict: "PASS" });
+		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), path.join(pkgDir, "skills", "demo-pkg")).ok).toBe(true);
+	});
+
+	it("audit-all: notifies and does nothing when every skill already verifies", async () => {
+		useCwdAsLibraryRepo();
+		const good = path.join(cwd, ".pi", "skills", "good");
+		plainSkill(good, "good");
+		write(
+			path.join(cwd, ".pi", "skill-audit", "ledger.json"),
+			`${JSON.stringify({ schema: 1, entries: [validEntry("good", "project-skills", good)] }, null, 2)}\n`,
+		);
+		const env = setup();
+		await run(env, "--audit-all");
+
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(env.confirm).not.toHaveBeenCalled();
+		expect(env.setActiveTools).not.toHaveBeenCalled();
+		expect(env.notifications.join("\n")).toMatch(/nothing to audit|already verifies/i);
+	});
+
+	it("audit-all: refuses when a ledger is corrupt", async () => {
+		useCwdAsLibraryRepo();
+		plainSkill(path.join(cwd, ".pi", "skills", "alpha"), "alpha");
+		write(path.join(agentDir, "skill-audit", "ledger.json"), "{not json");
+		const env = setup();
+		await run(env, "--audit-all");
+
+		const text = env.notifications.join("\n");
+		expect(text).toContain("refused");
+		expect(text).toMatch(/unparsable|unreadable/);
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(env.setActiveTools).not.toHaveBeenCalled();
+		expect(auditExemption().active).toBe(false);
+	});
+});
+
 describe("skill-import: provenance and target", () => {
 	async function installFrom(args: string, overrides: Overrides = {}) {
 		const env = setup(overrides);
@@ -634,13 +1080,19 @@ describe("skill-import: provenance and target", () => {
 		await settle(env, "Verdict: PASS");
 		return env;
 	}
-	const record = (dir: "skill-library" | "skills") =>
-		JSON.parse(fs.readFileSync(path.join(lib, ".pi", dir, "demo-skill", ".skill-import.json"), "utf8"));
+	const entry = (kind: "library" | "project-skills") => {
+		const ledger = JSON.parse(fs.readFileSync(path.join(lib, ".pi", "skill-audit", "ledger.json"), "utf8"));
+		const found = (ledger.entries as Array<Record<string, unknown>>).filter(
+			(candidate) => candidate.locationKind === kind,
+		);
+		expect(found).toHaveLength(1);
+		return found[0]!;
+	};
 
 	it("reads the loose branch ref and strips URL credentials", async () => {
 		makeDemo();
 		await installFrom(demo);
-		expect(record("skill-library")).toMatchObject({ source: "https://github.com/o/r.git", commit: SHA });
+		expect(entry("library")).toMatchObject({ source: "https://github.com/o/r.git", commit: SHA });
 	});
 
 	it.each([
@@ -660,12 +1112,12 @@ describe("skill-import: provenance and target", () => {
 		makeDemo();
 		write(path.join(demo, ".git", "config"), '[remote "origin"]\n\turl = /Users/someone/Dev/myskill\n');
 		await installFrom(demo);
-		expect(record("skill-library").source).toBe("local-path");
+		expect(entry("library").source).toBe("local-path");
 		fs.rmSync(path.join(lib, ".pi", "skill-library", "demo-skill"), { recursive: true });
 
 		fs.rmSync(path.join(demo, ".git"), { recursive: true });
 		await installFrom(demo, { input: async () => "~/x" });
-		expect(record("skill-library").source).toBe("local-path");
+		expect(entry("library").source).toBe("local-path");
 	});
 
 	it("reads the commit from packed-refs and from a detached HEAD", () => {
@@ -721,7 +1173,7 @@ describe("skill-import: provenance and target", () => {
 		expect(env.input).toHaveBeenCalledTimes(1);
 		expect(stagedWhenAsked).toEqual([]);
 		await settle(env, "Verdict: PASS");
-		expect(record("skill-library")).toMatchObject({ source: "https://example.com/team/skill.git", commit: null });
+		expect(entry("library")).toMatchObject({ source: "https://example.com/team/skill.git", commit: null });
 	});
 
 	it.each([["empty", ""], ["blank", "   "], ["cancelled", undefined]])(
@@ -739,7 +1191,7 @@ describe("skill-import: provenance and target", () => {
 	it("installs a local skill into skills/ with --target skills", async () => {
 		makeDemo({ git: false });
 		await installFrom(`${demo} --target skills`, { input: async () => "local" });
-		expect(record("skills")).toMatchObject({ source: "local", commit: null, target: "skills" });
+		expect(entry("project-skills")).toMatchObject({ source: "local", commit: null, key: "project-skills:demo-skill" });
 		expect(fs.existsSync(path.join(lib, ".pi", "skill-library", "demo-skill"))).toBe(false);
 	});
 
