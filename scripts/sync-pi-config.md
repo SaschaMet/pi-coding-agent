@@ -8,7 +8,7 @@ Syncs the `.pi` directory between the project-local copy and the global `~/.pi/a
 npx tsx scripts/sync-pi-config.ts pull   # Global → Local
 npx tsx scripts/sync-pi-config.ts push   # Local → Global
 npx tsx scripts/sync-pi-config.ts push --dry-run   # print what push would update/delete; writes nothing (works in the sandbox)
-npx tsx scripts/sync-pi-config.ts push --allow-delete   # proceed even with pending global deletes
+npx tsx scripts/sync-pi-config.ts push --allow-delete   # proceed even with pending deletes (global files, or local extension folders to prune)
 ```
 
 ## What Gets Synced
@@ -126,6 +126,8 @@ Mirror semantics apply: a `push` deletes skill-library files that exist only glo
 ## Extension Directory Pruning
 
 When syncing, extension directories under `extensions/` that exist in both global and local are pruned from the local copy — **but only if the global extension is marked as managed**.
+
+A folder to prune counts as a delete. `push --dry-run` lists it under `Would delete folders`; a real `push` without `--allow-delete` prints it and exits 1 before removing anything. `pull` does not accept `--allow-delete`; its pruning is unchanged.
 
 ### Managed Extension Marker
 

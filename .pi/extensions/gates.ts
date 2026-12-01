@@ -148,7 +148,9 @@ export default function gatesExtension(pi: ExtensionAPI): void {
         state.bashMutations = [];
         state.assistantText = "";
         state.baseline = null;
-        if (!state.enabled) return;
+        // The only output of the git comparison is a UI notice, so a session without UI
+        // (print, subagent) skips the git work; the other recorders stay on.
+        if (!state.enabled || !ctx.hasUI) return;
         state.baseline = await gitChangedPaths(pi, state, ctx.cwd);
     });
 
@@ -186,7 +188,7 @@ export default function gatesExtension(pi: ExtensionAPI): void {
         state.runOpen = false;
         if (!state.enabled || event.aborted) return;
 
-        const current = await gitChangedPaths(pi, state, ctx.cwd);
+        const current = ctx.hasUI ? await gitChangedPaths(pi, state, ctx.cwd) : null;
 
         const violations = [
             ...(current === null || state.baseline === null

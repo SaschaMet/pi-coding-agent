@@ -552,11 +552,14 @@ export async function main(): Promise<void> {
 		const preview = syncManagedPiDirectory(mode, localPiDir, globalAgentDir, {
 			dryRun: true,
 		});
-		if (preview.deleted.length > 0) {
-			console.log(`\nPush would delete ${preview.deleted.length} global file(s):`);
+		// Folder pruning removes local files too, so it counts as a delete for this gate.
+		const pending = preview.deleted.length + preview.directoriesRemoved.length;
+		if (pending > 0) {
+			console.log(`\nPush would delete ${pending} file(s) or folder(s):`);
 			for (const file of preview.deleted) console.log(`  - ${file}`);
+			for (const dir of preview.directoriesRemoved) console.log(`  - ${dir}/ (folder)`);
 			throw new Error(
-				"push would delete global files; rerun with --allow-delete, or preview with --dry-run",
+				"push would delete files or folders; rerun with --allow-delete, or preview with --dry-run",
 			);
 		}
 	}
@@ -575,7 +578,7 @@ export async function main(): Promise<void> {
 
 	if (result.directoriesRemoved.length > 0) {
 		console.log(
-			`\n${dryRun ? "Would remove" : "Directories removed"} (${result.directoriesRemoved.length}):`,
+			`\n${dryRun ? "Would delete" : "Directories removed"} folders (${result.directoriesRemoved.length}):`,
 		);
 		for (const dir of result.directoriesRemoved) {
 			console.log(`  - ${dir}`);

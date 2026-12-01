@@ -4,9 +4,11 @@
  * written). The work lives in the global `wt-deps` tool; this only calls its
  * `--hook` mode, which links on a cache hit, never installs, and exits 0.
  * Any output is handed to the agent once so it knows what happened.
- * `WT_DEPS_DISABLE=1` turns it off.
+ * `WT_DEPS_DISABLE=1` turns it off. The tool runs as an awaited async child, so the
+ * event loop (UI, other extensions) stays free; Pi awaits `session_start` handlers,
+ * so the link still exists before the first turn.
  */
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +16,17 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 
 const HOOK_TIMEOUT_MS = 20_000;
+
+// Resolves with stdout; a failing, missing or timed-out tool yields what it printed so far
+// (like the old synchronous call, which ignored the exit code).
+function runHook(bin: string, cwd: string): Promise<string> {
+    return new Promise((resolve) => {
+        execFile(bin, ["--hook"], { cwd, encoding: "utf8", timeout: HOOK_TIMEOUT_MS }, (_error, stdout) => {
+            resolve(typeof stdout === "string" ? stdout : "");
+        });
+    });
+}
+
 const REGISTERED = Symbol.for("pi.extensions.wt-deps.registered");
 
 export default function wtDepsExtension(pi: ExtensionAPI): void {
@@ -27,12 +40,7 @@ export default function wtDepsExtension(pi: ExtensionAPI): void {
         const bin = process.env.WT_DEPS_BIN ?? path.join(os.homedir(), ".local", "bin", "wt-deps");
         try {
             if (!fs.existsSync(bin)) return;
-            const result = spawnSync(bin, ["--hook"], {
-                cwd: ctx.cwd,
-                encoding: "utf8",
-                timeout: HOOK_TIMEOUT_MS,
-            });
-            const text = (result.stdout ?? "").trim();
+            const text = (await runHook(bin, ctx.cwd)).trim();
             if (text) {
                 pi.sendMessage(
                     { customType: "wt-deps", display: true, content: text },
