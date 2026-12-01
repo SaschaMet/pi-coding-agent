@@ -309,7 +309,7 @@ Rollback: delete `tool-guards.ts`, `lib/tool-guards.ts` and `lib/cmux-guard.ts`,
 
 Logic in `lib/graphify-first.ts`. Runs on every model.
 
-- Guards the session's first text or file search: a `bash` command containing `grep`, `rg`, `ag`, `ack`, or `find` as a standalone word, plus the native `grep` and `find` tools. `read`, `ls`, pi-lens tools, and non-search bash pass.
+- Guards the session's first text or file search: a `bash` command whose program word — judged per simple command, after splitting on `|`, `;`, `&&`, `||`, `&`, and newlines, with `$(…)`/backtick bodies parsed as commands, heredoc bodies and comments skipped — is `grep`/`egrep`/`fgrep`/`rg`/`ag`/`ack`/`find`/`fd` or `git grep`, plus the native `grep` and `find` tools. `read`, `ls`, pi-lens tools, pipe filters (a grep-family tool behind a `|` with no path operand), searches whose every path operand resolves outside the session cwd, and non-search bash pass. An unparseable command (unbalanced quotes) falls back to the raw word match, failing closed.
 - While `graphify-out/graph.json` exists and no real graphify command has run this session, each such call is blocked with a `[GRAPHIFY-FIRST]` reason that redirects to `graphify query`.
 - One real graphify use lifts the guard for the rest of the session: `graphify query|path|explain|add`, or any `graphify … --update`. `graphify --version`, `graphify --help`, `which graphify`, and `command -v graphify` do not lift it.
 - Appending `# no-graphify` to a bash command is an explicit bypass; the reply declares the skip.
