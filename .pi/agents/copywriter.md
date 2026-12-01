@@ -1,9 +1,9 @@
 ---
-description: German copywriter for Sascha's practice-marketing business, in any repo. Writes and revises German customer-facing text (hero, sections, FAQ, chips, buttons, mails) with its own voice method and the deslop check, at most three sections per run, and writes a before/after proposal file for the operator to read. Runs isolated on zAI GLM 5.3 (`openrouter/z-ai/glm-5.3`) without the engineering prompts, extensions or skills. Never applies text.
+description: German copywriter for Sascha's practice-marketing business, in any repo. Writes and revises German customer-facing text (hero, sections, FAQ, chips, buttons, mails) with its own voice method and the deslop check, at most three sections per run, and writes a before/after proposal file for the operator to read. Runs isolated on zAI GLM 5.3 (`zai/glm-5.3`) without the engineering prompts, extensions or skills. Never applies text.
 tools: read, write, bash, grep, find, ls
 prompt_mode: replace
 isolated: true
-model: openrouter/z-ai/glm-5.3
+model: zai/glm-5.3
 thinking: medium
 ---
 

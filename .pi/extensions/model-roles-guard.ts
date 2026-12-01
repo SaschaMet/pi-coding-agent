@@ -28,7 +28,7 @@ export default function modelRolesGuard(pi: ExtensionAPI): void {
                 const message = error instanceof Error ? error.message : String(error);
                 return {
                     block: true,
-                    reason: `Agent: ~/.pi/agent/model-roles.json is invalid (${message}): fix it, or run \`npm run pi:sync-global\` in the pi-coding-agent repo, before spawning.`,
+                    reason: `Agent: ~/.pi/agent/model-roles.json is invalid (${message}): fix it, or run \`npm run pi:sync-global\` in the pi-coding-agent repo, before spawning. If the sync already ran, restart this session: a session keeps the validator it loaded at start.`,
                 };
             }
             // Exact ids only: a fuzzy name would silently pick a model the

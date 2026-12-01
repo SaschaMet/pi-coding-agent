@@ -60,13 +60,13 @@ Only exception: a one-file change whose diff fits in one sentence goes direct, w
 
 # Model roles
 
-- The roles (lead, review, implementation, research, copywriter) live in `~/.pi/agent/model-roles.json`: model, thinking level, fallback. The role file decides; a model outside it needs a line in the file (edit `.pi/model-roles.json` in the pi-coding-agent repo, then sync). The injected delegation block shows the current values.
+- The roles (lead, review, implementation, research, copywriter; optional orchestrator: the top session that plans and dispatches, when the file names one) live in `~/.pi/agent/model-roles.json`: model, thinking level, and an ordered list of fallbacks (the copywriter entry is itself such a list: first = primary). The role file decides; a model outside it needs a line in the file (edit `.pi/model-roles.json` in the pi-coding-agent repo, then sync). The injected delegation block shows the current values.
 - Lead / orchestrator can choose the model depending on the task. Stronger models for harder tasks, or if a model could not achieve its goal.
 - Aim for the smaller model. It it fails, review its output and help it. If it fails twice, move to the next bigger model or stop.
-- Resolve a role with `~/.pi/agent/bin/model-role -- <role>` (`--fallback` for its fallback, `--thinking <level>` to override, `--json` for `model` and `thinking` separately). Never type a model id from memory or from task text: the `Agent` guard blocks ids outside the file, and `npm run agent --model` refuses an unknown id.
+- Resolve a role with `~/.pi/agent/bin/model-role -- <role>` (`--fallback` for its first fallback, `--fallback <n>` for the n-th, `--chain` for the whole ordered list, `--thinking <level>` to override, `--json` for `model` and `thinking` separately). Never type a model id from memory or from task text: the `Agent` guard blocks ids outside the file, and `npm run agent --model` refuses an unknown id.
 - `Agent` tool: pass the resolved `model` and `thinking`. cmux workers: `--model "$(~/.pi/agent/bin/model-role -- <role>)"`.
-- Claude Code: use the role's model when it is a `claude-bridge/` id, else its fallback; the copywriter role is Pi-only.
-- Role model unavailable (unknown model, boot error, 503): retry once on the role's fallback and tell the user.
+- Claude Code: use the first `claude-bridge/` id in the role's chain (`--chain`); the copywriter role is Pi-only.
+- Role model unavailable (unknown model, boot error, 503): try the role's fallbacks in order (`--fallback 1`, `--fallback 2`, …), one attempt each, and tell the user which one ran. When the list is used up, stop and report.
 
 # Claude Agents
 

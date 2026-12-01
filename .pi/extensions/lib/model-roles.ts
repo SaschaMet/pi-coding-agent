@@ -7,19 +7,25 @@ import os from "node:os";
 import path from "node:path";
 
 /** The roles a session can ask a model for. */
-export type RoleName = "lead" | "review" | "implementation" | "research" | "copywriter";
+export type RoleName = "orchestrator" | "lead" | "review" | "implementation" | "research" | "copywriter";
+
+/** The roles every file must define; `orchestrator` is known but may be absent. */
+export type RequiredRoleName = Exclude<RoleName, "orchestrator">;
 
 /** The thinking levels the runtime accepts. */
 export type ThinkingLevel = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 /** Canonical order: listings and `allowedModels` follow it so output is stable. */
 export const ROLE_NAMES: readonly RoleName[] = [
+	"orchestrator",
 	"lead",
 	"review",
 	"implementation",
 	"research",
 	"copywriter",
 ];
+
+const REQUIRED_ROLES: readonly RequiredRoleName[] = ["lead", "review", "implementation", "research", "copywriter"];
 
 export const THINKING_LEVELS: readonly ThinkingLevel[] = [
 	"minimal",
@@ -35,8 +41,13 @@ export interface ModelRef {
 	thinking: ThinkingLevel;
 }
 
+/** A role in its one internal shape: the primary plus its ordered fallbacks (empty = none). */
+export interface RoleEntry extends ModelRef {
+	fallbacks: ModelRef[];
+}
+
 export interface ModelRoles {
-	roles: Record<RoleName, ModelRef & { fallback?: ModelRef }>;
+	roles: Record<RequiredRoleName, RoleEntry> & { orchestrator?: RoleEntry };
 }
 
 // provider/id where every part is id-safe: `openrouter/z-ai/glm-5.3` has a provider plus a
@@ -84,48 +95,61 @@ function checkModelId(value: unknown, where: string): string {
 	return value;
 }
 
-function checkEntry(
-	entry: Record<string, unknown>,
-	where: string,
-	role: RoleName,
-): ModelRef & { fallback?: ModelRef } {
-	for (const key of Object.keys(entry)) {
-		if (key !== "model" && key !== "thinking" && key !== "fallback") {
-			throw new Error(`${where}: "${key}" is not allowed; only model, thinking, fallback`);
+function checkRef(raw: unknown, where: string): ModelRef {
+	if (!isPlainObject(raw)) throw new Error(`${where} must be an object`);
+	for (const key of Object.keys(raw)) {
+		if (key !== "model" && key !== "thinking") {
+			throw new Error(`${where}: "${key}" is not allowed; only model, thinking`);
 		}
 	}
-	const model = checkModelId(entry.model, where);
-	const thinking = checkThinking(entry.thinking, where);
+	return { model: checkModelId(raw.model, where), thinking: checkThinking(raw.thinking, where) };
+}
 
-	let fallback: ModelRef | undefined;
-	if (entry.fallback !== undefined) {
-		const raw = entry.fallback;
-		const fallbackWhere = `${where}: "fallback"`;
-		if (!isPlainObject(raw)) {
-			throw new Error(`${fallbackWhere} must be an object`);
+function checkRefList(raw: unknown, where: string): ModelRef[] {
+	if (!Array.isArray(raw) || raw.length === 0) throw new Error(`${where} must be a non-empty array`);
+	return raw.map((item, i) => checkRef(item, `${where}[${i}]`));
+}
+
+function checkEntry(raw: unknown, where: string, role: RoleName): RoleEntry {
+	let primary: ModelRef;
+	let fallbacks: ModelRef[];
+	let fallbackWhere = `${where}: "fallback"`;
+	if (Array.isArray(raw)) {
+		// Array role: first entry is the primary, the rest are its fallbacks.
+		const refs = checkRefList(raw, where);
+		primary = refs[0];
+		fallbacks = refs.slice(1);
+		fallbackWhere = where;
+	} else if (isPlainObject(raw)) {
+		for (const key of Object.keys(raw)) {
+			if (key !== "model" && key !== "thinking" && key !== "fallback") {
+				throw new Error(`${where}: "${key}" is not allowed; only model, thinking, fallback`);
+			}
 		}
-		const keys = Object.keys(raw);
-		if (keys.length !== 2 || !keys.includes("model") || !keys.includes("thinking")) {
-			throw new Error(`${fallbackWhere} must have exactly "model" and "thinking"`);
-		}
-		const fallbackModel = checkModelId(raw.model, `${fallbackWhere}: "model"`);
-		const fallbackThinking = checkThinking(raw.thinking, `${fallbackWhere}: "thinking"`);
+		primary = { model: checkModelId(raw.model, where), thinking: checkThinking(raw.thinking, where) };
+		if (raw.fallback === undefined) fallbacks = [];
+		else if (Array.isArray(raw.fallback)) fallbacks = checkRefList(raw.fallback, fallbackWhere);
+		else fallbacks = [checkRef(raw.fallback, fallbackWhere)];
+	} else {
+		throw new Error(`${where} must be an object or an array`);
+	}
+
+	const seen = new Set<string>([primary.model]);
+	const provider = primary.model.split("/")[0];
+	fallbacks.forEach((ref, i) => {
+		const at = Array.isArray(raw) ? `${where}[${i + 1}]` : `${fallbackWhere}[${i}]`;
 		// A fallback on the role's own provider dies with the provider, not after it.
-		if (fallbackModel.split("/")[0] === model.split("/")[0]) {
-			throw new Error(`${fallbackWhere}: "model" must use a different provider than ${model}`);
+		if (ref.model.split("/")[0] === provider) {
+			throw new Error(`${at}: "model" must use a different provider than ${primary.model}`);
 		}
-		fallback = { model: fallbackModel, thinking: fallbackThinking };
-	}
+		if (seen.has(ref.model)) throw new Error(`${at}: "model" ${ref.model} appears twice in one chain`);
+		seen.add(ref.model);
+	});
 
-	if (
-		role !== PROVIDER_EXEMPT_ROLE &&
-		!isClaudeCodeId(model) &&
-		!(fallback && isClaudeCodeId(fallback.model))
-	) {
+	if (role !== PROVIDER_EXEMPT_ROLE && ![primary, ...fallbacks].some((r) => isClaudeCodeId(r.model))) {
 		throw new Error(`${where}: needs a ${CLAUDE_CODE_PROVIDER}/ model or fallback so a Claude Code session can run it`);
 	}
-
-	return fallback === undefined ? { model, thinking } : { model, thinking, fallback };
+	return { ...primary, fallbacks };
 }
 
 /**
@@ -147,8 +171,10 @@ export function validateModelRoles(raw: unknown, file: string): ModelRoles {
 	const roles = {} as ModelRoles["roles"];
 	for (const role of ROLE_NAMES) {
 		const entry = rawRoles[role];
-		if (entry === undefined) throw new Error(`${file}: missing role "${role}"`);
-		if (!isPlainObject(entry)) throw new Error(`${file}: roles.${role} must be an object`);
+		if (entry === undefined) {
+			if (REQUIRED_ROLES.includes(role as RequiredRoleName)) throw new Error(`${file}: missing role "${role}"`);
+			continue;
+		}
 		roles[role] = checkEntry(entry, `${file}: roles.${role}`, role);
 	}
 	return { roles };
@@ -171,31 +197,51 @@ export function loadModelRoles(file: string): ModelRoles {
 	return validateModelRoles(parsed, file);
 }
 
+function entryOf(roles: ModelRoles, role: RoleName): RoleEntry {
+	const entry = roles.roles[role];
+	if (entry === undefined) throw new Error(`${role}: role not defined in the roles file`);
+	return entry;
+}
+
 /**
  * The string a caller passes as a --model: `provider/id:level`. `fallback` selects
- * the fallback entry; `thinking` overrides the level for this call only.
+ * a fallback: `true` is the first, a number is 1-based; `thinking` overrides the
+ * level for this call only.
  */
 export function roleRef(
 	roles: ModelRoles,
 	role: RoleName,
-	opts?: { fallback?: boolean; thinking?: ThinkingLevel },
+	opts?: { fallback?: boolean | number; thinking?: ThinkingLevel },
 ): string {
-	const entry = roles.roles[role];
-	const ref = opts?.fallback ? entry.fallback : entry;
-	if (ref === undefined) throw new Error(`${role}: no fallback`);
+	const entry = entryOf(roles, role);
+	let ref: ModelRef = entry;
+	const want = opts?.fallback;
+	if (want !== undefined && want !== false) {
+		const n = want === true ? 1 : want;
+		const found = Number.isInteger(n) && n >= 1 ? entry.fallbacks[n - 1] : undefined;
+		if (found === undefined) throw new Error(`${role}: no fallback${want === true ? "" : ` ${n}`}`);
+		ref = found;
+	}
 	return `${ref.model}:${opts?.thinking ?? ref.thinking}`;
 }
 
-/** Every model a spawn may legally use: each role's model and fallback, once each. */
+/** Every ref of the role in order: primary first, then each fallback. */
+export function roleChain(roles: ModelRoles, role: RoleName): string[] {
+	const entry = entryOf(roles, role);
+	return [entry, ...entry.fallbacks].map((ref) => `${ref.model}:${ref.thinking}`);
+}
+
+/** Every model a spawn may legally use: each id of every role's chain, once each. */
 export function allowedModels(roles: ModelRoles): string[] {
 	const seen = new Set<string>();
 	const models: string[] = [];
 	for (const role of ROLE_NAMES) {
 		const entry = roles.roles[role];
-		for (const id of [entry.model, entry.fallback?.model]) {
-			if (id !== undefined && !seen.has(id)) {
-				seen.add(id);
-				models.push(id);
+		if (entry === undefined) continue;
+		for (const { model } of [entry, ...entry.fallbacks]) {
+			if (!seen.has(model)) {
+				seen.add(model);
+				models.push(model);
 			}
 		}
 	}

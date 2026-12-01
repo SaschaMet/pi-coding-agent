@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isInsideCmux, isShadowedProjectCopy } from "./lib/extension-helpers.ts";
-import { type ModelRoles, type RoleName, defaultModelRolesPath, loadModelRoles, roleRef } from "./lib/model-roles.ts";
+import { type ModelRoles, type RoleName, defaultModelRolesPath, loadModelRoles, roleChain } from "./lib/model-roles.ts";
 
 const DELEGATION_POLICY_REGISTERED = Symbol.for("pi.extensions.subagent-delegation-policy.registered");
 
@@ -58,18 +58,17 @@ function renderModelRoles(): string[] {
     const review = roles.roles.review;
     const research = roles.roles.research;
 
-    // roleRef throws exactly when the role has no fallback, and its ids cannot
-    // contain ":", so everything before the thinking level is the model.
+    // Ids cannot contain ":", so everything before the thinking level is the model.
     const fallbackNote = (role: RoleName): string => {
-        try {
-            return ` (fallback \`${roleRef(roles, role, { fallback: true }).split(":")[0]}\`)`;
-        } catch {
-            return "";
-        }
+        const ids = roleChain(roles, role)
+            .slice(1)
+            .map((ref) => `\`${ref.split(":")[0]}\``);
+        if (ids.length === 0) return "";
+        return ` (${ids.length === 1 ? "fallback" : "fallbacks"} ${ids.join(", then ")})`;
     };
 
     return [
-        `- Subagent models follow the **Model roles** section of \`.pi/SYSTEM.md\`: implementation \`${impl.model}\` ${impl.thinking}${fallbackNote("implementation")}, review \`${review.model}\` ${review.thinking}, unless the user, the repo's \`AGENTS.md\`, or the invoked skill names another model, which must be a line in the role file. Resolve with \`~/.pi/agent/bin/model-role -- <role>\`: never from memory or task text. If the role model is unavailable, fall back once on the role's fallback and tell the user.`,
+        `- Subagent models follow the **Model roles** section of \`.pi/SYSTEM.md\`: implementation \`${impl.model}\` ${impl.thinking}${fallbackNote("implementation")}, review \`${review.model}\` ${review.thinking}, unless the user, the repo's \`AGENTS.md\`, or the invoked skill names another model, which must be a line in the role file. Resolve with \`~/.pi/agent/bin/model-role -- <role>\`: never from memory or task text. If the role model is unavailable, try the role's fallbacks in order, one attempt each, tell the user which ran, and stop and report when the list is used up (\`model-role -- <role> --fallback <n>\`).`,
         `- Research and look-up subagents: research \`${research.model}\` ${research.thinking}${fallbackNote("research")}, thinking \`medium\` when it feeds a document.`,
     ];
 }

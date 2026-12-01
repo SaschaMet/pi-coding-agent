@@ -251,7 +251,12 @@ describe("cmux-orchestration skill", () => {
         const { text } = readSkill();
         expect(text).toContain("**Model roles**");
         expect(text).toContain('WORKER_MODEL="$(~/.pi/agent/bin/model-role -- implementation)"');
-        expect(text).toContain("respawn that worker once on the role's fallback");
+        expect(text).toContain("respawn that worker on the role's fallbacks in order");
+        expect(text).toContain("--fallback 2");
+        expect(text).not.toContain("once on the role's fallback");
+        const fallback = text.split("\n").find((l) => l.startsWith("**Fallback:**")) ?? "";
+        expect(fallback).toContain("stop and report");
+        expect(fallback).not.toContain("report and ask");
         expect(text).not.toContain("orchestrator's own model");
     });
 });
