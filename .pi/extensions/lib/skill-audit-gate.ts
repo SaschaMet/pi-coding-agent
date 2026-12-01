@@ -988,7 +988,10 @@ function stripShellNoise(token: string): string {
  * classified, so paths reach the gate through symlinks or a custom agent dir even without
  * a literal marker. Markers still decide the two fail-closed rules: a glob that names a
  * skill root cannot be resolved, and a marker token that escapes every root is refused.
- * The ledger is untouchable from bash (AC10).
+ * The ledger and skill-import.json are untouchable from bash (AC10, M4). No
+ * ancestor-content check runs here (review 2 M5): it blocked repo-wide read-only
+ * commands like `git add .` while rg / git grep slipped past anyway — a documented
+ * residual; the grep tool keeps the content rule.
  */
 export function bashCommandReason(state: GateState, command: string): string | undefined {
 	for (const rawToken of tokenizeCommand(command)) {
@@ -1014,12 +1017,9 @@ export function bashCommandReason(state: GateState, command: string): string | u
 			const verdict = verifyRootChildren(state, cls.root);
 			if (!verdict.ok) return verdict.reason;
 		} else if (cls.kind === "outside") {
-		if (ESCAPE_MARKERS.some((marker) => token.includes(marker))) {
-			return `bash token '${rawToken}' names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
-		}
-			// F3: a token above skill roots lets recursive commands dump skill content.
-			const ancestor = verifyAncestorPath(state, resolved);
-			if (!ancestor.ok) return ancestor.reason;
+			if (ESCAPE_MARKERS.some((marker) => token.includes(marker))) {
+				return `bash token '${rawToken}' names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
+			}
 		}
 		// root-level-file: metadata only, not blocked (AC7).
 	}

@@ -1154,20 +1154,19 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		expect(await toolCall(pi, "grep", { pattern: "" }, ctx)).toBeUndefined();
 	});
 
-	it("F3: bash tokens resolving to an ancestor of a root verify every skill below", async () => {
+	it("M5: bash no longer runs the ancestor-content check (review 2)", async () => {
+		// One unaudited skill is present. These repo-wide read-only commands were false
+		// blocks; bash matching is a speed bump, and rg / git grep stay a documented
+		// residual — the grep tool keeps the content rule.
 		const pi = registerGate();
 		const { ctx } = makeCtx();
-		for (const command of ["grep -rn x .", "ls .pi", "cat .pi/skill-library/AGENTS.md .pi"]) {
-			const blocked = await toolCall(pi, "bash", { command }, ctx);
-			expect(blocked?.block, command).toBe(true);
-			expect(blocked?.reason).toContain("/skill-import");
+		for (const command of ["git add .", "find . -name '*.ts'", "ls ..", "ls ~"]) {
+			expect(await toolCall(pi, "bash", { command }, ctx), command).toBeUndefined();
 		}
-		writeProjectLedger([
-			entryFor("project-skills", "audited", auditedDir),
-			entryFor("project-skills", "unaudited", unauditedDir),
-		]);
-		expect(await toolCall(pi, "bash", { command: "grep -rn x ." }, ctx)).toBeUndefined();
-		expect(await toolCall(pi, "bash", { command: "ls .pi" }, ctx)).toBeUndefined();
+		// The grep tool still refuses an ancestor with unaudited skills below.
+		const grepRepo = await toolCall(pi, "grep", { path: ".", pattern: "" }, ctx);
+		expect(grepRepo?.block).toBe(true);
+		expect(grepRepo?.reason).toContain("/skill-import");
 	});
 
 	describe("F7: gate-disabling agent files", () => {
@@ -1287,19 +1286,22 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		expect(glob?.block).toBe(true);
 	});
 
-	it("F9: an ancestor of package skill roots below node_modules still verifies (F3)", async () => {
+	it("F9: an ancestor of package skill roots below node_modules still verifies for the grep tool (F3, M5)", async () => {
 		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
 		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.0.0", pi: { skills: ["./skills"] } }));
 		makeSkill(path.join(pkgDir, "skills", "unaudited-pkg"), "unaudited-pkg");
 		const pi = registerGate();
 		const { ctx } = makeCtx();
-		const ancestor = await toolCall(pi, "bash", { command: "grep -rn x .pi/npm/node_modules/testpkg" }, ctx);
+		const ancestor = await toolCall(pi, "grep", { path: pkgDir, pattern: "x" }, ctx);
 		expect(ancestor?.block).toBe(true);
 		expect(ancestor?.reason).toContain("/skill-import");
 		writeProjectLedger([
 			entryFor("project-skills", "audited", auditedDir),
 			entryFor("package:testpkg@1.0.0", "unaudited-pkg", path.join(pkgDir, "skills", "unaudited-pkg")),
 		]);
+		expect(await toolCall(pi, "grep", { path: pkgDir, pattern: "x" }, ctx)).toBeUndefined();
+		// Bash tokens there carry no content check anymore (M5): rg / git grep are the
+		// documented residual; the path-level rules still apply.
 		expect(await toolCall(pi, "bash", { command: "grep -rn x .pi/npm/node_modules/testpkg" }, ctx)).toBeUndefined();
 	});
 
