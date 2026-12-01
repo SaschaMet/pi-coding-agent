@@ -1441,6 +1441,22 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 			}
 		});
 
+		it("N5: an Agent call that carries a schedule argument is refused", async () => {
+			const dir = caseRepo("schedule");
+			writeLoaderModule(dir, `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const pi = registerGate();
+			const ctx = spawnCtx(dir);
+			// A scheduled job fires later from pi-subagents' own timer, after definitions may
+			// have changed without any tool call — the spawn check would never see it.
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				const blocked = await toolCall(pi, toolName, { prompt: "x", schedule: "every 5m" }, ctx);
+				expect(blocked?.block, toolName).toBe(true);
+				expect(blocked?.reason, toolName).toContain("schedule");
+			}
+			// The same spawn without a schedule still goes through the normal check.
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+		});
+
 		it("module missing, broken, without the function, or a throwing loader all block (fail closed)", async () => {
 			const pi = registerGate();
 			// No module anywhere: neither this cwd nor the agent dir has pi-subagents.

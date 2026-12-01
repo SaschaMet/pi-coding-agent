@@ -37,8 +37,11 @@ const FILE_TOOLS = new Set(["read", "grep", "find", "ls", "write", "edit"]);
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const WRITE_TOOLS = new Set(["write", "edit"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
-// pi-subagents' own tool names (dist/agent-runner.js SUBAGENT_TOOL_NAMES): every spawn
-// goes through these two, so one check covers the Agent tool, workflow scripts and mentions.
+// pi-subagents' own tool names (dist/agent-runner.js SUBAGENT_TOOL_NAMES): the Agent tool
+// and workflow scripts spawn through these two, so one check covers both. A human-typed
+// @mention does not (pi-subagents dispatches it directly, outside any tool call) — that
+// stays a documented residual — and a scheduled job fires later from a timer, so schedule
+// arguments are refused outright below (review 3 N5).
 const SUBAGENT_TOOLS = new Set(["Agent", "SubagentWorkflow"]);
 const PI_SUBAGENTS_DIST_SEGMENTS = ["@tintinweb", "pi-subagents", "dist", "custom-agents.js"];
 
@@ -199,6 +202,18 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
 		try {
 			if (SUBAGENT_TOOLS.has(event.toolName)) {
+				// N5 (review 3): a scheduled job fires later from pi-subagents' own timer, against
+				// agent definitions the process reloads without any tool call — the spawn check
+				// below would never see that spawn. pi-subagents schedules whenever `schedule` is
+				// truthy (dist/index.js), so any meaningful value is refused here.
+				const schedule = (event.input as { schedule?: unknown }).schedule;
+				if (schedule !== undefined && schedule !== null && schedule !== "" && schedule !== false) {
+					return {
+						block: true,
+						reason:
+							"skill-audit-gate: Agent calls with a schedule argument are refused: the job would fire later, outside this gate's spawn-time check (review 3 N5); run the spawn now instead",
+					};
+				}
 				// H1: definitions are checked as pi-subagents loads them, at spawn time.
 				const reason = await subagentSpawnReason(ctx);
 				if (reason !== undefined) return { block: true, reason: `skill-audit-gate: ${reason}` };
