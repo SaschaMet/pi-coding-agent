@@ -1620,6 +1620,9 @@ export function loadCustomAgents(cwd) {
 		function caseRepo(name: string): string {
 			const dir = path.join(base, `spawn-${name}`);
 			fs.mkdirSync(dir, { recursive: true });
+			// B2 (review 4): the gate refuses every spawn while pi-subagents scheduling is
+			// enabled, so every compliant-repo fixture carries the repo's own settings file.
+			write(path.join(dir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
 			return dir;
 		}
 
@@ -1721,6 +1724,38 @@ export function loadCustomAgents(cwd) {
 			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
 		});
 
+		it("B2: while pi-subagents scheduling is enabled every spawn is blocked, naming the setting", async () => {
+			const { pkgDir } = stubPackage("schedon", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const pi = gateWith(pkgDir);
+			// No .pi/subagents.json: the shipped default is scheduling on, and a scheduled
+			// job fires from pi-subagents' own timer with no tool call the gate could see
+			// (review 4 B2).
+			const dir = path.join(base, "spawn-sched-on");
+			fs.mkdirSync(dir, { recursive: true });
+			const ctx = spawnCtx(dir);
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				const blocked = await toolCall(pi, toolName, { prompt: "x" }, ctx);
+				expect(blocked?.block, toolName).toBe(true);
+				expect(blocked?.reason, toolName).toContain("schedulingEnabled");
+			}
+			// The project file turns scheduling off; the check runs per spawn, so the file
+			// is read again after it lands.
+			write(path.join(dir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+			// The global file alone also turns it off.
+			fs.rmSync(path.join(dir, ".pi", "subagents.json"));
+			write(path.join(agentDir, "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+			// Project true overrides global false, exactly like pi-subagents' loadSettings.
+			write(path.join(dir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: true }));
+			const overridden = await toolCall(pi, "Agent", { prompt: "x" }, ctx);
+			expect(overridden?.block).toBe(true);
+			expect(overridden?.reason).toContain("schedulingEnabled");
+			// A malformed project file fails closed.
+			write(path.join(dir, ".pi", "subagents.json"), "not json");
+			expect((await toolCall(pi, "Agent", { prompt: "x" }, ctx))?.block).toBe(true);
+		});
+
 		it("N1: the loader comes from the Agent tool's sourceInfo, never a cwd path", async () => {
 			// A compliant loader behind the registered tool, and a rogue one at the old
 			// cwd-derived path: the spawn decision must come from the tool's module only.
@@ -1797,6 +1832,28 @@ export function loadCustomAgents(cwd) {
 			expect(exploded?.block).toBe(true);
 			expect(exploded?.reason).toContain("loader exploded");
 		});
+	});
+
+	it("B2: write/edit into .pi/subagent-schedules is refused at any depth (schedule store)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		// pi-subagents re-arms these files on every session_start and fires them from its
+		// own timer, with no tool call the gate could see (review 4 B2).
+		for (const p of [
+			path.join(repo, ".pi", "subagent-schedules", "session-1.json"),
+			path.join(repo, ".pi", "Subagent-Schedules", "session-1.json"),
+			path.join(repo, ".worktrees", "x", ".pi", "subagent-schedules", "session-1.json"),
+		]) {
+			const blocked = await toolCall(pi, "write", { path: p, content: "{}" }, ctx);
+			expect(blocked?.block, p).toBe(true);
+		}
+		// Lookalikes outside the store stay writable.
+		for (const p of [
+			path.join(repo, ".pi", "subagent-schedulesx", "a.json"),
+			path.join(repo, "subagent-schedules", "a.json"),
+		]) {
+			expect(await toolCall(pi, "write", { path: p, content: "{}" }, ctx), p).toBeUndefined();
+		}
 	});
 
 	it("L2: single read-only git commands and cat may name the ledger folder", async () => {

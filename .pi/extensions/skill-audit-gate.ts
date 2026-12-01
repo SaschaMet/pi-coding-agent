@@ -24,6 +24,7 @@ import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./
 	isProtectedAuditPath,
 	loadGateState,
 	recordRunPrompt,
+	subagentSchedulingBlockReason,
 	verifyAncestorPath,
 	verifyLoadedSkillFile,
 	verifyPath,
@@ -189,6 +190,13 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	const subagentSpawnReason = async (ctx: ExtensionContext): Promise<string | undefined> => {
 		const loader = await resolveSubagentLoader();
 		if ("reason" in loader) return loader.reason;
+		// B2 (review 4): a scheduled job fires later from pi-subagents' own timer, against
+		// definitions the process reloads without any tool call — the spawn check below
+		// would never see that spawn. Refusing the `schedule` argument is not enough, so
+		// while scheduling is enabled (the merged subagents settings, read the way
+		// pi-subagents reads them) every spawn is refused; unreadable settings block too.
+		const scheduling = subagentSchedulingBlockReason(ctx.cwd, agentDir);
+		if (scheduling !== undefined) return scheduling;
 		try {
 			// B1 (review 4): the loader's package-resource state is primed before EVERY
 				// check — trust on, cache dropped — or a project package added since the last

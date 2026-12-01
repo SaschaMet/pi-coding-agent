@@ -1055,6 +1055,11 @@ export function isProtectedAuditPath(state: GateState, p: string): boolean {
 	const segments = compareSegment(resolved).split(/[\\/]+/);
 	for (let i = 0; i + 1 < segments.length; i++) {
 		if (segments[i] === ".pi" && segments[i + 1] === "skill-audit") return true;
+		// B2 (review 4): pi-subagents re-arms the schedule files under
+		// <cwd>/.pi/subagent-schedules on every session_start and fires them from its
+		// own timer, with no tool call the gate could see — so the store stays closed to
+		// every writer but the scheduling UI itself.
+		if (segments[i] === ".pi" && segments[i + 1] === "subagent-schedules") return true;
 	}
 	const config = resolvePathWithRealAncestor(path.join(state.agentDir, "skill-import.json"));
 	return compareSegment(resolved) === compareSegment(config);
@@ -1227,6 +1232,57 @@ export type AgentSpawnConfig = {
 	excludeExtensions?: readonly string[];
 	isolated?: boolean;
 };
+
+function schedulingReason(why: string): string {
+	return (
+		`pi-subagents scheduling is enabled (${why}): a scheduled job fires from ` +
+		`pi-subagents' own timer with no tool call, so this gate's spawn-time check would ` +
+		`never see it; set "schedulingEnabled": false in .pi/subagents.json (or subagents.json ` +
+		`in the agent dir) to spawn subagents through the gate (review 4 B2)`
+	);
+}
+
+/**
+ * B2 (review 4): pi-subagents re-arms the jobs stored under
+ * `<cwd>/.pi/subagent-schedules/*.json` on every session_start and fires them from its
+ * own timer through `manager.spawn` — no tool call, so the spawn-time check would never
+ * see that spawn. While scheduling is enabled every Agent/SubagentWorkflow call is
+ * refused, with a reason naming the setting. The effective value is read the way
+ * pi-subagents reads it (dist/settings.js `loadSettings`): `<agentDir>/subagents.json`
+ * provides the defaults, `<repoRoot>/.pi/subagents.json` overrides key by key, and only
+ * boolean `false` turns scheduling off. A missing key or file means the shipped default
+ * (on) — and a file that cannot be read or parsed, or a non-boolean value, blocks too
+ * (fail closed; pi-subagents itself keeps scheduling on for a malformed file).
+ */
+export function subagentSchedulingBlockReason(repoRoot: string, agentDir: string): string | undefined {
+	const files = [
+		path.join(path.resolve(agentDir), "subagents.json"),
+		path.join(path.resolve(repoRoot), ".pi", "subagents.json"),
+	];
+	let effective: boolean | undefined;
+	for (const file of files) {
+		if (!fs.existsSync(file)) continue;
+		let raw: unknown;
+		try {
+			raw = JSON.parse(fs.readFileSync(file, "utf-8"));
+		} catch (error) {
+			return schedulingReason(`its settings file ${file} cannot be read (${(error as Error).message})`);
+		}
+		if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+			return schedulingReason(`its settings file ${file} is not a JSON object`);
+		}
+		const value = (raw as Record<string, unknown>).schedulingEnabled;
+		if (value === undefined) continue;
+		if (typeof value !== "boolean") {
+			return schedulingReason(`its settings file ${file} carries a non-boolean schedulingEnabled`);
+		}
+		effective = value;
+	}
+	if (effective === false) return undefined;
+	return schedulingReason(
+		effective === true ? "schedulingEnabled is true" : "no settings file sets schedulingEnabled to false",
+	);
+}
 
 /**
  * H1 (review 2): why one loaded agent definition would run a child outside the gate.

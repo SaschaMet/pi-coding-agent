@@ -371,6 +371,25 @@ describe("buildSessionProfile", () => {
 			expect(denied("file-write*", `${agentDir}/skill-import.json.bak`)).toBe(false);
 		});
 
+		it("B2: denies .pi/subagent-schedules and its contents at any depth under cwd (schedule store)", () => {
+			// pi-subagents re-arms these files on every session_start and fires them from
+			// its own timer, with no tool call the gate could see (review 4 B2).
+			for (const op of ["file-write*", "file-link"]) {
+				for (const p of [
+					`${cwd}/.pi/subagent-schedules`,
+					`${cwd}/.pi/subagent-schedules/session-1.json`,
+					`${cwd}/.pi/Subagent-Schedules/session-1.json`,
+					`${cwd}/.worktrees/x/.pi/subagent-schedules/session-1.json`,
+				]) expect(denied(op, p), `${op} ${p}`).toBe(true);
+			}
+			for (const p of [
+				"/private/var/T/repo/.pi/subagent-schedules/session-1.json",
+				"/Users/me/Projects/other/.pi/subagent-schedules/session-1.json",
+				`${cwd}/.pi/subagent-schedulesx/a.json`,
+				`${cwd}/.pi/subagent-schedule.json`,
+			]) expect(denied("file-write*", p), p).toBe(false);
+		});
+
 		it("returns null when the cwd or agent dir cannot be carried in a Seatbelt string", () => {
 			for (const bad of ['/tmp/a"b', "/tmp/a\nb", "/tmp/a\rb"]) {
 				expect(auditSeatbeltRules(bad, agentDir)).toBeNull();
