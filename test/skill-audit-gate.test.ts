@@ -17,6 +17,7 @@ import {
 	projectLedgerPath,
 	startAuditTurn,
 	tokenizeCommand,
+	upsertLedgerEntries,
 	verifyPath,
 	verifySkill,
 	verifySkillByName,
@@ -140,6 +141,59 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(verdict.ok).toBe(false);
 		expect(verdict.reason).toContain("outside");
 		expect(verifyLoadedSkillFile(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+	});
+
+	it("F10: the ledger lock refuses a second writer and is always released", () => {
+		const dir = path.join(repo, ".pi", "skill-audit");
+		const lock = path.join(dir, "ledger.json.lock");
+		fs.writeFileSync(lock, "");
+		expect(() => writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)])).toThrow(/lock/);
+		expect(fs.existsSync(lock), "a foreign lock is never removed").toBe(true);
+		expect(() => upsertLedgerEntries(repo, [])).toThrow(/lock/);
+		fs.rmSync(lock);
+		writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)]);
+		expect(fs.existsSync(lock), "released after a successful write").toBe(false);
+	});
+
+	it("F10: the lock is released even when the write itself fails", () => {
+		const dir = path.join(repo, ".pi", "skill-audit");
+		const lock = path.join(dir, "ledger.json.lock");
+		fs.rmSync(projectLedgerPath(repo));
+		fs.mkdirSync(projectLedgerPath(repo)); // rename onto a directory fails
+		expect(() => writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)])).toThrow();
+		expect(fs.existsSync(lock)).toBe(false);
+	});
+
+	it("isAgentDefinitionFile: all four agent roots, .md files only (F7)", () => {
+		for (const dir of [
+			path.join(repo, ".pi", "agents"),
+			path.join(repo, ".agents", "agents"),
+			path.join(agentDir, "agents"),
+			path.join(home, ".agents", "agents"),
+			path.join(repo, ".pi", "agents-x"),
+			path.join(base, "agents"),
+		]) fs.mkdirSync(dir, { recursive: true });
+		for (const file of [
+			path.join(repo, ".pi", "agents", "a.md"),
+			path.join(repo, ".agents", "agents", "a.md"),
+			path.join(agentDir, "agents", "a.md"),
+			path.join(home, ".agents", "agents", "a.md"),
+			path.join(repo, ".pi", "agents", "notes.txt"),
+			path.join(repo, ".pi", "agents-x", "a.md"),
+			path.join(base, "agents", "a.md"),
+		]) fs.writeFileSync(file, "x");
+		const state = freshState();
+		for (const file of [
+			path.join(repo, ".pi", "agents", "a.md"),
+			path.join(repo, ".agents", "agents", "a.md"),
+			path.join(agentDir, "agents", "a.md"),
+			path.join(home, ".agents", "agents", "a.md"),
+		]) expect(isAgentDefinitionFile(state, real(file)), file).toBe(true);
+		for (const file of [
+			path.join(repo, ".pi", "agents", "notes.txt"),
+			path.join(repo, ".pi", "agents-x", "a.md"),
+			path.join(base, "agents", "a.md"),
+		]) expect(isAgentDefinitionFile(state, real(file)), file).toBe(false);
 	});
 
 	it("isProtectedAuditPath: both audit folders, any file in them, any case on darwin (F2)", () => {

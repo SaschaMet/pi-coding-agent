@@ -42,6 +42,7 @@ import {
     loadGateState,
     loadLedger,
     projectLedgerPath,
+    realPathOrNull,
     skillRoots,
     startAuditTurn as registerAuditTurn,
     upsertLedgerEntries,
@@ -696,6 +697,19 @@ export default function skillImport(pi: ExtensionAPI): void {
 
             const parsed = parseArgs(args);
             if (isError(parsed)) return refuse(ctx, parsed.error);
+            if (parsed.mode !== "install") {
+                // F10: subjects come from ctx.cwd's roots while entries land in the library
+                // repo's ledger; running anywhere else would record keys no repo verifies
+                // against. Refused up front: no audit turn, no tool narrowing.
+                const realCwd = realPathOrNull(ctx.cwd);
+                const realLibrary = realPathOrNull(libraryRepo);
+                if (realCwd === undefined || realLibrary === undefined || realCwd !== realLibrary) {
+                    return refuse(
+                        ctx,
+                        `--reaudit/--audit-all run only inside the library repo (${libraryRepo}); this session's cwd is ${ctx.cwd} — cd into the library repo first`,
+                    );
+                }
+            }
 
             const catalogue = new Set(pi.getAllTools().map((tool) => tool.name));
             const auditTools = AUDIT_TOOLS.filter((name) => catalogue.has(name));

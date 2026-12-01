@@ -125,14 +125,13 @@ function projectLedgerFor(repoRoot: string, agentDir: string): string {
 		: globalLedgerPath(agentDir);
 }
 
-function realPathOrNull(p: string): string | undefined {
+export function realPathOrNull(p: string): string | undefined {
 	try {
 		return fs.realpathSync.native(p);
 	} catch {
 		return undefined;
 	}
 }
-
 function ancestorsOf(start: string): string[] {
 	const out: string[] = [];
 	let cursor = path.resolve(start);
@@ -251,22 +250,46 @@ function validateEntry(candidate: unknown, ledgerPath: string): LedgerEntry | un
 }
 
 /**
- * The only sanctioned ledger writer (the extension side of D8): temp file plus
- * rename, entries sorted by key. Duplicate keys refuse the write.
+ * The exclusive ledger lock (review F10): O_EXCL create of `ledger.json.lock` next to the
+ * ledger, removed in `finally`. An existing lock refuses with a clear error (fail closed);
+ * a stale lock after a crash stays until a human removes it.
  */
-export function writeLedgerAtomic(repoRoot: string, entries: LedgerEntry[]): void {
-	const sorted = [...entries].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-	const seen = new Set<string>();
-	for (const entry of sorted) {
-		if (seen.has(entry.key)) throw new Error(`duplicate ledger key ${entry.key}`);
-		seen.add(entry.key);
+function withLedgerLock<T>(dir: string, write: () => T): T {
+	const lock = path.join(dir, `${LEDGER_FILE}.lock`);
+	let fd: number;
+	try {
+		fd = fs.openSync(lock, "wx");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "EEXIST") {
+			throw new Error(
+				`the skill-audit ledger at ${path.join(dir, LEDGER_FILE)} is locked by another writer (${lock}); retry when it finishes, or remove the stale lock manually`,
+			);
+		}
+		throw error;
 	}
-	const dir = path.join(repoRoot, LEDGER_DIR);
-	fs.mkdirSync(dir, { recursive: true });
+	try {
+		return write();
+	} finally {
+		try {
+			fs.closeSync(fd);
+		} catch {
+			// The write result is what matters; the lock removal below is the cleanup.
+		}
+		try {
+			fs.rmSync(lock, { force: true });
+		} catch {
+			// A lock that cannot be removed keeps every later write refused (fail closed).
+		}
+	}
+}
+
+/** The raw atomic write: temp file plus rename, entries sorted. Caller holds the lock. */
+function writeLedgerFile(dir: string, entries: LedgerEntry[]): void {
 	const file = path.join(dir, LEDGER_FILE);
 	const temp = path.join(dir, `.${LEDGER_FILE}.tmp-${crypto.randomBytes(6).toString("hex")}`);
 	try {
-		fs.writeFileSync(temp, `${JSON.stringify({ schema: LEDGER_SCHEMA, entries: sorted }, null, 2)}\n`);
+		fs.writeFileSync(temp, `${JSON.stringify({ schema: LEDGER_SCHEMA, entries }, null, 2)}\n`);
 		fs.renameSync(temp, file);
 	} catch (error) {
 		try {
@@ -279,19 +302,40 @@ export function writeLedgerAtomic(repoRoot: string, entries: LedgerEntry[]): voi
 }
 
 /**
- * The import's ledger write: merges entries into the repo's ledger, replacing by key.
- * A missing ledger starts empty (day-one bootstrap); an unreadable one refuses the
- * write rather than replacing evidence of corruption. One atomic write, one format.
+ * The only sanctioned ledger writer (the extension side of D8): temp file plus
+ * rename, entries sorted by key, under the exclusive lock. Duplicate keys refuse the write.
+ */
+export function writeLedgerAtomic(repoRoot: string, entries: LedgerEntry[]): void {
+	const sorted = [...entries].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+	const seen = new Set<string>();
+	for (const entry of sorted) {
+		if (seen.has(entry.key)) throw new Error(`duplicate ledger key ${entry.key}`);
+		seen.add(entry.key);
+	}
+	const dir = path.join(repoRoot, LEDGER_DIR);
+	fs.mkdirSync(dir, { recursive: true });
+	withLedgerLock(dir, () => writeLedgerFile(dir, sorted));
+}
+
+/**
+ * The import's ledger write: merges entries into the repo's ledger, replacing by key,
+ * with the lock held across the whole read-modify-write so two Pi processes cannot
+ * lose an update (review F10). A missing ledger starts empty (day-one bootstrap); an
+ * unreadable one refuses the write rather than replacing evidence of corruption.
  */
 export function upsertLedgerEntries(repoRoot: string, entries: LedgerEntry[]): void {
 	const file = projectLedgerPath(repoRoot);
-	const loaded: LedgerState = fs.existsSync(file)
-		? loadLedger(file)
-		: { entries: new Map<string, LedgerEntry>() };
-	if ("error" in loaded) throw new Error(loaded.error);
-	const merged = new Map(loaded.entries);
-	for (const entry of entries) merged.set(entry.key, entry);
-	writeLedgerAtomic(repoRoot, [...merged.values()]);
+	const dir = path.dirname(file);
+	fs.mkdirSync(dir, { recursive: true });
+	withLedgerLock(dir, () => {
+		const loaded: LedgerState = fs.existsSync(file)
+			? loadLedger(file)
+			: { entries: new Map<string, LedgerEntry>() };
+		if ("error" in loaded) throw new Error(loaded.error);
+		const merged = new Map(loaded.entries);
+		for (const entry of entries) merged.set(entry.key, entry);
+		writeLedgerFile(dir, [...merged.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)));
+	});
 }
 
 // --- Skill roots and classification ------------------------------------------

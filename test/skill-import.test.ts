@@ -827,6 +827,22 @@ describe("skill-import: reaudit", () => {
 		expect(env.notifications.at(-1)).toContain("rejected: BLOCK");
 	});
 
+	it("F10: --reaudit and --audit-all refuse when cwd is not the library repo", async () => {
+		// beforeEach config points at lib; cwd is a different repo with its own skill.
+		write(path.join(cwd, ".pi", "skills", "alpha", "SKILL.md"), skillMdFor("alpha"));
+		for (const args of ["--reaudit alpha", "--audit-all"]) {
+			const env = setup();
+			await run(env, args);
+			const text = env.notifications.join("\n");
+			expect(text, args).toContain("refused");
+			expect(text, args).toContain(lib);
+			expect(text, args).toContain("cwd");
+			expect(env.pi.sentUserMessages, args).toHaveLength(0);
+			expect(env.setActiveTools, args).not.toHaveBeenCalled();
+			expect(auditTurnActive(env.ctx.sessionManager), args).toBe(false);
+		}
+	});
+
 	it("refuses --reaudit for a name no root holds", async () => {
 		useCwdAsLibraryRepo();
 		const env = setup();
