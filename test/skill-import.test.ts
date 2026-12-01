@@ -465,6 +465,12 @@ describe("skill-import: pure helpers", () => {
 		expect(parseArgs('--reaudit "demo-skill"')).toEqual({ mode: "reaudit", name: "demo-skill" });
 		expect(parseArgs("--reaudit=demo-skill")).toEqual({ mode: "reaudit", name: "demo-skill" });
 		expect(parseArgs(" --audit-all ")).toEqual({ mode: "audit-all" });
+		// item 11 (review 2): a restricted batch, so several sessions can audit disjoint
+		// subsets in parallel.
+		expect(parseArgs("--audit-all --only alpha")).toEqual({ mode: "audit-all", only: ["alpha"] });
+		expect(parseArgs("--audit-all --only=alpha,beta")).toEqual({ mode: "audit-all", only: ["alpha", "beta"] });
+		expect(parseArgs(" --audit-all --only 'alpha, beta' ")).toEqual({ mode: "audit-all", only: ["alpha", "beta"] });
+		expect(parseArgs("--audit-all --only alpha,alpha")).toEqual({ mode: "audit-all", only: ["alpha"] });
 		expect(parseArgs(demo)).toEqual({ mode: "install", sourcePath: demo, target: "library" });
 		expect(parseArgs(`${demo} --target skills`)).toEqual({ mode: "install", sourcePath: demo, target: "skills" });
 	});
@@ -480,6 +486,11 @@ describe("skill-import: pure helpers", () => {
 			"--audit-all --reaudit demo-skill",
 			`${demo} --audit-all`,
 			`${demo} --reaudit demo-skill`,
+			"--only alpha",
+			"--audit-all --only",
+			"--audit-all --only Bad_Name",
+			"--audit-all --only alpha extra",
+			"--audit-all --only ,",
 		]) {
 			expect(parseArgs(args)).toEqual({ error: expect.stringContaining("Usage: /skill-import") });
 		}
@@ -1104,6 +1115,40 @@ describe("skill-import: audit-all", () => {
 		expect(entries.map((entry: any) => entry.key)).toEqual(["project-skills:alpha"]);
 		expect(fs.existsSync(path.join(lib, ".pi", "skill-audit", "ledger.json"))).toBe(false);
 		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), path.join(cwd, ".pi", "skills", "alpha")).ok).toBe(true);
+	});
+
+	it("item 11: --audit-all --only restricts the batch to the named skills", async () => {
+		useCwdAsLibraryRepo();
+		plainSkill(path.join(cwd, ".pi", "skills", "alpha"), "alpha");
+		plainSkill(path.join(cwd, ".pi", "skills", "beta"), "beta");
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all --only alpha");
+		// Only alpha is audited: exactly one audit turn, beta never starts one.
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+		expect(env.pi.sentUserMessages[0]).toContain("alpha");
+		expect(env.pi.sentUserMessages[0]).not.toContain("beta");
+		await turn(env, "Verdict: PASS");
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		expect(readLedgerEntries().map((entry: any) => entry.key)).toEqual(["project-skills:alpha"]);
+		// beta stays unaudited for the next session's --only beta.
+		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), path.join(cwd, ".pi", "skills", "beta")).ok).toBe(false);
+	});
+
+	it("item 11: --only refuses a name the batch would not audit", async () => {
+		useCwdAsLibraryRepo();
+		plainSkill(path.join(cwd, ".pi", "skills", "alpha"), "alpha");
+		const env = setup();
+		for (const args of ["--audit-all --only ghost", "--audit-all --only alpha,ghost"] as const) {
+			env.notifications.length = 0;
+			env.pi.sentUserMessages.length = 0;
+			await run(env, args);
+			const text = env.notifications.join("\n");
+			expect(text, args).toContain("refused");
+			expect(text, args).toContain("ghost");
+			expect(env.pi.sentUserMessages, args).toHaveLength(0);
+			expect(env.setActiveTools, args).not.toHaveBeenCalled();
+			expect(auditTurnActive(env.ctx.sessionManager), args).toBe(false);
+		}
 	});
 
 	it("audit-all: notifies and does nothing when every skill already verifies", async () => {

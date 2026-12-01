@@ -294,29 +294,50 @@ function validateEntry(candidate: unknown, ledgerPath: string): LedgerEntry | un
 }
 
 /**
+ * Lock timing (item 11, review 2): a second session approving seconds apart must
+ * succeed, so an existing lock is retried for `waitMs` before refusing. Mutable on
+ * purpose — the one knob tests shorten, never a bypass of the lock itself.
+ */
+export const ledgerLockSettings = { waitMs: 5000, retryMs: 25 };
+
+const LOCK_WAIT_CELL = new Int32Array(new SharedArrayBuffer(4));
+
+/** The one synchronous sleep Node allows on the main thread: lock retries must not
+ * yield to other async work, or the read-modify-write would interleave anyway. */
+function sleepSync(ms: number): void {
+	Atomics.wait(LOCK_WAIT_CELL, 0, 0, ms);
+}
+
+/**
  * The exclusive ledger lock (review F10): O_EXCL create of `ledger.json.lock` next to the
- * ledger, removed in `finally`. An existing lock refuses with a clear error (fail closed);
- * a stale lock after a crash stays until a human removes it.
+ * ledger, removed in `finally`. An existing lock is retried for `waitMs` (two sessions
+ * approving seconds apart both succeed); after that it refuses with a clear error
+ * (fail closed); a stale lock after a crash stays until a human removes it.
  */
 function withLedgerLock<T>(dir: string, write: () => T): T {
 	const lock = path.join(dir, `${LEDGER_FILE}.lock`);
-	let fd: number;
-	try {
-		fd = fs.openSync(lock, "wx");
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "EEXIST") {
-			throw new Error(
-				`the skill-audit ledger at ${path.join(dir, LEDGER_FILE)} is locked by another writer (${lock}); retry when it finishes, or remove the stale lock manually`,
-			);
+	const deadline = Date.now() + ledgerLockSettings.waitMs;
+	let fd: number | undefined;
+	for (;;) {
+		try {
+			fd = fs.openSync(lock, "wx");
+			break;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "EEXIST") throw error;
+			if (Date.now() >= deadline) {
+				throw new Error(
+					`the skill-audit ledger at ${path.join(dir, LEDGER_FILE)} is locked by another writer (${lock}); retry when it finishes, or remove the stale lock manually`,
+				);
+			}
+			sleepSync(ledgerLockSettings.retryMs);
 		}
-		throw error;
 	}
 	try {
 		return write();
 	} finally {
 		try {
-			fs.closeSync(fd);
+			fs.closeSync(fd as number);
 		} catch {
 			// The write result is what matters; the lock removal below is the cleanup.
 		}

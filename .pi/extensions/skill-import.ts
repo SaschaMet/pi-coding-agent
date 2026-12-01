@@ -739,7 +739,22 @@ export default function skillImport(pi: ExtensionAPI): void {
             if (parsed.mode === "audit-all") {
                 const enumeration = enumerateSubjects(ctx.cwd, agentDir);
                 if ("error" in enumeration) return refuse(ctx, enumeration.error);
-                if (enumeration.subjects.length === 0) {
+                let subjects = enumeration.subjects;
+                if (parsed.only !== undefined) {
+                    // item 11: restrict the batch to the named skills so several sessions
+                    // can audit disjoint subsets in parallel; a name the batch would not
+                    // audit refuses up front rather than silently skipping it.
+                    const known = new Set(subjects.map((subject) => subject.name));
+                    const unknown = parsed.only.filter((name) => !known.has(name));
+                    if (unknown.length > 0) {
+                        return refuse(
+                            ctx,
+                            `--only names no unrecorded skill: ${unknown.join(", ")} (absent, already verified, or unauditable); re-run without --only to see the unaudited set\n${USAGE}`,
+                        );
+                    }
+                    subjects = subjects.filter((subject) => parsed.only!.includes(subject.name));
+                }
+                if (subjects.length === 0) {
                     ctx.ui.notify(
                         "skill-import: nothing to audit — every installed skill already verifies against the ledger",
                         "info",
@@ -748,7 +763,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                 }
                 const run: AuditAllMode = {
                     kind: "audit-all",
-                    subjects: enumeration.subjects,
+                    subjects,
                     rows: [],
                     audited: new Map(),
                     cursor: 0,

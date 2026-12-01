@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
 import {
@@ -12,6 +13,7 @@ import {
 	hashSkillFile,
 	hashSkillFolder,
 	isProtectedAuditPath,
+	ledgerLockSettings,
 	loadGateState,
 	loadLedger,
 	projectLedgerPath,
@@ -144,15 +146,55 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 	});
 
 	it("F10: the ledger lock refuses a second writer and is always released", () => {
+		// Short budget: the refusal path must retry, not hang the suite for the full 5 s.
+		const savedWait = ledgerLockSettings.waitMs;
+		ledgerLockSettings.waitMs = 20;
+		try {
+			const dir = path.join(repo, ".pi", "skill-audit");
+			const lock = path.join(dir, "ledger.json.lock");
+			fs.writeFileSync(lock, "");
+			expect(() => writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)])).toThrow(/lock/);
+			expect(fs.existsSync(lock), "a foreign lock is never removed").toBe(true);
+			expect(() => upsertLedgerEntries(repo, [])).toThrow(/lock/);
+			fs.rmSync(lock);
+			writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)]);
+			expect(fs.existsSync(lock), "released after a successful write").toBe(false);
+		} finally {
+			ledgerLockSettings.waitMs = savedWait;
+		}
+	});
+
+	it("item 11: a lock held by another writer is retried, and both entries survive", async () => {
+		expect(ledgerLockSettings.waitMs, "the production retry budget is 5 seconds").toBe(5000);
 		const dir = path.join(repo, ".pi", "skill-audit");
 		const lock = path.join(dir, "ledger.json.lock");
-		fs.writeFileSync(lock, "");
-		expect(() => writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)])).toThrow(/lock/);
-		expect(fs.existsSync(lock), "a foreign lock is never removed").toBe(true);
-		expect(() => upsertLedgerEntries(repo, [])).toThrow(/lock/);
-		fs.rmSync(lock);
-		writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)]);
-		expect(fs.existsSync(lock), "released after a successful write").toBe(false);
+		const oneDir = makeSkill(path.join(repo, ".pi", "skills", "one"), "one");
+		const twoDir = makeSkill(path.join(repo, ".pi", "skills", "two"), "two");
+		// A real second writer on its own thread: it creates the lock, holds it for a
+		// moment, and removes it — while this thread writes through the same lock.
+		const lockPath = JSON.stringify(lock);
+		const worker = new Worker(
+			[`const fs = require('node:fs');`, `fs.writeFileSync(${lockPath}, '');`, `setTimeout(() => { fs.rmSync(${lockPath}, { force: true }); }, 250);`].join(" "),
+			{ eval: true },
+		);
+		const exited = new Promise<void>((resolve) => worker.on("exit", () => resolve()));
+		const deadline = Date.now() + 5000;
+		while (!fs.existsSync(lock)) {
+			if (Date.now() > deadline) throw new Error("the worker never created the lock");
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+		// Two sequential writers, the first under contention: both read-modify-write
+		// under the lock, so neither loses the other's entries.
+		upsertLedgerEntries(repo, [entryFor("project-skills", "one", oneDir)]);
+		upsertLedgerEntries(repo, [entryFor("project-skills", "two", twoDir)]);
+		await exited;
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("entries" in state && [...state.entries.keys()].sort()).toEqual([
+			"project-skills:audited",
+			"project-skills:one",
+			"project-skills:two",
+		]);
+		expect(fs.existsSync(lock)).toBe(false);
 	});
 
 	it("F10: the lock is released even when the write itself fails", () => {

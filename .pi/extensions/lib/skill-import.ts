@@ -35,11 +35,13 @@ export type Target = "library" | "skills";
 export type Verdict = "PASS" | "REVIEW" | "BLOCK";
 export type ImportError = { error: string };
 
-/** One parsed `/skill-import` invocation: an install, a re-audit, or the batch bootstrap. */
+/** One parsed `/skill-import` invocation: an install, a re-audit, or the batch bootstrap
+ * (optionally restricted to named skills, so several sessions can audit disjoint
+ * subsets in parallel). */
 export type ParsedArgs =
 	| { mode: "install"; sourcePath: string; target: Target }
 	| { mode: "reaudit"; name: string }
-	| { mode: "audit-all" };
+	| { mode: "audit-all"; only?: string[] };
 
 export function isError<T extends object>(value: T | ImportError): value is ImportError {
 	return "error" in value;
@@ -76,11 +78,27 @@ export function libraryDirOf(libraryRepo: string, target: Target): string {
 }
 
 export const USAGE =
-	"Usage: /skill-import <path> [--target skills|library] | /skill-import --reaudit <name> | /skill-import --audit-all";
+	"Usage: /skill-import <path> [--target skills|library] | /skill-import --reaudit <name> | /skill-import --audit-all [--only <name>[,<name>...]]";
+
+/** `--audit-all [--only name[,name...]]`: the whole-batch mode, optionally restricted to
+ * named skills so several sessions can audit disjoint subsets in parallel. */
+function parseAuditAllArgs(trimmed: string): ParsedArgs | ImportError {
+	const auditAll = /^--audit-all(?:\s+(.+))?$/.exec(trimmed);
+	if (auditAll === null) return { error: USAGE };
+	const rest = (auditAll[1] ?? "").trim();
+	if (rest === "") return { mode: "audit-all" };
+	const only = /^--only(?:=|\s+)(.+)$/.exec(rest);
+	if (only === null) return { error: USAGE };
+	let raw = only[1]!.trim();
+	if (raw.length >= 2 && /^(['"]).*\1$/.test(raw)) raw = raw.slice(1, -1).trim();
+	const names = raw.split(",").map((name) => name.trim()).filter((name) => name !== "");
+	if (names.length === 0 || names.some((name) => !NAME_PATTERN.test(name))) return { error: USAGE };
+	return { mode: "audit-all", only: [...new Set(names)] };
+}
 
 export function parseArgs(args: string): ParsedArgs | ImportError {
 	const trimmed = args.trim();
-	if (trimmed === "--audit-all") return { mode: "audit-all" };
+	if (/^--audit-all(?:$|\s)/.test(trimmed)) return parseAuditAllArgs(trimmed);
 	const reaudit = /^--reaudit(?:=|\s+)(\S+)$/.exec(trimmed);
 	if (reaudit !== null) {
 		let name = reaudit[1]!;
@@ -89,7 +107,7 @@ export function parseArgs(args: string): ParsedArgs | ImportError {
 		return { mode: "reaudit", name };
 	}
 	// The three modes are mutually exclusive: a stray flag with a source path is a usage error.
-	if (/(^|\s)--(reaudit|audit-all)\b/.test(trimmed)) return { error: USAGE };
+	if (/(^|\s)--(reaudit|audit-all|only)\b/.test(trimmed)) return { error: USAGE };
 	let target: Target = "library";
 	let seenTarget = false;
 	let rest = args;
