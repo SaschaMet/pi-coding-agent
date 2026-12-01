@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
 import { NAME_PATTERN } from "./lib/skill-import.ts";
-import {
+	import {
 	auditTurnActive,
 	auditTurnPromptMatches,
 	bashCommandReason,
@@ -16,6 +16,7 @@ import {
 	endAuditTurn,
 	isProtectedAuditPath,
 	loadGateState,
+	verifyAncestorPath,
 	verifyPath,
 	verifySkillByName,
 	type GateState,
@@ -152,6 +153,12 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 			}
 			const verdict: VerifyResult = verifyPath(state, inputPath);
 			if (!verdict.ok) return { block: true, reason: `skill-audit-gate: ${verdict.reason}` };
+			if (event.toolName === "grep") {
+				// F3: rg runs --hidden and recurses, so a path above skill roots dumps every
+				// SKILL.md below it; only a fully verified tree below may pass.
+				const ancestor = verifyAncestorPath(state, resolved);
+				if (!ancestor.ok) return { block: true, reason: `skill-audit-gate: ${ancestor.reason}` };
+			}
 			return undefined;
 		} catch (error) {
 			// Fail closed: an internal error blocks the call instead of crashing the session.

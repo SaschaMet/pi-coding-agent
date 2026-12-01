@@ -849,6 +849,50 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		expect(blocked?.block).toBe(true);
 	});
 
+	it("F3: grep on an ancestor dumps content: blocked until every root below verifies", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		// Default path ".": rg runs from the repo root and matches every SKILL.md.
+		const defaultPath = await toolCall(pi, "grep", { pattern: "name:" }, ctx);
+		expect(defaultPath?.block).toBe(true);
+		expect(defaultPath?.reason).toContain("/skill-import");
+		const dotPi = await toolCall(pi, "grep", { path: ".pi", pattern: "" }, ctx);
+		expect(dotPi?.block).toBe(true);
+		const repoRoot = await toolCall(pi, "grep", { path: ".", pattern: "" }, ctx);
+		expect(repoRoot?.block).toBe(true);
+		// find and ls return names only: unchanged (AC7).
+		expect(await toolCall(pi, "find", { path: "." }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "ls", { path: "." }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "read", { path: "." }, ctx)).toBeUndefined();
+	});
+
+	it("F3: grep on an ancestor passes once every skill below verifies", async () => {
+		writeProjectLedger([
+			entryFor("project-skills", "audited", auditedDir),
+			entryFor("project-skills", "unaudited", unauditedDir),
+		]);
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "grep", { path: ".", pattern: "" }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "grep", { pattern: "" }, ctx)).toBeUndefined();
+	});
+
+	it("F3: bash tokens resolving to an ancestor of a root verify every skill below", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const command of ["grep -rn x .", "ls .pi", "cat .pi/skill-library/AGENTS.md .pi"]) {
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block, command).toBe(true);
+			expect(blocked?.reason).toContain("/skill-import");
+		}
+		writeProjectLedger([
+			entryFor("project-skills", "audited", auditedDir),
+			entryFor("project-skills", "unaudited", unauditedDir),
+		]);
+		expect(await toolCall(pi, "bash", { command: "grep -rn x ." }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "bash", { command: "ls .pi" }, ctx)).toBeUndefined();
+	});
+
 	it("tools without path arguments and unknown tools pass", async () => {
 		const pi = registerGate();
 		const { ctx } = makeCtx();

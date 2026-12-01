@@ -670,6 +670,20 @@ function verifyRootChildren(state: GateState, root: SkillRoot): VerifyResult {
 	return { ok: true };
 }
 
+/**
+ * Content search from an ancestor (review F3): a grep or a bash token at a path above
+ * skill roots reaches every file below, so it passes only while every skill folder
+ * under every root below that path verifies. Names-only tools (ls, find) skip this.
+ */
+export function verifyAncestorPath(state: GateState, resolved: string): VerifyResult {
+	const below = rootsOf(state).filter((root) => root.root !== resolved && isWithinRoot(root.root, resolved));
+	for (const root of below) {
+		const verdict = verifyRootChildren(state, root);
+		if (!verdict.ok) return verdict;
+	}
+	return { ok: true };
+}
+
 /** Spec entry point: the verdict for one installed skill folder. Never throws. */
 export function verifySkill(state: GateState, skillDir: string): VerifyResult {
 	return verifyPath(state, skillDir);
@@ -826,8 +840,13 @@ export function bashCommandReason(state: GateState, command: string): string | u
 		} else if (cls.kind === "root-dir") {
 			const verdict = verifyRootChildren(state, cls.root);
 			if (!verdict.ok) return verdict.reason;
-		} else if (cls.kind === "outside" && hasMarker) {
-			return `bash token '${rawToken}' names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
+		} else if (cls.kind === "outside") {
+			if (hasMarker) {
+				return `bash token '${rawToken}' names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
+			}
+			// F3: a token above skill roots lets recursive commands dump skill content.
+			const ancestor = verifyAncestorPath(state, resolved);
+			if (!ancestor.ok) return ancestor.reason;
 		}
 		// root-level-file: metadata only, not blocked (AC7).
 	}
