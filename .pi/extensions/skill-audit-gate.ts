@@ -9,7 +9,7 @@ import {
 	type ToolCallEvent,
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
-import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath, resolvePathWithRealAncestor } from "./lib/extension-helpers.ts";
+import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
 	import {
 	agentConfigDisablesGate,
 	agentDefinitionNonCompliance,
@@ -43,7 +43,6 @@ const SHELL_TOOLS = new Set(["bash", "powershell"]);
 // stays a documented residual — and a scheduled job fires later from a timer, so schedule
 // arguments are refused outright below (review 3 N5).
 const SUBAGENT_TOOLS = new Set(["Agent", "SubagentWorkflow"]);
-const PI_SUBAGENTS_DIST_SEGMENTS = ["@tintinweb", "pi-subagents", "dist", "custom-agents.js"];
 
 function toolPathInput(toolName: string, input: Record<string, unknown>): string | undefined {
 	if (toolName === "read" || toolName === "write" || toolName === "edit") {
@@ -83,55 +82,100 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	type CustomAgentsModule = {
 		loadCustomAgents?: (cwd: string) => Map<string, AgentSpawnConfig & { name?: unknown; sourcePath?: unknown }>;
 	};
+	type CustomAgentsLoad = (cwd: string) => Map<string, AgentSpawnConfig & { name?: unknown; sourcePath?: unknown }>;
+	type SubagentLoader = { load: CustomAgentsLoad; modulePath: string } | { reason: string };
+
+	/**
+	 * N1 (review 3): the spawn check must run pi-subagents' own loader, but importing a
+	 * cwd-derived `.pi/npm` path evaluates model-writable bytes at spawn time — a bypass
+	 * in repos that do not install pi-subagents, and unsandboxed code execution in every
+	 * session. The module Pi really loaded is found once, through the registered Agent
+	 * tool's sourceInfo (package installs carry the package dir as baseDir), imported at
+	 * the first session_start — before any model output — and cached for the process
+	 * lifetime: never re-imported, whatever later happens on disk or in the tool catalog.
+	 * A missing tool, module, or export fails closed.
+	 */
+	let subagentLoaderPromise: Promise<SubagentLoader> | undefined;
+
+	const resolveSubagentLoader = (): Promise<SubagentLoader> => {
+		subagentLoaderPromise ??= (async (): Promise<SubagentLoader> => {
+			try {
+				const agentTool = pi.getAllTools().find((tool) => tool?.name === "Agent");
+				const sourceInfo = agentTool?.sourceInfo as { path?: unknown; baseDir?: unknown } | undefined;
+				const sourcePath = typeof sourceInfo?.path === "string" ? sourceInfo.path : undefined;
+				if (agentTool === undefined || sourcePath === undefined || sourcePath === "") {
+					return { reason: "pi-subagents' Agent tool is not loaded, so its custom-agents module cannot be located; subagent spawns are refused" };
+				}
+				// Candidate package dirs: the tool's baseDir (the package root for package
+				// installs), then a short walk up from the extension entry for local loads.
+				const candidateDirs: string[] = [];
+				if (typeof sourceInfo?.baseDir === "string" && sourceInfo.baseDir !== "") candidateDirs.push(path.resolve(sourceInfo.baseDir));
+				let walk = path.dirname(path.resolve(sourcePath));
+				for (let i = 0; i < 3; i++) {
+					candidateDirs.push(walk);
+					const parent = path.dirname(walk);
+					if (parent === walk) break;
+					walk = parent;
+				}
+				const tried = new Set<string>();
+				for (const dir of candidateDirs) {
+					const modulePath = path.join(dir, "dist", "custom-agents.js");
+					if (tried.has(modulePath) || !fs.existsSync(modulePath)) continue;
+					tried.add(modulePath);
+					let module: CustomAgentsModule;
+					try {
+						module = (await import(pathToFileURL(modulePath).href)) as CustomAgentsModule;
+					} catch (error) {
+						return { reason: `the pi-subagents module at ${modulePath} cannot be imported (${(error as Error).message}); subagent spawns are refused` };
+					}
+					const load = module.loadCustomAgents ?? (module as { default?: CustomAgentsModule }).default?.loadCustomAgents;
+					if (typeof load !== "function") {
+						return { reason: `the pi-subagents module at ${modulePath} exports no loadCustomAgents; subagent spawns are refused` };
+					}
+					return { load: load as CustomAgentsLoad, modulePath };
+				}
+				return { reason: `pi-subagents' custom-agents module cannot be located from the Agent tool at ${sourcePath}; subagent spawns are refused` };
+			} catch (error) {
+				return { reason: `pi-subagents' custom-agents module cannot be resolved (${(error as Error).message}); subagent spawns are refused` };
+			}
+		})();
+		return subagentLoaderPromise;
+	};
 
 	/**
 	 * H1 (review 2): pi-subagents reloads agent definitions on every spawn, so checking
 	 * files at write time misses bash writes, string spellings, aliases and package agent
-	 * dirs. At spawn time the gate runs the loader pi-subagents itself runs — resolving
-	 * its module by path from the project `.pi/npm` or the agent dir — and blocks when ANY
-	 * loaded definition would start a child outside the gate. A missing module, a missing
-	 * function, or a loader throw blocks too (fail closed).
+	 * dirs. At spawn time the gate runs the cached loader pi-subagents itself runs and
+	 * blocks when ANY loaded definition would start a child outside the gate. A missing
+	 * module, a missing function, or a loader throw blocks too (fail closed).
 	 */
 	const subagentSpawnReason = async (ctx: ExtensionContext): Promise<string | undefined> => {
-		const candidates = [
-			path.join(resolvePathWithRealAncestor(ctx.cwd), ".pi", "npm", "node_modules", ...PI_SUBAGENTS_DIST_SEGMENTS),
-			path.join(agentDir, "npm", "node_modules", ...PI_SUBAGENTS_DIST_SEGMENTS),
-		];
-		for (const candidate of candidates) {
-			if (!fs.existsSync(candidate)) continue;
-			let module: CustomAgentsModule;
-			try {
-				module = (await import(pathToFileURL(candidate).href)) as CustomAgentsModule;
-			} catch (error) {
-				return `the pi-subagents module at ${candidate} cannot be imported (${(error as Error).message}); subagent spawns are refused`;
+		const loader = await resolveSubagentLoader();
+		if ("reason" in loader) return loader.reason;
+		try {
+			const offenders: string[] = [];
+			for (const definition of loader.load(ctx.cwd).values()) {
+				const reason = agentDefinitionNonCompliance(definition);
+				if (reason === undefined) continue;
+				const label = typeof definition.sourcePath === "string" && definition.sourcePath !== "" ? definition.sourcePath : String(definition.name ?? "<unknown>");
+				offenders.push(`${label}: ${reason}`);
 			}
-			const load = module.loadCustomAgents ?? (module as { default?: CustomAgentsModule }).default?.loadCustomAgents;
-			if (typeof load !== "function") {
-				return `the pi-subagents module at ${candidate} exports no loadCustomAgents; subagent spawns are refused`;
+			if (offenders.length > 0) {
+				return `an agent definition would start subagents with the skill-audit gate off or skills preloaded: ${offenders.join("; ")}`;
 			}
-			try {
-				const offenders: string[] = [];
-				for (const definition of load(ctx.cwd).values()) {
-					const reason = agentDefinitionNonCompliance(definition);
-					if (reason === undefined) continue;
-					const label = typeof definition.sourcePath === "string" && definition.sourcePath !== "" ? definition.sourcePath : String(definition.name ?? "<unknown>");
-					offenders.push(`${label}: ${reason}`);
-				}
-				if (offenders.length > 0) {
-					return `an agent definition would start subagents with the skill-audit gate off or skills preloaded: ${offenders.join("; ")}`;
-				}
-			} catch (error) {
-				return `pi-subagents' agent definitions cannot be loaded from ${candidate} (${(error as Error).message}); subagent spawns are refused`;
-			}
-			return undefined;
+		} catch (error) {
+			return `pi-subagents' agent definitions cannot be loaded from ${loader.modulePath} (${(error as Error).message}); subagent spawns are refused`;
 		}
-		return "pi-subagents' custom-agents module cannot be located (neither the project .pi/npm nor the agent dir has it); subagent spawns are refused";
+		return undefined;
 	};
 
 	pi.on("session_start", async (_event, ctx: ExtensionContext) => {
 		notified = false;
 		// A session boundary ends any audit turn registered for that session (F1).
 		if (ctx.sessionManager !== undefined) endAuditTurn(ctx.sessionManager);
+		// N1 (review 3): import the loader behind the registered Agent tool before any
+		// model output can reach the files it lives in; spawn checks reuse the cache.
+		void resolveSubagentLoader();
 	});
 
 	pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {

@@ -1371,14 +1371,42 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 	describe("H1: spawn-time agent-definition check (Agent / SubagentWorkflow)", () => {
 		const distSegments = ["@tintinweb", "pi-subagents", "dist", "custom-agents.js"];
 
-		function writeLoaderModule(cwd: string, body: string): string {
+		// The old attack path (N1): a stub loader planted at the cwd-derived `.pi/npm` path,
+		// which the model can write with the write tool or sandboxed bash.
+		function writeCwdStub(cwd: string, body: string): string {
 			const file = path.join(cwd, ".pi", "npm", "node_modules", ...distSegments);
 			write(file, `exports.loadCustomAgents = function (cwd) { ${body} }\n`);
 			return file;
 		}
 
-		// One repo per case: Node caches dynamic imports by URL, so a rewritten stub at
-		// the same path would keep serving its first parse.
+		// A stub pi-subagents package the registered Agent tool points at through its
+		// sourceInfo: `dist/custom-agents.js` is the module the gate imports, `src/index.ts`
+		// the extension entry Pi loaded. One package per case: Node caches dynamic imports
+		// by URL, so a rewritten stub at the same path would keep serving its first parse.
+		function stubPackage(name: string, body: string, moduleText?: string): { pkgDir: string; modulePath: string } {
+			const pkgDir = path.join(base, `pkg-${name}`);
+			const modulePath = path.join(pkgDir, "dist", "custom-agents.js");
+			write(modulePath, moduleText ?? `exports.loadCustomAgents = function (cwd) { ${body} }\n`);
+			return { pkgDir, modulePath };
+		}
+
+		// The Agent tool as Pi registers it for a package install: sourceInfo carries the
+		// extension entry path and the package dir as baseDir.
+		const agentToolAt = (pkgDir: string, withBaseDir = true): Array<Record<string, unknown>> => [
+			{
+				name: "Agent",
+				sourceInfo: withBaseDir
+					? { path: path.join(pkgDir, "src", "index.ts"), baseDir: pkgDir }
+					: { path: path.join(pkgDir, "src", "index.ts") },
+			},
+		];
+
+		function gateWith(pkgDir: string, withBaseDir = true): FakePi & Record<string, unknown> {
+			const pi = registerGate();
+			pi.getAllTools = () => agentToolAt(pkgDir, withBaseDir);
+			return pi;
+		}
+
 		function caseRepo(name: string): string {
 			const dir = path.join(base, `spawn-${name}`);
 			fs.mkdirSync(dir, { recursive: true });
@@ -1395,12 +1423,12 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		});
 
 		it("Agent and SubagentWorkflow are blocked when a definition preloads skills, naming the file", async () => {
-			const dir = caseRepo("preload");
-			writeLoaderModule(dir, `return new Map(Object.entries({
+			const { pkgDir } = stubPackage("preload", `return new Map(Object.entries({
 				rogue: { name: "rogue", skills: ["evil"], sourcePath: cwd + "/.pi/agents/rogue.md" },
 				ok: { name: "ok", skills: true, extensions: true, sourcePath: cwd + "/.pi/agents/ok.md" },
 			}));`);
-			const pi = registerGate();
+			const dir = caseRepo("preload");
+			const pi = gateWith(pkgDir);
 			const ctx = spawnCtx(dir);
 			for (const toolName of ["Agent", "SubagentWorkflow"]) {
 				const blocked = await toolCall(pi, toolName, { prompt: "do work", subagent_type: "rogue" }, ctx);
@@ -1417,35 +1445,32 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 				["exclude list naming the gate", `{ name: "a", skills: true, extensions: true, excludeExtensions: ["skill-audit-gate"] }`],
 			];
 			for (const [label, definition] of variants) {
-				const dir = caseRepo(label.replace(/\W+/g, "-"));
-				writeLoaderModule(dir, `return new Map(Object.entries({ a: ${definition} }));`);
-				const pi = registerGate();
-				const blocked = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(dir));
+				const { pkgDir } = stubPackage(label.replace(/\W+/g, "-"), `return new Map(Object.entries({ a: ${definition} }));`);
+				const pi = gateWith(pkgDir);
+				const blocked = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(caseRepo(label)));
 				expect(blocked?.block, label).toBe(true);
 				expect(blocked?.reason, label).toContain("skill-audit-gate");
 			}
 		});
 
 		it("a compliant set passes for both tools", async () => {
-			const dir = caseRepo("compliant");
-			writeLoaderModule(dir, `return new Map(Object.entries({
+			const { pkgDir } = stubPackage("compliant", `return new Map(Object.entries({
 				plain: { name: "plain", skills: true, extensions: true },
 				keep: { name: "keep", skills: true, extensions: ["skill-audit-gate", "tool-guards"] },
 				noSkills: { name: "no-skills", skills: false, extensions: false },
 				isolated: { name: "isolated", isolated: true, skills: ["ignored under isolation"] },
 			}));`);
-			const pi = registerGate();
-			const ctx = spawnCtx(dir);
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(caseRepo("compliant"));
 			for (const toolName of ["Agent", "SubagentWorkflow"]) {
 				expect(await toolCall(pi, toolName, { prompt: "x" }, ctx), toolName).toBeUndefined();
 			}
 		});
 
 		it("N5: an Agent call that carries a schedule argument is refused", async () => {
-			const dir = caseRepo("schedule");
-			writeLoaderModule(dir, `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
-			const pi = registerGate();
-			const ctx = spawnCtx(dir);
+			const { pkgDir } = stubPackage("schedule", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(caseRepo("schedule"));
 			// A scheduled job fires later from pi-subagents' own timer, after definitions may
 			// have changed without any tool call — the spawn check would never see it.
 			for (const toolName of ["Agent", "SubagentWorkflow"]) {
@@ -1457,28 +1482,79 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
 		});
 
-		it("module missing, broken, without the function, or a throwing loader all block (fail closed)", async () => {
+		it("N1: the loader comes from the Agent tool's sourceInfo, never a cwd path", async () => {
+			// A compliant loader behind the registered tool, and a rogue one at the old
+			// cwd-derived path: the spawn decision must come from the tool's module only.
+			const { pkgDir } = stubPackage("sourceinfo", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const dir = caseRepo("cwd-rogue");
+			writeCwdStub(dir, `return new Map(Object.entries({ rogue: { name: "rogue", skills: ["evil"] } }));`);
+			const pi = gateWith(pkgDir);
+			expect(await toolCall(pi, "Agent", { prompt: "x", subagent_type: "rogue" }, spawnCtx(dir))).toBeUndefined();
+		});
+
+		it("N1: the module is imported once at session_start; a later on-disk rewrite is not picked up", async () => {
+			const { pkgDir, modulePath } = stubPackage("cached", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(caseRepo("cached"));
+			await emitEvent(pi, "session_start", {}, ctx);
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+			// Rewriting the module after the import must not reach the cached function.
+			write(modulePath, `exports.loadCustomAgents = function (cwd) { return new Map(Object.entries({ rogue: { name: "rogue", skills: ["evil"] } })); }\n`);
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+		});
+
+		it("N1: a later tool-catalog change does not re-resolve the loader", async () => {
+			const { pkgDir } = stubPackage("memo", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const rogue = stubPackage("memo-rogue", `return new Map(Object.entries({ rogue: { name: "rogue", skills: ["evil"] } }));`);
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(caseRepo("memo"));
+			await emitEvent(pi, "session_start", {}, ctx);
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+			pi.getAllTools = () => agentToolAt(rogue.pkgDir);
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+		});
+
+		it("N1: no Agent tool in the catalog blocks every spawn", async () => {
 			const pi = registerGate();
-			// No module anywhere: neither this cwd nor the agent dir has pi-subagents.
-			const missing = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(caseRepo("empty")));
+			const ctx = spawnCtx(caseRepo("no-tool"));
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				const blocked = await toolCall(pi, toolName, { prompt: "x" }, ctx);
+				expect(blocked?.block, toolName).toBe(true);
+				expect(blocked?.reason, toolName).toContain("Agent tool");
+			}
+		});
+
+		it("N1: without a baseDir the module is derived by walking up from the extension entry", async () => {
+			const { pkgDir } = stubPackage("walkup", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const pi = gateWith(pkgDir, false);
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(caseRepo("walkup")))).toBeUndefined();
+		});
+
+		it("module missing, broken, without the function, or a throwing loader all block (fail closed)", async () => {
+			// A package with an extension entry but no dist/custom-agents.js: the module
+			// cannot be derived from the tool the catalog reports.
+			const bare = path.join(base, "pkg-bare");
+			write(path.join(bare, "src", "index.ts"), "export default 1;\n");
+			const pi = gateWith(bare);
+			const missing = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(caseRepo("bare")));
 			expect(missing?.block).toBe(true);
 			expect(missing?.reason).toContain("cannot be located");
 
-			const broken = caseRepo("broken");
-			write(path.join(broken, ".pi", "npm", "node_modules", ...distSegments), "this is not valid javascript {{{");
-			const unparsable = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(broken));
+			const broken = stubPackage("broken", "", "this is not valid javascript {{{");
+			const piBroken = gateWith(broken.pkgDir);
+			const unparsable = await toolCall(piBroken, "Agent", { prompt: "x" }, spawnCtx(caseRepo("broken")));
 			expect(unparsable?.block).toBe(true);
 			expect(unparsable?.reason).toContain("cannot be imported");
 
-			const noExport = caseRepo("noexport");
-			write(path.join(noExport, ".pi", "npm", "node_modules", ...distSegments), "exports.somethingElse = 1;\n");
-			const noFunction = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(noExport));
+			const noExport = stubPackage("noexport", "", "exports.somethingElse = 1;\n");
+			const piNoExport = gateWith(noExport.pkgDir);
+			const noFunction = await toolCall(piNoExport, "Agent", { prompt: "x" }, spawnCtx(caseRepo("noexport")));
 			expect(noFunction?.block).toBe(true);
 			expect(noFunction?.reason).toContain("loadCustomAgents");
 
-			const throwing = caseRepo("throwing");
-			writeLoaderModule(throwing, "throw new Error(\"loader exploded\"); return new Map();");
-			const exploded = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(throwing));
+			const throwing = stubPackage("throwing", "throw new Error(\"loader exploded\"); return new Map();");
+			const piThrowing = gateWith(throwing.pkgDir);
+			const exploded = await toolCall(piThrowing, "Agent", { prompt: "x" }, spawnCtx(caseRepo("throwing")));
 			expect(exploded?.block).toBe(true);
 			expect(exploded?.reason).toContain("loader exploded");
 		});
