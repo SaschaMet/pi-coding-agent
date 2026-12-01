@@ -1051,6 +1051,53 @@ export function agentConfigDisablesGate(content: string): { disables: boolean; r
 }
 
 /**
+ * The agent-definition fields exactly as pi-subagents' loader normalizes them
+ * (custom-agents.js): `inheritField` parses `skills`/`extensions`/`inherit_skills`/
+ * `inherit_extensions` into `true | false | string[]` — `true`/omitted inherits all,
+ * `false`/"none"/empty loads none, a CSV or YAML list allows only the listed entries —
+ * and `csvListOptional` splits `exclude_extensions` (string or list) into `string[]`.
+ * The spawn-time check (H1) works on these parsed values, so string, alias, block
+ * and CSV spellings cannot slip past it the way raw-frontmatter checks do.
+ */
+export type AgentSpawnConfig = {
+	skills?: boolean | readonly string[];
+	extensions?: boolean | readonly string[];
+	excludeExtensions?: readonly string[];
+	isolated?: boolean;
+};
+
+/**
+ * H1 (review 2): why one loaded agent definition would run a child outside the gate.
+ * `isolated: true` loads no extensions and no skills (agent-runner.js), and
+ * `skills: false` loads no skills, so either may turn the gate off safely. Any list
+ * form of `skills` preloads the named skills' SKILL.md bytes straight into the child
+ * prompt — a path no extension hook sees. Otherwise the gate must survive extension
+ * resolution: `extensions: false`, an allowlist without it, or an exclude list naming
+ * it, while skills still load.
+ */
+export function agentDefinitionNonCompliance(config: AgentSpawnConfig): string | undefined {
+	if (config.isolated === true) return undefined;
+	if (Array.isArray(config.skills)) {
+		return `skills: [${[...config.skills].join(", ")}] preloads skill bytes into the child prompt`;
+	}
+	if (config.skills === false) return undefined;
+	if (config.extensions === false) return "extensions: false";
+	if (
+			Array.isArray(config.extensions) &&
+			!config.extensions.some((entry) => typeof entry === "string" && extensionEntryNamesGate(entry))
+	) {
+		return `extensions: [${[...config.extensions].join(", ")}] without skill-audit-gate`;
+	}
+	if (
+			Array.isArray(config.excludeExtensions) &&
+			config.excludeExtensions.some((entry) => typeof entry === "string" && extensionEntryNamesGate(entry))
+	) {
+		return "exclude_extensions: skill-audit-gate";
+	}
+	return undefined;
+}
+
+/**
  * The four agent-definition roots pi-subagents scans (custom-agents.js: `<cwd>/.pi/agents`,
  * `<cwd>/.agents/agents`, `getAgentDir()/agents`, and the user-level `~/.agents/agents`).
  */

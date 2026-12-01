@@ -1238,6 +1238,106 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		expect(await toolCall(pi, "bash", { command: "grep -rn x .pi/npm/node_modules/testpkg" }, ctx)).toBeUndefined();
 	});
 
+	describe("H1: spawn-time agent-definition check (Agent / SubagentWorkflow)", () => {
+		const distSegments = ["@tintinweb", "pi-subagents", "dist", "custom-agents.js"];
+
+		function writeLoaderModule(cwd: string, body: string): string {
+			const file = path.join(cwd, ".pi", "npm", "node_modules", ...distSegments);
+			write(file, `exports.loadCustomAgents = function (cwd) { ${body} }\n`);
+			return file;
+		}
+
+		// One repo per case: Node caches dynamic imports by URL, so a rewritten stub at
+		// the same path would keep serving its first parse.
+		function caseRepo(name: string): string {
+			const dir = path.join(base, `spawn-${name}`);
+			fs.mkdirSync(dir, { recursive: true });
+			return dir;
+		}
+
+		const spawnCtx = (dir: string): Record<string, unknown> => ({
+			cwd: dir,
+			hasUI: true,
+			mode: "tui",
+			sessionManager: {},
+			isIdle: () => true,
+			ui: { notify: () => undefined },
+		});
+
+		it("Agent and SubagentWorkflow are blocked when a definition preloads skills, naming the file", async () => {
+			const dir = caseRepo("preload");
+			writeLoaderModule(dir, `return new Map(Object.entries({
+				rogue: { name: "rogue", skills: ["evil"], sourcePath: cwd + "/.pi/agents/rogue.md" },
+				ok: { name: "ok", skills: true, extensions: true, sourcePath: cwd + "/.pi/agents/ok.md" },
+			}));`);
+			const pi = registerGate();
+			const ctx = spawnCtx(dir);
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				const blocked = await toolCall(pi, toolName, { prompt: "do work", subagent_type: "rogue" }, ctx);
+				expect(blocked?.block, toolName).toBe(true);
+				expect(blocked?.reason, toolName).toContain(".pi/agents/rogue.md");
+				expect(blocked?.reason, toolName).toContain("skills");
+			}
+		});
+
+		it("blocked for every definition that drops the gate while skills load", async () => {
+			const variants: [string, string][] = [
+				["extensions false", `{ name: "a", skills: true, extensions: false }`],
+				["extensions allowlist without the gate", `{ name: "a", skills: true, extensions: ["tool-guards"] }`],
+				["exclude list naming the gate", `{ name: "a", skills: true, extensions: true, excludeExtensions: ["skill-audit-gate"] }`],
+			];
+			for (const [label, definition] of variants) {
+				const dir = caseRepo(label.replace(/\W+/g, "-"));
+				writeLoaderModule(dir, `return new Map(Object.entries({ a: ${definition} }));`);
+				const pi = registerGate();
+				const blocked = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(dir));
+				expect(blocked?.block, label).toBe(true);
+				expect(blocked?.reason, label).toContain("skill-audit-gate");
+			}
+		});
+
+		it("a compliant set passes for both tools", async () => {
+			const dir = caseRepo("compliant");
+			writeLoaderModule(dir, `return new Map(Object.entries({
+				plain: { name: "plain", skills: true, extensions: true },
+				keep: { name: "keep", skills: true, extensions: ["skill-audit-gate", "tool-guards"] },
+				noSkills: { name: "no-skills", skills: false, extensions: false },
+				isolated: { name: "isolated", isolated: true, skills: ["ignored under isolation"] },
+			}));`);
+			const pi = registerGate();
+			const ctx = spawnCtx(dir);
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				expect(await toolCall(pi, toolName, { prompt: "x" }, ctx), toolName).toBeUndefined();
+			}
+		});
+
+		it("module missing, broken, without the function, or a throwing loader all block (fail closed)", async () => {
+			const pi = registerGate();
+			// No module anywhere: neither this cwd nor the agent dir has pi-subagents.
+			const missing = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(caseRepo("empty")));
+			expect(missing?.block).toBe(true);
+			expect(missing?.reason).toContain("cannot be located");
+
+			const broken = caseRepo("broken");
+			write(path.join(broken, ".pi", "npm", "node_modules", ...distSegments), "this is not valid javascript {{{");
+			const unparsable = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(broken));
+			expect(unparsable?.block).toBe(true);
+			expect(unparsable?.reason).toContain("cannot be imported");
+
+			const noExport = caseRepo("noexport");
+			write(path.join(noExport, ".pi", "npm", "node_modules", ...distSegments), "exports.somethingElse = 1;\n");
+			const noFunction = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(noExport));
+			expect(noFunction?.block).toBe(true);
+			expect(noFunction?.reason).toContain("loadCustomAgents");
+
+			const throwing = caseRepo("throwing");
+			writeLoaderModule(throwing, "throw new Error(\"loader exploded\"); return new Map();");
+			const exploded = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(throwing));
+			expect(exploded?.block).toBe(true);
+			expect(exploded?.reason).toContain("loader exploded");
+		});
+	});
+
 	it("tools without path arguments and unknown tools pass", async () => {
 		const pi = registerGate();
 		const { ctx } = makeCtx();

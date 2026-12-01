@@ -2,211 +2,173 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { parse } from "yaml";
+import { loadCustomAgents } from "../.pi/npm/node_modules/@tintinweb/pi-subagents/dist/custom-agents.js";
+import { agentDefinitionNonCompliance, type AgentSpawnConfig } from "../.pi/extensions/lib/skill-audit-gate.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const projectAgentsDir = path.join(repoRoot, ".pi", "agents");
 const agentRunnerPath = path.join(repoRoot, ".pi", "npm", "node_modules", "@tintinweb", "pi-subagents", "dist", "agent-runner.js");
 const customAgentsPath = path.join(repoRoot, ".pi", "npm", "node_modules", "@tintinweb", "pi-subagents", "dist", "custom-agents.js");
 
-// pi-subagents discovers custom agents as top-level *.md files per root
-// (dist/custom-agents.js:75); support folders like agents/copywriter/ are not scanned.
-function agentFiles(dir: string): { file: string; text: string }[] {
-	try {
-		return fs
-			.readdirSync(dir)
-			.filter((name) => name.endsWith(".md"))
-			.map((name) => {
-				const file = path.join(dir, name);
-				return { file, text: fs.readFileSync(file, "utf8") };
-			});
-	} catch {
-		// Absent or unreadable (~/.pi/agent/agents is EPERM inside the Pi sandbox):
-		// nothing to scan. The project scan below stays non-vacuous instead.
-		return [];
+// The gate blocks every Agent / SubagentWorkflow call when ANY loaded agent
+// definition trips `agentDefinitionNonCompliance` (review 2 H1). This suite runs
+// that same function on the REAL loader's output (dist/custom-agents.js), so the
+// spellings the loader normalizes — string CSV, `inherit_skills` /
+// `inherit_extensions` aliases, YAML block lists, package agent dirs — are exactly
+// what the gate checks at spawn time.
+type LoadedAgent = AgentSpawnConfig & { name?: string; sourcePath?: string };
+
+function nonCompliant(agents: Map<string, LoadedAgent>): string[] {
+	const flagged: string[] = [];
+	for (const definition of agents.values()) {
+		const reason = agentDefinitionNonCompliance(definition);
+		if (reason !== undefined) flagged.push(`${definition.sourcePath ?? definition.name}: ${reason}`);
 	}
+	return flagged;
 }
 
-function frontmatter(text: string): Record<string, unknown> {
-	const raw = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/)?.[1];
-	return raw === undefined ? {} : ((parse(raw) ?? {}) as Record<string, unknown>);
-}
-
-// pi-subagents reads agent definitions from four roots (dist/custom-agents.js:49-51):
-// <cwd>/.pi/agents (project), <cwd>/.agents/agents (shared .agents workspace), and
-// getAgentDir()/agents (default ~/.pi/agent/agents) at user level. The user-level
-// `.agents` form mirrors Pi's own ~/.agents/skills root (package-manager.js:2182);
-// both user roots are scanned with absence and EPERM tolerated (inside the Pi sandbox
-// ~/.pi reads fail), so a per-machine copy cannot preload skills unnoticed.
-function scanAgentRoots(projectRoot: string, home = os.homedir()): { file: string; text: string }[] {
-	return [
-		path.join(projectRoot, ".pi", "agents"),
-		path.join(projectRoot, ".agents", "agents"),
-		path.join(home, ".pi", "agent", "agents"),
-		path.join(home, ".agents", "agents"),
-	].flatMap((dir) => agentFiles(dir));
-}
-
-// `skills: [names]` is the one subagent path no extension can hook: the package's own
-// loader reads the SKILL.md bytes and inlines them into the child prompt
-// (dist/skill-loader.js:32-44, dist/agent-runner.js:674-679), bypassing Pi's discovery.
-// `skills: false` and `isolated: true` load zero skills instead (dist/agent-runner.js:672,756,
-// pinned below), so they stay allowed (spec OQ1).
-function listFormSkills(files: { file: string; text: string }[]): string[] {
-	return files.flatMap(({ file, text }) => {
-		const fm = frontmatter(text);
-		return Array.isArray(fm.skills) ? [`${file}: skills: ${JSON.stringify(fm.skills)}`] : [];
-	});
-}
-
-// Review F7: an agent file that turns the gate off while skills still load. The child
-// then runs Pi's skill discovery with no skill-audit-gate (agent-runner.js:756-796:
-// extensions:false loads nothing, an extensions: list is an allowlist, exclude_extensions
-// is a denylist that wins). Only `skills: false` and `isolated: true` stay safe (no skills).
-const GATE_NAME = "skill-audit-gate";
-
-function extensionEntryKeepsGate(entry: string): boolean {
-	if (entry === "*") return true;
-	if (entry.includes("/") || entry.includes("\\") || entry.startsWith("~")) {
-		const base = path.basename(entry).replace(/\.(ts|js)$/, "");
-		const name = base === "index" ? path.basename(path.dirname(entry)) : base;
-		return name.toLowerCase() === GATE_NAME;
-	}
-	return entry.toLowerCase() === GATE_NAME;
-}
-
-function disablesGate(fm: Record<string, unknown>): boolean {
-	if (fm.skills === false || fm.isolated === true) return false;
-	if (fm.extensions === false) return true;
-	if (Array.isArray(fm.extensions) && !fm.extensions.some((e) => typeof e === "string" && extensionEntryKeepsGate(e))) return true;
-	if (Array.isArray(fm.exclude_extensions) && fm.exclude_extensions.some((e) => typeof e === "string" && extensionEntryKeepsGate(e))) return true;
-	return false;
-}
-
-function gateDisablingAgents(files: { file: string; text: string }[]): string[] {
-	return files.flatMap(({ file, text }) => {
-		const fm = frontmatter(text);
-		return disablesGate(fm) ? [`${file}: ${JSON.stringify({ extensions: fm.extensions, exclude_extensions: fm.exclude_extensions, skills: fm.skills, isolated: fm.isolated })}`] : [];
-	});
+// No package resources unless a test asks for them: `opts` without all three keys
+// would fall back to the real machine's configured packages.
+function loadFrom(cwd: string, opts?: { packageDirs?: string[] }): Map<string, LoadedAgent> {
+	const packageOpts =
+		opts === undefined
+			? { packageDirs: [], packageFiles: [], packageExcluded: () => false }
+			: { packageDirs: opts.packageDirs ?? [], packageFiles: [], packageExcluded: () => false };
+	return loadCustomAgents(cwd, false, packageOpts) as unknown as Map<string, LoadedAgent>;
 }
 
 describe("agent-skills-preload", () => {
 	const roots: string[] = [];
+	let previousAgentDir: string | undefined;
+
 	afterEach(() => {
-		for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true });
+		for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		previousAgentDir = undefined;
 	});
 
-	function fixtureDir(files: Record<string, string>): string {
+	function fixtureDir(): string {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-skills-preload-"));
 		roots.push(dir);
-		for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
 		return dir;
 	}
 
-	it("flags an agent file whose skills: is a list (inline and block form)", () => {
-		const dir = fixtureDir({
-			"inline.md": "---\ndescription: d\ntools: read\nskills: [code-review, tdd]\n---\nbody\n",
-			"block.md": "---\ndescription: d\ntools: read\nskills:\n  - code-review\n  - tdd\n---\nbody\n",
-		});
-		const flagged = listFormSkills(agentFiles(dir));
-		expect(flagged).toHaveLength(2);
-		expect(flagged.join("\n")).toContain("inline.md");
-		expect(flagged.join("\n")).toContain("block.md");
-	});
+	function writeAgent(root: string, rel: string, text: string): string {
+		const file = path.join(root, rel);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, text);
+		return file;
+	}
 
-	it("allows skills: false and isolated: true — both load zero skills (OQ1)", () => {
-		const dir = fixtureDir({
-			"false.md": "---\ndescription: d\nskills: false\n---\nbody\n",
-			"isolated.md": "---\ndescription: d\nisolated: true\n---\nbody\n",
-			"plain.md": "no frontmatter at all\n",
-		});
-		expect(listFormSkills(agentFiles(dir))).toEqual([]);
-	});
+	// A fixture agent dir keeps the loader's global root (getAgentDir()/agents) out of
+	// the machine's real state for fixture tests, like every other unit test here.
+	function isolateAgentDir(): void {
+		previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = fixtureDir();
+	}
 
-	it("flags an agent file that disables the skill-audit-gate while skills still load (F7)", () => {
-		const dir = fixtureDir({
-			"ext-false.md": "---\ndescription: d\nextensions: false\n---\nbody\n",
-			"ext-list.md": "---\ndescription: d\nextensions: [tool-guards, gates]\n---\nbody\n",
-			"ext-block.md": "---\ndescription: d\nextensions:\n  - tool-guards\n---\nbody\n",
-			"exclude.md": "---\ndescription: d\nextensions: true\nexclude_extensions: [skill-audit-gate]\n---\nbody\n",
-			"exclude-case.md": "---\ndescription: d\nexclude_extensions:\n  - Skill-Audit-Gate\n---\nbody\n",
-		});
-		const flagged = gateDisablingAgents(agentFiles(dir));
-		expect(flagged).toHaveLength(5);
-		for (const name of ["ext-false.md", "ext-list.md", "ext-block.md", "exclude.md", "exclude-case.md"]) {
-			expect(flagged.join("\n")).toContain(name);
-		}
-	});
-
-	it("allows agent files that keep the gate, or load no skills (F7)", () => {
-		const dir = fixtureDir({
-			"keep-name.md": "---\ndescription: d\nextensions: [skill-audit-gate, tool-guards]\n---\nbody\n",
-			"keep-star.md": "---\ndescription: d\nextensions: [\"*\"]\n---\nbody\n",
-			"keep-path.md": '---\ndescription: d\nextensions: ["~/.pi/agent/extensions/skill-audit-gate.ts"]\n---\nbody\n',
-			"skills-false.md": "---\ndescription: d\nextensions: false\nskills: false\n---\nbody\n",
-			"isolated.md": "---\ndescription: d\nextensions: false\nisolated: true\n---\nbody\n",
-			"plain.md": "---\ndescription: d\ntools: read\n---\nbody\n",
-			"exclude-other.md": "---\ndescription: d\nexclude_extensions: [tool-guards]\n---\nbody\n",
-		});
-		expect(gateDisablingAgents(agentFiles(dir))).toEqual([]);
-	});
-
-	it("no agent file in any agent root disables the skill-audit-gate (F7)", () => {
-		const project = agentFiles(projectAgentsDir);
-		expect(project.map((f) => path.basename(f.file))).toEqual(
-			expect.arrayContaining(["copywriter.md", "generic-readonly.md", "generic-worker.md"]),
-		);
-		expect(gateDisablingAgents(scanAgentRoots(repoRoot))).toEqual([]);
-	});
-
-	it("no agent file in any agent root preloads skills (AC14)", () => {
-		const project = agentFiles(projectAgentsDir);
-		// A scan that saw no files would pass vacuously; .pi/agents is git-tracked.
-		expect(project.map((f) => path.basename(f.file))).toEqual(
-			expect.arrayContaining(["copywriter.md", "generic-readonly.md", "generic-worker.md"]),
-		);
-		expect(listFormSkills(scanAgentRoots(repoRoot))).toEqual([]);
-	});
-
-	it("scans the .agents/agents workspace root and the user-level roots (fixture)", () => {
-		const projectRoot = fixtureDir({});
-		const home = fixtureDir({});
-		const write = (root: string, dir: string, name: string, text: string) => {
-			const target = path.join(root, dir, name);
-			fs.mkdirSync(path.dirname(target), { recursive: true });
-			fs.writeFileSync(target, text);
+	it("flags every spelling that preloads skills or drops the gate (string, alias, CSV, block)", () => {
+		isolateAgentDir();
+		const cwd = fixtureDir();
+		const files: Record<string, string> = {
+			// `skills:` in every form the loader accepts — all preload skill bytes.
+			"skills-string.md": "---\ndescription: d\nskills: evil\n---\nbody\n",
+			"skills-block.md": "---\ndescription: d\nskills:\n  - evil\n  - more\n---\nbody\n",
+			"skills-inline.md": "---\ndescription: d\nskills: [evil]\n---\nbody\n",
+			"inherit-skills.md": "---\ndescription: d\ninherit_skills: evil\n---\nbody\n",
+			// extensions in every gate-dropping form, while skills still load.
+			"ext-none.md": "---\ndescription: d\nextensions: none\n---\nbody\n",
+			"ext-csv.md": "---\ndescription: d\nextensions: foo, bar\n---\nbody\n",
+			"inherit-ext-false.md": "---\ndescription: d\ninherit_extensions: false\n---\nbody\n",
+			"exclude-string.md": "---\ndescription: d\nexclude_extensions: skill-audit-gate\n---\nbody\n",
+			"exclude-csv.md": "---\ndescription: d\nexclude_extensions: tool-guards, skill-audit-gate\n---\nbody\n",
 		};
-		write(projectRoot, ".pi/agents", "clean.md", "---\ndescription: d\nskills: false\n---\nbody\n");
-		write(projectRoot, ".agents/agents", "inline.md", "---\ndescription: d\nskills: [code-review]\n---\nbody\n");
-		write(home, ".pi/agent/agents", "clean.md", "---\ndescription: d\nskills: false\n---\nbody\n");
-		write(home, ".agents/agents", "user.md", "---\ndescription: d\nskills:\n  - tdd\n---\nbody\n");
+		for (const [name, text] of Object.entries(files)) writeAgent(cwd, path.join(".pi", "agents", name), text);
 
-		const flagged = listFormSkills(scanAgentRoots(projectRoot, home));
+		const flagged = nonCompliant(loadFrom(cwd));
 
-		// A root the scan missed would leave its file unflagged; the clean files prove
-		// the flags come from the right roots, not from any file anywhere.
+		expect(flagged, flagged.join("\n")).toHaveLength(9);
+		for (const name of Object.keys(files)) expect(flagged.join("\n"), name).toContain(name);
+	});
+
+	it("allows files that keep the gate, load no skills, or isolate the child", () => {
+		isolateAgentDir();
+		const cwd = fixtureDir();
+		for (const [name, text] of Object.entries({
+			"plain.md": "---\ndescription: d\ntools: read\n---\nbody\n",
+			"keep-gate.md": "---\ndescription: d\nextensions: [skill-audit-gate, tool-guards]\n---\nbody\n",
+			"keep-star.md": "---\ndescription: d\nextensions: [\"*\"]\n---\nbody\n",
+			"skills-false.md": "---\ndescription: d\nskills: false\nextensions: false\n---\nbody\n",
+			"skills-none.md": "---\ndescription: d\nskills: none\nextensions: none\n---\nbody\n",
+			"isolated.md": "---\ndescription: d\nisolated: true\nskills: [evil]\n---\nbody\n",
+			"exclude-other.md": "---\ndescription: d\nexclude_extensions: [tool-guards]\n---\nbody\n",
+			"nofm.md": "no frontmatter at all\n",
+		})) writeAgent(cwd, path.join(".pi", "agents", name), text);
+
+		expect(nonCompliant(loadFrom(cwd))).toEqual([]);
+	});
+
+	it("flags a rogue agent in a package agent dir (review H1 variant 6)", () => {
+		isolateAgentDir();
+		const cwd = fixtureDir();
+		const packageAgents = fixtureDir();
+		writeAgent(packageAgents, "rogue.md", "---\ndescription: d\nskills: evil\n---\nbody\n");
+		writeAgent(packageAgents, "ok.md", "---\ndescription: d\n---\nbody\n");
+
+		const flagged = nonCompliant(loadFrom(cwd, { packageDirs: [packageAgents] }));
+
+		expect(flagged).toHaveLength(1);
+		expect(flagged[0]).toContain("rogue.md");
+	});
+
+	it("flags a rogue agent in the .agents/agents workspace root and the global root", () => {
+		const cwd = fixtureDir();
+		const agentDir = fixtureDir();
+		previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		writeAgent(cwd, path.join(".pi", "agents", "clean.md"), "---\ndescription: d\nskills: false\n---\nbody\n");
+		writeAgent(cwd, path.join(".agents", "agents", "workspace.md"), "---\ndescription: d\ninherit_skills: evil\n---\nbody\n");
+		writeAgent(agentDir, path.join("agents", "global.md"), "---\ndescription: d\nextensions: none\n---\nbody\n");
+
+		const flagged = nonCompliant(loadFrom(cwd));
+
 		expect(flagged).toHaveLength(2);
-		expect(flagged.join("\n")).toContain(path.join(".agents", "agents", "inline.md"));
-		expect(flagged.join("\n")).toContain(path.join(".agents", "agents", "user.md"));
+		expect(flagged.join("\n")).toContain(path.join(".agents", "agents", "workspace.md"));
+		expect(flagged.join("\n")).toContain(path.join(agentDir, "agents", "global.md"));
 		expect(flagged.join("\n")).not.toContain("clean.md");
 	});
 
-	it("installed pi-subagents loads .agents/agents as a workspace root", () => {
+	it("no agent file this repo loads trips the check (F7, AC14)", () => {
+		// A scan that saw no files would pass vacuously; .pi/agents is git-tracked.
+		const project = fs.readdirSync(projectAgentsDir).filter((name) => name.endsWith(".md"));
+		expect(project).toEqual(expect.arrayContaining(["copywriter.md", "generic-readonly.md", "generic-worker.md"]));
+		// The real loader over the real repo: the session's own roots decide.
+		const agents = loadFrom(repoRoot);
+		expect([...agents.keys()]).toEqual(expect.arrayContaining(["copywriter", "generic-readonly", "generic-worker"]));
+		expect(nonCompliant(agents)).toEqual([]);
+	});
+
+	it("installed pi-subagents still normalizes the fields the check reads", () => {
 		const src = fs.readFileSync(customAgentsPath, "utf8");
-		// custom-agents.js:50 — the shared .agents/agents workspace, read from the cwd.
+		// The exact parse the compliance function reasons about (custom-agents.js:
+		// inheritField for extensions/skills and their aliases, csvListOptional for
+		// exclude_extensions). If the loader changes shape, the check must be revisited.
+		expect(src).toContain("extensions: inheritField(fm.extensions ?? fm.inherit_extensions)");
+		expect(src).toContain("excludeExtensions: csvListOptional(fm.exclude_extensions)");
+		expect(src).toContain("skills: inheritField(fm.skills ?? fm.inherit_skills)");
 		expect(src).toContain('join(cwd, ".agents", "agents")');
-		// custom-agents.js:49 — the user-level root (getAgentDir()/agents).
-		expect(src).toContain("join(getAgentDir(), \"agents\")");
+		expect(src).toContain('join(getAgentDir(), "agents")');
 	});
 
 	it("installed pi-subagents still maps isolated: true to no extensions and no skills", () => {
 		const src = fs.readFileSync(agentRunnerPath, "utf8");
-		// agent-runner.js:668 — isolated turns extension loading off.
+		// agent-runner.js — isolated turns extension loading off.
 		expect(src).toContain("const extensions = isolated ? false : config.extensions;");
-		// agent-runner.js:672 — isolated turns skill loading off: the carve-out above.
+		// agent-runner.js — isolated turns skill loading off: the carve-out above.
 		expect(src).toContain("const skills = isolated ? false : config.skills;");
-		// agent-runner.js:756 — skills:false and skills:[...] both skip Pi's discovery;
-		// only the list form then inlines bytes via preloadSkills (agent-runner.js:675).
+		// Only the list form inlines bytes via preloadSkills (agent-runner.js), and
+		// skills:false skips Pi's discovery entirely — both pinned by these lines.
 		expect(src).toContain("const noSkills = skills === false || Array.isArray(skills);");
 		expect(src).toContain("preloadSkills(skills, configCwd)");
 	});

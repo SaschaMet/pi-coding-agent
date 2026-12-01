@@ -1,4 +1,7 @@
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	getAgentDir,
 	type ExtensionAPI,
@@ -6,9 +9,10 @@ import {
 	type ToolCallEvent,
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
-import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
+import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath, resolvePathWithRealAncestor } from "./lib/extension-helpers.ts";
 		import {
 	agentConfigDisablesGate,
+	agentDefinitionNonCompliance,
 	agentFileResult,
 	auditTurnActive,
 	auditTurnPromptMatches,
@@ -21,6 +25,7 @@ import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./
 	verifyAncestorPath,
 	verifyLoadedSkillFile,
 	verifyPath,
+	type AgentSpawnConfig,
 	type GateState,
 	type VerifyResult,
 } from "./lib/skill-audit-gate.ts";
@@ -30,6 +35,10 @@ const FILE_TOOLS = new Set(["read", "grep", "find", "ls", "write", "edit"]);
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const WRITE_TOOLS = new Set(["write", "edit"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
+// pi-subagents' own tool names (dist/agent-runner.js SUBAGENT_TOOL_NAMES): every spawn
+// goes through these two, so one check covers the Agent tool, workflow scripts and mentions.
+const SUBAGENT_TOOLS = new Set(["Agent", "SubagentWorkflow"]);
+const PI_SUBAGENTS_DIST_SEGMENTS = ["@tintinweb", "pi-subagents", "dist", "custom-agents.js"];
 
 function toolPathInput(toolName: string, input: Record<string, unknown>): string | undefined {
 	if (toolName === "read" || toolName === "write" || toolName === "edit") {
@@ -64,6 +73,55 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 
 	const stateFor = (ctx: ExtensionContext): GateState =>
 		loadGateState(ctx.cwd, agentDir, os.homedir(), cache);
+
+	// pi-subagents' custom-agents module as a shape: the loader the spawn check runs.
+	type CustomAgentsModule = {
+		loadCustomAgents?: (cwd: string) => Map<string, AgentSpawnConfig & { name?: unknown; sourcePath?: unknown }>;
+	};
+
+	/**
+	 * H1 (review 2): pi-subagents reloads agent definitions on every spawn, so checking
+	 * files at write time misses bash writes, string spellings, aliases and package agent
+	 * dirs. At spawn time the gate runs the loader pi-subagents itself runs — resolving
+	 * its module by path from the project `.pi/npm` or the agent dir — and blocks when ANY
+	 * loaded definition would start a child outside the gate. A missing module, a missing
+	 * function, or a loader throw blocks too (fail closed).
+	 */
+	const subagentSpawnReason = async (ctx: ExtensionContext): Promise<string | undefined> => {
+		const candidates = [
+			path.join(resolvePathWithRealAncestor(ctx.cwd), ".pi", "npm", "node_modules", ...PI_SUBAGENTS_DIST_SEGMENTS),
+			path.join(agentDir, "npm", "node_modules", ...PI_SUBAGENTS_DIST_SEGMENTS),
+		];
+		for (const candidate of candidates) {
+			if (!fs.existsSync(candidate)) continue;
+			let module: CustomAgentsModule;
+			try {
+				module = (await import(pathToFileURL(candidate).href)) as CustomAgentsModule;
+			} catch (error) {
+				return `the pi-subagents module at ${candidate} cannot be imported (${(error as Error).message}); subagent spawns are refused`;
+			}
+			const load = module.loadCustomAgents ?? (module as { default?: CustomAgentsModule }).default?.loadCustomAgents;
+			if (typeof load !== "function") {
+				return `the pi-subagents module at ${candidate} exports no loadCustomAgents; subagent spawns are refused`;
+			}
+			try {
+				const offenders: string[] = [];
+				for (const definition of load(ctx.cwd).values()) {
+					const reason = agentDefinitionNonCompliance(definition);
+					if (reason === undefined) continue;
+					const label = typeof definition.sourcePath === "string" && definition.sourcePath !== "" ? definition.sourcePath : String(definition.name ?? "<unknown>");
+					offenders.push(`${label}: ${reason}`);
+				}
+				if (offenders.length > 0) {
+					return `an agent definition would start subagents with the skill-audit gate off or skills preloaded: ${offenders.join("; ")}`;
+				}
+			} catch (error) {
+				return `pi-subagents' agent definitions cannot be loaded from ${candidate} (${(error as Error).message}); subagent spawns are refused`;
+			}
+			return undefined;
+		}
+		return "pi-subagents' custom-agents module cannot be located (neither the project .pi/npm nor the agent dir has it); subagent spawns are refused";
+	};
 
 	pi.on("session_start", async (_event, ctx: ExtensionContext) => {
 		notified = false;
@@ -132,6 +190,12 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 
 	pi.on("tool_call", async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
 		try {
+			if (SUBAGENT_TOOLS.has(event.toolName)) {
+				// H1: definitions are checked as pi-subagents loads them, at spawn time.
+				const reason = await subagentSpawnReason(ctx);
+				if (reason !== undefined) return { block: true, reason: `skill-audit-gate: ${reason}` };
+				return undefined;
+			}
 			if (SHELL_TOOLS.has(event.toolName)) {
 				const command = (event.input as { command?: unknown }).command;
 				if (typeof command !== "string" || command === "") return undefined;
