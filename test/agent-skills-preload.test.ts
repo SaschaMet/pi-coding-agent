@@ -59,6 +59,37 @@ function listFormSkills(files: { file: string; text: string }[]): string[] {
 	});
 }
 
+// Review F7: an agent file that turns the gate off while skills still load. The child
+// then runs Pi's skill discovery with no skill-audit-gate (agent-runner.js:756-796:
+// extensions:false loads nothing, an extensions: list is an allowlist, exclude_extensions
+// is a denylist that wins). Only `skills: false` and `isolated: true` stay safe (no skills).
+const GATE_NAME = "skill-audit-gate";
+
+function extensionEntryKeepsGate(entry: string): boolean {
+	if (entry === "*") return true;
+	if (entry.includes("/") || entry.includes("\\") || entry.startsWith("~")) {
+		const base = path.basename(entry).replace(/\.(ts|js)$/, "");
+		const name = base === "index" ? path.basename(path.dirname(entry)) : base;
+		return name.toLowerCase() === GATE_NAME;
+	}
+	return entry.toLowerCase() === GATE_NAME;
+}
+
+function disablesGate(fm: Record<string, unknown>): boolean {
+	if (fm.skills === false || fm.isolated === true) return false;
+	if (fm.extensions === false) return true;
+	if (Array.isArray(fm.extensions) && !fm.extensions.some((e) => typeof e === "string" && extensionEntryKeepsGate(e))) return true;
+	if (Array.isArray(fm.exclude_extensions) && fm.exclude_extensions.some((e) => typeof e === "string" && extensionEntryKeepsGate(e))) return true;
+	return false;
+}
+
+function gateDisablingAgents(files: { file: string; text: string }[]): string[] {
+	return files.flatMap(({ file, text }) => {
+		const fm = frontmatter(text);
+		return disablesGate(fm) ? [`${file}: ${JSON.stringify({ extensions: fm.extensions, exclude_extensions: fm.exclude_extensions, skills: fm.skills, isolated: fm.isolated })}`] : [];
+	});
+}
+
 describe("agent-skills-preload", () => {
 	const roots: string[] = [];
 	afterEach(() => {
@@ -90,6 +121,42 @@ describe("agent-skills-preload", () => {
 			"plain.md": "no frontmatter at all\n",
 		});
 		expect(listFormSkills(agentFiles(dir))).toEqual([]);
+	});
+
+	it("flags an agent file that disables the skill-audit-gate while skills still load (F7)", () => {
+		const dir = fixtureDir({
+			"ext-false.md": "---\ndescription: d\nextensions: false\n---\nbody\n",
+			"ext-list.md": "---\ndescription: d\nextensions: [tool-guards, gates]\n---\nbody\n",
+			"ext-block.md": "---\ndescription: d\nextensions:\n  - tool-guards\n---\nbody\n",
+			"exclude.md": "---\ndescription: d\nextensions: true\nexclude_extensions: [skill-audit-gate]\n---\nbody\n",
+			"exclude-case.md": "---\ndescription: d\nexclude_extensions:\n  - Skill-Audit-Gate\n---\nbody\n",
+		});
+		const flagged = gateDisablingAgents(agentFiles(dir));
+		expect(flagged).toHaveLength(5);
+		for (const name of ["ext-false.md", "ext-list.md", "ext-block.md", "exclude.md", "exclude-case.md"]) {
+			expect(flagged.join("\n")).toContain(name);
+		}
+	});
+
+	it("allows agent files that keep the gate, or load no skills (F7)", () => {
+		const dir = fixtureDir({
+			"keep-name.md": "---\ndescription: d\nextensions: [skill-audit-gate, tool-guards]\n---\nbody\n",
+			"keep-star.md": "---\ndescription: d\nextensions: [\"*\"]\n---\nbody\n",
+			"keep-path.md": '---\ndescription: d\nextensions: ["~/.pi/agent/extensions/skill-audit-gate.ts"]\n---\nbody\n',
+			"skills-false.md": "---\ndescription: d\nextensions: false\nskills: false\n---\nbody\n",
+			"isolated.md": "---\ndescription: d\nextensions: false\nisolated: true\n---\nbody\n",
+			"plain.md": "---\ndescription: d\ntools: read\n---\nbody\n",
+			"exclude-other.md": "---\ndescription: d\nexclude_extensions: [tool-guards]\n---\nbody\n",
+		});
+		expect(gateDisablingAgents(agentFiles(dir))).toEqual([]);
+	});
+
+	it("no agent file in any agent root disables the skill-audit-gate (F7)", () => {
+		const project = agentFiles(projectAgentsDir);
+		expect(project.map((f) => path.basename(f.file))).toEqual(
+			expect.arrayContaining(["copywriter.md", "generic-readonly.md", "generic-worker.md"]),
+		);
+		expect(gateDisablingAgents(scanAgentRoots(repoRoot))).toEqual([]);
 	});
 
 	it("no agent file in any agent root preloads skills (AC14)", () => {

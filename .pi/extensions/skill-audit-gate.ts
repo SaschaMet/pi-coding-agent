@@ -7,12 +7,15 @@ import {
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
-	import {
+		import {
+	agentConfigDisablesGate,
+	agentFileResult,
 	auditTurnActive,
 	auditTurnPromptMatches,
 	bashCommandReason,
 	createGateCache,
 	endAuditTurn,
+	isAgentDefinitionFile,
 	isProtectedAuditPath,
 	loadGateState,
 	verifyAncestorPath,
@@ -147,6 +150,25 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 					block: true,
 					reason: `skill-audit-gate: ${resolved} is inside the skill-audit trust folder; only /skill-import writes it`,
 				};
+			}
+			if (WRITE_TOOLS.has(event.toolName) && isAgentDefinitionFile(state, resolved)) {
+				// F7: a child session with the gate off and skills on runs unaudited skill bytes.
+				// The veto sees the file the call would leave behind; a result that cannot be
+				// computed blocks (fail closed). Normal agent edits pass.
+				const resulting = agentFileResult(resolved, event.toolName as "write" | "edit", event.input as Record<string, unknown>);
+				if (resulting === undefined) {
+					return {
+						block: true,
+						reason: `skill-audit-gate: ${resolved} is an agent definition file and the resulting content cannot be computed; the edit is refused (fail closed)`,
+					};
+				}
+				const config = agentConfigDisablesGate(resulting);
+				if (config.disables) {
+					return {
+						block: true,
+						reason: `skill-audit-gate: ${resolved} would start subagents with the skill-audit gate off (${config.reason}); skills would load unaudited`,
+					};
+				}
 			}
 			if (READ_TOOLS.has(event.toolName) && auditTurnActive(ctx.sessionManager)) {
 				// AC11: this session's audit turn reads skill folders with read-only tools.

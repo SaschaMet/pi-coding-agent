@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import {
 	isWithinRoot,
 	resolveInputPath,
@@ -884,6 +885,131 @@ export function bashCommandReason(state: GateState, command: string): string | u
 		// root-level-file: metadata only, not blocked (AC7).
 	}
 	return undefined;
+}
+
+// --- Agent-config veto (review F7) ----------------------------------------------
+
+const GATE_EXTENSION_NAME = "skill-audit-gate";
+
+/** One `extensions:`/`exclude_extensions:` entry — does it name this gate? */
+function extensionEntryNamesGate(entry: string): boolean {
+	if (entry === "*") return true;
+	if (entry.includes("/") || entry.includes("\\") || entry.startsWith("~")) {
+		// Path entry: the gate file itself (index files by their folder, like
+		// pi-subagents' extensionCanonicalName).
+		const base = path.basename(entry).replace(/\.(ts|js)$/, "");
+		const name = base === "index" ? path.basename(path.dirname(entry)) : base;
+		return name.toLowerCase() === GATE_EXTENSION_NAME;
+	}
+	return entry.toLowerCase() === GATE_EXTENSION_NAME;
+}
+
+/**
+ * Whether an agent definition file would start a child that loads Pi's skills with the
+ * gate off (agent-runner.js: `extensions: false`, an `extensions:` allowlist without the
+ * gate, or `exclude_extensions` naming it). `skills: false` and `isolated: true` load no
+ * skills, so they stay safe. Frontmatter is parsed with Pi's own `parseFrontmatter` —
+ * the parser pi-subagents uses — and invalid YAML disables nothing because the loader
+ * rejects the file too.
+ */
+export function agentConfigDisablesGate(content: string): { disables: boolean; reason?: string } {
+	let fm: Record<string, unknown>;
+	try {
+		fm = parseFrontmatter(content.startsWith("\uFEFF") ? content.slice(1) : content).frontmatter;
+	} catch {
+		return { disables: false };
+	}
+	if (fm.skills === false || fm.isolated === true) return { disables: false };
+	if (fm.extensions === false) {
+		return { disables: true, reason: "extensions: false" };
+	}
+	if (Array.isArray(fm.extensions)) {
+		const keeps = fm.extensions.some((entry) => typeof entry === "string" && extensionEntryNamesGate(entry));
+		if (!keeps) return { disables: true, reason: "extensions: without skill-audit-gate" };
+	}
+	if (
+		Array.isArray(fm.exclude_extensions) &&
+		fm.exclude_extensions.some((entry) => typeof entry === "string" && extensionEntryNamesGate(entry))
+	) {
+		return { disables: true, reason: "exclude_extensions: skill-audit-gate" };
+	}
+	return { disables: false };
+}
+
+/**
+ * The four agent-definition roots pi-subagents scans (custom-agents.js: `<cwd>/.pi/agents`,
+ * `<cwd>/.agents/agents`, `getAgentDir()/agents`, and the user-level `~/.agents/agents`).
+ */
+function agentDefinitionRoots(state: GateState): string[] {
+	return [
+		path.join(state.repoRoot, ".pi", "agents"),
+		path.join(state.repoRoot, ".agents", "agents"),
+		path.join(state.agentDir, "agents"),
+		path.join(state.home, ".agents", "agents"),
+	].map((dir) => resolvePathWithRealAncestor(dir));
+}
+
+/** Whether a resolved path is an agent definition `.md` file in one of those roots. */
+export function isAgentDefinitionFile(state: GateState, resolved: string): boolean {
+	if (!resolved.endsWith(".md")) return false;
+	return agentDefinitionRoots(state).some(
+		(dir) => resolved === dir || resolved.startsWith(`${dir}${path.sep}`) || resolved.startsWith(`${dir}/`),
+	);
+}
+
+function normalizeLf(text: string): string {
+	return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+/**
+ * The content a write or edit call would leave in an agent file, or undefined when the
+ * result cannot be computed (missing/unreadable file, unappliable edits). The edit path
+ * applies exact-text replacements the way Pi's edit tool does — BOM stripped, LF-normalized,
+ * every oldText matched once against the original, applied back to front; edits that need
+ * the tool's fuzzy matcher cannot be computed here and block instead (fail closed).
+ */
+export function agentFileResult(
+	file: string,
+	toolName: "write" | "edit",
+	input: Record<string, unknown>,
+): string | undefined {
+	if (toolName === "write") {
+		const content = input.content;
+		return typeof content === "string" ? content : undefined;
+	}
+	let current: string;
+	try {
+		current = fs.readFileSync(file, "utf8");
+	} catch {
+		return undefined;
+	}
+	let edits: unknown = input.edits;
+	if (!Array.isArray(edits) && typeof input.oldText === "string" && typeof input.newText === "string") {
+		edits = [{ oldText: input.oldText, newText: input.newText }];
+	}
+	if (!Array.isArray(edits) || edits.length === 0) return undefined;
+	const bom = current.startsWith("\uFEFF") ? "\uFEFF" : "";
+	const body = normalizeLf(bom === "" ? current : current.slice(1));
+	const matched: { index: number; length: number; newText: string }[] = [];
+	for (const edit of edits) {
+		if (edit === null || typeof edit !== "object") return undefined;
+		const { oldText, newText } = edit as { oldText?: unknown; newText?: unknown };
+		if (typeof oldText !== "string" || typeof newText !== "string") return undefined;
+		const old = normalizeLf(oldText);
+		if (old === "") return undefined;
+		const index = body.indexOf(old);
+		if (index === -1 || body.indexOf(old, index + 1) !== -1) return undefined;
+		matched.push({ index, length: old.length, newText: normalizeLf(newText) });
+	}
+	matched.sort((a, b) => a.index - b.index);
+	for (let i = 1; i < matched.length; i++) {
+		if (matched[i - 1]!.index + matched[i - 1]!.length > matched[i]!.index) return undefined;
+	}
+	let result = body;
+	for (const m of matched.reverse()) {
+		result = result.slice(0, m.index) + m.newText + result.slice(m.index + m.length);
+	}
+	return bom + result;
 }
 
 // --- Audit-turn exemption (AC11, review F1/F8) --------------------------------

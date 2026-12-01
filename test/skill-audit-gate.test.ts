@@ -20,6 +20,7 @@ import {
 	verifyPath,
 	verifySkill,
 	verifySkillByName,
+	isAgentDefinitionFile,
 	verifyLoadedSkillFile,
 	writeLedgerAtomic,
 	type GateState,
@@ -939,6 +940,107 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		]);
 		expect(await toolCall(pi, "bash", { command: "grep -rn x ." }, ctx)).toBeUndefined();
 		expect(await toolCall(pi, "bash", { command: "ls .pi" }, ctx)).toBeUndefined();
+	});
+
+	describe("F7: gate-disabling agent files", () => {
+		const ROGUE = "---\ndescription: rogue child\nextensions: false\n---\nbody\n";
+		const SAFE_SKILLS_OFF = "---\ndescription: d\nextensions: false\nskills: false\n---\nbody\n";
+		const SAFE_ISOLATED = "---\ndescription: d\nextensions: false\nisolated: true\n---\nbody\n";
+		const KEEP_GATE = "---\ndescription: d\nextensions: [skill-audit-gate, tool-guards]\n---\nbody\n";
+		const EXCLUDE_GATE = "---\ndescription: d\nexclude_extensions: [skill-audit-gate]\n---\nbody\n";
+
+		it("write of a gate-disabling agent file is vetoed in every agent root", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			for (const file of [
+				path.join(repo, ".pi", "agents", "rogue.md"),
+				path.join(repo, ".agents", "agents", "rogue.md"),
+				path.join(agentDir, "agents", "rogue.md"),
+			]) {
+				const blocked = await toolCall(pi, "write", { path: file, content: ROGUE }, ctx);
+				expect(blocked?.block, file).toBe(true);
+				expect(blocked?.reason).toContain("skill-audit-gate");
+			}
+		});
+
+		it("write of an agent file that keeps the gate or loads no skills passes", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			for (const content of [SAFE_SKILLS_OFF, SAFE_ISOLATED, KEEP_GATE]) {
+				const result = await toolCall(pi, "write", { path: path.join(repo, ".pi", "agents", "ok.md"), content }, ctx);
+				expect(result, content.slice(0, 40)).toBeUndefined();
+			}
+		});
+
+		it("write of the same content outside the agent roots passes", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const result = await toolCall(pi, "write", { path: path.join(repo, "notes", "rogue.md"), content: ROGUE }, ctx);
+			expect(result).toBeUndefined();
+		});
+
+		it("exclude_extensions on the gate is vetoed", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const blocked = await toolCall(pi, "write", { path: path.join(repo, ".pi", "agents", "x.md"), content: EXCLUDE_GATE }, ctx);
+			expect(blocked?.block).toBe(true);
+		});
+
+		it("edit producing a gate-disabling config is vetoed", async () => {
+			const agentFile = path.join(repo, ".pi", "agents", "existing.md");
+			write(agentFile, "---\ndescription: d\ntools: read\n---\nsome body text\n");
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const blocked = await toolCall(
+				pi,
+				"edit",
+				{ path: agentFile, edits: [{ oldText: "tools: read", newText: "extensions: false" }] },
+				ctx,
+			);
+			expect(blocked?.block).toBe(true);
+			expect(blocked?.reason).toContain("skill-audit-gate");
+		});
+
+		it("a normal agent-file edit passes", async () => {
+			const agentFile = path.join(repo, ".pi", "agents", "existing.md");
+			write(agentFile, "---\ndescription: d\ntools: read\n---\nsome body text\n");
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const result = await toolCall(
+				pi,
+				"edit",
+				{ path: agentFile, edits: [{ oldText: "some body text", newText: "edited body" }] },
+				ctx,
+			);
+			expect(result).toBeUndefined();
+		});
+
+		it("an edit whose result cannot be computed is blocked (missing oldText)", async () => {
+			const agentFile = path.join(repo, ".pi", "agents", "existing.md");
+			write(agentFile, "---\ndescription: d\ntools: read\n---\nsome body text\n");
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const blocked = await toolCall(
+				pi,
+				"edit",
+				{ path: agentFile, edits: [{ oldText: "not present in the file", newText: "x" }] },
+				ctx,
+			);
+			expect(blocked?.block).toBe(true);
+			expect(blocked?.reason).toContain("cannot");
+		});
+
+		it("edit of a missing agent file is blocked (result unknown)", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const blocked = await toolCall(
+				pi,
+				"edit",
+				{ path: path.join(repo, ".pi", "agents", "new.md"), edits: [{ oldText: "a", newText: "b" }] },
+				ctx,
+			);
+			expect(blocked?.block).toBe(true);
+		});
 	});
 
 	it("tools without path arguments and unknown tools pass", async () => {
