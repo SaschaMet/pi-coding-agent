@@ -38,8 +38,7 @@
       "$HOME/.pi/agent/auth.json",
       "$HOME/.pi/agent/models.json",
       "$HOME/.claude/.credentials.json",
-      "$HOME/.config/gh",
-      "$WORKDIR/.pi/skill-audit/ledger.json"
+      "$HOME/.config/gh"
     ],
     "unix_socket_dir_bind": ["$TMPDIR/tsx-$UID"],
     "suppress_save_prompt": ["/"]
@@ -47,7 +46,6 @@
   "linux": { "af_unix_mediation": "pathname" },
   "unsafe_macos_seatbelt_rules": [
     "(deny file-read-data file-write* (regex #\"/\\.env(\\.[^/]+)?$\"))",
-    "(deny file-read-data file-write* (regex #\"/\\.pi/skill-audit/ledger\\.json$\"))",
     "(allow file-read-data (regex #\"/\\.env\\.(example|sample|template|dist|defaults|vault)$\"))"
   ],
   "environment": {
@@ -86,6 +84,9 @@
   },
   "platform_overrides": {
     "macos": {
+      "unsafe_macos_seatbelt_rules": [
+        "(deny file-write* (regex #\"(?i)/\\.pi/skill-audit(/|$)\"))"
+      ],
       "command_policies": {
         "commands": {
           "docker": {

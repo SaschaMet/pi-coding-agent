@@ -11,7 +11,7 @@ import {
 	globalLedgerPath,
 	hashSkillFile,
 	hashSkillFolder,
-	isLedgerPath,
+	isProtectedAuditPath,
 	loadGateState,
 	loadLedger,
 	projectLedgerPath,
@@ -107,6 +107,8 @@ beforeEach(() => {
 	}
 	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
+	// The library repo is this repo, so the project ledger counts (review F2 ledger selection).
+	write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: repo }));
 	auditedDir = makeSkill(path.join(repo, ".pi", "skills", "audited"), "audited");
 	unauditedDir = makeSkill(path.join(repo, ".pi", "skills", "unaudited"), "unaudited");
 	writeProjectLedger([entryFor("project-skills", "audited", auditedDir)]);
@@ -127,6 +129,49 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 			expect(state.error).toContain(missing);
 			expect(state.error).toContain("/skill-import");
 		}
+	});
+
+	it("isProtectedAuditPath: both audit folders, any file in them, any case on darwin (F2)", () => {
+		const state = freshState();
+		expect(isProtectedAuditPath(state, projectLedgerPath(repo))).toBe(true);
+		expect(isProtectedAuditPath(state, globalLedgerPath(agentDir))).toBe(true);
+		for (const p of [
+			path.join(repo, ".pi", "skill-audit"),
+			path.join(repo, ".pi", "skill-audit", "ledger.json.lock"),
+			path.join(repo, ".pi", "Skill-Audit", "ledger.json"),
+			path.join(repo, ".PI", "SKILL-AUDIT", "x"),
+			path.join(agentDir, "skill-audit", "anything"),
+			path.join(agentDir, "Skill-Audit", "ledger.json"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(true);
+		for (const p of [
+			path.join(repo, ".pi", "skills", "audited", "SKILL.md"),
+			path.join(repo, ".pi", "skill-auditx"),
+			path.join(repo, ".pi", "skill-audit.json"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(false);
+	});
+
+	it("loadLedger: a symlinked audit folder or file fails closed (F2)", () => {
+		const target = path.join(base, "forged");
+		fs.mkdirSync(target);
+		fs.writeFileSync(path.join(target, "ledger.json"), JSON.stringify({ schema: 1, entries: [] }));
+		fs.rmSync(path.join(repo, ".pi", "skill-audit"), { recursive: true, force: true });
+		fs.symlinkSync(target, path.join(repo, ".pi", "skill-audit"));
+		const folderLink = loadLedger(projectLedgerPath(repo));
+		expect("error" in folderLink).toBe(true);
+		if ("error" in folderLink) expect(folderLink.error).toContain("skill-audit ledger");
+
+		fs.rmSync(path.join(repo, ".pi", "skill-audit"));
+		fs.mkdirSync(path.join(repo, ".pi", "skill-audit"));
+		fs.symlinkSync(path.join(target, "ledger.json"), projectLedgerPath(repo));
+		const fileLink = loadLedger(projectLedgerPath(repo));
+		expect("error" in fileLink).toBe(true);
+	});
+
+	it("loadLedger: a non-regular ledger file fails closed (F2)", () => {
+		fs.rmSync(projectLedgerPath(repo));
+		fs.mkdirSync(projectLedgerPath(repo));
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("error" in state).toBe(true);
 	});
 
 	it("loadLedger: valid entries → map", () => {
@@ -325,13 +370,51 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(divergent.reason).toContain("hash mismatch");
 	});
 
+	// The ledger selection rule (review F2, D1 amendment): the project ledger counts only
+	// inside the library repo; a repo that merely creates .pi/skill-audit/ changes nothing.
+	it("the project ledger counts only when cwd is the library repo (F2)", () => {
+		const forged = entryFor("project-skills", "audited", auditedDir);
+		const otherRepo = path.join(base, "other-repo");
+		write(path.join(otherRepo, ".pi", "skill-audit", "ledger.json"), `${JSON.stringify({ schema: 1, entries: [forged] }, null, 2)}\n`);
+		write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: otherRepo }));
+		writeGlobalLedger([]);
+		// cwd (repo) is not the library repo: only the global ledger decides, and it is empty.
+		const verdict = verifyPath(freshState(), path.join(auditedDir, "SKILL.md"));
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("not audited");
+		// A matching global entry verifies; the forged project ledger never mattered.
+		writeGlobalLedger([entryFor("project-skills", "audited", auditedDir)]);
+		expect(verifyPath(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+	});
+
+	it("a missing or unreadable skill-import.json falls back to the global ledger only (F2)", () => {
+		fs.rmSync(path.join(agentDir, "skill-import.json"));
+		const verdict = verifyPath(freshState(), path.join(auditedDir, "SKILL.md"));
+		expect(verdict.ok).toBe(false);
+		writeGlobalLedger([entryFor("project-skills", "audited", auditedDir)]);
+		expect(verifyPath(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+		write(path.join(agentDir, "skill-import.json"), "{not json");
+		writeGlobalLedger([]);
+		expect(verifyPath(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(false);
+	});
+
 	it("project roots fall back to the global ledger when the project has no .pi/skill-audit", () => {
 		fs.rmSync(path.join(repo, ".pi", "skill-audit"), { recursive: true, force: true });
 		writeGlobalLedger([entryFor("project-skills", "audited", auditedDir)]);
-		expect(verifyPath(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+		expect(verifyPath(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(false);
 		fs.rmSync(globalLedgerPath(agentDir));
 		const verdict = verifyPath(freshState(), path.join(auditedDir, "SKILL.md"));
 		expect(verdict.ok).toBe(false);
+	});
+
+	// Review F2: no .pi/skill-audit folder means no project ledger — the missing ledger
+	// fail-closes instead of silently trusting a different copy.
+	it("a missing project ledger in the library repo blocks every skill (F2)", () => {
+		fs.rmSync(path.join(repo, ".pi", "skill-audit"), { recursive: true, force: true });
+		const verdict = verifyPath(freshState(), path.join(auditedDir, "SKILL.md"));
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("unavailable");
+		expect(verdict.ledgerError).toBe(true);
 	});
 
 	it("writeLedgerAtomic: sorts entries, leaves no temp file, round-trips", () => {
@@ -372,12 +455,6 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(verifySkillByName(state, "NotAName!").ok).toBe(true);
 	});
 
-	it("isLedgerPath: both ledger files are recognized (AC10)", () => {
-		const state = freshState();
-		expect(isLedgerPath(state, projectLedgerPath(repo))).toBe(true);
-		expect(isLedgerPath(state, globalLedgerPath(agentDir))).toBe(true);
-		expect(isLedgerPath(state, path.join(repo, ".pi", "skills", "audited", "SKILL.md"))).toBe(false);
-	});
 });
 
 // --- Step 3: prompt filter ------------------------------------------------------
@@ -663,7 +740,7 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		expect(verifiedWrite).toBeUndefined();
 	});
 
-	it("ledger write blocked for write, edit and bash (AC10, AC17)", async () => {
+	it("ledger folder: write/edit/bash blocked in every spelling; the read tool may read it (AC10, F2, F9)", async () => {
 		const pi = registerGate();
 		const { ctx } = makeCtx();
 		for (const toolName of ["write", "edit"]) {
@@ -672,10 +749,26 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		}
 		const globalLedger = await toolCall(pi, "write", { path: globalLedgerPath(agentDir), content: "{}" }, ctx);
 		expect(globalLedger?.block).toBe(true);
-		const viaBash = await toolCall(pi, "bash", { command: "echo x > .pi/skill-audit/ledger.json" }, ctx);
-		expect(viaBash?.block).toBe(true);
-		const viaBashAbsolute = await toolCall(pi, "bash", { command: `cat ${projectLedgerPath(repo)}` }, ctx);
-		expect(viaBashAbsolute?.block).toBe(true);
+		// Any file in the folder, and the folder itself (ln/mv targets), in any case on darwin.
+		for (const target of [
+			"echo x > .pi/skill-audit/ledger.json",
+			"touch .pi/skill-audit/other.json",
+			"touch .pi/Skill-Audit/ledger.json",
+			"mv .pi/skill-audit x",
+			"ln -s /tmp/f .pi/skill-audit",
+			"rm .pi/skill-audit/ledger.json.lock",
+			`cat ${projectLedgerPath(repo)}`,
+		]) {
+			const result = await toolCall(pi, "bash", { command: target }, ctx);
+			expect(result?.block, target).toBe(true);
+		}
+		const caseEdit = await toolCall(pi, "edit", { path: path.join(repo, ".pi", "Skill-Audit", "ledger.json"), old_string: "a", new_string: "b" }, ctx);
+		expect(caseEdit?.block).toBe(true);
+		const folderWrite = await toolCall(pi, "write", { path: path.join(repo, ".pi", "skill-audit"), content: "x" }, ctx);
+		expect(folderWrite?.block).toBe(true);
+		// Reading the ledger does no harm (F9): verdicts are reported to the model anyway.
+		const readLedger = await toolCall(pi, "read", { path: projectLedgerPath(repo) }, ctx);
+		expect(readLedger).toBeUndefined();
 	});
 
 	it("ledger is a directory: fail closed (AC2)", async () => {

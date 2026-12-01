@@ -9,11 +9,12 @@ import {
 	toPosix,
 } from "./extension-helpers.ts";
 import {
+	isError,
 	MARKER_FILE,
 	MAX_FILES,
 	MAX_TOTAL_BYTES,
 	NAME_PATTERN,
-	isError,
+	readConfig,
 	readSkillName,
 	treeHash,
 	walkTree,
@@ -107,14 +108,28 @@ export function globalLedgerPath(agentDir: string): string {
 }
 
 /**
- * Which ledger verifies project-side roots: the project ledger once `.pi/skill-audit/`
- * exists (git-tracked source of truth), else the synced global copy, so the gate still
- * enforces in a repo that has not bootstrapped its own ledger.
+ * Which ledger verifies project-side roots (D1, review F2): the project ledger only
+ * when the repo IS the library repo from `<agentDir>/skill-import.json` (realpath
+ * equality, so symlinked spellings agree); every other cwd — and a missing,
+ * unreadable or invalid config — trusts the global ledger only. A repo that creates
+ * `.pi/skill-audit/` on its own changes nothing.
  */
 function projectLedgerFor(repoRoot: string, agentDir: string): string {
-	return fs.existsSync(path.join(repoRoot, LEDGER_DIR))
+	const config = readConfig(agentDir);
+	if (isError(config)) return globalLedgerPath(agentDir);
+	const realRepo = realPathOrNull(repoRoot);
+	const realLibrary = realPathOrNull(config.libraryRepo);
+	return realRepo !== undefined && realRepo === realLibrary
 		? projectLedgerPath(repoRoot)
 		: globalLedgerPath(agentDir);
+}
+
+function realPathOrNull(p: string): string | undefined {
+	try {
+		return fs.realpathSync.native(p);
+	} catch {
+		return undefined;
+	}
 }
 
 function ancestorsOf(start: string): string[] {
@@ -130,7 +145,39 @@ function ancestorsOf(start: string): string[] {
 
 // --- Ledger -----------------------------------------------------------------
 
+/**
+ * Symlink, non-directory folder, non-regular file, or a realpath outside the folder
+ * fail closed (review F2): a swapped directory must never become the trust store.
+ */
+function ledgerGuardError(ledgerPath: string): string | undefined {
+	const dir = path.dirname(ledgerPath);
+	try {
+		const dirStat = fs.lstatSync(dir);
+		if (dirStat.isSymbolicLink()) return `the ledger folder is a symlink (${dir})`;
+		if (!dirStat.isDirectory()) return `the ledger folder is not a directory (${dir})`;
+		const fileStat = fs.lstatSync(ledgerPath);
+		if (fileStat.isSymbolicLink()) return `the ledger file is a symlink (${ledgerPath})`;
+		if (!fileStat.isFile()) return `the ledger file is not a regular file (${ledgerPath})`;
+		const realFile = fs.realpathSync.native(ledgerPath);
+		const realDir = fs.realpathSync.native(dir);
+		if (realFile !== realDir && !realFile.startsWith(realDir + path.sep)) {
+			return `the ledger file resolves outside its folder (${realFile})`;
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		// A missing file keeps its dedicated "unavailable" error below.
+		if (code !== "ENOENT") return `cannot stat the ledger (${code ?? (error as Error).message})`;
+	}
+	return undefined;
+}
+
 export function loadLedger(ledgerPath: string): LedgerState {
+	const guarded = ledgerGuardError(ledgerPath);
+	if (guarded !== undefined) {
+		return {
+			error: `skill-audit ledger refused at ${ledgerPath}: ${guarded}; every skill is blocked; remove the link or restore the real ${STANDALONE_PLACES[0]} ledger, then run ${STANDALONE_PLACES[0]} --audit-all`,
+		};
+	}
 	let raw: string;
 	try {
 		raw = fs.readFileSync(ledgerPath, "utf8");
@@ -691,12 +738,35 @@ export function verifySkillByName(state: GateState, name: string): VerifyResult 
 	return { ok: true };
 }
 
-// --- Ledger path guard (AC10) --------------------------------------------------
+// --- Ledger path guard (AC10, review F2) ---------------------------------------
 
-export function isLedgerPath(state: GateState, p: string): boolean {
+const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
+
+function compareSegment(p: string): string {
+	return CASE_INSENSITIVE_FS ? p.toLowerCase() : p;
+}
+
+function isWithinFolder(p: string, folder: string): boolean {
+	const np = compareSegment(p);
+	const nf = compareSegment(folder);
+	return np === nf || np.startsWith(`${nf}/`) || np.startsWith(`${nf}${path.sep}`);
+}
+
+/**
+ * The whole `.pi/skill-audit/` folder (project) and `<agentDir>/skill-audit/` are the
+ * trust store: write/edit and bash tokens into them are refused (AC10). Compared
+ * case-insensitively on darwin/win32 so an uncreated `Skill-Audit` spelling cannot
+ * slip past resolution; reads stay open (F9 — reading does no harm, git needs it).
+ */
+export function isProtectedAuditPath(state: GateState, p: string): boolean {
 	const resolved = resolveInputPath(p, state.repoRoot);
-	const ledgers = [projectLedgerPath(state.repoRoot), globalLedgerPath(state.agentDir)];
-	return ledgers.some((ledger) => resolved === resolvePathWithRealAncestor(ledger));
+	// The folders resolve through real ancestors the same way, so a symlinked /var vs
+	// /private/var spelling of repoRoot cannot split the comparison.
+	const folders = [
+		resolvePathWithRealAncestor(path.join(state.repoRoot, LEDGER_DIR)),
+		resolvePathWithRealAncestor(path.join(state.agentDir, "skill-audit")),
+	];
+	return folders.some((folder) => isWithinFolder(resolved, folder));
 }
 
 // --- Bash token rule (AC8) ------------------------------------------------------
@@ -743,8 +813,8 @@ export function bashCommandReason(state: GateState, command: string): string | u
 		const cleaned = stripShellNoise(token);
 		if (cleaned === "") continue;
 		const resolved = resolveInputPath(cleaned, state.repoRoot);
-		if (isLedgerPath(state, resolved)) {
-			return `bash token '${rawToken}' targets the skill-audit ledger; the ledger is written by ${STANDALONE_PLACES[0]} only`;
+		if (isProtectedAuditPath(state, resolved)) {
+			return `bash token '${rawToken}' reaches the skill-audit trust folder; it is written by ${STANDALONE_PLACES[0]} only`;
 		}
 		const cls = classifyInState(state, resolved);
 		if (cls.kind === "skill-folder") {

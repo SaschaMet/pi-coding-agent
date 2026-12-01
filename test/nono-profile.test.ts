@@ -26,7 +26,7 @@ type Profile = {
 	security?: { capability_elevation?: boolean };
 	groups?: { include?: NameEntry[]; exclude?: string[] };
 	filesystem?: Record<string, PathEntry[] | undefined>;
-	platform_overrides?: Record<string, { filesystem?: Record<string, PathEntry[] | undefined>; command_policies?: CommandPolicies }>;
+	platform_overrides?: Record<string, { filesystem?: Record<string, PathEntry[] | undefined>; command_policies?: CommandPolicies; unsafe_macos_seatbelt_rules?: string[] }>;
 	unsafe_macos_seatbelt_rules?: string[];
 	environment?: { deny_vars?: string[]; case_insensitive_vars?: boolean; set_vars?: Record<string, string> };
 	network?: Record<string, unknown>;
@@ -207,7 +207,12 @@ function dockerSandbox(policies: CommandPolicies | undefined): CommandSandbox {
 function seatbeltRegex(rule: string): RegExp {
 	const m = rule.match(/\(regex #"(.*)"\)\)$/);
 	if (!m) throw new Error(`no regex in rule: ${rule}`);
-	return new RegExp(m[1]);
+	const pattern = m[1] as string;
+	// Seatbelt's engine honors ICU-style inline flags like (?i); JavaScript needs the
+	// constructor flag instead, so a leading inline flag becomes the RegExp flag.
+	const inline = /^\(\?([a-z])\)/.exec(pattern);
+	if (inline) return new RegExp(pattern.slice(inline[0].length), inline[1]);
+	return new RegExp(pattern);
 }
 
 describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
@@ -471,23 +476,33 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		for (const p of ["/p/.env", "/p/.env.local", "/p/.env.example.local"]) expect(allowRx.test(p)).toBe(false);
 	});
 
-	// The ledger is the gate's trust store (AC17): bash writes happen outside tool_call reach,
-	// so the sandbox profile must deny them. Reads are denied too — the gate reports verdicts
-	// to the model, bash never needs the file (spec accepts that).
-	it("denies the skill-audit ledger read and write (AC17, macOS seatbelt + filesystem.deny)", () => {
+	// The ledger folder is the gate's trust store (AC17, review F2): sandboxed bash writes
+	// reach it without a tool_call, so the seatbelt profile must deny writes into the whole
+	// `.pi/skill-audit` folder, case-insensitively (an APFS forge spells it `Skill-Audit`).
+	// Write-only (F9): git needs to read the ledger to commit it, and reading does no harm.
+	it("denies writes into .pi/skill-audit case-insensitively, and reads stay open (AC17, F2, F9)", () => {
 		const profile = loadProfile();
-		const ledger = (profile.unsafe_macos_seatbelt_rules ?? []).find((r) => r.includes("skill-audit"));
-		expect(ledger).toBeDefined();
-		const rule = ledger as string;
-		expect(rule).toContain("(deny file-read-data file-write*");
-		const rx = seatbeltRegex(rule);
-		for (const p of ["/p/.pi/skill-audit/ledger.json", "/p/sub/.pi/skill-audit/ledger.json"]) expect(rx.test(p), p).toBe(true);
-		for (const p of ["/p/.pi/skill-audit/ledger.json.bak", "/p/.pi/skill-audit/other.json", "/p/x.pi/skill-audit/ledger.json"])
+		const rule = (profile.platform_overrides?.macos?.unsafe_macos_seatbelt_rules ?? []).find((r) => r.includes("skill-audit"));
+		expect(rule).toBeDefined();
+		// A seatbelt rule is macOS-only: it lives in the macos override, not the base list,
+		// so a Linux render never carries a (deny file-write* rule.
+		expect((profile.unsafe_macos_seatbelt_rules ?? []).join("\n")).not.toContain("skill-audit");
+		expect(rule as string).toContain("(deny file-write*");
+		expect(rule as string).not.toContain("file-read");
+		const rx = seatbeltRegex(rule as string);
+		for (const p of [
+			"/p/.pi/skill-audit/ledger.json",
+			"/p/.pi/skill-audit",
+			"/p/.pi/Skill-Audit/ledger.json",
+			"/p/sub/.pi/skill-audit/other.json",
+			"/p/sub/.pi/SKILL-AUDIT/ledger.json.lock",
+		]) expect(rx.test(p), p).toBe(true);
+		for (const p of ["/p/.pi/skill-auditx", "/p/.pi/skill-audit.json", "/p/x.pi/skill-audit/ledger.json", "/p/.pi/env-audit/ledger.json"])
 			expect(rx.test(p), p).toBe(false);
-		// Linux entry (spec OQ5): schema-accepted per nono profile guide "Denying specific
-		// project files"; runtime effect unverified on Linux — Landlock cannot deny a child
-		// of the granted workdir without supervised mode, which this profile keeps off.
-		expect((profile.filesystem?.deny ?? []).map(entryPath)).toContain("$WORKDIR/.pi/skill-audit/ledger.json");
+		// Linux (OQ5): filesystem.deny cannot be write-only (Landlock is allow-only; nono
+		// refuses deny-within-grant as a hard error), so no Linux deny entry exists — reads
+		// must stay allowed there too, and the gate's own token rule blocks writes.
+		expect((profile.filesystem?.deny ?? []).map(entryPath).join("\n")).not.toContain("skill-audit");
 	});
 
 	it("strips secret-named variables but keeps the cmux variables workers need", () => {

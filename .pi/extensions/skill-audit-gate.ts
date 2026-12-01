@@ -14,7 +14,7 @@ import {
 	bashCommandReason,
 	createGateCache,
 	endAuditTurn,
-	isLedgerPath,
+	isProtectedAuditPath,
 	loadGateState,
 	verifyPath,
 	verifySkillByName,
@@ -25,6 +25,7 @@ import {
 const SKILL_AUDIT_GATE_REGISTERED = Symbol.for("pi.extensions.skill-audit-gate.registered");
 const FILE_TOOLS = new Set(["read", "grep", "find", "ls", "write", "edit"]);
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const WRITE_TOOLS = new Set(["write", "edit"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
 
 function toolPathInput(toolName: string, input: Record<string, unknown>): string | undefined {
@@ -137,11 +138,12 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 			if (inputPath === undefined) return undefined;
 			const state = stateFor(ctx);
 			const resolved = resolveInputPath(inputPath, ctx.cwd);
-			if (isLedgerPath(state, resolved)) {
-				// AC10: only /skill-import writes the ledger, behind the human dialog.
+			if (WRITE_TOOLS.has(event.toolName) && isProtectedAuditPath(state, resolved)) {
+				// AC10, review F2: the whole audit folder is the trust store — only /skill-import
+				// writes it, behind the human dialog. Reads stay open (F9: reading does no harm).
 				return {
 					block: true,
-					reason: `skill-audit-gate: ${resolved} is the skill-audit ledger; only /skill-import writes it`,
+					reason: `skill-audit-gate: ${resolved} is inside the skill-audit trust folder; only /skill-import writes it`,
 				};
 			}
 			if (READ_TOOLS.has(event.toolName) && auditTurnActive(ctx.sessionManager)) {
