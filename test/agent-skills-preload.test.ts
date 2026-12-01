@@ -6,8 +6,8 @@ import { parse } from "yaml";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const projectAgentsDir = path.join(repoRoot, ".pi", "agents");
-const globalAgentsDir = path.join(os.homedir(), ".pi", "agent", "agents");
 const agentRunnerPath = path.join(repoRoot, ".pi", "npm", "node_modules", "@tintinweb", "pi-subagents", "dist", "agent-runner.js");
+const customAgentsPath = path.join(repoRoot, ".pi", "npm", "node_modules", "@tintinweb", "pi-subagents", "dist", "custom-agents.js");
 
 // pi-subagents discovers custom agents as top-level *.md files per root
 // (dist/custom-agents.js:75); support folders like agents/copywriter/ are not scanned.
@@ -30,6 +30,21 @@ function agentFiles(dir: string): { file: string; text: string }[] {
 function frontmatter(text: string): Record<string, unknown> {
 	const raw = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/)?.[1];
 	return raw === undefined ? {} : ((parse(raw) ?? {}) as Record<string, unknown>);
+}
+
+// pi-subagents reads agent definitions from four roots (dist/custom-agents.js:49-51):
+// <cwd>/.pi/agents (project), <cwd>/.agents/agents (shared .agents workspace), and
+// getAgentDir()/agents (default ~/.pi/agent/agents) at user level. The user-level
+// `.agents` form mirrors Pi's own ~/.agents/skills root (package-manager.js:2182);
+// both user roots are scanned with absence and EPERM tolerated (inside the Pi sandbox
+// ~/.pi reads fail), so a per-machine copy cannot preload skills unnoticed.
+function scanAgentRoots(projectRoot: string, home = os.homedir()): { file: string; text: string }[] {
+	return [
+		path.join(projectRoot, ".pi", "agents"),
+		path.join(projectRoot, ".agents", "agents"),
+		path.join(home, ".pi", "agent", "agents"),
+		path.join(home, ".agents", "agents"),
+	].flatMap((dir) => agentFiles(dir));
 }
 
 // `skills: [names]` is the one subagent path no extension can hook: the package's own
@@ -77,14 +92,44 @@ describe("agent-skills-preload", () => {
 		expect(listFormSkills(agentFiles(dir))).toEqual([]);
 	});
 
-	it("no agent file in .pi/agents or ~/.pi/agent/agents preloads skills (AC14)", () => {
+	it("no agent file in any agent root preloads skills (AC14)", () => {
 		const project = agentFiles(projectAgentsDir);
 		// A scan that saw no files would pass vacuously; .pi/agents is git-tracked.
 		expect(project.map((f) => path.basename(f.file))).toEqual(
 			expect.arrayContaining(["copywriter.md", "generic-readonly.md", "generic-worker.md"]),
 		);
-		expect(listFormSkills(project)).toEqual([]);
-		expect(listFormSkills(agentFiles(globalAgentsDir))).toEqual([]);
+		expect(listFormSkills(scanAgentRoots(repoRoot))).toEqual([]);
+	});
+
+	it("scans the .agents/agents workspace root and the user-level roots (fixture)", () => {
+		const projectRoot = fixtureDir({});
+		const home = fixtureDir({});
+		const write = (root: string, dir: string, name: string, text: string) => {
+			const target = path.join(root, dir, name);
+			fs.mkdirSync(path.dirname(target), { recursive: true });
+			fs.writeFileSync(target, text);
+		};
+		write(projectRoot, ".pi/agents", "clean.md", "---\ndescription: d\nskills: false\n---\nbody\n");
+		write(projectRoot, ".agents/agents", "inline.md", "---\ndescription: d\nskills: [code-review]\n---\nbody\n");
+		write(home, ".pi/agent/agents", "clean.md", "---\ndescription: d\nskills: false\n---\nbody\n");
+		write(home, ".agents/agents", "user.md", "---\ndescription: d\nskills:\n  - tdd\n---\nbody\n");
+
+		const flagged = listFormSkills(scanAgentRoots(projectRoot, home));
+
+		// A root the scan missed would leave its file unflagged; the clean files prove
+		// the flags come from the right roots, not from any file anywhere.
+		expect(flagged).toHaveLength(2);
+		expect(flagged.join("\n")).toContain(path.join(".agents", "agents", "inline.md"));
+		expect(flagged.join("\n")).toContain(path.join(".agents", "agents", "user.md"));
+		expect(flagged.join("\n")).not.toContain("clean.md");
+	});
+
+	it("installed pi-subagents loads .agents/agents as a workspace root", () => {
+		const src = fs.readFileSync(customAgentsPath, "utf8");
+		// custom-agents.js:50 — the shared .agents/agents workspace, read from the cwd.
+		expect(src).toContain('join(cwd, ".agents", "agents")');
+		// custom-agents.js:49 — the user-level root (getAgentDir()/agents).
+		expect(src).toContain("join(getAgentDir(), \"agents\")");
 	});
 
 	it("installed pi-subagents still maps isolated: true to no extensions and no skills", () => {
