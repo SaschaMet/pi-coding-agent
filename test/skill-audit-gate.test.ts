@@ -20,6 +20,7 @@ import {
 	verifyPath,
 	verifySkill,
 	verifySkillByName,
+	verifyLoadedSkillFile,
 	writeLedgerAtomic,
 	type GateState,
 	type LedgerEntry,
@@ -129,6 +130,15 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 			expect(state.error).toContain(missing);
 			expect(state.error).toContain("/skill-import");
 		}
+	});
+
+	it("verifyLoadedSkillFile: outside every root is not ok (F4)", () => {
+		const rogueDir = path.join(base, "elsewhere", "rogue");
+		makeSkill(rogueDir, "rogue");
+		const verdict = verifyLoadedSkillFile(freshState(), path.join(rogueDir, "SKILL.md"));
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("outside");
+		expect(verifyLoadedSkillFile(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
 	});
 
 	it("isProtectedAuditPath: both audit folders, any file in them, any case on darwin (F2)", () => {
@@ -587,6 +597,19 @@ describe("skill-audit-gate prompt filter (step 3)", () => {
 		const event = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx);
 		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
 		expect(notifications).toEqual([]);
+	});
+
+	it("F4: a skill whose file is outside every known root is dropped", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		// Pi also loads skills from settings paths, --skill, and resources_discover — none
+		// of them sits under a root the gate can audit.
+		const rogueDir = path.join(base, "elsewhere", "rogue");
+		makeSkill(rogueDir, "rogue");
+		const rogue = { ...skillObject("rogue"), filePath: path.join(rogueDir, "SKILL.md"), baseDir: rogueDir };
+		const event = await emitStart(pi, [skillObject("audited"), rogue], ctx);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
+		expect(notifications[0]!.message).toContain("rogue");
 	});
 
 	it("custom (non-user) agent starts are filtered too", async () => {

@@ -17,6 +17,7 @@ import { NAME_PATTERN } from "./lib/skill-import.ts";
 	isProtectedAuditPath,
 	loadGateState,
 	verifyAncestorPath,
+	verifyLoadedSkillFile,
 	verifyPath,
 	verifySkillByName,
 	type GateState,
@@ -81,7 +82,9 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 			const blocked: string[] = [];
 			let ledgerFailure: VerifyResult | undefined;
 			for (const skill of event.systemPromptOptions.skills) {
-				const verdict = verifyPath(state, skill.filePath);
+				// F4: skills outside every root (settings paths, git packages, --skill) are
+				// dropped — they can never be audited where they sit.
+				const verdict = verifyLoadedSkillFile(state, skill.filePath);
 				if (verdict.ok) keep.push(skill);
 				else {
 					blocked.push(skill.name);

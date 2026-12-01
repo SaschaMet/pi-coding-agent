@@ -684,6 +684,23 @@ export function verifyAncestorPath(state: GateState, resolved: string): VerifyRe
 	return { ok: true };
 }
 
+/**
+ * The verdict for one loaded skill file (the prompt filter and `/skill:` expansion):
+ * a skill Pi loaded from outside every audited root — settings `skills:` paths, git
+ * packages, `--skill`, `resources_discover` — cannot be audited there, so it is not ok
+ * (review F4; default deny).
+ */
+export function verifyLoadedSkillFile(state: GateState, filePath: string): VerifyResult {
+	const cls = classifyInState(state, resolveInputPath(filePath, state.repoRoot));
+	if (cls.kind === "outside") {
+		return {
+			ok: false,
+			reason: `skill file ${filePath} sits outside every audited skill root; move it under a root and run ${STANDALONE_PLACES[0]}`,
+		};
+	}
+	return verifyPath(state, filePath);
+}
+
 /** Spec entry point: the verdict for one installed skill folder. Never throws. */
 export function verifySkill(state: GateState, skillDir: string): VerifyResult {
 	return verifyPath(state, skillDir);
