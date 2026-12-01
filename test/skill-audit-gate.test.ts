@@ -260,7 +260,7 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		]) expect(isAgentDefinitionFile(state, real(file)), file).toBe(false);
 	});
 
-	it("isProtectedAuditPath: both audit folders, any file in them, any case on darwin (F2)", () => {
+	it("isProtectedAuditPath: both audit folders, any file in them, any case on darwin (F2, M4)", () => {
 		const state = freshState();
 		expect(isProtectedAuditPath(state, projectLedgerPath(repo))).toBe(true);
 		expect(isProtectedAuditPath(state, globalLedgerPath(agentDir))).toBe(true);
@@ -271,11 +271,17 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 			path.join(repo, ".PI", "SKILL-AUDIT", "x"),
 			path.join(agentDir, "skill-audit", "anything"),
 			path.join(agentDir, "Skill-Audit", "ledger.json"),
+			path.join(agentDir, "skill-import.json"),
+			path.join(agentDir, "Skill-Import.json"),
 		]) expect(isProtectedAuditPath(state, p), p).toBe(true);
 		for (const p of [
 			path.join(repo, ".pi", "skills", "audited", "SKILL.md"),
 			path.join(repo, ".pi", "skill-auditx"),
 			path.join(repo, ".pi", "skill-audit.json"),
+			path.join(repo, "skill-import.json"),
+			path.join(agentDir, "skill-import"),
+			path.join(agentDir, "skill-import.json.bak"),
+			path.join(agentDir, "skills"),
 		]) expect(isProtectedAuditPath(state, p), p).toBe(false);
 	});
 
@@ -1032,6 +1038,14 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		// Reading the ledger does no harm (F9): verdicts are reported to the model anyway.
 		const readLedger = await toolCall(pi, "read", { path: projectLedgerPath(repo) }, ctx);
 		expect(readLedger).toBeUndefined();
+		// M4: skill-import.json decides which ledger counts — a write that rewrites it
+		// can promote a repo's own forged ledger, so it is protected like the folder.
+		const configWrite = await toolCall(pi, "write", { path: path.join(agentDir, "skill-import.json"), content: "{\"libraryRepo\":\"/tmp\"}" }, ctx);
+		expect(configWrite?.block).toBe(true);
+		const configBash = await toolCall(pi, "bash", { command: `cat > ${path.join(agentDir, "skill-import.json")}` }, ctx);
+		expect(configBash?.block).toBe(true);
+		const configRead = await toolCall(pi, "read", { path: path.join(agentDir, "skill-import.json") }, ctx);
+		expect(configRead).toBeUndefined();
 	});
 
 	it("ledger is a directory: fail closed (AC2)", async () => {

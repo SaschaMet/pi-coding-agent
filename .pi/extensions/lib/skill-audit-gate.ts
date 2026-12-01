@@ -930,10 +930,12 @@ function isWithinFolder(p: string, folder: string): boolean {
 }
 
 /**
- * The whole `.pi/skill-audit/` folder (project) and `<agentDir>/skill-audit/` are the
- * trust store: write/edit and bash tokens into them are refused (AC10). Compared
- * case-insensitively on darwin/win32 so an uncreated `Skill-Audit` spelling cannot
- * slip past resolution; reads stay open (F9 — reading does no harm, git needs it).
+ * The whole `.pi/skill-audit/` folder (project), `<agentDir>/skill-audit/`, and
+ * `<agentDir>/skill-import.json` are the trust store: write/edit and bash tokens into
+ * them are refused (AC10). Compared case-insensitively on darwin/win32 so an
+ * uncreated `Skill-Audit` spelling cannot slip past resolution; reads stay open
+ * (F9 — reading does no harm, git needs it). The config file is part of the store
+ * (review 2 M4): rewriting `libraryRepo` promotes a repo's own forged ledger.
  */
 export function isProtectedAuditPath(state: GateState, p: string): boolean {
 	const resolved = resolveInputPath(p, state.repoRoot);
@@ -943,7 +945,10 @@ export function isProtectedAuditPath(state: GateState, p: string): boolean {
 		resolvePathWithRealAncestor(path.join(state.repoRoot, LEDGER_DIR)),
 		resolvePathWithRealAncestor(path.join(state.agentDir, "skill-audit")),
 	];
-	return folders.some((folder) => isWithinFolder(resolved, folder));
+	const within = folders.some((folder) => isWithinFolder(resolved, folder));
+	if (within) return true;
+	const config = resolvePathWithRealAncestor(path.join(state.agentDir, "skill-import.json"));
+	return compareSegment(resolved) === compareSegment(config);
 }
 
 // --- Bash token rule (AC8) ------------------------------------------------------
