@@ -3,7 +3,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-	expandHomePath,
 	isWithinRoot,
 	resolveInputPath,
 	resolvePathWithRealAncestor,
@@ -582,6 +581,31 @@ function verifyStandalone(state: GateState, root: SkillRoot, file: string): Veri
 	return { ok: true };
 }
 
+/**
+ * A read into a skill root itself reaches every child folder (grep/find recurse), so the
+ * root passes only while every direct child skill is verified (fail closed).
+ */
+function verifyRootChildren(state: GateState, root: SkillRoot): VerifyResult {
+	let names: string[];
+	try {
+		names = fs.readdirSync(root.root);
+	} catch {
+		return { ok: true };
+	}
+	for (const name of names) {
+		if (name === SKILL_FILE) continue;
+		const child = path.join(root.root, name);
+		if (isDirectory(child)) {
+			const verdict = verifyFolder(state, root, child);
+			if (!verdict.ok) return verdict;
+		} else if (root.scanned && name.endsWith(".md")) {
+			const verdict = verifyStandalone(state, root, child);
+			if (!verdict.ok) return verdict;
+		}
+	}
+	return { ok: true };
+}
+
 /** Spec entry point: the verdict for one installed skill folder. Never throws. */
 export function verifySkill(state: GateState, skillDir: string): VerifyResult {
 	return verifyPath(state, skillDir);
@@ -595,6 +619,7 @@ export function verifyPath(state: GateState, p: string): VerifyResult {
 	const cls = classifyInState(state, resolveInputPath(p, state.repoRoot));
 	if (cls.kind === "skill-folder") return verifyFolder(state, cls.root, cls.skillDir);
 	if (cls.kind === "standalone-skill") return verifyStandalone(state, cls.root, cls.file);
+	if (cls.kind === "root-dir") return verifyRootChildren(state, cls.root);
 	return { ok: true };
 }
 
@@ -693,20 +718,22 @@ function stripShellNoise(token: string): string {
 }
 
 /**
- * One bash command, one verdict: any token carrying a skill-root marker must resolve to a
- * verified skill folder, a root-level entry, or the root itself. Globs and tokens that
- * resolve outside every root fail closed; the ledger is untouchable from bash.
+ * One bash command, one verdict. Every token is resolved against the session cwd and
+ * classified, so paths reach the gate through symlinks or a custom agent dir even without
+ * a literal marker. Markers still decide the two fail-closed rules: a glob that names a
+ * skill root cannot be resolved, and a marker token that escapes every root is refused.
+ * The ledger is untouchable from bash (AC10).
  */
 export function bashCommandReason(state: GateState, command: string): string | undefined {
 	for (const rawToken of tokenizeCommand(command)) {
 		const token = toPosix(rawToken);
-		if (!SKILL_ROOT_MARKERS.some((marker) => token.includes(marker))) continue;
-		if (/[*?[]/.test(token)) {
+		const hasMarker = SKILL_ROOT_MARKERS.some((marker) => token.includes(marker));
+		if (hasMarker && /[*?[]/.test(token)) {
 			return `bash token '${rawToken}' matches a skill root but is a glob; unresolved globs fail closed; run ${STANDALONE_PLACES[0]}`;
 		}
 		const cleaned = stripShellNoise(token);
 		if (cleaned === "") continue;
-		const resolved = resolveInputPath(expandHomePath(cleaned), state.repoRoot);
+		const resolved = resolveInputPath(cleaned, state.repoRoot);
 		if (isLedgerPath(state, resolved)) {
 			return `bash token '${rawToken}' targets the skill-audit ledger; the ledger is written by ${STANDALONE_PLACES[0]} only`;
 		}
@@ -717,10 +744,13 @@ export function bashCommandReason(state: GateState, command: string): string | u
 		} else if (cls.kind === "standalone-skill") {
 			const verdict = verifyStandalone(state, cls.root, cls.file);
 			if (!verdict.ok) return verdict.reason;
-		} else if (cls.kind === "outside") {
+		} else if (cls.kind === "root-dir") {
+			const verdict = verifyRootChildren(state, cls.root);
+			if (!verdict.ok) return verdict.reason;
+		} else if (cls.kind === "outside" && hasMarker) {
 			return `bash token '${rawToken}' names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
 		}
-		// root-dir and root-level-file: metadata only, not blocked (AC7).
+		// root-level-file: metadata only, not blocked (AC7).
 	}
 	return undefined;
 }

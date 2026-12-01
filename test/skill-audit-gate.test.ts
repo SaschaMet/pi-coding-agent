@@ -14,13 +14,13 @@ import {
 	loadGateState,
 	loadLedger,
 	projectLedgerPath,
+	tokenizeCommand,
 	verifyPath,
 	verifySkill,
 	verifySkillByName,
 	writeLedgerAtomic,
 	type GateState,
 	type LedgerEntry,
-	type VerifyResult,
 } from "../.pi/extensions/lib/skill-audit-gate.ts";
 import { createFakePi, type FakePi } from "./helpers/fake-pi.ts";
 
@@ -269,7 +269,10 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(cls.kind).toBe("root-level-file");
 		const state = freshState();
 		expect(verifyPath(state, agentsMd).ok).toBe(true);
-		expect(verifyPath(state, path.join(repo, ".pi", "skills")).ok).toBe(true);
+		// The library root holds no skill folders, so listing it is metadata only.
+		expect(verifyPath(state, path.join(repo, ".pi", "skill-library")).ok).toBe(true);
+		// The skills root holds an unverified folder, so a read into the root fails closed.
+		expect(verifyPath(state, path.join(repo, ".pi", "skills")).ok).toBe(false);
 	});
 
 	it("classifyPath: root-level .md in a scanned root is a standalone skill hashed as one file", () => {
@@ -516,5 +519,218 @@ describe("skill-audit-gate prompt filter (step 3)", () => {
 		};
 		for (const handler of pi.handlers.get("before_agent_start") ?? []) await handler(event, ctx);
 		expect(event.systemPromptOptions.skills).toEqual([]);
+	});
+});
+
+// --- Step 4: tool vetoes --------------------------------------------------------
+
+async function toolCall(
+	pi: FakePi,
+	toolName: string,
+	input: Record<string, unknown>,
+	ctx: Record<string, unknown>,
+): Promise<{ block?: boolean; reason?: string } | undefined> {
+	const results = await emitEvent(pi, "tool_call", { type: "tool_call", toolCallId: "t1", toolName, input }, ctx);
+	return results[0] as { block?: boolean; reason?: string } | undefined;
+}
+
+describe("skill-audit-gate tool vetoes (step 4)", () => {
+	it("tool_call: read blocks unaudited, allows audited (AC5)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const blocked = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("/skill-import");
+		const allowed = await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx);
+		expect(allowed).toBeUndefined();
+	});
+
+	it("tool_call: grep, find and ls block unaudited paths (AC5, AC6)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const toolName of ["grep", "find", "ls"]) {
+			const blocked = await toolCall(pi, toolName, { path: unauditedDir }, ctx);
+			expect(blocked?.block, toolName).toBe(true);
+			expect(blocked?.reason).toContain("/skill-import");
+		}
+	});
+
+	it("tool_call: every root is blocked (AC6)", async () => {
+		const globalSkill = makeSkill(path.join(agentDir, "skills", "gs"), "gs");
+		const globalLib = makeSkill(path.join(agentDir, "skill-library", "gl"), "gl");
+		const projectLib = makeSkill(path.join(repo, ".pi", "skill-library", "pl"), "pl");
+		const agentsSkill = makeSkill(path.join(repo, ".agents", "skills", "as"), "as");
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "pkgx");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "pkgx", version: "1.0.0", pi: { skills: ["./skills"] } }));
+		const pkgSkill = makeSkill(path.join(pkgDir, "skills", "ps"), "ps");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		// The ~/.agents/skills root needs the real homedir, so it is covered lib-side with an
+		// injected home ("verifyPath: every root is enforced").
+		for (const dir of [globalSkill, globalLib, projectLib, agentsSkill, pkgSkill, unauditedDir]) {
+			const blocked = await toolCall(pi, "read", { path: path.join(dir, "SKILL.md") }, ctx);
+			expect(blocked?.block, dir).toBe(true);
+		}
+		const allowed = await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx);
+		expect(allowed).toBeUndefined();
+	});
+
+	it("tool_call: root-level non-skill file is not blocked (AC7)", async () => {
+		const agentsMd = path.join(repo, ".pi", "skill-library", "AGENTS.md");
+		write(agentsMd, "# library index\n");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "read", { path: agentsMd }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "ls", { path: path.join(repo, ".pi", "skill-library") }, ctx)).toBeUndefined();
+		// The skills root holds the unverified skill, so even a listing fails closed.
+		const rootListing = await toolCall(pi, "ls", { path: path.join(repo, ".pi", "skills") }, ctx);
+		expect(rootListing?.block).toBe(true);
+	});
+
+	it("mid-session edit caught on next read (AC3)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx)).toBeUndefined();
+		fs.appendFileSync(path.join(auditedDir, "references", "a.md"), "tampered\n");
+		const blocked = await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("hash mismatch");
+	});
+
+	it("bash token blocks on mention, in every spelling (AC8)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		makeSkill(path.join(agentDir, "skill-library", "glob"), "glob");
+		const commands = [
+			`cat ${unauditedDir}/SKILL.md`,
+			"cat .pi/skills/unaudited/SKILL.md",
+			'bash -c "cat .pi/skills/unaudited/references/a.md"',
+			"cd .pi/skills/unaudited && cat SKILL.md",
+			"echo payload >.pi/skills/unaudited/SKILL.md",
+			`grep pattern ${path.join(agentDir, "skill-library")}`,
+		];
+		for (const command of commands) {
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block, command).toBe(true);
+			expect(blocked?.reason).toContain("/skill-import");
+		}
+	});
+
+	it("bash glob and root-escaping tokens fail closed (AC8)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const glob = await toolCall(pi, "bash", { command: "cat .pi/skills/*/SKILL.md" }, ctx);
+		expect(glob?.block).toBe(true);
+		const escape = await toolCall(pi, "bash", { command: "cat .pi/skills/../../outside" }, ctx);
+		expect(escape?.block).toBe(true);
+	});
+
+	it("bash without skill-root markers passes (AC8)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const command of ["npm test", "ls src", "cat package.json", "git status"]) {
+			expect(await toolCall(pi, "bash", { command }, ctx), command).toBeUndefined();
+		}
+	});
+
+	it("bash token into an audited skill and into root-level metadata passes", async () => {
+		const agentsMd = path.join(repo, ".pi", "skill-library", "AGENTS.md");
+		write(agentsMd, "# library index\n");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "bash", { command: "cat .pi/skills/audited/SKILL.md" }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "bash", { command: `ls ${agentsMd}` }, ctx)).toBeUndefined();
+		// A root holding the unverified skill fails closed even for ls.
+		const rootLs = await toolCall(pi, "bash", { command: "ls .pi/skills" }, ctx);
+		expect(rootLs?.block).toBe(true);
+	});
+
+	it("write and edit into an unverified skill folder are blocked (AC9)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const writeResult = await toolCall(pi, "write", { path: path.join(unauditedDir, "new.md"), content: "x" }, ctx);
+		expect(writeResult?.block).toBe(true);
+		expect(writeResult?.reason).toContain("/skill-import");
+		const editResult = await toolCall(pi, "edit", { file_path: path.join(unauditedDir, "SKILL.md"), old_string: "a", new_string: "b" }, ctx);
+		expect(editResult?.block).toBe(true);
+		// A verified folder is writable (AC3 catches tampering on the next read instead).
+		const verifiedWrite = await toolCall(pi, "write", { path: path.join(auditedDir, "notes.md"), content: "x" }, ctx);
+		expect(verifiedWrite).toBeUndefined();
+	});
+
+	it("ledger write blocked for write, edit and bash (AC10, AC17)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const toolName of ["write", "edit"]) {
+			const result = await toolCall(pi, toolName, { path: projectLedgerPath(repo), content: "{}" }, ctx);
+			expect(result?.block, toolName).toBe(true);
+		}
+		const globalLedger = await toolCall(pi, "write", { path: globalLedgerPath(agentDir), content: "{}" }, ctx);
+		expect(globalLedger?.block).toBe(true);
+		const viaBash = await toolCall(pi, "bash", { command: "echo x > .pi/skill-audit/ledger.json" }, ctx);
+		expect(viaBash?.block).toBe(true);
+		const viaBashAbsolute = await toolCall(pi, "bash", { command: `cat ${projectLedgerPath(repo)}` }, ctx);
+		expect(viaBashAbsolute?.block).toBe(true);
+	});
+
+	it("ledger is a directory: fail closed (AC2)", async () => {
+		fs.rmSync(projectLedgerPath(repo));
+		fs.mkdirSync(projectLedgerPath(repo));
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const blocked = await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx);
+		expect(blocked?.block).toBe(true);
+	});
+
+	it("audit exemption allows audit reads, nothing else (AC11)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		auditExemption().active = true;
+		expect(await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "grep", { path: unauditedDir }, ctx)).toBeUndefined();
+		const stillBlockedWrite = await toolCall(pi, "write", { path: path.join(unauditedDir, "new.md") }, ctx);
+		expect(stillBlockedWrite?.block).toBe(true);
+		const stillBlockedBash = await toolCall(pi, "bash", { command: "cat .pi/skills/unaudited/SKILL.md" }, ctx);
+		expect(stillBlockedBash?.block).toBe(true);
+		const stillBlockedLedger = await toolCall(pi, "write", { path: projectLedgerPath(repo), content: "{}" }, ctx);
+		expect(stillBlockedLedger?.block).toBe(true);
+		auditExemption().active = false;
+		const blockedAgain = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx);
+		expect(blockedAgain?.block).toBe(true);
+	});
+
+	it("audit prompt activates the exemption, agent_settled ends it (AC11)", async () => {
+		const { buildAuditPrompt } = await import("../.pi/extensions/lib/skill-import.ts");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const auditPrompt = buildAuditPrompt("/tmp/staging-skill", "candidate", "a".repeat(64));
+		const event = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx, auditPrompt);
+		expect(event.systemPromptOptions.skills.length).toBe(2);
+		expect(auditExemption().active).toBe(true);
+		expect(await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx)).toBeUndefined();
+		await emitEvent(pi, "agent_settled", { type: "agent_settled", aborted: false }, ctx);
+		expect(auditExemption().active).toBe(false);
+		const blocked = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx);
+		expect(blocked?.block).toBe(true);
+	});
+
+	it("tools without path arguments and unknown tools pass", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "todowrite", { todos: [] }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "read", { offset: 1 }, ctx)).toBeUndefined();
+	});
+});
+
+describe("bash tokenization", () => {
+	it("splits on whitespace and strips quote pairs", () => {
+		expect(tokenizeCommand('bash -c "cat .pi/skills/b/SKILL.md"')).toEqual([
+			"bash",
+			"-c",
+			"cat",
+			".pi/skills/b/SKILL.md",
+		]);
+		// Whitespace splits inside quotes too: skill names cannot hold spaces (NAME_PATTERN).
+		expect(tokenizeCommand("echo  'a b'")).toEqual(["echo", "a", "b"]);
 	});
 });

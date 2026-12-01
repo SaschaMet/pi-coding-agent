@@ -3,11 +3,15 @@ import {
 	getAgentDir,
 	type ExtensionAPI,
 	type ExtensionContext,
+	type ToolCallEvent,
+	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
-import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
 import {
 	auditExemption,
+	bashCommandReason,
 	createGateCache,
+	isLedgerPath,
 	loadGateState,
 	looksLikeAuditPrompt,
 	verifyPath,
@@ -16,6 +20,19 @@ import {
 } from "./lib/skill-audit-gate.ts";
 
 const SKILL_AUDIT_GATE_REGISTERED = Symbol.for("pi.extensions.skill-audit-gate.registered");
+const FILE_TOOLS = new Set(["read", "grep", "find", "ls", "write", "edit"]);
+const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const SHELL_TOOLS = new Set(["bash", "powershell"]);
+
+function toolPathInput(toolName: string, input: Record<string, unknown>): string | undefined {
+	if (toolName === "read" || toolName === "write" || toolName === "edit") {
+		return firstNonEmptyString(input.path, input.file_path, input.filePath);
+	}
+	if (toolName === "grep" || toolName === "find" || toolName === "ls") {
+		return firstNonEmptyString(input.path, input.file_path, input.filePath) ?? ".";
+	}
+	return undefined;
+}
 
 export default function skillAuditGate(pi: ExtensionAPI): void {
 	if (isShadowedProjectCopy(import.meta.url)) return;
@@ -103,5 +120,41 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	pi.on("agent_settled", async () => {
 		// The audit turn ends with the run, whatever its outcome (AC11).
 		auditExemption().active = false;
+	});
+
+	pi.on("tool_call", async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
+		try {
+			if (SHELL_TOOLS.has(event.toolName)) {
+				const command = (event.input as { command?: unknown }).command;
+				if (typeof command !== "string" || command === "") return undefined;
+				const reason = bashCommandReason(stateFor(ctx), command);
+				return reason === undefined ? undefined : { block: true, reason: `skill-audit-gate: ${reason}` };
+			}
+			if (!FILE_TOOLS.has(event.toolName)) return undefined;
+			const inputPath = toolPathInput(event.toolName, event.input as Record<string, unknown>);
+			if (inputPath === undefined) return undefined;
+			const state = stateFor(ctx);
+			const resolved = resolveInputPath(inputPath, ctx.cwd);
+			if (isLedgerPath(state, resolved)) {
+				// AC10: only /skill-import writes the ledger, behind the human dialog.
+				return {
+					block: true,
+					reason: `skill-audit-gate: ${resolved} is the skill-audit ledger; only /skill-import writes it`,
+				};
+			}
+			if (READ_TOOLS.has(event.toolName) && auditExemption().active) {
+				// AC11: the audit turn reads skill folders with read-only tools.
+				return undefined;
+			}
+			const verdict: VerifyResult = verifyPath(state, inputPath);
+			if (!verdict.ok) return { block: true, reason: `skill-audit-gate: ${verdict.reason}` };
+			return undefined;
+		} catch (error) {
+			// Fail closed: an internal error blocks the call instead of crashing the session.
+			return {
+				block: true,
+				reason: `skill-audit-gate: internal error, failing closed: ${(error as Error).message}`,
+			};
+		}
 	});
 }
