@@ -38,10 +38,15 @@ The pi extension `cmux-status` runs `cmux set-status` only inside a live cmux te
 
 | Key | Text | Icon | Color | When |
 | --- | --- | --- | --- | --- |
-| `pi-<surface id>` | `idle` | `moon.zzz` | `#8e8e93` | Session start, agent end |
+| `pi-<surface id>` | `idle` | `moon.zzz` | `#8e8e93` | Session start; your typed input after `done` or `failed` |
 | `pi-<surface id>` | `working` | `sparkle` | `#ff9500` | Agent start, after a UI prompt closes during a run |
 | `pi-<surface id>` | `needs input` | `bell.fill` | `#ff3b30` | A UI prompt opens during a run (also flashes the pane and sends a notification) |
+| `pi-<surface id>` | `agents (N)` | `person.2.fill` | `#0a84ff` | Agent end, or a subagent event, while N subagents run |
+| `pi-<surface id>` | `done` | `checkmark.circle.fill` | `#34c759` | Agent end, or the last subagent's end, with none running and no failure since your last typed input |
+| `pi-<surface id>` | `failed` | `xmark.circle.fill` | `#ff3b30` | The last subagent ends after any subagent failed since your last typed input |
 | `pi-tabs` (per workspace) | tab titles joined with ` · ` | `rectangle.stack` | — | Session start and after `set_pane_title` when the text changed; every agent end, even unchanged |
+
+The `agents (N)` count comes from the `subagents:started` / `subagents:completed` / `subagents:failed` events that `@tintinweb/pi-subagents` announces on the extension event bus: it counts running (not queued) agents and resets on session start or reload. The subagent completion nudge arrives as extension-sourced input and so does not turn `done` or `failed` back into `idle`; only your typed input does.
 
 The state pill is re-asserted every 30 seconds while the session lives. A `set-status` write can fail with no error to react to — `pi.exec` resolves with a non-zero exit code on a timeout or CLI failure; it never rejects — so a lost write would stick until the next agent turn (observed: `working` on a pane that had been idle for minutes). The tick chains onto the extension's serialized call queue, so it cannot overtake a pending state change, and it stops before the shutdown clears.
 

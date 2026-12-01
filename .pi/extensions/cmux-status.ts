@@ -3,7 +3,10 @@
  *
  * Shows a per-pane state pill in the cmux sidebar: "idle" between runs,
  * "working" while the top-level agent loop is active, "needs input" (plus
- * flash and notification) while a UI prompt blocks the loop. A second,
+ * flash and notification) while a UI prompt blocks the loop; once a run ends,
+ * "agents (N)" while background subagents are still busy, then "done", or
+ * "failed" when one of them failed — a typed reply returns both to "idle".
+ * A second,
  * workspace-wide pill lists the workspace's tab names. Both pills are removed
  * on session shutdown; the state pill is also re-sent every 30 seconds, so a
  * lost set-status write (cmux busy, exec timeout) heals within one tick.
@@ -40,6 +43,8 @@ const TAB_SEPARATOR = " · ";
 const STATES = {
     working: ["working", "--icon", "sparkle", "--color", "#ff9500"],
     needsInput: ["needs input", "--icon", "bell.fill", "--color", "#ff3b30"],
+    done: ["done", "--icon", "checkmark.circle.fill", "--color", "#34c759"],
+    failed: ["failed", "--icon", "xmark.circle.fill", "--color", "#ff3b30"],
     idle: ["idle", "--icon", "moon.zzz", "--color", "#8e8e93"],
 } as const;
 
@@ -192,13 +197,17 @@ const staleStateKeys = (statusLines: string, treeJson: string, workspaceId: stri
         .filter((key): key is string => key !== undefined && !live.has(key.slice(3).toUpperCase()));
 };
 
-// The state last sent to cmux; undefined until the first setState call.
-let pillState: keyof typeof STATES | undefined;
+// The state args last sent to cmux; undefined until the first state write.
+// Full args rather than a STATES key: the "agents (N)" label carries its
+// count, and the reassert tick re-sends exactly what was last sent.
+let pillArgs: readonly string[] | undefined;
 
-const setState = (pi: ExtensionAPI, state: keyof typeof STATES): void => {
-    pillState = state;
-    runCmux(pi, ["set-status", stateKey(), ...STATES[state]]);
+const sendState = (pi: ExtensionAPI, args: readonly string[]): void => {
+    pillArgs = args;
+    runCmux(pi, ["set-status", stateKey(), ...args]);
 };
+
+const setState = (pi: ExtensionAPI, state: keyof typeof STATES): void => sendState(pi, STATES[state]);
 
 let reassertTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -211,7 +220,7 @@ const stopReassert = (): void => {
 const startReassert = (pi: ExtensionAPI): void => {
     stopReassert();
     reassertTimer = setInterval(() => {
-        if (pillState !== undefined) setState(pi, pillState);
+        if (pillArgs !== undefined) sendState(pi, pillArgs);
     }, REASSERT_MS);
 };
 
@@ -226,6 +235,49 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
     guardPi[CMUX_STATUS_REGISTERED] = true;
 
     let agentRunning = false;
+    // Only the interactive session owns the pills: subagent child sessions
+    // bind this same extension in "print" mode and must never write them.
+    let uiActive = false;
+    // Background subagents outlive the main run; their ids drive the pill
+    // once it ends.
+    const runningSubagents = new Set<string>();
+    // Any subagent failure since the last typed input reddens the settled pill.
+    let sawFailure = false;
+
+    // The pill between runs: "agents (N)" while background work is in
+    // flight, else "done", or "failed" when any of it failed. During a run
+    // the working and needs-input states own the pill, so settle holds back.
+    const settle = (): void => {
+        if (!uiActive || agentRunning) return;
+        const args: readonly string[] =
+            runningSubagents.size > 0
+                ? [`agents (${runningSubagents.size})`, "--icon", "person.2.fill", "--color", "#0a84ff"]
+                : sawFailure
+                  ? STATES.failed
+                  : STATES.done;
+        // A repeated event with the same outcome must not re-send the pill;
+        // the reassert tick owns the re-send of the current state.
+        if (pillArgs?.[0] === args[0]) return;
+        sendState(pi, args);
+    };
+
+    // The subagent lifecycle events carry the agent's id; a payload without
+    // one counts nothing. A queued agent is not in flight, so the "created"
+    // announcement stays unlistened.
+    pi.events.on("subagents:started", (info) => {
+        const id = (info as { id?: string })?.id;
+        if (id) runningSubagents.add(id);
+        settle();
+    });
+    const onSubagentEnd = (failed: boolean) => (info: unknown): void => {
+        const id = (info as { id?: string })?.id;
+        if (id) runningSubagents.delete(id);
+        if (failed) sawFailure = true;
+        settle();
+    };
+    pi.events.on("subagents:completed", onSubagentEnd(false));
+    pi.events.on("subagents:failed", onSubagentEnd(true));
+
     // Last tab text sent, so an unchanged list costs no set-status call.
     let lastTabs = "";
     // An explicit set_pane_title beats the auto title from the session name.
@@ -325,6 +377,11 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
 
     pi.on("session_start", (event, ctx) => {
         if (!active(ctx)) return;
+        uiActive = true;
+        // A fresh bind starts the pill over: agents and failures tracked by
+        // the previous bind must not leak into this one.
+        runningSubagents.clear();
+        sawFailure = false;
         setState(pi, "idle");
         startReassert(pi);
         refreshTabs();
@@ -378,7 +435,18 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
 
     // Extension-sent text (debug traces, warnings) must not set the ticket.
     pi.on("input", (event, ctx) => {
-        if (!active(ctx) || event.source === "extension" || promptTicket) return;
+        if (!active(ctx)) return;
+        // A typed reply says the reader has caught up: the finished pills step
+        // back to idle and a failure stops counting. The subagent completion
+        // nudge is extension-sourced and must not clear them.
+        if (event.source !== "extension") {
+            if (pillArgs?.[0] === "done" || pillArgs?.[0] === "failed") setState(pi, "idle");
+            // "Failed" flags a failure since the last typed reply, so the
+            // reset must land while subagents still run, not only on the
+            // settled pill.
+            sawFailure = false;
+        }
+        if (event.source === "extension" || promptTicket) return;
         if (typeof event.text !== "string") return;
         // The first ID sticks: a later "like ABC-99" must not relabel the tab.
         promptTicket = findTicket(event.text);
@@ -394,13 +462,19 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
     pi.on("agent_end", (_event, ctx) => {
         if (!active(ctx)) return;
         agentRunning = false;
-        setState(pi, "idle");
+        settle();
         refreshTabs(true);
     });
 
     pi.on("session_shutdown", async (_event, ctx) => {
+        // A print-mode child session shares this module and shuts down long
+        // after it ends; its late shutdown must not stop the pill owner's
+        // reassert loop or wipe the owner's last state.
+        if (!uiActive) return;
         stopReassert();
-        pillState = undefined;
+        pillArgs = undefined;
+        // Past the shutdown no state is current: the pills were just cleared.
+        uiActive = false;
         if (!active(ctx)) return;
         runCmux(pi, ["clear-status", stateKey()]);
         const workspaceId = process.env.CMUX_WORKSPACE_ID;
