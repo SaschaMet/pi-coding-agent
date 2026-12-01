@@ -4,7 +4,7 @@ Local work contract for `.pi/extensions/`. Parent contracts above still bind; th
 
 ## Purpose
 
-PI extensions for quality and safety at the tool layer: session-end quality warnings, read/write path-boundary guards, model whitelist, subagent delegation policy, and subagent rules injection. Fail-safe: when in doubt, block.
+PI extensions for quality and safety at the tool layer: session-end quality warnings, read/write path-boundary guards, subagent delegation policy, and subagent rules injection. Fail-safe: when in doubt, block.
 
 ## Ownership
 
@@ -52,7 +52,7 @@ PI extensions for quality and safety at the tool layer: session-end quality warn
 
 - Canonical style references: `lib/gate-checks.ts` and `lib/spec-scope.ts` for the check/parse patterns.
 - Use `createFakePi` from `test/helpers/fake-pi.ts` when adding extension tests.
-- Model whitelist + delegation policy register via `Symbol.for` keys to stay idempotent — keep the dedup guards.
+- Delegation policy registers via a `Symbol.for` key to stay idempotent — keep the dedup guards.
 
 ## Reference
 

@@ -4,7 +4,7 @@
     "defaultModel": "grunt",
     "enabledModels": [
         "zai/glm-5.[3-9]*",
-        "claude-bridge/*",
+        "claude-bridge/claude-*-5-[2-9]*",
         "iqRouter/*"
     ],
     "packages": [

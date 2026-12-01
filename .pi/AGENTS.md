@@ -8,7 +8,7 @@ The project-local PI config tree — the source of truth for the global PI runti
 
 ## Ownership
 
-- `.pi/settings.json` — local PI settings (tool-layer `ignorePatterns`, etc.).
+- `.pi/settings.json` — local PI settings (default model, enabled models, packages, extensions, theme).
 - `.pi/SYSTEM.md` — durable agent rules (single origin; referenced by root `AGENTS.md`). Copied to `~/.claude/CLAUDE.md` on sync.
 - `.pi/agents/` — subagent role definitions (`generic-readonly`, `generic-worker`, `copywriter`) for `@tintinweb/pi-subagents`. `copywriter` runs isolated because it writes German customer copy and must not load the engineering rules; its voice rules and Voice Gate live in `.pi/agents/copywriter/`.
 - `.pi/skills/` — project-local skills (`create-spec`, `code-review`, `graphify`, `obsidian-search`, `eli5`, …).
