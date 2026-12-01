@@ -1043,6 +1043,38 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		});
 	});
 
+	it("F9: bash tokens under npm/node_modules that are outside every root pass", async () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "@tintinweb", "pi-subagents", "dist");
+		write(path.join(pkgDir, "agent-runner.js"), "code\n");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		// Not inside a package skills/ folder: package-patch reviews and workflow authoring
+		// need to read package dist files.
+		const file = await toolCall(pi, "bash", { command: "grep -n x .pi/npm/node_modules/@tintinweb/pi-subagents/dist/agent-runner.js" }, ctx);
+		expect(file).toBeUndefined();
+		const direct = await toolCall(pi, "bash", { command: "cat .pi/npm/node_modules/x.js" }, ctx);
+		expect(direct).toBeUndefined();
+		// The marker still fails closed for globs and skill-dir escapes.
+		const glob = await toolCall(pi, "bash", { command: "cat .pi/npm/node_modules/*/skills/*/SKILL.md" }, ctx);
+		expect(glob?.block).toBe(true);
+	});
+
+	it("F9: an ancestor of package skill roots below node_modules still verifies (F3)", async () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.0.0", pi: { skills: ["./skills"] } }));
+		makeSkill(path.join(pkgDir, "skills", "unaudited-pkg"), "unaudited-pkg");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const ancestor = await toolCall(pi, "bash", { command: "grep -rn x .pi/npm/node_modules/testpkg" }, ctx);
+		expect(ancestor?.block).toBe(true);
+		expect(ancestor?.reason).toContain("/skill-import");
+		writeProjectLedger([
+			entryFor("project-skills", "audited", auditedDir),
+			entryFor("package:testpkg@1.0.0", "unaudited-pkg", path.join(pkgDir, "skills", "unaudited-pkg")),
+		]);
+		expect(await toolCall(pi, "bash", { command: "grep -rn x .pi/npm/node_modules/testpkg" }, ctx)).toBeUndefined();
+	});
+
 	it("tools without path arguments and unknown tools pass", async () => {
 		const pi = registerGate();
 		const { ctx } = makeCtx();

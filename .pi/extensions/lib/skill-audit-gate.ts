@@ -829,6 +829,11 @@ const SKILL_ROOT_MARKERS = [
 	"npm/node_modules",
 ];
 
+// Review F9: a token under npm/node_modules that resolves outside every root is package
+// code (dist files, manifests) the package-patch workflow and reviews must read. The
+// marker still fails closed for globs; skill-dir markers keep the escape refusal.
+const ESCAPE_MARKERS = SKILL_ROOT_MARKERS.filter((marker) => marker !== "npm/node_modules");
+
 /** Splits on whitespace and strips quote pairs, so quoted paths still surface as tokens. */
 export function tokenizeCommand(command: string): string[] {
 	return command
@@ -875,9 +880,9 @@ export function bashCommandReason(state: GateState, command: string): string | u
 			const verdict = verifyRootChildren(state, cls.root);
 			if (!verdict.ok) return verdict.reason;
 		} else if (cls.kind === "outside") {
-			if (hasMarker) {
-				return `bash token '${rawToken}' names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
-			}
+		if (ESCAPE_MARKERS.some((marker) => token.includes(marker))) {
+			return `bash token '${rawToken}' names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
+		}
 			// F3: a token above skill roots lets recursive commands dump skill content.
 			const ancestor = verifyAncestorPath(state, resolved);
 			if (!ancestor.ok) return ancestor.reason;
