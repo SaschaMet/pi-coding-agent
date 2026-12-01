@@ -1062,7 +1062,16 @@ export function isProtectedAuditPath(state: GateState, p: string): boolean {
 		if (segments[i] === ".pi" && segments[i + 1] === "subagent-schedules") return true;
 	}
 	const config = resolvePathWithRealAncestor(path.join(state.agentDir, "skill-import.json"));
-	return compareSegment(resolved) === compareSegment(config);
+	if (compareSegment(resolved) === compareSegment(config)) return true;
+	// F3 (review 4): the unsandboxed write tool could forge a worktree registration —
+	// <libraryRepo>/.git/worktrees/<id>/{commondir,gitdir} — that the library-repo
+	// worktree check would then trust, so the library's `.git` is part of the store.
+	const imported = readConfig(state.agentDir);
+	if (!isError(imported)) {
+		const libraryGit = realPathOrNull(path.join(path.resolve(imported.libraryRepo), ".git"));
+		if (libraryGit !== undefined && isWithinFolder(resolved, libraryGit)) return true;
+	}
+	return false;
 }
 
 // --- Bash token rule (AC8) ------------------------------------------------------

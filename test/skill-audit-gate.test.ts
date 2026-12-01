@@ -314,6 +314,31 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		]) expect(isProtectedAuditPath(state, p), p).toBe(false);
 	});
 
+	// F3 (review 4): the write tool runs unsandboxed, so it could forge a worktree
+	// registration (<libraryRepo>/.git/worktrees/<id>/{commondir,gitdir}) that the
+	// library-repo worktree check would then trust — the library's .git is part of the
+	// store. beforeEach names this repo as the libraryRepo in the config.
+	it("isProtectedAuditPath: the library repo's .git folder is protected (F3)", () => {
+		fs.mkdirSync(path.join(repo, ".git", "worktrees"), { recursive: true });
+		const state = freshState();
+		for (const p of [
+			path.join(repo, ".git"),
+			path.join(repo, ".git", "config"),
+			path.join(repo, ".git", "worktrees", "fake", "gitdir"),
+			path.join(repo, ".git", "worktrees", "fake", "commondir"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(true);
+		// Another spelling of the same path on a case-insensitive disk.
+		if (process.platform === "darwin") {
+			expect(isProtectedAuditPath(state, path.join(repo, ".GIT", "worktrees", "fake", "gitdir"))).toBe(true);
+		}
+		// Anything outside the library's .git stays writable.
+		for (const p of [
+			path.join(repo, ".gitx", "a"),
+			path.join(repo, "gitdir"),
+			path.join(base, "other", ".git", "worktrees", "x", "gitdir"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(false);
+	});
+
 	it("loadLedger: a symlinked audit folder or file fails closed (F2)", () => {
 		const target = path.join(base, "forged");
 		fs.mkdirSync(target);
