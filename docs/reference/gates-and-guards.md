@@ -348,25 +348,30 @@ Rollback: delete `degenerate-output.ts` and `lib/degenerate-output.ts`, then `np
 
 ## Skill audit gate (`skill-audit-gate.ts`)
 
-Only skills with a ledger entry — same name, whole-folder tree hash, verdict PASS or REVIEW — reach the model. The ledger is `.pi/skill-audit/ledger.json`; until the project has one, the synced global copy in `~/.pi/agent/skill-audit/` decides, and it always covers global and package roots. Logic in `lib/skill-audit-gate.ts`.
+Only skills with a ledger entry — same name, whole-folder tree hash, verdict PASS or REVIEW — reach the model. Logic in `lib/skill-audit-gate.ts`.
+
+Which ledger counts (review F2): the project `.pi/skill-audit/ledger.json` only when the session cwd is the library repo named in `~/.pi/agent/skill-import.json` (realpath equality); every other cwd — and a missing, unreadable or invalid config — trusts only the global `~/.pi/agent/skill-audit/ledger.json`, which always covers global and package roots. Creating `.pi/skill-audit/` in any other repo changes nothing, and the gate refuses a ledger whose folder or file is a symlink, non-regular, or resolves outside its folder.
 
 What is gated:
 
-- The `<skills>` prompt list (`before_agent_start`): unverified skills are dropped; one notify per session lists them.
-- `/skill:<name>` (`input`): an unverified name is refused before Pi expands the command, so its bytes never enter the context.
-- `read`, `grep`, `find`, `ls`, `write`, `edit` and `bash`/`powershell` (`tool_call`): any path or command token inside an unverified skill folder is vetoed, across every root Pi scans — `.pi/skills`, `.pi/skill-library`, `~/.pi/agent/skills`, `~/.pi/agent/skill-library`, `.agents/skills` (project, ancestors, `~/.agents/skills`) and package `skills/` dirs. A read of a root itself passes only while every child skill is verified; root-level non-skill files (e.g. `AGENTS.md`) pass as metadata.
-- The ledger itself: `write`, `edit` and bash on it are vetoed — only `/skill-import` writes it — and the nono profile denies bash access to the file (`pi-bash.json`).
+- The `<skills>` prompt list (`before_agent_start`): unverified skills are dropped, and so are skills whose file sits outside every audited root (settings `skills:` paths, git packages, `--skill`, `resources_discover` — they can never be audited where they sit); one notify per session lists them.
+- `/skill:<name>` (`input`): resolved through `pi.getCommands()` to the loaded skill's own file, then verified; an unverified, outside, or unresolvable entry is refused before Pi expands the command, so its bytes never enter the context. A name no loaded skill holds passes through as text.
+- `read`, `grep`, `find`, `ls`, `write`, `edit` and `bash`/`powershell` (`tool_call`): any path or command token inside an unverified skill folder is vetoed, across every root Pi scans — `.pi/skills`, `.pi/skill-library`, `~/.pi/agent/skills`, `~/.pi/agent/skill-library`, `.agents/skills` (project, ancestors, `~/.agents/skills`) and package `skills/` dirs. A read of a root itself passes only while every child skill is verified; root-level non-skill files (e.g. `AGENTS.md`) pass as metadata, and a root-level `.md` with frontmatter but no `name:` is blocked (Pi would load it under the folder-name fallback).
+- `grep` and bash tokens on a path above skill roots: every skill folder under every root below must verify (recursive commands would otherwise dump unaudited `SKILL.md` bytes); `ls` and `find` return names only and stay ungated there. Bash tokens under `npm/node_modules` that sit outside every root pass (package code the package-patch workflow and reviews need); tokens that are an ancestor of a package `skills/` root still verify.
+- The whole `.pi/skill-audit/` folder and `~/.pi/agent/skill-audit/`: `write`, `edit` and bash tokens reaching them are vetoed (case-insensitively on macOS), only `/skill-import` writes there, and ledger writes take an exclusive `ledger.json.lock` (an existing lock refuses; a stale lock after a crash needs manual removal). Reading the ledger is allowed — git needs it.
+- Agent definition files (`.pi/agents/`, `.agents/agents/`, `~/.pi/agent/agents/`, `~/.agents/agents/`): a `write`/`edit` whose resulting file would start subagents with the gate off (`extensions: false`, an `extensions:` list without `skill-audit-gate`, `exclude_extensions` naming it) while skills still load is vetoed; an edit whose result cannot be computed is blocked. `skills: false` and `isolated: true` load no skills and stay allowed.
 
-Fail-closed rules: a missing, unreadable or corrupt ledger blocks every skill, with a session error naming the file. Any byte change in a skill folder (re-hash through an mtime+size cache) makes it unaudited; so does a package version change (`package:<name>@<version>` keys). An internal error drops every skill or blocks the call. There is no bypass flag or env var, and deleting the ledger fail-closes to all-blocked. During a `/skill-import` audit turn the read-only tools are exempt; the exemption ends when the run settles.
+Fail-closed rules: a missing, unreadable or corrupt ledger blocks every skill, with a session error naming the file. Any byte change in a skill folder (re-hash through an mtime+size cache) makes it unaudited; so does a package version change (`package:<name>@<version>` keys). An internal error drops every skill or blocks the call. There is no bypass flag or env var, and deleting the ledger fail-closes to all-blocked. During a `/skill-import` audit turn the read-only tools are exempt — the turn is registered by `/skill-import` for that one session and that exact prompt, never granted from prompt text; the exemption ends when the run settles, aborts or is rejected, and a child session never inherits it.
 
-How a skill gets in: `/skill-import <path>` (new), `/skill-import --reaudit <name>` (after an edit), `/skill-import --audit-all` (bootstrap). The human dialog is the trust anchor.
+How a skill gets in: `/skill-import <path>` (new), `/skill-import --reaudit <name>` (after an edit), `/skill-import --audit-all` (bootstrap) — the last two run only inside the library repo. The human dialog is the trust anchor.
 
 Not covered:
 
 - Claude Code sessions: no Pi extension runs there, so `~/.claude/skills` symlinks stay unaudited.
-- Bash env-var or `cd`-chain indirection (`X=.pi/skills/b; cat $X/SKILL.md`): the token check misses it; the `read` tool still blocks the file.
+- Bash env-var or `cd`-chain indirection (`X=.pi/skills/b; cat $X/SKILL.md`, `cd .pi && ln -s /tmp/f skill-audit`): the token check resolves every token against the session cwd and misses these; the `read` tool still blocks the file, and a swapped audit folder fails closed in the ledger loader.
+- Git history commands (`git show`, `git log -p`, `git grep` over old revisions) can print an unaudited skill's bytes from history; no token resolves into a skill root.
+- The seatbelt write-deny for `.pi/skill-audit/` is case-insensitive per the ICU-style `(?i)` flag, verified against nono's merged profile render; a nested live sandbox probe could not run inside the Pi sandbox. On Linux the deny is removed: Landlock cannot express a write-only deny, and nono refuses deny-within-grant — the gate's own token rule still blocks writes.
 - `npx skills add` typed by a human in a terminal: outside Pi; its result is blocked at load time only.
-- The Linux nono deny for the ledger is unverified; the macOS rule is checked.
 - The in-session audit can be prompt-injected into a fake verdict; the dialog (verdict, tree hash, flagged scripts, source) is the control.
 
 ## Not covered here
