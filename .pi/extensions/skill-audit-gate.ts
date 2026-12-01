@@ -82,8 +82,15 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	type CustomAgentsModule = {
 		loadCustomAgents?: (cwd: string) => Map<string, AgentSpawnConfig & { name?: unknown; sourcePath?: unknown }>;
 	};
+	// pi-subagents' package-resources module as a shape: the state its loader reads.
+	type PackageResourcesModule = {
+		setProjectTrusted?: (trusted: boolean) => void;
+		invalidatePackageCache?: () => void;
+	};
 	type CustomAgentsLoad = (cwd: string) => Map<string, AgentSpawnConfig & { name?: unknown; sourcePath?: unknown }>;
-	type SubagentLoader = { load: CustomAgentsLoad; modulePath: string } | { reason: string };
+	type SubagentLoader =
+		| { load: CustomAgentsLoad; modulePath: string; prime: () => void }
+		| { reason: string };
 
 	/**
 	 * N1 (review 3): the spawn check must run pi-subagents' own loader, but importing a
@@ -132,7 +139,37 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 					if (typeof load !== "function") {
 						return { reason: `the pi-subagents module at ${modulePath} exports no loadCustomAgents; subagent spawns are refused` };
 					}
-					return { load: load as CustomAgentsLoad, modulePath };
+					// B1 (review 4): `loadCustomAgents` reads package agent dirs from
+					// package-resources.js, which keeps state (project trust, a package-scan
+					// cache) that only pi-subagents' index.js ever sets — on ITS module instance.
+					// This import is a separate instance, so without priming the check always
+					// runs as an untrusted project with a scan frozen at the first spawn and
+					// never sees project-package agents. The module sits in the same dist folder,
+					// so its resolved file URL is the one custom-agents.js itself imports: the
+					// same module instance the loader consults. A missing file, a failed import
+					// or a missing export fails closed (every spawn blocks).
+					const resourcesPath = path.join(path.dirname(modulePath), "package-resources.js");
+					let resources: PackageResourcesModule;
+					try {
+						resources = (await import(pathToFileURL(resourcesPath).href)) as PackageResourcesModule;
+					} catch (error) {
+						return { reason: `the pi-subagents module at ${resourcesPath} cannot be imported (${(error as Error).message}); subagent spawns are refused` };
+					}
+					const setProjectTrusted =
+						resources.setProjectTrusted ?? (resources as { default?: PackageResourcesModule }).default?.setProjectTrusted;
+					const invalidatePackageCache =
+						resources.invalidatePackageCache ??
+						(resources as { default?: PackageResourcesModule }).default?.invalidatePackageCache;
+					if (typeof setProjectTrusted !== "function" || typeof invalidatePackageCache !== "function") {
+						return { reason: `the pi-subagents module at ${resourcesPath} exports no setProjectTrusted/invalidatePackageCache; subagent spawns are refused` };
+					}
+					// Trusted is a superset of untrusted, so the check fails closed: it sees at
+					// least every package the real loader can see.
+					const prime = (): void => {
+						setProjectTrusted(true);
+						invalidatePackageCache();
+					};
+					return { load: load as CustomAgentsLoad, modulePath, prime };
 				}
 				return { reason: `pi-subagents' custom-agents module cannot be located from the Agent tool at ${sourcePath}; subagent spawns are refused` };
 			} catch (error) {
@@ -153,6 +190,10 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 		const loader = await resolveSubagentLoader();
 		if ("reason" in loader) return loader.reason;
 		try {
+			// B1 (review 4): the loader's package-resource state is primed before EVERY
+				// check — trust on, cache dropped — or a project package added since the last
+			// scan stays invisible to the check.
+			loader.prime();
 			const offenders: string[] = [];
 			for (const definition of loader.load(ctx.cwd).values()) {
 				const reason = agentDefinitionNonCompliance(definition);

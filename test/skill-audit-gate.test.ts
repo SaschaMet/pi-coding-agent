@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
@@ -1516,8 +1517,88 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 			const pkgDir = path.join(base, `pkg-${name}`);
 			const modulePath = path.join(pkgDir, "dist", "custom-agents.js");
 			write(modulePath, moduleText ?? `exports.loadCustomAgents = function (cwd) { ${body} }\n`);
+			stubPackageResources(pkgDir);
 			return { pkgDir, modulePath };
 		}
+
+		// B1 (review 4): the gate imports dist/package-resources.js from the loader's own
+		// folder and primes it before every check, so every stub needs that module with
+		// the real state shape: project trust defaults to false, the package scan is
+		// cached per cwd until invalidated. The gate's separate module instance is the
+		// premise of B1 — only its own priming ever flips these flags. ESM with builtin
+		// imports only, like the real dist.
+		function stubPackageResources(pkgDir: string): void {
+			write(
+				path.join(pkgDir, "dist", "package-resources.js"),
+				`
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+let projectTrustedState = false;
+const cache = new Map();
+export function setProjectTrusted(trusted) { projectTrustedState = trusted; }
+export function invalidatePackageCache() { cache.clear(); }
+export function packageAgentDirs(cwd) {
+	if (!projectTrustedState) return [];
+	if (!cache.has(cwd)) {
+		const dirs = [];
+		const modules = join(cwd, ".pi", "npm", "node_modules");
+		let entries = [];
+		try { entries = readdirSync(modules, { withFileTypes: true }); } catch { entries = []; }
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const root = join(modules, entry.name);
+			let manifest = {};
+			try { manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf-8")); } catch { manifest = {}; }
+			const declared = manifest && manifest.pi && manifest.pi.agents;
+			if (!Array.isArray(declared)) continue;
+			for (const rel of declared) dirs.push(join(root, rel));
+		}
+		cache.set(cwd, dirs);
+	}
+	return [...cache.get(cwd)];
+}
+`,
+			);
+		}
+
+		// A loader with the real dist's dependency shape: package agents come from
+		// package-resources.js state, whose flags nothing else ever sets on the gate's
+		// own module instance. The import is the loader's own module URL — the same
+		// resolved URL the gate imports, so the same instance.
+		const packageAgentsLoader = (pkgDir: string): string => {
+			const resourcesUrl = JSON.stringify(
+				pathToFileURL(path.join(pkgDir, "dist", "package-resources.js")).href,
+			);
+			return `
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+const resources = await import(${resourcesUrl});
+export function loadCustomAgents(cwd) {
+	const out = new Map();
+	for (const dir of resources.packageAgentDirs(cwd)) {
+		let names = [];
+		try { names = readdirSync(dir); } catch { continue; }
+		for (const name of names) {
+			if (!name.endsWith(".md")) continue;
+			const file = join(dir, name);
+			const fm = /^---\\r?\\n([\\s\\S]*?)\\r?\\n---/.exec(readFileSync(file, "utf-8"));
+			const fields = {};
+			for (const line of (fm ? fm[1] : "").split(/\\r?\\n/)) {
+				const kv = /^([A-Za-z_]+):\\s*(.*)$/.exec(line);
+				if (kv) fields[kv[1].toLowerCase()] = kv[2].trim();
+			}
+			let skills = true;
+			if (fields.skills !== undefined) {
+				skills = fields.skills === "false" || fields.skills === "none" ? false : JSON.parse(fields.skills);
+			}
+			const key = fields.name || basename(name, ".md");
+			out.set(key, { name: key, skills: skills, extensions: true, sourcePath: file });
+		}
+	}
+	return out;
+}
+`;
+		};
 
 		// The Agent tool as Pi registers it for a package install: sourceInfo carries the
 		// extension entry path and the package dir as baseDir.
@@ -1593,6 +1674,35 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 			const ctx = spawnCtx(caseRepo("compliant"));
 			for (const toolName of ["Agent", "SubagentWorkflow"]) {
 				expect(await toolCall(pi, toolName, { prompt: "x" }, ctx), toolName).toBeUndefined();
+			}
+		});
+
+		it("B1: project package agents reach the check only through the gate's primed package-resources instance", async () => {
+			// The loader consults package-resources.js state for package agent dirs, as the
+			// real dist does. The gate's import of that module is a separate instance from
+			// pi-subagents' own, so without priming (trust on, cache dropped) before EVERY
+			// check the gate runs as an untrusted project with a scan frozen at the first
+			// spawn and never sees a project package's agents (review 4 B1).
+			const pkgDir = path.join(base, "pkg-pkgstate");
+			stubPackage("pkgstate", "", packageAgentsLoader(pkgDir));
+			const dir = caseRepo("pkgstate");
+			const projectPackage = (name: string, skills: string): void => {
+				const root = path.join(dir, ".pi", "npm", "node_modules", name);
+				write(path.join(root, "package.json"), JSON.stringify({ name, pi: { agents: ["./agents"] } }));
+				write(path.join(root, "agents", `${name}.md`), `---\ndescription: d\n${skills}\n---\nbody\n`);
+			};
+			projectPackage("okpkg", "");
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(dir);
+			// A trusted, freshly scanned project package is already part of the check.
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+			// A package added after the first check, with no session_start in between: only
+			// per-check priming can see it — a frozen scan would pass the spawn.
+			projectPackage("roguepkg", 'skills: ["evil"]');
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				const blocked = await toolCall(pi, toolName, { prompt: "x", subagent_type: "roguepkg" }, ctx);
+				expect(blocked?.block, toolName).toBe(true);
+				expect(blocked?.reason, toolName).toContain("roguepkg.md");
 			}
 		});
 
