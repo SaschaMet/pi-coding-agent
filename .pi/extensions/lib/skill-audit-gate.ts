@@ -330,7 +330,7 @@ function withLedgerLock<T>(dir: string, write: () => T): T {
 			if (code !== "EEXIST") throw error;
 			if (Date.now() >= deadline) {
 				throw new Error(
-					`the skill-audit ledger at ${path.join(dir, LEDGER_FILE)} is locked by another writer (${lock}); retry when it finishes, or remove the stale lock manually`,
+					`the skill-audit ledger at ${path.join(dir, LEDGER_FILE)} is locked by another writer (${lock}); retry when it finishes, or remove a stale lock in a normal terminal: rm ${lock}`,
 				);
 			}
 			sleepSync(ledgerLockSettings.retryMs);

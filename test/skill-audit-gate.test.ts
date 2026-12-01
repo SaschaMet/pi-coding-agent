@@ -175,7 +175,16 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 			const dir = path.join(repo, ".pi", "skill-audit");
 			const lock = path.join(dir, "ledger.json.lock");
 			fs.writeFileSync(lock, "");
-			expect(() => writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)])).toThrow(/lock/);
+			let message = "";
+			try {
+				writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)]);
+			} catch (error) {
+				message = (error as Error).message;
+			}
+			// L1: the refusal must be actionable from inside Pi — it names the exact rm
+			// command for a normal terminal (the sandbox blocks removing it here).
+			expect(message).toContain("in a normal terminal");
+			expect(message).toContain(`rm ${lock}`);
 			expect(fs.existsSync(lock), "a foreign lock is never removed").toBe(true);
 			expect(() => upsertLedgerEntries(repo, [])).toThrow(/lock/);
 			fs.rmSync(lock);
