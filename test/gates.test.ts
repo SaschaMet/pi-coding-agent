@@ -805,6 +805,16 @@ describe("review_ran", () => {
         expect(reviewWarnings(pi)).toHaveLength(0);
     });
 
+    it("accepts the same-day suffix of a second review run", async () => {
+        writeFixture(PLAN, plan("x", "x"));
+        writeFixture("docs/plans/demo/code-review-2026-11-17-2.md", "# Review\n");
+        const pi = withGit(createFakePi(), { status: ["", ""] });
+
+        await finishRun(pi, "All tests pass.");
+
+        expect(reviewWarnings(pi)).toHaveLength(0);
+    });
+
     it("stays quiet while a change is still in progress", async () => {
         writeFixture(PLAN, plan("x", "wip"));
         const pi = withGit(createFakePi(), { status: ["", ""] });

@@ -262,7 +262,7 @@ export function checkVerificationRan(calls: RecordedToolCall[], assistantText: s
 /** The section that carries status markers: `## 3. Changes` (plan) or `## 4. Execution Steps` (spec). */
 const WORK_SECTION = /^##\s+\d+\.\s+(?:Changes|Execution Steps)\s*$/;
 const CHECKBOX = /^\s*[-*]\s+\[([^\]]*)\]/;
-const REVIEW_FILE = /^code-review-\d{4}-\d{2}-\d{2}\.md$/;
+const REVIEW_FILE = /^code-review-\d{4}-\d{2}-\d{2}(?:-\d+)?\.md$/;
 
 /**
  * True at the end of an armed plan: every status marker is `[x]` and the final message claims
