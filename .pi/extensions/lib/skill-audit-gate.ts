@@ -947,6 +947,12 @@ export function isProtectedAuditPath(state: GateState, p: string): boolean {
 	];
 	const within = folders.some((folder) => isWithinFolder(resolved, folder));
 	if (within) return true;
+	// N3 (review 3): the write tool runs outside the sandbox, so any checkout's ledger — a
+	// worktree, the library repo, a repo this session is not in — is a trust store too.
+	const segments = compareSegment(resolved).split(/[\\/]+/);
+	for (let i = 0; i + 1 < segments.length; i++) {
+		if (segments[i] === ".pi" && segments[i + 1] === "skill-audit") return true;
+	}
 	const config = resolvePathWithRealAncestor(path.join(state.agentDir, "skill-import.json"));
 	return compareSegment(resolved) === compareSegment(config);
 }
@@ -997,6 +1003,9 @@ function readOnlyLedgerCommand(command: string): boolean {
 	const tokens = tokenizeCommand(command);
 	const first = tokens[0];
 	if (first === undefined) return false;
+	// N6 (review 3): `--output` (and `-o`) make git log/diff/show write a file whose bytes
+	// `--format` controls, which would forge the ledger.
+	if (tokens.some((token) => token.startsWith("--output") || token === "-o")) return false;
 	if (first === "cat") return true;
 	return first === "git" && ["add", "diff", "status", "log", "show"].includes(tokens[1] ?? "");
 }

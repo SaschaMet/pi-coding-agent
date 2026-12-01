@@ -9,6 +9,7 @@ import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
 import {
 	parseArgs,
 	parseVerdict,
+	readConfig,
 	readGitProvenance,
 	readSkillName,
 	treeHash,
@@ -1366,5 +1367,33 @@ describe("skill-import: provenance and target", () => {
 		await run(typed, `${demo} --target skills`);
 		expect(typed.notifications.join("\n")).toContain("third-party skills go to the library only");
 		expect(stagingFolders()).toEqual([]);
+	});
+});
+
+// N7 (review 3): a config reachable through a symlink or a second hard link can be rewritten
+// by a tool that never touches the real path, so it counts as missing.
+describe("readConfig refuses a linked config (N7)", () => {
+	it("reads a regular single-link file and refuses a symlink or a hard link", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "readconfig-"));
+		try {
+			const real = path.join(dir, "real.json");
+			const body = JSON.stringify({ libraryRepo: dir });
+			fs.writeFileSync(real, body);
+			const agent = path.join(dir, "agent");
+			fs.mkdirSync(agent);
+			const file = path.join(agent, "skill-import.json");
+			fs.copyFileSync(real, file);
+			expect(readConfig(agent)).toEqual({ libraryRepo: dir });
+			fs.rmSync(file);
+			fs.symlinkSync(real, file);
+			expect(readConfig(agent)).toHaveProperty("error");
+			fs.rmSync(file);
+			fs.linkSync(real, file);
+			expect(readConfig(agent)).toHaveProperty("error");
+			fs.rmSync(real);
+			expect(readConfig(agent)).toEqual({ libraryRepo: dir });
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

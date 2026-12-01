@@ -56,6 +56,12 @@ export function readConfig(agentDir: string): { libraryRepo: string } | ImportEr
 	const shape = `expected {"libraryRepo": "<absolute path to the repo that holds .pi/skill-library>"}`;
 	let raw: string;
 	try {
+		// N7 (review 3): a symlink or a second hard link lets a tool that never names the real
+		// path rewrite the config in place, so a linked config counts as missing.
+		const stat = fs.lstatSync(file);
+		if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink > 1) {
+			return { error: `Config refused: ${file} must be a regular file with a single link (no symlink, no hard link); recreate it with ${shape}` };
+		}
 		raw = fs.readFileSync(file, "utf8");
 	} catch {
 		return { error: `Config missing: create ${file} with ${shape}` };

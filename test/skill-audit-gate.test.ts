@@ -294,6 +294,25 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		]) expect(isProtectedAuditPath(state, p), p).toBe(false);
 	});
 
+	// N3 (review 3): the write tool runs outside the sandbox, so another checkout's ledger
+	// (a worktree, the library repo, a repo the session is not in) must be protected too.
+	it("isProtectedAuditPath: a .pi/skill-audit segment pair anywhere is protected (N3)", () => {
+		const state = freshState();
+		for (const p of [
+			path.join(base, "other", ".worktrees", "x", ".pi", "skill-audit", "ledger.json"),
+			path.join(base, "elsewhere", ".pi", "skill-audit"),
+			path.join(base, "elsewhere", ".PI", "Skill-Audit", "ledger.json.lock"),
+			path.join(repo, ".worktrees", "pr4", ".pi", "skill-audit", "ledger.json"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(true);
+		for (const p of [
+			path.join(base, "other", ".pi", "skill-auditx", "ledger.json"),
+			path.join(base, "other", "skill-audit", "ledger.json"),
+			path.join(base, "other", ".pi", "x", "skill-audit"),
+			path.join(base, "other", "x.pi", "skill-audit"),
+			path.join(base, "other", ".pi", "skills", "a", "SKILL.md"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(false);
+	});
+
 	it("loadLedger: a symlinked audit folder or file fails closed (F2)", () => {
 		const target = path.join(base, "forged");
 		fs.mkdirSync(target);
@@ -1452,6 +1471,21 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		// The allowlist is about the ledger: an unaudited skill folder still blocks.
 		const skillBlock = await toolCall(pi, "bash", { command: "git add .pi/skills/unaudited" }, ctx);
 		expect(skillBlock?.block).toBe(true);
+	});
+
+	it("N6: git read commands may not write the ledger through --output or -o", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const command of [
+			"git log -1 --format={\"version\":1} --output=.pi/skill-audit/ledger.json",
+			"git diff --output=.pi/skill-audit/ledger.json",
+			"git show --output .pi/skill-audit/ledger.json HEAD",
+			"git diff -o .pi/skill-audit/ledger.json",
+			"git log --output-indicator-new=x --output=.pi/skill-audit/ledger.json",
+		]) {
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block, command).toBe(true);
+		}
 	});
 
 	it("tools without path arguments and unknown tools pass", async () => {
