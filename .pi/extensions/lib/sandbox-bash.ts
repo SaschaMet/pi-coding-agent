@@ -19,64 +19,13 @@ export {
 	validatePiLocal,
 } from "./extension-helpers.ts";
 
-export const SRT_VERSION = "0.0.79";
-export const CONFIG_FILE_NAME = "sandbox.json";
-
-export interface SandboxConfig {
-	network: {
-		allowedDomains: string[];
-		deniedDomains: string[];
-	};
-	filesystem: {
-		denyRead: string[];
-		allowWrite: string[];
-		denyWrite: string[];
-	};
-	grants: Record<string, Record<string, unknown>>;
-}
-
-// Extra permissions a human names in sandbox.json; a session gets one only when started with the flag.
-export interface GrantPreset {
-	allowedDomains: string[];
-	allowUnixSockets: string[];
-}
-const GRANT_NAME = /^[a-z][a-z0-9-]{0,31}$/;
-const GRANT_KEYS = new Set(["allowedDomains", "allowUnixSockets"]);
-
-// Paths use ".", "~" and "$TMPDIR"; resolvePaths makes them absolute per session.
-export const DEFAULT_CONFIG: SandboxConfig = {
-	network: {
-		allowedDomains: ["registry.npmjs.org"],
-		deniedDomains: [],
-	},
-	filesystem: {
-		denyRead: [
-			"~/.ssh",
-			"~/.aws",
-			"~/.gnupg",
-			"~/.pi/agent/auth.json",
-			"~/.pi/agent/models.json",
-			"~/.config/gh",
-			"~/.netrc",
-			"~/.git-credentials",
-			"~/.docker/config.json",
-			".env",
-			".env.*",
-		],
-		// /tmp is listed because tests in this repo create files there on purpose.
-		allowWrite: [".", "$TMPDIR", "/tmp", "~/.npm"],
-		// npx runs the unpacked trees in _npx later, outside the sandbox, without an integrity check.
-		denyWrite: [".env", ".env.*", ".pi/", ".git/hooks", "~/.npm/_npx"],
-	},
-	grants: {},
-};
+// Folders any sandboxed command may write: a git dir below one could be forged, so it gets no extra write.
+// /tmp is listed because tests in this repo create files there on purpose.
+const SHARED_WRITE_ROOTS = [".", "$TMPDIR", "/tmp", "~/.npm"];
 
 // Files here are run or loaded later by tools outside the sandbox.
 const UNSAFE_HOME_DIRS = [".pi", "Library", ".config"];
 
-const NPM_TOKEN_FILE = "~/.npmrc";
-const SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|_KEY|CREDENTIAL|AUTH)/i;
-const POSIX_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const GLOB_CHARS = /[*?[\]{}]/;
 
 export function shellQuote(value: string): string {
@@ -109,15 +58,6 @@ export function gitMaintenanceOff(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	return next;
 }
 
-// Names only: values never leave process.env. cmux and SSH_AUTH_SOCK hold paths, not secrets.
-export function secretEnvNames(env: NodeJS.ProcessEnv): string[] {
-	return Object.keys(env)
-		.filter((name) => POSIX_NAME.test(name))
-		.filter((name) => !name.startsWith("CMUX_") && name !== "SSH_AUTH_SOCK")
-		.filter((name) => SECRET_NAME.test(name))
-		.sort();
-}
-
 // "." is writable, so the cwd decides how much of the disk the sandbox may change.
 export function checkCwd(cwd: string, home: string): string | undefined {
 	const real = realOrSelf(cwd);
@@ -139,11 +79,6 @@ function isWithin(child: string, parent: string): boolean {
 
 export function sameRealPath(a: string, b: string): boolean {
 	return realOrSelf(a) === realOrSelf(b);
-}
-
-// A copy the sandbox can write could fake the version and the probe, then run commands unsandboxed.
-export function findSrt(pathVar: string, writableRoots: readonly string[]): string | undefined {
-	return findBinary("srt", pathVar, writableRoots);
 }
 
 export function findBinary(name: string, pathVar: string, writableRoots: readonly string[]): string | undefined {
@@ -190,7 +125,7 @@ export function linkedWorktreeGitWrites(revParse: string, vars: PathVars): { all
 	const common = canonicalPath(commonLine);
 	if (gitDir === common) return none;
 	const unsafeRoots = [
-		...resolvePaths(DEFAULT_CONFIG.filesystem.allowWrite, vars),
+		...resolvePaths(SHARED_WRITE_ROOTS, vars),
 		...UNSAFE_HOME_DIRS.map((dir) => path.join(vars.home, dir)),
 	].map(canonicalPath);
 	if (unsafeRoots.some((root) => isWithin(common, root))) return none;
@@ -220,41 +155,9 @@ export function canonicalPath(target: string): string {
 	}
 }
 
-/**
- * Deny patterns for the checkout a session runs in. srt checks them on every access, so
- * files made mid-session are covered; the main checkout's own .git/ stays writable.
- * Returns [] for short input and null when a path holds a glob character, which would
- * turn a literal path into a pattern. `revParse` is as for `linkedWorktreeGitWrites`.
- */
-export function gitTreeDenies(revParse: string): string[] | null {
-	const lines = revParse.trim().split("\n");
-	if (lines.length < 3 || !lines[1] || !lines[2]) return [];
-	const common = canonicalPath(lines[1]);
-	const top = canonicalPath(lines[2]);
-	if (GLOB_CHARS.test(common) || GLOB_CHARS.test(top)) return null;
-	const main = isRealDirectory(path.join(top, ".git")) && canonicalPath(path.join(top, ".git")) === common;
-	return [
-		path.join(top, ...(main ? ["*", "**", ".git"] : ["**", ".git"])),
-		path.join(common, "commondir"),
-		path.join(common, "config.worktree"),
-		path.join(common, "modules"),
-		path.join(common, "worktrees", "*", "commondir"),
-		path.join(common, "worktrees", "*", "gitdir"),
-		path.join(common, "worktrees", "*", "config.worktree"),
-		path.join(common, "config"),
-		path.join(common, "hooks"),
-	].map(anyCase);
-}
-
 // macOS disks ignore letter case, so a pointer spelled COMMONDIR is the same file to git.
 export function anyCase(pattern: string): string {
 	return pattern.replace(/[A-Za-z]/g, (char) => `[${char.toLowerCase()}${char.toUpperCase()}]`);
-}
-
-// Outside a repo no pointer file may be planted below the cwd; temp folders stay free for tests.
-export function nonRepoDenies(cwd: string, _writableRoots: readonly string[], tmpRoots: readonly string[]): string[] {
-	if (tmpRoots.some((root) => isWithin(cwd, root))) return [];
-	return [anyCase(path.join(cwd, "**", ".git"))];
 }
 
 function isRealDirectory(target: string): boolean {
@@ -293,197 +196,6 @@ export function gitPointerLiterals(commonDir: string): string[] | null {
 		literals.add(path.join(canonicalPath(path.dirname(file)), path.basename(file)));
 	}
 	return [...literals].sort();
-}
-
-interface GitConfigEntry {
-	section: string;
-	subsection: string | undefined;
-	key: string;
-	value: string;
-	raw: string;
-}
-
-// Names compare case-insensitively; `raw` keeps the spelling for messages.
-function parseGitConfig(text: string): GitConfigEntry[] {
-	const entries: GitConfigEntry[] = [];
-	let section = "";
-	let subsection: string | undefined;
-	let rawSection = "";
-	for (let line of logicalLines(text)) {
-		line = line.trim();
-		if (line.startsWith("[")) {
-			const header = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)$/.exec(line);
-			if (!header) {
-				section = "";
-				continue;
-			}
-			rawSection = header[1];
-			section = header[1].toLowerCase();
-			subsection = header[2]?.replace(/\\(.)/g, "$1");
-			const dot = header[1].indexOf(".");
-			if (subsection === undefined && dot > 0) {
-				rawSection = header[1].slice(0, dot);
-				section = rawSection.toLowerCase();
-				subsection = header[1].slice(dot + 1);
-			}
-			line = header[3].trim();
-		}
-		const keyed = /^([A-Za-z][A-Za-z0-9-]*)\s*(=\s*(.*))?$/.exec(line);
-		if (!section || !keyed) continue;
-		const value = keyed[2] === undefined ? "true" : parseConfigValue(keyed[3] ?? "");
-		entries.push({ section, subsection, key: keyed[1].toLowerCase(), value, raw: `${rawSection}.${keyed[1]}` });
-	}
-	return entries;
-}
-
-// A comment ends its line even when it ends in a backslash; only code lines continue.
-function logicalLines(text: string): string[] {
-	const out: string[] = [];
-	let pending = "";
-	for (const physical of text.split(/\r?\n/)) {
-		const { code, commented } = stripComment(physical);
-		if (!commented && /(?:^|[^\\])(?:\\\\)*\\$/.test(code)) {
-			pending += code.slice(0, -1);
-			continue;
-		}
-		out.push(pending + code);
-		pending = "";
-	}
-	if (pending) out.push(pending);
-	return out;
-}
-
-function stripComment(line: string): { code: string; commented: boolean } {
-	let quoted = false;
-	for (let i = 0; i < line.length; i++) {
-		const char = line[i];
-		if (char === "\\") i++;
-		else if (char === '"') quoted = !quoted;
-		else if (!quoted && (char === "#" || char === ";")) return { code: line.slice(0, i), commented: true };
-	}
-	return { code: line, commented: false };
-}
-
-function parseConfigValue(text: string): string {
-	let out = "";
-	let quoted = false;
-	for (let i = 0; i < text.length; i++) {
-		const char = text[i];
-		if (char === "\\" && i + 1 < text.length) {
-			const next = text[++i];
-			out += next === "n" ? "\n" : next === "t" ? "\t" : next;
-		} else if (char === '"') quoted = !quoted;
-		else if (!quoted && (char === "#" || char === ";")) break;
-		else out += char;
-	}
-	return out.trim();
-}
-
-// Git status then never enters a nested repo a session staged as a gitlink, whose config could run a command outside the sandbox.
-export function submoduleConfigNeeded(configText: string): Array<[string, string]> {
-	const wanted: Array<{ name: string; key: string; value: string }> = [
-		{ name: "diff.ignoreSubmodules", key: "ignoresubmodules", value: "all" },
-		{ name: "status.submoduleSummary", key: "submodulesummary", value: "false" },
-	];
-	const entries = parseGitConfig(configText);
-	return wanted
-		.filter(({ name, key, value }) => {
-			const section = name.split(".")[0];
-			const last = entries.filter((e) => e.section === section && e.subsection === undefined && e.key === key).at(-1);
-			return last?.value !== value;
-		})
-		.map(({ name, value }): [string, string] => [name, value]);
-}
-
-// Last matching entry wins, as git reads it.
-export function currentConfigValue(configText: string, name: string): string | undefined {
-	const [section, key] = name.toLowerCase().split(".");
-	return parseGitConfig(configText)
-		.filter((e) => e.section === section && e.subsection === undefined && e.key === key)
-		.at(-1)?.value;
-}
-
-const MAX_INCLUDE_DEPTH = 10;
-
-/**
- * Global git config files and every file they pull in or point at (includes, hooks,
- * attributes, excludes) become unwritable when they sit in a writable folder; a session
- * that could edit them could run commands outside the sandbox. Targets srt cannot name
- * safely, or an include that cannot be read, return `blocked` instead.
- */
-export function globalGitConfigDenies(input: {
-	home: string;
-	xdgConfigHome?: string;
-	writableRoots: readonly string[];
-	repoTop?: string;
-	gitConfigGlobal?: string;
-	extraFiles?: readonly string[];
-}): { denyWrite: string[] } | { blocked: string } {
-	const { home, xdgConfigHome, repoTop } = input;
-	if (input.gitConfigGlobal) {
-		return { blocked: `GIT_CONFIG_GLOBAL is set (${input.gitConfigGlobal}); unset it, srt cannot protect the file it names` };
-	}
-	const roots = input.writableRoots.map(realOrSelf);
-	const denyWrite = new Set<string>([
-		realPath(path.join(home, ".gitconfig")),
-		realPath(path.join(home, ".config", "git")),
-		...(xdgConfigHome ? [realPath(path.join(xdgConfigHome, "git"))] : []),
-	]);
-	const seen = new Set<string>();
-	let blocked: string | undefined;
-
-	const visit = (file: string, depth: number): void => {
-		if (blocked || seen.has(file)) return;
-		seen.add(file);
-		if (depth > MAX_INCLUDE_DEPTH) {
-			blocked = `git config includes nest deeper than ${MAX_INCLUDE_DEPTH} at ${file}`;
-			return;
-		}
-		let text: string;
-		try {
-			text = fs.readFileSync(file, "utf8");
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code !== "ENOENT" && code !== "ENOTDIR") blocked = `cannot read git config ${file}: ${errorText(error)}`;
-			return;
-		}
-		for (const entry of parseGitConfig(text)) {
-			const include = entry.section === "include" || entry.section === "includeif";
-			const isPath = include
-				? entry.key === "path"
-				: entry.section === "core" && ["hookspath", "attributesfile", "excludesfile"].includes(entry.key);
-			if (!isPath || !entry.value) continue;
-			const relative = !include && !path.isAbsolute(entry.value) && !entry.value.startsWith("~");
-			if (relative && !repoTop) {
-				blocked = `${entry.raw} in ${file} is relative and no repository top is known: ${entry.value}`;
-				return;
-			}
-			const target = resolveConfigPath(entry.value, home, relative ? (repoTop as string) : path.dirname(file));
-			if (!target || GLOB_CHARS.test(target)) {
-				blocked = `${entry.raw} in ${file} cannot be protected (glob characters or ~user path): ${entry.value}`;
-				return;
-			}
-			const real = realPath(target);
-			if (roots.some((root) => isWithin(real, root))) denyWrite.add(real);
-			if (include) visit(target, depth + 1);
-		}
-	};
-
-	visit(path.join(home, ".gitconfig"), 0);
-	visit(path.join(xdgConfigHome ?? path.join(home, ".config"), "git", "config"), 0);
-	for (const file of input.extraFiles ?? []) visit(file, 0);
-	return blocked ? { blocked } : { denyWrite: [...denyWrite] };
-}
-
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
-function resolveConfigPath(value: string, home: string, base: string): string | undefined {
-	if (value === "~") return home;
-	if (value.startsWith("~/")) return path.join(home, value.slice(2));
-	if (value.startsWith("~")) return undefined;
-	return path.resolve(base, value);
 }
 
 function readFirstLine(file: string): string | undefined {
@@ -553,240 +265,6 @@ function realOrSelf(target: string): string {
 	}
 }
 
-// Fail-closed: a broken global file throws instead of falling back to defaults.
-export function loadSandboxConfig(agentDir: string): SandboxConfig {
-	const file = path.join(agentDir, CONFIG_FILE_NAME);
-	if (!fs.existsSync(file)) return DEFAULT_CONFIG;
-	let raw: unknown;
-	try {
-		raw = JSON.parse(fs.readFileSync(file, "utf8"));
-	} catch (error) {
-		throw new Error(`${file} does not parse: ${error instanceof Error ? error.message : String(error)}`);
-	}
-	return mergeConfig(DEFAULT_CONFIG, raw, file);
-}
-
-function mergeConfig(base: SandboxConfig, raw: unknown, source: string): SandboxConfig {
-	const extra = asRecord(raw, source);
-	const network = asRecord(extra.network ?? {}, `${source} network`);
-	const filesystem = asRecord(extra.filesystem ?? {}, `${source} filesystem`);
-	const union = (current: string[], value: unknown, key: string) => [
-		...new Set([...current, ...asStrings(value, `${source} ${key}`)]),
-	];
-	return {
-		network: {
-			allowedDomains: union(base.network.allowedDomains, network.allowedDomains, "allowedDomains"),
-			deniedDomains: union(base.network.deniedDomains, network.deniedDomains, "deniedDomains"),
-		},
-		filesystem: {
-			denyRead: union(base.filesystem.denyRead, filesystem.denyRead, "denyRead"),
-			allowWrite: union(base.filesystem.allowWrite, filesystem.allowWrite, "allowWrite"),
-			denyWrite: union(base.filesystem.denyWrite, filesystem.denyWrite, "denyWrite"),
-		},
-		grants: parseGrantsShape(extra.grants, source),
-	};
-}
-
-// Only the shape blocks every session; a preset nobody requested can never widen a sandbox.
-export function parseGrantsShape(raw: unknown, source: string): Record<string, Record<string, unknown>> {
-	if (raw === undefined) return {};
-	const grants = asRecord(raw, `${source} grants`);
-	const out: Record<string, Record<string, unknown>> = {};
-	for (const [name, preset] of Object.entries(grants)) {
-		out[name] = asRecord(preset, `${source} grants.${name}`);
-	}
-	return out;
-}
-
-// Fail-closed for a requested preset: unknown key, bad name, empty, or unsafe socket spelling throws.
-export function checkGrantPreset(name: string, raw: unknown, source: string): GrantPreset {
-	const label = `${source} grants.${name}`;
-	if (!GRANT_NAME.test(name)) throw new Error(`${label}: name must match ${GRANT_NAME}`);
-	const preset = asRecord(raw, label);
-	for (const key of Object.keys(preset)) {
-		if (!GRANT_KEYS.has(key)) throw new Error(`${label}: unknown key ${key}`);
-	}
-	const allowedDomains = asStrings(preset.allowedDomains, `${label}.allowedDomains`);
-	const allowUnixSockets = asStrings(preset.allowUnixSockets, `${label}.allowUnixSockets`);
-	if (allowedDomains.length === 0 && allowUnixSockets.length === 0) {
-		throw new Error(`${label}: needs at least one entry in allowedDomains or allowUnixSockets`);
-	}
-	for (const socket of allowUnixSockets) {
-		// "~user/" and relative paths would resolve differently per session; globs could match more than one socket.
-		if (!(socket.startsWith("/") || socket.startsWith("~/")) || /[*?[\]{}]/.test(socket)) {
-			throw new Error(`${label}.allowUnixSockets: ${socket} must be an absolute or ~/ path without glob characters`);
-		}
-	}
-	return { allowedDomains, allowUnixSockets };
-}
-
-export interface ActiveGrant extends GrantPreset {
-	name: string;
-	missingSockets: string[];
-}
-
-// pi keeps only the last value of a repeated flag, so several grants share one comma list.
-// A passed flag that names nothing is a request gone wrong, not "no grants".
-export function parseGrantNames(value: boolean | string | undefined): string[] | { blocked: string } {
-	if (value === undefined || value === false) return [];
-	const names = typeof value === "string" ? [...new Set(value.split(",").map((name) => name.trim()).filter(Boolean))] : [];
-	if (names.length === 0) return { blocked: "--sandbox-grant needs preset names, e.g. --sandbox-grant docker" };
-	return names;
-}
-
-// macOS disks ignore letter case, so a prefix test there must too, or ~/projects slips past ~/Projects.
-function inside(target: string, root: string): boolean {
-	const fold = (p: string) => (process.platform === "darwin" ? p.toLowerCase() : p);
-	const t = fold(target);
-	const r = fold(root);
-	return t === r || t.startsWith(r.endsWith("/") ? r : `${r}/`);
-}
-
-// A writable root may hold a glob; everything below its fixed part counts as writable then.
-function writableBase(root: string): string {
-	const parts = root.split(path.sep);
-	const glob = parts.findIndex((part) => GLOB_CHARS.test(part));
-	const fixed = glob === -1 ? root : parts.slice(0, glob).join(path.sep) || path.sep;
-	return canonicalPath(fixed);
-}
-
-// srt allows everything below a socket entry, so the entry must be the socket file itself.
-// A missing socket is allowed when its canonical parent exists outside every writable root:
-// the session then cannot create or swap it, and Docker Desktop may simply not be up yet.
-export function checkGrantSocket(
-	entry: string,
-	writableRoots: readonly string[],
-	home: string,
-): { path: string; missing: boolean } | { blocked: string } {
-	const absolute = entry.startsWith("~/") ? path.join(home, entry.slice(2)) : entry;
-	let canonical: string;
-	let missing = false;
-	try {
-		canonical = fs.realpathSync.native(absolute);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-			return { blocked: `${entry}: cannot resolve (${(error as Error).message})` };
-		}
-		// A dangling symlink is not "missing": its target could be created inside the sandbox.
-		if (fs.lstatSync(absolute, { throwIfNoEntry: false })) return { blocked: `${entry}: is a dangling symlink` };
-		let parent: string;
-		try {
-			parent = fs.realpathSync.native(path.dirname(absolute));
-		} catch {
-			return { blocked: `${entry}: parent folder does not exist` };
-		}
-		canonical = path.join(parent, path.basename(absolute));
-		missing = true;
-	}
-	if (!missing && !fs.lstatSync(canonical).isSocket()) return { blocked: `${entry}: ${canonical} is not a socket` };
-	if (writableRoots.some((root) => inside(canonical, writableBase(root)))) {
-		return { blocked: `${entry}: ${canonical} lies inside a writable folder, so the session could replace it` };
-	}
-	return { path: canonical, missing };
-}
-
-export function resolveGrants(
-	names: readonly string[],
-	presets: Record<string, Record<string, unknown>>,
-	writableRoots: readonly string[],
-	home: string,
-	source: string,
-): ActiveGrant[] | { blocked: string } {
-	const active: ActiveGrant[] = [];
-	for (const name of names) {
-		if (!Object.hasOwn(presets, name)) return { blocked: `grant ${name} is not defined in ~/.pi/agent/sandbox.json` };
-		let preset: GrantPreset;
-		try {
-			preset = checkGrantPreset(name, presets[name], source);
-		} catch (error) {
-			return { blocked: error instanceof Error ? error.message : String(error) };
-		}
-		const allowUnixSockets: string[] = [];
-		const missingSockets: string[] = [];
-		for (const entry of preset.allowUnixSockets) {
-			const result = checkGrantSocket(entry, writableRoots, home);
-			if ("blocked" in result) return { blocked: `grant ${name}: ${result.blocked}` };
-			allowUnixSockets.push(result.path);
-			if (result.missing) missingSockets.push(result.path);
-		}
-		active.push({ name, allowedDomains: preset.allowedDomains, allowUnixSockets, missingSockets });
-	}
-	return active;
-}
-
-// Returns a new object; the base settings stay untouched.
-export function applyGrants(settings: SrtSettings, grants: readonly ActiveGrant[]): SrtSettings {
-	const union = (base: string[], extra: string[]) => [...new Set([...base, ...extra])];
-	return {
-		...settings,
-		network: {
-			...settings.network,
-			allowedDomains: union(settings.network.allowedDomains, grants.flatMap((g) => g.allowedDomains)),
-			allowUnixSockets: union(settings.network.allowUnixSockets, grants.flatMap((g) => g.allowUnixSockets)),
-		},
-	};
-}
-
-function asRecord(value: unknown, label: string): Record<string, unknown> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
-		throw new Error(`${label} must be an object`);
-	}
-	return value as Record<string, unknown>;
-}
-
-function asStrings(value: unknown, label: string): string[] {
-	if (value === undefined) return [];
-	if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && item.length > 0)) {
-		throw new Error(`${label} must be a list of non-empty strings`);
-	}
-	return value;
-}
-
-export interface SettingsInput extends PathVars {
-	settingsDir: string;
-	uid: number;
-	cmuxSocket: string | undefined;
-	envNames: readonly string[];
-}
-
-export interface SrtSettings {
-	network: SandboxConfig["network"] & { strictAllowlist: true; allowUnixSockets: string[] };
-	filesystem: SandboxConfig["filesystem"];
-	credentials: {
-		files: Array<{ path: string; mode: "deny" }>;
-		envVars: Array<{ name: string; mode: "deny" }>;
-	};
-}
-
-export function buildSrtSettings(config: SandboxConfig, input: SettingsInput): SrtSettings {
-	const resolve = (entries: readonly string[]) => resolvePaths(entries, input);
-	// tsx opens an IPC socket in <tmpdir>/tsx-<uid>; only that folder may bind sockets.
-	const sockets = [
-		...(input.cmuxSocket ? [input.cmuxSocket] : []),
-		path.join(realOrSelf(input.tmpdir), `tsx-${input.uid}`),
-	];
-	return {
-		network: {
-			allowedDomains: [...config.network.allowedDomains],
-			deniedDomains: [...config.network.deniedDomains],
-			strictAllowlist: true,
-			allowUnixSockets: sockets,
-		},
-		filesystem: {
-			denyRead: resolve(config.filesystem.denyRead),
-			allowWrite: resolve(config.filesystem.allowWrite),
-			denyWrite: [...resolve(config.filesystem.denyWrite), input.settingsDir],
-		},
-		credentials: {
-			// srt rejects "mask" without network credential injection, and on macOS mask is a deny anyway.
-			files: [{ path: resolve([NPM_TOKEN_FILE])[0], mode: "deny" }],
-			envVars: input.envNames.map((name) => ({ name, mode: "deny" as const })),
-		},
-	};
-}
-
-// ---- nono (the srt code above stays unused until it is removed) ----
-
 export const NONO_MIN_VERSION = "0.82.0";
 
 // A copy the sandbox can write could fake the version and the probe, then run commands unsandboxed.
@@ -820,7 +298,7 @@ export type SessionRole = "lead" | "worker";
 
 /**
  * Sockets the session's bash may connect to. One switch for a lead and a worker (WB_WORKER=1);
- * the Orca spec extends it. This spec grants only cmux's socket, which both roles need to signal.
+ * This spec grants only cmux's socket, which both roles need to signal.
  * Never the SSH agent: only the ssh command sandbox reaches it (sshAgentAccess).
  */
 export function sessionSockets(
@@ -916,7 +394,7 @@ export const defaultSshAgentIo: SshAgentIo = {
 
 /**
  * macOS: which SSH agent socket the ssh command sandbox gets, and which sockets the session must not reach.
- * The socket comes from SSH_AUTH_SOCK, then `launchctl getenv` (Orca-started Pi has no SSH_AUTH_SOCK), then
+ * The socket comes from SSH_AUTH_SOCK, then `launchctl getenv` (a Pi started from the Dock has no SSH_AUTH_SOCK), then
  * the single owned launchd socket. Every owned launchd agent folder is denied, chosen or not.
  */
 export function sshAgentAccess(env: NodeJS.ProcessEnv, io: SshAgentIo = defaultSshAgentIo): SshAgentAccess {
@@ -990,141 +468,6 @@ export function gitGuardSummary(platform: NodeJS.Platform, agent: SshAgentAccess
 	let state = /is missing$/.test(list.ok ? "" : list.reason) ? "missing" : "invalid";
 	if (list.ok) state = `${list.repos.size} ${list.repos.size === 1 ? "repo" : "repos"}`;
 	return `Git guards: ssh (${socket}), gh; write allowlist: ${state}`;
-}
-
-// The base profile's deny_vars strips these (*TOKEN*, *_KEY); set_vars is applied after filtering,
-// so listing the exact names is the only way back in. Launch and hook tokens stay out on purpose.
-export const ORCA_REINJECT_ENV_NAMES = ["ORCA_PANE_KEY", "ORCA_TAB_ID", "ORCA_WORKTREE_ID", "ORCA_BOT_TOOLS_TOKEN", "ORCA_MCP_TOKEN"] as const;
-
-export interface OrcaRuntimeAccess {
-	/** orca-runtime.json: the CLI reads its auth token from here, so the profile only names the file. */
-	metadataFile: string;
-	/** Unix socket (or named pipe) the CLI connects to; "" when Orca is not listening on one. */
-	socket: string;
-	setVars: Record<string, string>;
-	/** Linux: the launcher folder and each orcad-artifacts/<platform> holding runtimes/; read and run, never write. */
-	linuxCli?: OrcaLinuxCli;
-}
-
-export interface OrcaLinuxCli {
-	cliDir: string;
-	platformDirs: string[];
-}
-
-export function orcaUserDataDir(env: NodeJS.ProcessEnv, home: string, platform: NodeJS.Platform = process.platform): string {
-	if (env.ORCA_USER_DATA_PATH && path.isAbsolute(env.ORCA_USER_DATA_PATH)) return env.ORCA_USER_DATA_PATH;
-	if (platform === "darwin") return path.join(home, "Library", "Application Support", "orca");
-	if (platform === "win32") return path.join(env.APPDATA || path.join(home, "AppData", "Roaming"), "orca");
-	const xdg = env.XDG_CONFIG_HOME;
-	return path.join(xdg && path.isAbsolute(xdg) ? xdg : path.join(home, ".config"), "orca");
-}
-
-function realOrNull(p: string): string | null {
-	try {
-		return fs.realpathSync(p);
-	} catch {
-		return null;
-	}
-}
-
-// Orca starts bot agents in a folder under a bots root; a subfolder counts, the root itself does not.
-function isBotHome(cwd: string, home: string, env: NodeJS.ProcessEnv): boolean {
-	const realCwd = realOrNull(cwd);
-	if (!realCwd) return false;
-	for (const root of [path.join(home, ".orca", "bots"), path.join(orcaUserDataDir(env, home), "bots")]) {
-		const realRoot = realOrNull(root);
-		if (realRoot && realCwd !== realRoot && isWithin(realCwd, realRoot)) return true;
-	}
-	return false;
-}
-
-/**
- * True only for a session the human drives through Orca. Dispatch workers must stay sealed, so any
- * unrecognized terminal handle fails closed.
- */
-export function orcaLeadSession(env: NodeJS.ProcessEnv, cwd: string, home: string): boolean {
-	if (env.WB_WORKER === "1") return false;
-	const handle = env.ORCA_TERMINAL_HANDLE;
-	if (handle && !handle.startsWith("term_")) return false;
-	return env.TERM_PROGRAM === "Orca" || !!env.ORCA_PANE_KEY || !!env.ORCA_CHAT_SCRATCH_DIR || isBotHome(cwd, home, env);
-}
-
-function unixSocketEndpoint(meta: unknown): string {
-	if (!isPlainObject(meta)) return "";
-	const pick = (entry: unknown): string => {
-		if (!isPlainObject(entry) || (entry.kind !== "unix" && entry.kind !== "named-pipe")) return "";
-		const endpoint = entry.endpoint;
-		return typeof endpoint === "string" && endpoint !== "" && path.isAbsolute(endpoint) ? endpoint : "";
-	};
-	if (Array.isArray(meta.transports)) {
-		for (const entry of meta.transports) {
-			const found = pick(entry);
-			if (found) return found;
-		}
-	}
-	return pick(meta.transport);
-}
-
-interface OrcaIo {
-	readText: (p: string) => string;
-	exists: (p: string) => boolean;
-	listDir?: (p: string) => string[];
-}
-
-const defaultOrcaIo: OrcaIo = {
-	readText: (p) => fs.readFileSync(p, "utf8"),
-	exists: (p) => fs.existsSync(p),
-	listDir: (p) => fs.readdirSync(p),
-};
-
-// On Linux the orca launcher lives in Orca's data folder and starts a bundled node; Landlock read
-// cannot run either, so they need a command policy. Orca names the platform folder, so it is found.
-function findLinuxCli(dataDir: string, io: OrcaIo): OrcaLinuxCli | undefined {
-	const cliDir = path.join(dataDir, "cli");
-	const artifacts = path.join(dataDir, "orcad-artifacts");
-	if (!io.exists(path.join(cliDir, "bin", "orca")) || !io.exists(artifacts) || !io.listDir) return undefined;
-	const platformDirs = io
-		.listDir(artifacts)
-		.map((name) => path.join(artifacts, name))
-		.filter((dir) => io.exists(path.join(dir, "runtimes")))
-		.sort();
-	return platformDirs.length > 0 ? { cliDir, platformDirs } : undefined;
-}
-
-/**
- * What a lead session's bash needs to run the orca CLI. Undefined for any other session, when Orca
- * has not written its metadata, or on any error: a missing grant only costs the CLI, never bash.
- */
-export function orcaRuntimeAccess(
-	env: NodeJS.ProcessEnv,
-	cwd: string,
-	home: string,
-	io: OrcaIo = defaultOrcaIo,
-	platform: NodeJS.Platform = process.platform,
-): OrcaRuntimeAccess | undefined {
-	try {
-		if (!orcaLeadSession(env, cwd, home)) return undefined;
-		const dataDir = orcaUserDataDir(env, home, platform);
-		const metadataFile = path.join(dataDir, "orca-runtime.json");
-		if (!io.exists(metadataFile)) return undefined;
-		const meta: unknown = JSON.parse(io.readText(metadataFile));
-		if (!isPlainObject(meta)) return undefined;
-		let socket = unixSocketEndpoint(meta);
-		// nono refuses a profile naming a socket that does not exist.
-		if (socket && !io.exists(socket)) socket = "";
-		const setVars: Record<string, string> = {};
-		for (const name of ORCA_REINJECT_ENV_NAMES) {
-			const value = env[name];
-			// nono expands $VAR and ~ in set_vars values; skipping is the fail-closed answer.
-			if (value && !value.includes("$") && !value.startsWith("~")) setVars[name] = value;
-		}
-		const linuxCli = platform === "linux" ? findLinuxCli(dataDir, io) : undefined;
-		// Orca sets ORCA_CLI_COMMAND to the launcher's full path, and the policy matches by name only.
-		if (linuxCli) setVars.ORCA_CLI_COMMAND = "orca";
-		return linuxCli ? { metadataFile, socket, setVars, linuxCli } : { metadataFile, socket, setVars };
-	} catch {
-		return undefined;
-	}
 }
 
 const ENV_TEMPLATE_SUFFIXES = new Set(["example", "sample", "template", "dist", "defaults", "vault"]);
@@ -1229,8 +572,6 @@ export interface SessionProfileInput {
 	secretsEnvDir?: string;
 	/** When given, deny-only command policies for commands it reports absent are left out. */
 	commandPresent?: (name: string) => boolean;
-	/** Lead sessions only: lets the orca CLI read its runtime metadata and reach Orca's socket. */
-	orca?: OrcaRuntimeAccess;
 	/** macOS: the real path of the temp folder, where dotenv fixtures are allowed. */
 	realTmpdir?: string;
 	/** Paths a lead gave itself with sandbox_grant; real paths, checked by checkLeadGrant. */
@@ -1353,28 +694,6 @@ export function commandOnPath(name: string, pathVar: string): boolean {
 	});
 }
 
-// The command sandbox inherits none of the session's system grants, so the loader and DNS files are listed here.
-function orcaCommandSandbox(orca: OrcaRuntimeAccess, cli: OrcaLinuxCli): Json {
-	return {
-		fs_read: [cli.cliDir, ...cli.platformDirs, "/lib", "/lib64", "/usr/lib", "/etc/ssl"],
-		fs_read_file: [orca.metadataFile, "/etc/ld.so.cache", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"],
-		exec_paths: [path.join(cli.cliDir, "bin", "orca"), ...cli.platformDirs.map((dir) => path.join(dir, "runtimes"))],
-		...(orca.socket ? { unix_socket_bind: [orca.socket] } : {}),
-		environment: { allow_vars: ["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "ORCA_*"] },
-	};
-}
-
-function addOrcaAccess(profile: Json, filesystem: Json, orca: OrcaRuntimeAccess, platform: NodeJS.Platform): void {
-	appendList(filesystem, "read_file", [orca.metadataFile]);
-	if (orca.socket) appendList(filesystem, "unix_socket", [orca.socket]);
-	if (platform === "linux" && orca.linuxCli) {
-		const commands = child(child(child(child(profile, "platform_overrides"), "linux"), "command_policies"), "commands");
-		commands.orca = { from: { session: { sandbox: orcaCommandSandbox(orca, orca.linuxCli) } } };
-	}
-	const environment = child(profile, "environment");
-	environment.set_vars = { ...(isPlainObject(environment.set_vars) ? environment.set_vars : {}), ...orca.setVars };
-}
-
 function addSeatbeltRules(profile: Json, input: SessionProfileInput): void {
 	appendList(profile, "unsafe_macos_seatbelt_rules", input.gitRules);
 	// A quote or line break would end the Seatbelt string early; no rule beats a broken one.
@@ -1459,7 +778,6 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	for (const [field, entries] of Object.entries(input.local?.filesystem ?? {})) appendList(filesystem, field, entries ?? []);
 	appendList(filesystem, "allow", input.extraAllow);
 	appendList(filesystem, "unix_socket", input.sockets);
-	if (input.orca) addOrcaAccess(profile, filesystem, input.orca, input.platform);
 	if (input.platform === "darwin") addGuardHome(profile);
 	if (input.platform === "darwin" && input.sshAgent) addSshAgent(profile, filesystem, input.sshAgent);
 	if (input.platform === "darwin" && input.sshPublicKeys?.length) addSshPublicKeys(profile, input.sshPublicKeys);
@@ -1486,8 +804,6 @@ export function profileWritableRoots(profile: Json, vars: PathVars, access: Work
 	if (access === "readwrite") roots.push(vars.cwd);
 	return roots;
 }
-
-
 
 // ---- lead grants (sandbox_grant) ----
 
@@ -1643,7 +959,7 @@ export function droppedLeadGrants(
 
 /** The only places a write grant may point, per platform. */
 export function writeRoots(home: string, platform: NodeJS.Platform): string[] {
-	return platform === "darwin" ? [path.join(home, "Projects"), path.join(home, "orca", "workspaces")] : [path.join(home, "server")];
+	return platform === "darwin" ? [path.join(home, "Projects")] : [path.join(home, "server")];
 }
 
 const READ_ONLY_NAMES = [".git", ".pi", ".claude"];
@@ -1658,16 +974,15 @@ export function grantWriteDenyRule(realPath: string): string {
 	return writeDeny(`${pathRegex(realPath)}(/.+)?/(${names})(/.*)?`);
 }
 
-/** Never granted, nor any folder that holds one: credentials, Pi/Orca/nono data, personal folders. */
-export function protectedPaths(home: string, env: NodeJS.ProcessEnv): string[] {
+/** Never granted, nor any folder that holds one: credentials, Pi/nono data, personal folders. */
+export function protectedPaths(home: string): string[] {
 	const underHome = (...rels: string[]) => rels.map((rel) => path.join(home, rel));
 	return [
 		...new Set([
 			...underHome(...policy.credentialHomeDirs, ...policy.credentialHomeFiles),
-			...underHome(".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono"),
+			...underHome(".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono", ".config/orca", ".orca"),
 			...underHome(".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/sandbox-run", ".pi/agent/sessions"),
 			...underHome(".claude/.credentials.json", ".local/state/nono", "Library/Keychains"),
-			orcaUserDataDir(env, home),
 			// The vault stays readable through the base profile, so nothing under Documents needs a grant.
 			...underHome("Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library"),
 			"/Volumes",
@@ -1717,7 +1032,7 @@ export function checkLeadGrant(request: { path: string; access?: GrantAccess }, 
 	}
 	const realCaches = realOrRaw(ctx.realpath, path.join(ctx.home, "Library", "Caches"));
 	const library = path.join(ctx.home, "Library");
-	for (const entry of protectedPaths(ctx.home, ctx.env)) {
+	for (const entry of protectedPaths(ctx.home)) {
 		for (const candidate of new Set([entry, realOrRaw(ctx.realpath, entry)])) {
 			if (!overlaps(real, candidate)) continue;
 			// ~/Library is protected except its caches; a grant inside Caches does not overlap anything else.
@@ -1787,8 +1102,6 @@ export interface LeadToolFact {
 
 export interface LeadFacts {
 	env: NodeJS.ProcessEnv;
-	cwd: string;
-	home: string;
 	hasUI: boolean;
 	mode?: string;
 	/** Every tool registered in this session (pi.getAllTools()). */
@@ -1817,13 +1130,14 @@ export function leadEvidence(f: LeadFacts): { ok: true } | { ok: false; missing:
 	const no = (missing: string) => ({ ok: false as const, missing });
 	if (!f.hasUI) return no("no interactive UI in this session");
 	if (f.env.WB_WORKER === "1") return no("worker session (WB_WORKER=1)");
+	// Kept from the retired Orca setup: a leftover worker handle must still mean "worker", never lead.
 	const handle = f.env.ORCA_TERMINAL_HANDLE;
-	if (handle && !handle.startsWith("term_")) return no("Orca worker terminal handle");
+	if (handle && !handle.startsWith("term_")) return no("worker terminal handle");
 	if (f.env.CMUX_PI_HOOKS_DISABLED === "1") return no("cmux worker (CMUX_PI_HOOKS_DISABLED=1)");
 	if (!ownsSubagentsAgentTool(f.tools)) return no("no Agent tool from the pi-subagents extension in this session");
 	if (f.systemPrompt === undefined) return no("the system prompt cannot be read");
 	if (f.systemPrompt.includes(SUBAGENT_TAG)) return no("subagent session (its system prompt carries the subagent tag)");
-	if (f.mode !== "tui" && !orcaLeadSession(f.env, f.cwd, f.home)) return no("neither a Pi TUI nor an Orca lead session");
+	if (f.mode !== "tui") return no("neither a Pi TUI nor a human-driven lead session");
 	return { ok: true };
 }
 

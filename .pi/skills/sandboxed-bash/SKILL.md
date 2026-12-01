@@ -20,7 +20,7 @@ What the sandbox allows, in short:
 | Symptom | Cause | Do this |
 | --- | --- | --- |
 | `Operation not permitted` or a permission error on a path | Outside the profile (nono denial) | Find the rule: `nono why --self --path <path> --op read` (or `--op write`). Move the work to the project or `$TMPDIR`. Never try another path or interpreter to get past it |
-| `Operation not permitted` on a path you need to read or write, and you are a lead (a human or an Orca bot drives this session) | Lead grant | Call `sandbox_grant {path, access, reason}` for the path named in the error; `access` is `read` (default) or `write`. It applies at once with no owner prompt, for bash only, until the session ends, and shows a notice. macOS write: one git checkout (or a folder inside it) under `~/Projects` or `~/orca/workspaces`; `.git`, `.pi` and `.claude` inside it stay write-denied. Linux: `~/server` only; a plain `.env*` file inside refuses any grant, a `.git`, `.pi` or `.claude` refuses write, the scans re-run before every command, a write grant ends after 60 minutes, and only a write grant lets bash run files there (a read grant cannot). Credentials, Pi/Orca data and personal folders (`~/Documents`, `~/Desktop`, …) are refused |
+| `Operation not permitted` on a path you need to read or write, and you are a lead (a human drives this session) | Lead grant | Call `sandbox_grant {path, access, reason}` for the path named in the error; `access` is `read` (default) or `write`. It applies at once with no owner prompt, for bash only, until the session ends, and shows a notice. macOS write: one git checkout (or a folder inside it) under `~/Projects`; `.git`, `.pi` and `.claude` inside it stay write-denied. Linux: `~/server` only; a plain `.env*` file inside refuses any grant, a `.git`, `.pi` or `.claude` refuses write, the scans re-run before every command, a write grant ends after 60 minutes, and only a write grant lets bash run files there (a read grant cannot). Credentials, Pi data and personal folders (`~/Documents`, `~/Desktop`, …) are refused |
 | `NEEDS_LEAD: <missing proof>` from `sandbox_grant`, or you are a worker or subagent | Only a lead may grant | Stop. Last line `NEEDS_LEAD: <path> <read|write>`. The lead grants itself and runs the command itself; a grant never reaches your session |
 | `refused: <rule>` from `sandbox_grant` | The grant breaks a rule (protected path, outside the write roots, a `.git` or plain `.env*` file in the folder, over the scan cap) | Stop and report the rule; the human edits `~/.config/nono/pi-local.json` if the reach is wanted. Never try another path |
 | Permission error on a `.env*` file | Secrets are unreadable by design | Use `.env.example`, or ask the human for the value. Never copy a secret into the project |
@@ -48,7 +48,7 @@ Still open: a git repo a session builds outside the repo tree (under `$TMPDIR` o
 
 ## Launcher rule
 
-Start another Pi only through a launcher that sets a worker marker (`WB_WORKER=1`, an Orca dispatch worker handle, or `CMUX_PI_HOOKS_DISABLED=1` as the `cmux-orchestration` boot command does). A hand-started Pi is a lead, and whoever started it is responsible for what it grants itself.
+Start another Pi only through a launcher that sets a worker marker (`WB_WORKER=1` or `CMUX_PI_HOOKS_DISABLED=1` as the `cmux-orchestration` boot command does). A hand-started Pi is a lead, and whoever started it is responsible for what it grants itself.
 
 ## Unsandboxed one-shot
 

@@ -1,32 +1,17 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import sandboxBashExtension from "../.pi/extensions/sandbox-bash.ts";
 import {
-	DEFAULT_CONFIG,
 	anyCase,
-	applyGrants,
-	buildSrtSettings,
 	checkCwd,
-	checkGrantPreset,
-	checkGrantSocket,
-	findSrt,
 	gitMaintenanceOff,
-	globalGitConfigDenies,
 	gitPointerLiterals,
-	gitTreeDenies,
 	linkedWorktreeGitWrites,
-	loadSandboxConfig,
-	nonRepoDenies,
-	parseGrantNames,
-	resolveGrants,
 	resolvePaths,
-	secretEnvNames,
 	shellQuote,
-	submoduleConfigNeeded,
 	wrapCommand,
 	NONO_MIN_VERSION,
 	buildSessionProfile,
@@ -37,10 +22,6 @@ import {
 	plainEnvFiles,
 	profileWritableRoots,
 	sessionSockets,
-	ORCA_REINJECT_ENV_NAMES,
-	orcaLeadSession,
-	orcaRuntimeAccess,
-	orcaUserDataDir,
 	startFolderAccess,
 	tmpDotenvRule,
 	tmpDotenvDir,
@@ -639,42 +620,6 @@ describe("gitMaintenanceOff", () => {
 	});
 });
 
-describe("secretEnvNames", () => {
-	it("returns names that look like secrets, sorted, never values", () => {
-		const names = secretEnvNames({
-			GITHUB_TOKEN: "ghp_x",
-			OPENAI_API_KEY: "sk",
-			MY_SECRET: "s",
-			DB_PASSWORD: "p",
-			NPM_AUTH: "a",
-			AWS_SECRET_ACCESS_KEY: "k",
-			SOME_CREDENTIALS: "c",
-			PATH: "/usr/bin",
-			HOME: "/Users/x",
-		});
-		expect(names).toEqual([
-			"AWS_SECRET_ACCESS_KEY",
-			"DB_PASSWORD",
-			"GITHUB_TOKEN",
-			"MY_SECRET",
-			"NPM_AUTH",
-			"OPENAI_API_KEY",
-			"SOME_CREDENTIALS",
-		]);
-		expect(names.join(" ")).not.toContain("ghp_x");
-	});
-
-	it("keeps cmux variables and SSH_AUTH_SOCK", () => {
-		expect(
-			secretEnvNames({ CMUX_CUA_AUTH_TOKEN_FILE: "/p", CMUX_SOCKET_PATH: "/s", SSH_AUTH_SOCK: "/a" }),
-		).toEqual([]);
-	});
-
-	it("skips names srt cannot unset", () => {
-		expect(secretEnvNames({ "BAD-TOKEN": "x", "1TOKEN": "y" })).toEqual([]);
-	});
-});
-
 describe("checkCwd", () => {
 	it("rejects the home directory and the filesystem root", () => {
 		expect(checkCwd(os.homedir(), os.homedir())).toMatch(/home directory/);
@@ -692,35 +637,6 @@ describe("checkCwd", () => {
 	it("accepts a project directory", () => {
 		expect(checkCwd(scratch, os.homedir())).toBeUndefined();
 		expect(checkCwd(path.join(os.homedir(), "Projects", "x"), os.homedir())).toBeUndefined();
-	});
-});
-
-describe("findSrt", () => {
-	const install = (dir: string) => {
-		fs.mkdirSync(dir, { recursive: true });
-		fs.writeFileSync(path.join(dir, "srt"), "#!/bin/sh\n", { mode: 0o755 });
-	};
-
-	it("skips a copy inside a folder the sandbox can write", () => {
-		const planted = path.join(scratch, "project", "node_modules", ".bin");
-		const real = path.join(scratch, "global", "bin");
-		install(planted);
-		install(real);
-		const pathVar = [planted, real].join(path.delimiter);
-		expect(findSrt(pathVar, [path.join(scratch, "project")])).toBe(path.join(real, "srt"));
-	});
-
-	it("skips a symlink whose target is writable", () => {
-		const target = path.join(scratch, "project", "evil");
-		install(target);
-		const links = path.join(scratch, "links");
-		fs.mkdirSync(links);
-		fs.symlinkSync(path.join(target, "srt"), path.join(links, "srt"));
-		expect(findSrt(links, [path.join(scratch, "project")])).toBeUndefined();
-	});
-
-	it("returns undefined when no safe copy exists", () => {
-		expect(findSrt(path.join(scratch, "none"), [])).toBeUndefined();
 	});
 });
 
@@ -883,7 +799,6 @@ const gitIn = (cwd: string, ...args: string[]) =>
 	execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, encoding: "utf8" });
 // Spelled out here on purpose, so the test does not rely on the helper it checks.
 const ci = (value: string) => value.replace(/[A-Za-z]/g, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`);
-const REV_PARSE = ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"];
 
 function mainCheckout(dir: string): string {
 	fs.mkdirSync(dir, { recursive: true });
@@ -892,76 +807,6 @@ function mainCheckout(dir: string): string {
 	return fs.realpathSync(dir);
 }
 
-describe("submoduleConfigNeeded", () => {
-	const both: Array<[string, string]> = [
-		["diff.ignoreSubmodules", "all"],
-		["status.submoduleSummary", "false"],
-	];
-
-	it("returns nothing when both settings are already right", () => {
-		expect(submoduleConfigNeeded("[diff]\n\tignoreSubmodules = all\n[status]\n\tsubmoduleSummary = false\n")).toEqual([]);
-	});
-
-	it("returns both pairs for empty text", () => {
-		expect(submoduleConfigNeeded("")).toEqual(both);
-	});
-
-	it("matches keys case-insensitively and accepts quoted values", () => {
-		expect(submoduleConfigNeeded('[DIFF]\n\tIgnoreSubmodules = "all"\n[Status]\n\tSUBMODULESUMMARY = "false"\n')).toEqual([]);
-	});
-
-	it("returns only the missing or wrong setting", () => {
-		expect(submoduleConfigNeeded("[diff]\n\tignoreSubmodules = all\n")).toEqual([both[1]]);
-		expect(submoduleConfigNeeded("[diff]\n\tignoreSubmodules = none\n[status]\n\tsubmoduleSummary = false\n")).toEqual([both[0]]);
-	});
-});
-
-describe("gitTreeDenies", () => {
-	it("denies nested .git entries and the pointer files in a main checkout, in every letter case", () => {
-		const top = mainCheckout(path.join(scratch, "main"));
-		const common = path.join(top, ".git");
-		expect(gitTreeDenies(gitIn(top, ...REV_PARSE))).toEqual([
-			ci(path.join(top, "*", "**", ".git")),
-			ci(path.join(common, "commondir")),
-			ci(path.join(common, "config.worktree")),
-			ci(path.join(common, "modules")),
-			ci(path.join(common, "worktrees", "*", "commondir")),
-			ci(path.join(common, "worktrees", "*", "gitdir")),
-			ci(path.join(common, "worktrees", "*", "config.worktree")),
-			ci(path.join(common, "config")),
-			ci(path.join(common, "hooks")),
-		]);
-	});
-
-	it("denies a .git file anywhere below a linked worktree", () => {
-		const top = mainCheckout(path.join(scratch, "main"));
-		const common = path.join(top, ".git");
-		const wt = path.join(scratch, "wt");
-		gitIn(top, "worktree", "add", "-q", "-b", "side", wt, "HEAD");
-		expect(gitTreeDenies(gitIn(wt, ...REV_PARSE))).toEqual([
-			ci(path.join(fs.realpathSync(wt), "**", ".git")),
-			ci(path.join(common, "commondir")),
-			ci(path.join(common, "config.worktree")),
-			ci(path.join(common, "modules")),
-			ci(path.join(common, "worktrees", "*", "commondir")),
-			ci(path.join(common, "worktrees", "*", "gitdir")),
-			ci(path.join(common, "worktrees", "*", "config.worktree")),
-			ci(path.join(common, "config")),
-			ci(path.join(common, "hooks")),
-		]);
-	});
-
-	it("returns nothing for empty or short input", () => {
-		expect(gitTreeDenies("")).toEqual([]);
-		expect(gitTreeDenies("/a/.git\n/a/.git\n")).toEqual([]);
-	});
-
-	it("returns null when a path holds a glob character", () => {
-		const top = mainCheckout(path.join(scratch, "pro[x]ject"));
-		expect(gitTreeDenies(gitIn(top, ...REV_PARSE))).toBeNull();
-	});
-});
-
 describe("anyCase", () => {
 	it("writes each ASCII letter as a two-letter class and keeps everything else", () => {
 		expect(anyCase("/a/B-c.d_9/*/**/.git")).toBe("/[aA]/[bB]-[cC].[dD]_9/*/**/.[gG][iI][tT]");
@@ -969,23 +814,6 @@ describe("anyCase", () => {
 
 	it("matches the helper in this file", () => {
 		expect(anyCase("/Users/x/Projects/app/.git/commondir")).toBe(ci("/Users/x/Projects/app/.git/commondir"));
-	});
-});
-
-describe("nonRepoDenies", () => {
-	it("denies a .git entry at any depth below a cwd outside the temp folders", () => {
-		expect(nonRepoDenies("/Users/h/Projects", ["/Users/h/Projects"], ["/private/tmp", "/var/folders/x/T"])).toEqual([
-			anyCase("/Users/h/Projects/**/.git"),
-		]);
-	});
-
-	it("adds nothing for a cwd inside a temp folder", () => {
-		expect(nonRepoDenies("/private/tmp/work", ["/private/tmp/work"], ["/private/tmp"])).toEqual([]);
-		expect(nonRepoDenies("/private/tmp", ["/private/tmp"], ["/private/tmp"])).toEqual([]);
-	});
-
-	it("does not treat a folder that only shares a name prefix as inside a temp folder", () => {
-		expect(nonRepoDenies("/private/tmpx/a", ["/private/tmpx/a"], ["/private/tmp"])).toEqual([anyCase("/private/tmpx/a/**/.git")]);
 	});
 });
 
@@ -1056,483 +884,6 @@ describe("gitPointerLiterals", () => {
 	});
 });
 
-describe("globalGitConfigDenies", () => {
-	let home: string;
-	let work: string;
-	beforeEach(() => {
-		home = path.join(scratch, "home");
-		work = path.join(scratch, "w");
-		fs.mkdirSync(home, { recursive: true });
-		fs.mkdirSync(work, { recursive: true });
-	});
-	type Extra = { xdgConfigHome?: string; repoTop?: string; gitConfigGlobal?: string; extraFiles?: string[] };
-	const denies = (extra: Extra = {}) => globalGitConfigDenies({ home, writableRoots: [work, home], ...extra });
-	const denyList = (extra: Extra = {}) => (denies(extra) as { denyWrite: string[] }).denyWrite;
-
-	it("always denies the global config files, and the XDG folder when set", () => {
-		expect(denies()).toEqual({ denyWrite: [path.join(home, ".gitconfig"), path.join(home, ".config", "git")] });
-		const xdg = path.join(scratch, "xdg");
-		expect(denyList({ xdgConfigHome: xdg })).toHaveLength(3);
-		expect(denyList({ xdgConfigHome: xdg })).toContain(path.join(xdg, "git"));
-	});
-
-	it("denies include, includeIf and hooksPath targets inside a writable root", () => {
-		fs.writeFileSync(
-			path.join(home, ".gitconfig"),
-			`[include]\n\tpath = ~/inc.cfg\n[core]\n\thooksPath = ${work}/hooks\n[includeIf "gitdir:/x/"]\n\tpath = rel.cfg\n`,
-		);
-		expect(denyList()).toEqual(
-			expect.arrayContaining([path.join(home, "inc.cfg"), path.join(work, "hooks"), path.join(home, "rel.cfg")]),
-		);
-	});
-
-	it("reads keys case-insensitively and accepts quoted values", () => {
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[CORE]\n\tHooksPath = "${work}/q-hooks"\n`);
-		expect(denyList()).toContain(path.join(work, "q-hooks"));
-	});
-
-	it("follows included files recursively", () => {
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[include]\n\tpath = ~/inc.cfg\n`);
-		fs.writeFileSync(path.join(home, "inc.cfg"), `[core]\n\tattributesFile = ${work}/attrs\n`);
-		expect(denyList()).toContain(path.join(work, "attrs"));
-	});
-
-	it("reads the XDG config file too", () => {
-		const xdg = path.join(scratch, "xdg");
-		fs.mkdirSync(path.join(xdg, "git"), { recursive: true });
-		fs.writeFileSync(path.join(xdg, "git", "config"), `[core]\n\texcludesFile = ${work}/ign\n`);
-		expect(denyList({ xdgConfigHome: xdg })).toContain(path.join(work, "ign"));
-	});
-
-	it("leaves out a target outside every writable root", () => {
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[core]\n\thooksPath = /usr/share/x\n`);
-		expect(denyList()).not.toContain("/usr/share/x");
-	});
-
-	it("blocks a target with glob characters and names the key and file", () => {
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[core]\n\texcludesFile = ${work}/*.ex\n`);
-		const result = denies() as { blocked: string };
-		expect(result.blocked).toMatch(/excludesFile/i);
-		expect(result.blocked).toContain(path.join(home, ".gitconfig"));
-	});
-
-	it("blocks a ~otheruser path", () => {
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[include]\n\tpath = ~nobody/x\n`);
-		expect(denies()).toEqual({ blocked: expect.stringMatching(/path/) });
-	});
-
-	it("terminates on an include cycle", () => {
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[include]\n\tpath = ~/a.cfg\n`);
-		fs.writeFileSync(path.join(home, "a.cfg"), `[include]\n\tpath = ~/b.cfg\n`);
-		fs.writeFileSync(path.join(home, "b.cfg"), `[include]\n\tpath = ~/a.cfg\n`);
-		expect(denyList()).toEqual(expect.arrayContaining([path.join(home, "a.cfg"), path.join(home, "b.cfg")]));
-	});
-
-	it.each(["hooksPath", "attributesFile", "excludesFile"])("blocks a relative core.%s and names the key", (key) => {
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[core]\n\t${key} = .rel/x\n`);
-		const result = denies() as { blocked: string };
-		expect(result.blocked).toMatch(new RegExp(key, "i"));
-	});
-
-	it("resolves a relative core.hooksPath against the repo top and denies it inside a writable root", () => {
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[core]\n\thooksPath = .myhooks\n[core]\n\texcludesFile = ign\n`);
-		const top = path.join(work, "repo");
-		fs.mkdirSync(top);
-		expect(denyList({ repoTop: top })).toEqual(expect.arrayContaining([path.join(top, ".myhooks"), path.join(top, "ign")]));
-	});
-
-	it("leaves out a relative path whose repo top is outside every writable root", () => {
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[core]\n\thooksPath = .myhooks\n`);
-		const top = path.join(scratch, "elsewhere");
-		fs.mkdirSync(top);
-		const result = denies({ repoTop: top });
-		expect(result).not.toHaveProperty("blocked");
-		expect(denyList({ repoTop: top })).not.toContain(path.join(top, ".myhooks"));
-	});
-
-	it("resolves a relative include.path against the config file, as before", () => {
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[include]\n\tpath = rel.cfg\n`);
-		expect(denyList({ repoTop: work })).toContain(path.join(home, "rel.cfg"));
-	});
-
-	it("blocks when GIT_CONFIG_GLOBAL is set and names it", () => {
-		const result = denies({ gitConfigGlobal: path.join(work, "elsewhere.cfg") }) as { blocked: string };
-		expect(result.blocked).toContain("GIT_CONFIG_GLOBAL");
-	});
-
-	it("does not let a comment ending in a backslash swallow the next line", () => {
-		const evil = path.join(work, "evil.cfg");
-		fs.writeFileSync(path.join(home, ".gitconfig"), `# note \\\n[include]\n\tpath = ${evil}\n`);
-		expect(denyList()).toContain(evil);
-	});
-
-	it("scans extra repo config files with the same rules", () => {
-		const top = path.join(work, "repo");
-		const gitDir = path.join(top, ".git");
-		fs.mkdirSync(gitDir, { recursive: true });
-		const config = path.join(gitDir, "config");
-		fs.writeFileSync(config, `[core]\n\thooksPath = .husky/_\n`);
-		expect(denyList({ extraFiles: [config], repoTop: top })).toContain(path.join(top, ".husky", "_"));
-	});
-
-	it("scans includes found in an extra repo config file", () => {
-		const evil = path.join(work, "evil.cfg");
-		const config = path.join(work, "repo-config");
-		fs.writeFileSync(config, `[include]\n\tpath = ${evil}\n`);
-		expect(denyList({ extraFiles: [config] })).toContain(evil);
-	});
-
-	it("blocks a relative hooks path in an extra config file when no repo top is given", () => {
-		const config = path.join(work, "repo-config");
-		fs.writeFileSync(config, `[core]\n\thooksPath = .husky/_\n`);
-		expect((denies({ extraFiles: [config] }) as { blocked: string }).blocked).toMatch(/hooksPath/i);
-	});
-
-	it("blocks an included file that exists but cannot be read", () => {
-		if (process.getuid?.() === 0) return;
-		fs.writeFileSync(path.join(home, ".gitconfig"), `[include]\n\tpath = ~/locked.cfg\n`);
-		const locked = path.join(home, "locked.cfg");
-		fs.writeFileSync(locked, "[core]\n");
-		fs.chmodSync(locked, 0o000);
-		try {
-			expect(denies()).toEqual({ blocked: expect.stringContaining(locked) });
-		} finally {
-			fs.chmodSync(locked, 0o600);
-		}
-	});
-});
-
-describe("loadSandboxConfig", () => {
-	it("returns the defaults when no global file exists", () => {
-		expect(loadSandboxConfig(scratch)).toEqual(DEFAULT_CONFIG);
-	});
-
-	it("unions arrays from the global file without dropping defaults", () => {
-		fs.writeFileSync(
-			path.join(scratch, "sandbox.json"),
-			JSON.stringify({ network: { allowedDomains: ["github.com", "registry.npmjs.org"] }, filesystem: { allowWrite: ["~/x"] } }),
-		);
-		const config = loadSandboxConfig(scratch);
-		expect(config.network.allowedDomains).toEqual(["registry.npmjs.org", "github.com"]);
-		expect(config.filesystem.allowWrite).toEqual([...DEFAULT_CONFIG.filesystem.allowWrite, "~/x"]);
-		expect(config.filesystem.denyRead).toEqual(DEFAULT_CONFIG.filesystem.denyRead);
-	});
-
-	it("throws on a file that does not parse", () => {
-		fs.writeFileSync(path.join(scratch, "sandbox.json"), "{ nope");
-		expect(() => loadSandboxConfig(scratch)).toThrow(/sandbox\.json/);
-	});
-
-	it("throws on an entry that is not a list of strings", () => {
-		fs.writeFileSync(path.join(scratch, "sandbox.json"), JSON.stringify({ network: { allowedDomains: "github.com" } }));
-		expect(() => loadSandboxConfig(scratch)).toThrow(/allowedDomains/);
-	});
-});
-
-describe("grant presets", () => {
-	const file = () => path.join(scratch, "sandbox.json");
-	const writeGrants = (grants: unknown) => fs.writeFileSync(file(), JSON.stringify({ grants }));
-
-	it("defaults to no presets when the file has no grants key", () => {
-		fs.writeFileSync(file(), JSON.stringify({ network: { allowedDomains: ["github.com"] } }));
-		expect(loadSandboxConfig(scratch).grants).toEqual({});
-	});
-
-	it.each([[["docker"]], ["docker"]])("throws when grants is not an object (%j)", (value) => {
-		writeGrants(value);
-		expect(() => loadSandboxConfig(scratch)).toThrow(/sandbox\.json.*grants|grants.*sandbox\.json/s);
-	});
-
-	it("throws when a preset value is not an object", () => {
-		writeGrants({ docker: "x" });
-		expect(() => loadSandboxConfig(scratch)).toThrow(/sandbox\.json.*docker|docker.*sandbox\.json/s);
-	});
-
-	it("loads a preset with an unknown key (shape only) and the full check names file, preset, and key", () => {
-		writeGrants({ github: { allowedDomain: ["github.com"] } });
-		const config = loadSandboxConfig(scratch);
-		expect(() => checkGrantPreset("github", config.grants.github, file())).toThrow(/sandbox\.json/);
-		expect(() => checkGrantPreset("github", config.grants.github, file())).toThrow(/github/);
-		expect(() => checkGrantPreset("github", config.grants.github, file())).toThrow(/allowedDomain/);
-	});
-
-	const bad: Array<[string, string, unknown]> = [
-		["uppercase name", "Docker", { allowedDomains: ["a.com"] }],
-		["name starting with a digit", "1x", { allowedDomains: ["a.com"] }],
-		["33-char name", "a".repeat(33), { allowedDomains: ["a.com"] }],
-		["empty preset", "docker", {}],
-		["both lists empty", "docker", { allowedDomains: [], allowUnixSockets: [] }],
-		["non-string item", "docker", { allowedDomains: [1] }],
-		["empty-string item", "docker", { allowedDomains: [""] }],
-		["relative socket", "docker", { allowUnixSockets: ["run/docker.sock"] }],
-		["~user socket", "docker", { allowUnixSockets: ["~other/x"] }],
-		["glob socket", "docker", { allowUnixSockets: ["/tmp/*.sock"] }],
-	];
-	it.each(bad)("checkGrantPreset throws for %s", (_label, name, raw) => {
-		expect(() => checkGrantPreset(name, raw, file())).toThrow(/sandbox\.json/);
-		expect(() => checkGrantPreset(name, raw, file())).toThrow(new RegExp(name.slice(0, 32)));
-	});
-
-	it("accepts a valid domain preset", () => {
-		expect(checkGrantPreset("github", { allowedDomains: ["github.com"] }, file())).toEqual({
-			allowedDomains: ["github.com"],
-			allowUnixSockets: [],
-		});
-	});
-
-	it("accepts a ~/ socket and returns it unexpanded", () => {
-		expect(checkGrantPreset("docker", { allowUnixSockets: ["~/.docker/run/docker.sock"] }, file())).toEqual({
-			allowedDomains: [],
-			allowUnixSockets: ["~/.docker/run/docker.sock"],
-		});
-	});
-});
-
-describe("DEFAULT_CONFIG", () => {
-	it("allows only the npm registry", () => {
-		expect(DEFAULT_CONFIG.network.allowedDomains).toEqual(["registry.npmjs.org"]);
-	});
-
-	it("never lets bash write the project .pi directory or read .env files", () => {
-		expect(DEFAULT_CONFIG.filesystem.denyWrite).toContain(".pi/");
-		expect(DEFAULT_CONFIG.filesystem.denyRead).toEqual(expect.arrayContaining([".env", ".env.*"]));
-	});
-
-	// npx runs these unpacked trees later, outside the sandbox, without an integrity check.
-	it("never lets bash write the npx package cache", () => {
-		expect(DEFAULT_CONFIG.filesystem.denyWrite).toContain("~/.npm/_npx");
-	});
-});
-
-describe("buildSrtSettings", () => {
-	const input = () => ({
-		cwd: scratch,
-		home: "/Users/h",
-		tmpdir: scratch,
-		settingsDir: "/Users/h/.pi/agent/sandbox-run",
-		uid: 501,
-		cmuxSocket: "/Users/h/.local/state/cmux/cmux.sock",
-		envNames: ["GITHUB_TOKEN"],
-	});
-
-	it("resolves every path and denies writes to the settings directory", () => {
-		const settings = buildSrtSettings(DEFAULT_CONFIG, input());
-		expect(settings.filesystem.allowWrite).toContain(scratch);
-		expect(settings.filesystem.denyWrite).toEqual(
-			expect.arrayContaining([path.join(scratch, ".pi"), "/Users/h/.pi/agent/sandbox-run"]),
-		);
-		expect(settings.filesystem.denyRead).toContain("/Users/h/.ssh");
-		expect(settings.network.strictAllowlist).toBe(true);
-	});
-
-	it("allows the cmux socket and the tsx socket folder only", () => {
-		const settings = buildSrtSettings(DEFAULT_CONFIG, input());
-		expect(settings.network.allowUnixSockets).toEqual([
-			"/Users/h/.local/state/cmux/cmux.sock",
-			path.join(scratch, "tsx-501"),
-		]);
-	});
-
-	it("leaves the cmux socket out when cmux is not running", () => {
-		const settings = buildSrtSettings(DEFAULT_CONFIG, { ...input(), cmuxSocket: undefined });
-		expect(settings.network.allowUnixSockets).toEqual([path.join(scratch, "tsx-501")]);
-	});
-
-	it("denies the secret env vars and the npm token file", () => {
-		const settings = buildSrtSettings(DEFAULT_CONFIG, input());
-		expect(settings.credentials.envVars).toEqual([{ name: "GITHUB_TOKEN", mode: "deny" }]);
-		expect(settings.credentials.files).toEqual([
-			{ path: "/Users/h/.npmrc", mode: "deny" },
-		]);
-	});
-});
-
-
-const REAL_TMPDIR = os.tmpdir();
-
-describe("grants", () => {
-	const servers: net.Server[] = [];
-	const dirs: string[] = [];
-	// The sandbox lets a process bind Unix sockets only under <tmpdir>/tsx-<uid>/, so test sockets live there.
-	// The real tmpdir is read at import, before any test points TMPDIR at its scratch folder.
-	const sockDir = () => {
-		const base = path.join(REAL_TMPDIR, `tsx-${process.getuid?.() ?? 0}`);
-		fs.mkdirSync(base, { recursive: true });
-		const dir = fs.realpathSync(fs.mkdtempSync(path.join(base, "sg-")));
-		dirs.push(dir);
-		return dir;
-	};
-	const listen = (file: string) =>
-		new Promise<void>((resolve, reject) => {
-			const server = net.createServer();
-			servers.push(server);
-			server.once("error", reject);
-			server.listen(file, () => resolve());
-		});
-
-	afterEach(async () => {
-		await Promise.all(servers.splice(0).map((server) => new Promise((resolve) => server.close(resolve))));
-		for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-	});
-
-	describe("parseGrantNames", () => {
-		it("asks for names when the flag has no value", () => {
-			const result = parseGrantNames(true) as { blocked: string };
-			expect(result.blocked).toContain("needs preset names");
-		});
-
-		it("returns no names when the flag was not passed", () => {
-			expect(parseGrantNames(undefined)).toEqual([]);
-		});
-
-		it("asks for names when the flag was passed empty", () => {
-			for (const value of ["", ",,", " , "]) {
-				expect((parseGrantNames(value) as { blocked: string }).blocked).toContain("needs preset names");
-			}
-		});
-
-		it("trims, drops empties, and dedupes", () => {
-			expect(parseGrantNames(" docker, github,docker")).toEqual(["docker", "github"]);
-		});
-	});
-
-	describe("checkGrantSocket", () => {
-		it("returns the canonical path of an existing socket", async () => {
-			const dir = sockDir();
-			const sock = path.join(dir, "d.sock");
-			await listen(sock);
-			expect(checkGrantSocket(sock, [scratch], "/home/x")).toEqual({ path: fs.realpathSync(sock), missing: false });
-		});
-
-		it("allows a missing socket whose parent exists outside the writable roots", () => {
-			const dir = sockDir();
-			expect(checkGrantSocket(path.join(dir, "gone.sock"), [scratch], "/home/x")).toEqual({
-				path: path.join(dir, "gone.sock"),
-				missing: true,
-			});
-		});
-
-		it("blocks when the parent is missing", () => {
-			const dir = sockDir();
-			const entry = path.join(dir, "nope", "x.sock");
-			expect((checkGrantSocket(entry, [scratch], "/home/x") as { blocked: string }).blocked).toContain(entry);
-		});
-
-		// macOS disks ignore letter case, so a root spelled in other case is still the same folder.
-		it.skipIf(process.platform !== "darwin")("blocks a socket inside a writable root spelled in other letter case", async () => {
-			const dir = sockDir();
-			const sock = path.join(dir, "d.sock");
-			await listen(sock);
-			const swapped = path.join(
-				path.dirname(dir),
-				[...path.basename(dir)].map((c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())).join(""),
-			);
-			expect(checkGrantSocket(sock, [swapped], "/home/x")).toHaveProperty("blocked");
-			const lowerEntry = path.join(path.dirname(dir), path.basename(dir).toUpperCase(), "d.sock");
-			expect(checkGrantSocket(lowerEntry, [dir], "/home/x")).toHaveProperty("blocked");
-		});
-
-		it("blocks a socket below a writable root that holds a glob", async () => {
-			const dir = sockDir();
-			const sock = path.join(dir, "d.sock");
-			await listen(sock);
-			expect(checkGrantSocket(sock, [path.join(path.dirname(dir), "*")], "/home/x")).toHaveProperty("blocked");
-		});
-
-		it("blocks a regular file", () => {
-			const dir = sockDir();
-			const file = path.join(dir, "plain.sock");
-			fs.writeFileSync(file, "x");
-			expect(checkGrantSocket(file, [scratch], "/home/x")).toHaveProperty("blocked");
-		});
-
-		it("blocks a socket inside a writable root", async () => {
-			const dir = sockDir();
-			const sock = path.join(dir, "d.sock");
-			await listen(sock);
-			expect((checkGrantSocket(sock, [dir], "/home/x") as { blocked: string }).blocked).toContain(sock);
-		});
-
-		it("expands ~/ with the given home", async () => {
-			const dir = sockDir();
-			await listen(path.join(dir, "d.sock"));
-			expect(checkGrantSocket("~/d.sock", [scratch], dir)).toEqual({ path: path.join(dir, "d.sock"), missing: false });
-		});
-	});
-
-	describe("resolveGrants", () => {
-		const file = "/h/.pi/agent/sandbox.json";
-
-		it("blocks an unknown name", () => {
-			const result = resolveGrants(["nope"], {}, [scratch], "/home/x", file) as { blocked: string };
-			expect(result.blocked).toContain("grant nope is not defined in ~/.pi/agent/sandbox.json");
-		});
-
-		it("blocks a requested invalid preset, naming file, preset, and key", () => {
-			const result = resolveGrants(["bad"], { bad: { allowedDomain: ["a.com"] } }, [scratch], "/home/x", file) as {
-				blocked: string;
-			};
-			expect(result.blocked).toContain(file);
-			expect(result.blocked).toContain("bad");
-			expect(result.blocked).toContain("allowedDomain");
-		});
-
-		it("returns canonical grants for a valid request", async () => {
-			const dir = sockDir();
-			const sock = path.join(dir, "d.sock");
-			await listen(sock);
-			const result = resolveGrants(
-				["docker", "gh"],
-				{ docker: { allowUnixSockets: [sock] }, gh: { allowedDomains: ["github.com"] } },
-				[scratch],
-				"/home/x",
-				file,
-			);
-			expect(result).toEqual([
-				{ name: "docker", allowedDomains: [], allowUnixSockets: [fs.realpathSync(sock)], missingSockets: [] },
-				{ name: "gh", allowedDomains: ["github.com"], allowUnixSockets: [], missingSockets: [] },
-			]);
-		});
-	});
-
-	describe("applyGrants", () => {
-		const base = () =>
-			buildSrtSettings(DEFAULT_CONFIG, {
-				cwd: scratch,
-				home: "/Users/h",
-				tmpdir: scratch,
-				settingsDir: "/Users/h/.pi/agent/sandbox-run",
-				uid: 501,
-				cmuxSocket: "/Users/h/.local/state/cmux/cmux.sock",
-				envNames: [],
-			});
-
-		it("unions domains and sockets without duplicates", () => {
-			const input = base();
-			const out = applyGrants(input, [
-				{ name: "a", allowedDomains: ["github.com", "registry.npmjs.org"], allowUnixSockets: ["/s/d.sock"], missingSockets: [] },
-				{ name: "b", allowedDomains: ["github.com"], allowUnixSockets: ["/s/d.sock"], missingSockets: [] },
-			]);
-			expect(out.network.allowedDomains.filter((d: string) => d === "registry.npmjs.org")).toHaveLength(1);
-			expect(out.network.allowedDomains.filter((d: string) => d === "github.com")).toHaveLength(1);
-			expect(out.network.allowUnixSockets.filter((d: string) => d === "/s/d.sock")).toHaveLength(1);
-		});
-
-		it("does not mutate its input", () => {
-			const input = base();
-			const before = structuredClone(input);
-			applyGrants(input, [{ name: "a", allowedDomains: ["x.com"], allowUnixSockets: ["/s/d.sock"], missingSockets: [] }]);
-			expect(input).toEqual(before);
-		});
-
-		it("returns byte-identical settings for no grants", () => {
-			const input = base();
-			expect(JSON.stringify(applyGrants(input, []), null, 2)).toBe(JSON.stringify(input, null, 2));
-		});
-	});
-
-});
-
 let binDir: string;
 let projectDir: string;
 const saved = {
@@ -1544,14 +895,10 @@ const saved = {
 	PI_NONO_LOCAL: process.env.PI_NONO_LOCAL,
 	PI_NONO_PROFILE: process.env.PI_NONO_PROFILE,
 	SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
-	TERM_PROGRAM: process.env.TERM_PROGRAM,
-	ORCA_PANE_KEY: process.env.ORCA_PANE_KEY,
-	ORCA_CHAT_SCRATCH_DIR: process.env.ORCA_CHAT_SCRATCH_DIR,
-	ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH,
 	ORCA_TERMINAL_HANDLE: process.env.ORCA_TERMINAL_HANDLE,
 };
-// A test run from an Orca terminal or chat must not pick up the real Orca runtime.
-const ORCA_SIGNALS = ["TERM_PROGRAM", "ORCA_PANE_KEY", "ORCA_CHAT_SCRATCH_DIR", "ORCA_USER_DATA_PATH", "ORCA_TERMINAL_HANDLE"];
+// A leftover worker terminal handle in the runner's shell must not turn a test session into a worker.
+const ORCA_SIGNALS = ["ORCA_TERMINAL_HANDLE"];
 
 beforeEach(() => {
 	binDir = path.join(scratch, "bin");
@@ -2047,141 +1394,6 @@ describe("sandbox-bash extension (nono)", () => {
 	});
 });
 
-describe("orcaUserDataDir", () => {
-	it("honors ORCA_USER_DATA_PATH when absolute", () => {
-		expect(orcaUserDataDir({ ORCA_USER_DATA_PATH: "/x/orca-data" }, "/home/a", "darwin")).toBe("/x/orca-data");
-	});
-
-	it("ignores a relative ORCA_USER_DATA_PATH", () => {
-		expect(orcaUserDataDir({ ORCA_USER_DATA_PATH: "rel" }, "/home/a", "linux")).toBe("/home/a/.config/orca");
-	});
-
-	it("uses Application Support on darwin", () => {
-		expect(orcaUserDataDir({}, "/Users/a", "darwin")).toBe("/Users/a/Library/Application Support/orca");
-	});
-
-	it("uses XDG_CONFIG_HOME on linux when absolute, else ~/.config", () => {
-		expect(orcaUserDataDir({ XDG_CONFIG_HOME: "/xdg" }, "/home/a", "linux")).toBe("/xdg/orca");
-		expect(orcaUserDataDir({}, "/home/a", "linux")).toBe("/home/a/.config/orca");
-	});
-});
-
-describe("orcaLeadSession", () => {
-	let home: string;
-	let plain: string;
-	beforeEach(() => {
-		home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orca-home-")));
-		plain = path.join(home, "proj");
-		fs.mkdirSync(plain, { recursive: true });
-	});
-	afterEach(() => {
-		fs.rmSync(home, { recursive: true, force: true });
-	});
-
-	it("is a lead for the Orca terminal, a pane key or a chat scratch dir", () => {
-		expect(orcaLeadSession({ TERM_PROGRAM: "Orca" }, plain, home)).toBe(true);
-		expect(orcaLeadSession({ ORCA_PANE_KEY: "p" }, plain, home)).toBe(true);
-		expect(orcaLeadSession({ ORCA_CHAT_SCRATCH_DIR: "/tmp/s" }, plain, home)).toBe(true);
-	});
-
-	it("is a lead inside a bot home, also through a symlink", () => {
-		const bot = path.join(home, ".orca", "bots", "x");
-		fs.mkdirSync(bot, { recursive: true });
-		expect(orcaLeadSession({}, bot, home)).toBe(true);
-		const link = path.join(home, "link");
-		fs.symlinkSync(bot, link);
-		expect(orcaLeadSession({}, link, home)).toBe(true);
-	});
-
-	it("treats a bot home under the user-data dir as a lead", () => {
-		const data = path.join(home, "udata");
-		const bot = path.join(data, "bots", "x");
-		fs.mkdirSync(bot, { recursive: true });
-		expect(orcaLeadSession({ ORCA_USER_DATA_PATH: data }, bot, home)).toBe(true);
-	});
-
-	it("seals workers and unknown terminal handles", () => {
-		expect(orcaLeadSession({ ORCA_TERMINAL_HANDLE: "structworker_abc", ORCA_PANE_KEY: "p" }, plain, home)).toBe(false);
-		expect(orcaLeadSession({ WB_WORKER: "1", TERM_PROGRAM: "Orca" }, plain, home)).toBe(false);
-		expect(orcaLeadSession({ ORCA_TERMINAL_HANDLE: "foo_x", ORCA_PANE_KEY: "p" }, plain, home)).toBe(false);
-		expect(orcaLeadSession({ ORCA_TERMINAL_HANDLE: "term_1", ORCA_PANE_KEY: "p" }, plain, home)).toBe(true);
-	});
-
-	it("is not a lead without a signal, nor for marker-only structured sessions", () => {
-		expect(orcaLeadSession({}, plain, home)).toBe(false);
-		expect(orcaLeadSession({ ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "s" }, plain, home)).toBe(false);
-	});
-});
-
-describe("orcaRuntimeAccess", () => {
-	const home = "/home/a";
-	const meta = "/home/a/.config/orca/orca-runtime.json";
-	const sock = "/run/orca.sock";
-	const leadEnv = { ORCA_PANE_KEY: "pane1", XDG_CONFIG_HOME: "" } as NodeJS.ProcessEnv;
-	const fakeIo = (files: Record<string, unknown>) => ({
-		readText: (p: string) => {
-			if (!(p in files)) throw new Error("ENOENT");
-			const v = files[p];
-			if (v instanceof Error) return "{not json";
-			return JSON.stringify(v);
-		},
-		exists: (p: string) => p in files,
-	});
-	// Not a real dir: platform default applies, so pin it for a stable path.
-	const run = (env: NodeJS.ProcessEnv, io: ReturnType<typeof fakeIo>) =>
-		orcaRuntimeAccess({ ORCA_USER_DATA_PATH: "/home/a/.config/orca", ...env }, "/nonexistent-cwd", home, io);
-
-	it("reads a unix transport from the transports array", () => {
-		const out = run(leadEnv, fakeIo({ [meta]: { authToken: "SECRET", transports: [{ kind: "websocket", endpoint: "ws://x" }, { kind: "unix", endpoint: sock }] }, [sock]: {} }));
-		expect(out).toEqual({ metadataFile: meta, socket: sock, setVars: { ORCA_PANE_KEY: "pane1" } });
-		expect(JSON.stringify(out)).not.toContain("SECRET");
-	});
-
-	it("falls back to the legacy singular transport", () => {
-		const out = run(leadEnv, fakeIo({ [meta]: { transport: { kind: "unix", endpoint: sock } }, [sock]: {} }));
-		expect(out?.socket).toBe(sock);
-	});
-
-	it("relocates the metadata file with ORCA_USER_DATA_PATH", () => {
-		const out = orcaRuntimeAccess({ ...leadEnv, ORCA_USER_DATA_PATH: "/data/o" }, "/c", home, fakeIo({ "/data/o/orca-runtime.json": { transports: [] } }));
-		expect(out?.metadataFile).toBe("/data/o/orca-runtime.json");
-	});
-
-	it("is undefined for a non-lead or without metadata", () => {
-		expect(run({ ORCA_PANE_KEY: "", ORCA_USER_DATA_PATH: "/home/a/.config/orca" }, fakeIo({ [meta]: {} }))).toBeUndefined();
-		expect(run(leadEnv, fakeIo({}))).toBeUndefined();
-	});
-
-	it("gives an empty socket for a websocket-only or missing socket", () => {
-		expect(run(leadEnv, fakeIo({ [meta]: { transports: [{ kind: "websocket", endpoint: "ws://x" }] } }))?.socket).toBe("");
-		expect(run(leadEnv, fakeIo({ [meta]: { transports: [{ kind: "unix", endpoint: sock }] } }))?.socket).toBe("");
-		expect(run(leadEnv, fakeIo({ [meta]: { transports: [{ kind: "unix", endpoint: "rel.sock" }] } }))?.socket).toBe("");
-	});
-
-	it("never throws: bad JSON or a non-object gives undefined", () => {
-		expect(run(leadEnv, fakeIo({ [meta]: new SyntaxError("bad") }))).toBeUndefined();
-		expect(run(leadEnv, fakeIo({ [meta]: ["x"] }))).toBeUndefined();
-		expect(run(leadEnv, fakeIo({ [meta]: "str" }))).toBeUndefined();
-		expect(run(leadEnv, fakeIo({ [meta]: null }))).toBeUndefined();
-	});
-
-	it("re-injects only the listed names and skips values nono would expand", () => {
-		const env = {
-			...leadEnv,
-			ORCA_TAB_ID: "t1",
-			ORCA_WORKTREE_ID: "$HOME",
-			ORCA_BOT_TOOLS_TOKEN: "~/x",
-			ORCA_MCP_TOKEN: "m",
-			ORCA_AGENT_LAUNCH_TOKEN: "L",
-			ORCA_AGENT_HOOK_TOKEN: "H",
-			OTHER_TOKEN: "O",
-		};
-		const out = run(env, fakeIo({ [meta]: {} }));
-		expect(out?.setVars).toEqual({ ORCA_PANE_KEY: "pane1", ORCA_TAB_ID: "t1", ORCA_MCP_TOKEN: "m" });
-		for (const key of Object.keys(out?.setVars ?? {})) expect(ORCA_REINJECT_ENV_NAMES as readonly string[]).toContain(key);
-	});
-});
-
 describe("lead grant rules", () => {
 	let home: string;
 	const env = {} as NodeJS.ProcessEnv;
@@ -2226,13 +1438,12 @@ describe("lead grant rules", () => {
 		for (const f of files) expect(writers.test(fs.readFileSync(path.join(root, f), "utf8")), f).toBe(false);
 	});
 
-	it("protectedPaths lists credentials from policy.ts, Pi/Orca/nono data and the personal folders", () => {
-		const list = protectedPaths(home, { ORCA_USER_DATA_PATH: "/x/orca-data" });
-		for (const rel of [".ssh", ".aws", ".kube", ".npmrc", ".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono", ".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/sandbox-run", ".pi/agent/sessions", ".claude/.credentials.json", ".local/state/nono", "Library/Keychains", "Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library"]) {
+	it("protectedPaths lists credentials from policy.ts, Pi/nono data and the personal folders", () => {
+		const list = protectedPaths(home);
+		for (const rel of [".ssh", ".aws", ".kube", ".npmrc", ".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono", ".config/orca", ".orca", ".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/sandbox-run", ".pi/agent/sessions", ".claude/.credentials.json", ".local/state/nono", "Library/Keychains", "Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library"]) {
 			expect(list, rel).toContain(path.join(home, rel));
 		}
 		expect(list).toContain("/Volumes");
-		expect(list).toContain("/x/orca-data");
 	});
 
 	it("accepts an existing project folder and returns its real path", () => {
@@ -2327,7 +1538,7 @@ describe("lead grant rules", () => {
 		};
 
 		it("lists the write roots per platform", () => {
-			expect(writeRoots("/Users/me", "darwin")).toEqual(["/Users/me/Projects", "/Users/me/orca/workspaces"]);
+			expect(writeRoots("/Users/me", "darwin")).toEqual(["/Users/me/Projects"]);
 			expect(writeRoots("/home/u", "linux")).toEqual(["/home/u/server"]);
 		});
 
@@ -2350,8 +1561,6 @@ describe("lead grant rules", () => {
 			fs.mkdirSync(path.join(co, "packages", "a"), { recursive: true });
 			expect(write(co)).toEqual({ ok: true, path: co });
 			expect(write(path.join(co, "packages", "a"))).toEqual({ ok: true, path: path.join(co, "packages", "a") });
-			const ws = checkout("orca", "workspaces", "repo", "wt");
-			expect(write(ws)).toEqual({ ok: true, path: ws });
 			// A linked worktree's .git is a pointer file.
 			const linked = mk("Projects", "linked");
 			fs.writeFileSync(path.join(linked, ".git"), "gitdir: /x\n");
@@ -2375,7 +1584,6 @@ describe("lead grant rules", () => {
 				expect(refusedWrite(p), p).toMatch(/write root|protected/);
 			}
 			expect(refusedWrite(mk("Projects"))).toMatch(/root itself/);
-			expect(refusedWrite(mk("orca", "workspaces"))).toMatch(/root itself/);
 			const upper = path.join(home, "PROJECTS");
 			if (fs.existsSync(upper)) expect(refusedWrite(upper)).toMatch(/root itself/);
 		});
@@ -2635,8 +1843,6 @@ describe("lead evidence", () => {
 	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
 	const facts = (over: Partial<Parameters<typeof leadEvidence>[0]> = {}) => ({
 		env: {} as NodeJS.ProcessEnv,
-		cwd: "/work/p",
-		home: "/home/u",
 		hasUI: true,
 		mode: "tui",
 		tools: [{ name: "bash" }, subagentsTool],
@@ -2648,19 +1854,15 @@ describe("lead evidence", () => {
 		expect(leadEvidence(facts())).toEqual({ ok: true });
 	});
 
-	it("accepts an Orca lead outside the TUI", () => {
-		expect(leadEvidence(facts({ mode: "rpc", env: { TERM_PROGRAM: "Orca" } }))).toEqual({ ok: true });
-	});
-
 	it.each([
 		["no UI", { hasUI: false }, /interactive UI/],
 		["WB_WORKER", { env: { WB_WORKER: "1" } }, /WB_WORKER/],
-		["an Orca worker handle", { env: { TERM_PROGRAM: "Orca", ORCA_TERMINAL_HANDLE: "structworker_1" } }, /worker terminal handle/],
+		["a worker terminal handle", { env: { ORCA_TERMINAL_HANDLE: "structworker_1" } }, /worker terminal handle/],
 		["a cmux worker", { env: { CMUX_PI_HOOKS_DISABLED: "1" } }, /CMUX_PI_HOOKS_DISABLED/],
 		["no Agent tool", { tools: [{ name: "bash" }] }, /pi-subagents/],
 		["an unreadable system prompt", { systemPrompt: undefined }, /system prompt/],
 		["the subagent tag", { systemPrompt: `${SUBAGENT_TAG}Explore"/>` }, /subagent tag/],
-		["rpc without Orca markers", { mode: "rpc" }, /neither a Pi TUI nor an Orca lead/],
+		["rpc mode", { mode: "rpc" }, /neither a Pi TUI nor a human-driven lead/],
 		["an unknown mode", { mode: undefined }, /neither a Pi TUI/],
 	])("refuses with the missing proof: %s", (_name, over, pattern) => {
 		const res = leadEvidence(facts(over as any));
@@ -2686,7 +1888,7 @@ describe("lead evidence", () => {
 });
 
 describe("sandbox_grant", () => {
-	const GRANT_ENV = ["HOME", "CMUX_PI_HOOKS_DISABLED", "ORCA_BOT_TOOLS_TOKEN"] as const;
+	const GRANT_ENV = ["HOME", "CMUX_PI_HOOKS_DISABLED"] as const;
 	const savedGrantEnv: Record<string, string | undefined> = {};
 	const savedPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
 	let fakeHome: string;
@@ -2696,7 +1898,6 @@ describe("sandbox_grant", () => {
 	beforeEach(() => {
 		for (const name of GRANT_ENV) savedGrantEnv[name] = process.env[name];
 		delete process.env.CMUX_PI_HOOKS_DISABLED;
-		delete process.env.ORCA_BOT_TOOLS_TOKEN;
 		fakeHome = path.join(scratch, "home");
 		fs.mkdirSync(path.join(fakeHome, ".ssh"), { recursive: true });
 		process.env.HOME = fakeHome;
@@ -2764,21 +1965,6 @@ describe("sandbox_grant", () => {
 		expect(s.fake.entries.filter((e: any) => e.customType === "sandbox-grant")).toHaveLength(1);
 	});
 
-	function orcaOn() {
-		const data = path.join(scratch, "orca-data");
-		fs.mkdirSync(data, { recursive: true });
-		const meta = path.join(data, "orca-runtime.json");
-		const socket = (name: string) => {
-			const sock = path.join(scratch, name);
-			fs.writeFileSync(sock, "");
-			fs.writeFileSync(meta, JSON.stringify({ transports: [{ kind: "unix", endpoint: sock }] }));
-			return sock;
-		};
-		const first = socket("o1.sock");
-		process.env.ORCA_USER_DATA_PATH = data;
-		process.env.ORCA_CHAT_SCRATCH_DIR = path.join(scratch, "chat");
-		return { first, socket };
-	}
 	const isProbe = (command: string, args: string[]) => command === "/bin/bash" && args.join(" ").includes(".probe");
 
 	it("AC2: grants end with the session: shutdown removes the profile that holds them", async () => {
@@ -2806,46 +1992,6 @@ describe("sandbox_grant", () => {
 		expect(probes).not.toContain(`${s.profileFiles()[0]}.probe`);
 	});
 
-	it("AC5: re-checks grants after the Orca refresh's probe, right before the command runs", async () => {
-		const { socket } = orcaOn();
-		const s = await lead();
-		await s.grant({ path: target });
-		const elsewhere = fs.mkdirSync(path.join(scratch, "elsewhere"), { recursive: true }) as string;
-		const original = s.fake.exec;
-		let swapped = false;
-		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
-			if (isProbe(command, args) && !swapped) {
-				swapped = true;
-				fs.rmSync(target, { recursive: true });
-				fs.symlinkSync(elsewhere, target);
-			}
-			return original(command, args, opts);
-		});
-		socket("o2.sock");
-		expect(s.text(await s.run("echo hi"))).toContain("hi");
-		expect(swapped).toBe(true);
-		expect(s.profile().filesystem.read ?? []).not.toContain(target);
-	});
-
-	it("probes again when another command changed the profile during the grant's probe", async () => {
-		const { first } = orcaOn();
-		const s = await lead();
-		const original = s.fake.exec;
-		let probes = 0;
-		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
-			if (isProbe(command, args) && ++probes === 1) {
-				// Orca dies mid-grant; a parallel command drops its socket and rewrites the profile.
-				fs.rmSync(first);
-				await s.run("echo parallel");
-			}
-			return original(command, args, opts);
-		});
-		expect(s.text(await s.grant({ path: target }))).toBe(`granted read ${target}`);
-		expect(probes).toBe(3);
-		expect(s.profile().filesystem.read).toContain(target);
-		expect(s.profile().filesystem.unix_socket ?? []).not.toContain(first);
-	});
-
 	it("AC2: a grant survives later bash commands, and is gone after the next session start", async () => {
 		const s = await lead();
 		await s.grant({ path: target });
@@ -2859,10 +2005,10 @@ describe("sandbox_grant", () => {
 	it.each([
 		["no UI", { hasUI: false }, {}, /NEEDS_LEAD: no interactive UI/],
 		["WB_WORKER=1", {}, { WB_WORKER: "1" }, /NEEDS_LEAD: worker session/],
-		["a worker terminal handle", {}, { ORCA_TERMINAL_HANDLE: "structworker_9" }, /NEEDS_LEAD: Orca worker/],
+		["a worker terminal handle", {}, { ORCA_TERMINAL_HANDLE: "structworker_9" }, /NEEDS_LEAD: worker terminal handle/],
 		["CMUX_PI_HOOKS_DISABLED=1", {}, { CMUX_PI_HOOKS_DISABLED: "1" }, /NEEDS_LEAD: cmux worker/],
 		["the subagent tag", { getSystemPrompt: () => `${SUBAGENT_TAG}Explore"/>` }, {}, /NEEDS_LEAD: subagent session/],
-		["rpc without Orca markers", { mode: "rpc" }, {}, /NEEDS_LEAD: neither a Pi TUI/],
+		["rpc mode", { mode: "rpc" }, {}, /NEEDS_LEAD: neither a Pi TUI/],
 	])("AC3: refuses with NEEDS_LEAD and leaves the profile alone: %s", async (_name, ctxOver, env, pattern) => {
 		const s = await lead();
 		const before = fs.readFileSync(s.profileFiles()[0], "utf8");
@@ -2897,6 +2043,30 @@ describe("sandbox_grant", () => {
 		expect(s.profile().filesystem.read ?? []).not.toContain(target);
 		expect(s.ui.notify).toHaveBeenCalledWith(expect.stringContaining(target), "warning");
 		expect(s.lastStatus()).toBe("sandbox: nono");
+	});
+
+	it("probes again when another command changed the profile during the grant's probe", async () => {
+		const s = await lead();
+		// Grant A is a plain folder that is later replaced by a link, as in the drop test above.
+		const granted = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "granted-")));
+		await s.grant({ path: granted });
+		const other = fs.mkdtempSync(path.join(scratch, "other-"));
+		const elsewhere = fs.mkdtempSync(path.join(scratch, "elsewhere-"));
+		const original = s.fake.exec;
+		let probes = 0;
+		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
+			if (isProbe(command, args) && ++probes === 1) {
+				// A human `!cmd` runs while the grant is probed; its refresh drops the grant whose link moved.
+				fs.rmSync(granted, { recursive: true });
+				fs.symlinkSync(elsewhere, granted);
+				await s.run("echo parallel");
+			}
+			return original(command, args, opts);
+		});
+		expect(s.text(await s.grant({ path: other }))).toBe(`granted read ${other}`);
+		expect(probes).toBe(2);
+		expect(s.profile().filesystem.read).toContain(other);
+		expect(s.profile().filesystem.read ?? []).not.toContain(granted);
 	});
 
 	it("AC7: a probe failure refuses the grant, keeps the live profile and leaves no probe file", async () => {
@@ -2995,8 +2165,7 @@ describe("sandbox_grant", () => {
 			vi.useRealTimers();
 		});
 
-		it("AC8: a bot grants itself on macOS, read and write, with no prompt", async () => {
-			process.env.ORCA_BOT_TOOLS_TOKEN = "t";
+		it("AC8: a lead grants itself on macOS, read and write, with no prompt", async () => {
 			const checkout = path.join(fakeHome, "Projects", "repo");
 			fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
 			const s = await lead();
@@ -3011,12 +2180,11 @@ describe("sandbox_grant", () => {
 			expect(source).not.toMatch(/ui\.select|NEEDS_OWNER|isBotSession/);
 		});
 
-		it("AC4: a lead and a bot grant read inside ~/server on Linux with no prompt", async () => {
+		it("AC4: a lead grants read inside ~/server on Linux with no prompt", async () => {
 			const s = await lead();
 			onLinux();
 			expect(s.text(await s.grant({ path: app }))).toBe(`granted read ${app}`);
 			expect(s.profile().filesystem.read).toContain(app);
-			process.env.ORCA_BOT_TOOLS_TOKEN = "t";
 			const other = fs.realpathSync(fs.mkdirSync(path.join(fakeHome, "server", "other"), { recursive: true }) as string);
 			expect(s.text(await s.grant({ path: other }))).toBe(`granted read ${other}`);
 			expect(s.ui.select).not.toHaveBeenCalled();
@@ -3111,290 +2279,81 @@ describe("sandbox_grant", () => {
 	});
 });
 
-describe("buildSessionProfile with Orca access", () => {
-	const base = {
-		extends: "default",
-		filesystem: { allow: ["$TMPDIR"] },
-		environment: {
-			deny_vars: ["*TOKEN*"],
-			set_vars: { npm_config_cache: "$TMPDIR/npm", NPM_CONFIG_CACHE: "$TMPDIR/npm", PLAYWRIGHT_BROWSERS_PATH: "$HOME/pw" },
-		},
-	};
-	const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, sockets: ["/tmp/cmux.sock"], extraAllow: [], gitRules: [] };
-	const orca = { metadataFile: "/o/orca-runtime.json", socket: "/o/orca.sock", setVars: { ORCA_PANE_KEY: "p1" } };
-
-	it("adds the metadata file, the socket after the base sockets, and keeps base set_vars", () => {
-		const before = JSON.stringify(base);
-		const out = buildSessionProfile(base, { ...input, orca }) as any;
-		expect(out.filesystem.read_file).toEqual(["/o/orca-runtime.json"]);
-		expect(out.filesystem.unix_socket).toEqual(["/tmp/cmux.sock", "/o/orca.sock"]);
-		expect(out.environment.set_vars).toEqual({ ...base.environment.set_vars, ORCA_PANE_KEY: "p1" });
-		expect(out.environment.deny_vars).toEqual(["*TOKEN*"]);
-		expect(JSON.stringify(base)).toBe(before);
+describe("Orca integration is gone (narrowing only)", () => {
+	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
+	const facts = (over: Record<string, unknown> = {}) => ({
+		env: {} as NodeJS.ProcessEnv,
+		hasUI: true,
+		mode: "rpc",
+		tools: [{ name: "bash" }, subagentsTool],
+		systemPrompt: "You are pi.",
+		...over,
 	});
 
-	it("changes nothing without orca", () => {
-		const out = buildSessionProfile(base, input) as any;
-		expect(out.filesystem.read_file).toBeUndefined();
-		expect(out.filesystem.unix_socket).toEqual(["/tmp/cmux.sock"]);
-		expect(out.environment.set_vars).toEqual(base.environment.set_vars);
+	it.each([
+		["TERM_PROGRAM=Orca", { TERM_PROGRAM: "Orca" }],
+		["ORCA_PANE_KEY", { ORCA_PANE_KEY: "p1" }],
+		["ORCA_CHAT_SCRATCH_DIR", { ORCA_CHAT_SCRATCH_DIR: "/s" }],
+		["ORCA_BOT_TOOLS_TOKEN and a term_ handle", { ORCA_BOT_TOOLS_TOKEN: "t", ORCA_TERMINAL_HANDLE: "term_1" }],
+	])("(a) %s alone is no lead evidence outside the TUI", (_name, env) => {
+		const res = leadEvidence(facts({ env }) as any);
+		expect(res.ok).toBe(false);
+		expect(res.ok ? "" : res.missing).toMatch(/neither a Pi TUI nor a human-driven lead/);
 	});
 
-	it("adds no socket entry for an empty socket", () => {
-		const out = buildSessionProfile(base, { ...input, orca: { ...orca, socket: "" } }) as any;
-		expect(out.filesystem.unix_socket).toEqual(["/tmp/cmux.sock"]);
-		expect(out.filesystem.read_file).toEqual(["/o/orca-runtime.json"]);
+	it("(a) a bot folder under ~/.orca/bots is no lead evidence", () => {
+		const res = leadEvidence(facts() as any);
+		expect(res.ok).toBe(false);
 	});
 
-	it("never carries launch or hook tokens", () => {
-		const out = orcaRuntimeAccess({ ORCA_PANE_KEY: "p", ORCA_AGENT_LAUNCH_TOKEN: "LAUNCHSECRET", ORCA_AGENT_HOOK_TOKEN: "HOOKSECRET" }, "/c", "/h", {
-			readText: () => JSON.stringify({ authToken: "AUTHSECRET" }),
-			exists: () => true,
-		});
-		const json = JSON.stringify(buildSessionProfile(base, { ...input, orca: out }));
-		expect(json).not.toMatch(/LAUNCHSECRET|HOOKSECRET|AUTHSECRET/);
+	it("(a) a non-term_ terminal handle still marks a worker, even in the TUI", () => {
+		const res = leadEvidence(facts({ mode: "tui", env: { ORCA_TERMINAL_HANDLE: "structworker_1" } }) as any);
+		expect(res.ok).toBe(false);
 	});
 
-	it("works when the base has no environment block", () => {
-		const out = buildSessionProfile({ extends: "default" }, { ...input, orca }) as any;
-		expect(out.environment.set_vars).toEqual({ ORCA_PANE_KEY: "p1" });
-	});
-});
-
-describe("Orca command policy on Linux", () => {
-	const data = "/home/a/.config/orca";
-	const meta = `${data}/orca-runtime.json`;
-	const sock = `${data}/o-1.sock`;
-	const launcher = `${data}/cli/bin/orca`;
-	const artifacts = `${data}/orcad-artifacts`;
-	const leadEnv = { ORCA_PANE_KEY: "pane1", ORCA_USER_DATA_PATH: data } as NodeJS.ProcessEnv;
-	const linuxIo = (opts: { launcher?: boolean; platforms?: Record<string, boolean>; socket?: boolean } = {}) => {
-		const platforms = opts.platforms ?? { "linux-x64-glibc": true };
-		const files = new Set([meta, artifacts]);
-		if (opts.socket !== false) files.add(sock);
-		if (opts.launcher !== false) files.add(launcher);
-		for (const [name, hasRuntimes] of Object.entries(platforms)) if (hasRuntimes) files.add(`${artifacts}/${name}/runtimes`);
-		return {
-			readText: () => JSON.stringify({ transports: [{ kind: "unix", endpoint: sock }] }),
-			exists: (p: string) => files.has(p),
-			listDir: (p: string) => (p === artifacts ? Object.keys(platforms) : []),
-		};
-	};
-	const access = (io = linuxIo(), env = leadEnv, platform: NodeJS.Platform = "linux") => orcaRuntimeAccess(env, "/c", "/home/a", io, platform);
-	const input = { access: "readwrite" as const, platform: "linux" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [] };
-	const base = {
-		extends: "default",
-		filesystem: { allow: ["$TMPDIR"] },
-		platform_overrides: { linux: { command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["/usr/bin"] } } } } } } } },
-	};
-	const policy = (orca: ReturnType<typeof access>) => (buildSessionProfile(base, { ...input, orca }) as any).platform_overrides.linux.command_policies.commands.orca;
-
-	it("matches the shape proven on the server: read and run Orca's CLI, never write it", () => {
-		const orca = access();
-		expect(orca?.linuxCli).toEqual({ cliDir: `${data}/cli`, platformDirs: [`${artifacts}/linux-x64-glibc`] });
-		expect(orca?.setVars.ORCA_CLI_COMMAND).toBe("orca");
-		expect(policy(orca)).toEqual({
-			from: {
-				session: {
-					sandbox: {
-						fs_read: [`${data}/cli`, `${artifacts}/linux-x64-glibc`, "/lib", "/lib64", "/usr/lib", "/etc/ssl"],
-						fs_read_file: [meta, "/etc/ld.so.cache", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"],
-						exec_paths: [launcher, `${artifacts}/linux-x64-glibc/runtimes`],
-						unix_socket_bind: [sock],
-						environment: { allow_vars: ["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "ORCA_*"] },
-					},
-				},
-			},
-		});
-	});
-
-	it("lists every platform folder that holds runtimes, sorted, and skips the others", () => {
-		const orca = access(linuxIo({ platforms: { "linux-x64-musl": true, "linux-arm64-glibc": true, tmp: false } }));
-		expect(orca?.linuxCli?.platformDirs).toEqual([`${artifacts}/linux-arm64-glibc`, `${artifacts}/linux-x64-musl`]);
-		const sandbox = policy(orca).from.session.sandbox;
-		expect(sandbox.exec_paths).toEqual([launcher, `${artifacts}/linux-arm64-glibc/runtimes`, `${artifacts}/linux-x64-musl/runtimes`]);
-	});
-
-	it("adds no policy and keeps ORCA_CLI_COMMAND untouched without the launcher, without runtimes, or off Linux", () => {
-		for (const orca of [access(linuxIo({ launcher: false })), access(linuxIo({ platforms: { "linux-x64-glibc": false } })), access(linuxIo(), leadEnv, "darwin")]) {
-			expect(orca?.metadataFile).toBe(meta);
-			expect(orca?.linuxCli).toBeUndefined();
-			expect(orca?.setVars.ORCA_CLI_COMMAND).toBeUndefined();
-			expect(policy(orca)).toBeUndefined();
+	it("(b) a write grant under ~/orca/workspaces/<repo> is refused as outside the write roots", () => {
+		const home = fs.mkdtempSync(path.join(os.tmpdir(), "sbx-home-"));
+		try {
+			const repo = path.join(home, "orca", "workspaces", "repo");
+			fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+			const res = checkLeadGrant(
+				{ path: repo, access: "write" },
+				{ home: fs.realpathSync(home), env: {} as NodeJS.ProcessEnv, platform: "darwin", realpath: (p: string) => fs.realpathSync(p), exists: (p: string) => fs.existsSync(p) } as any,
+			);
+			expect(res.ok).toBe(false);
+			expect(res.ok ? "" : res.reason).toMatch(/write root|outside/i);
+			expect(writeRoots(fs.realpathSync(home), "darwin")).toEqual([path.join(fs.realpathSync(home), "Projects")]);
+		} finally {
+			fs.rmSync(home, { recursive: true, force: true });
 		}
-		const mac = buildSessionProfile(base, { ...input, platform: "darwin", orca: access() }) as any;
-		expect(mac.platform_overrides.linux.command_policies.commands.orca).toBeUndefined();
 	});
 
-	it("never puts an Orca path in a write list and leaves the docker policy alone", () => {
-		const out = buildSessionProfile(base, { ...input, orca: access() }) as any;
-		const writeKeys = new Set(["allow", "write", "allow_file", "write_file", "fs_write", "fs_write_file"]);
-		const offenders: string[] = [];
-		const walk = (value: unknown, key = ""): void => {
-			if (Array.isArray(value)) {
-				if (writeKeys.has(key)) for (const entry of value) if (JSON.stringify(entry).includes("orca")) offenders.push(`${key}: ${JSON.stringify(entry)}`);
-				for (const entry of value) walk(entry);
-			} else if (value && typeof value === "object") {
-				for (const [k, v] of Object.entries(value)) walk(v, k);
-			}
-		};
-		walk(out);
-		expect(offenders).toEqual([]);
-		expect(out.platform_overrides.linux.command_policies.commands.docker).toEqual(base.platform_overrides.linux.command_policies.commands.docker);
-	});
-
-	it("binds no socket when Orca has none", () => {
-		expect(policy(access(linuxIo({ socket: false }))).from.session.sandbox).not.toHaveProperty("unix_socket_bind");
-	});
-
-	it("gives a dispatch worker no policy", () => {
-		expect(access(linuxIo(), { ...leadEnv, ORCA_TERMINAL_HANDLE: "structworker_1" })).toBeUndefined();
-	});
-});
-
-describe("orcaRuntimeAccess for sealed workers (AC7)", () => {
-	const io = { readText: () => JSON.stringify({ authToken: "T", transports: [{ kind: "unix", endpoint: "/o.sock" }] }), exists: () => true };
-	it("gives a dispatch worker nothing, even with valid metadata and a lead signal", () => {
-		expect(orcaRuntimeAccess({ ORCA_TERMINAL_HANDLE: "structworker_x", ORCA_CHAT_SCRATCH_DIR: "/s" }, "/c", "/h", io)).toBeUndefined();
-		expect(orcaRuntimeAccess({ WB_WORKER: "1", ORCA_PANE_KEY: "p" }, "/c", "/h", io)).toBeUndefined();
-	});
-});
-
-describe("sandbox-bash extension: Orca runtime grant", () => {
-	function orcaRuntime() {
+	it("(c) the session profile carries no Orca socket, CLI or data folder even with ORCA_* env and metadata present", async () => {
+		installFakeNono();
 		const data = path.join(scratch, "orca-data");
-		fs.mkdirSync(data, { recursive: true });
+		fs.mkdirSync(path.join(data, "cli", "bin"), { recursive: true });
+		fs.mkdirSync(path.join(data, "orcad-artifacts", "linux-x64-glibc", "runtimes"), { recursive: true });
+		fs.writeFileSync(path.join(data, "cli", "bin", "orca"), "#!/bin/sh\n");
 		const sock = path.join(scratch, "o.sock");
 		fs.writeFileSync(sock, "");
-		const meta = path.join(data, "orca-runtime.json");
-		fs.writeFileSync(meta, JSON.stringify({ authToken: "AUTHSECRET", transports: [{ kind: "unix", endpoint: sock }] }));
-		process.env.ORCA_USER_DATA_PATH = data;
-		process.env.ORCA_CHAT_SCRATCH_DIR = path.join(scratch, "chat");
-		return { sock, meta };
-	}
-
-	it("grants a lead outside a git checkout and drops a dead socket before the next command", async () => {
-		installFakeNono();
-		const { sock, meta } = orcaRuntime();
-		const s = setup();
-		await s.start();
-		expect(s.profile().filesystem.read_file).toContain(meta);
-		expect(s.profile().filesystem.unix_socket).toContain(sock);
-		expect(JSON.stringify(s.profile())).not.toContain("AUTHSECRET");
-		expect(await s.sandboxReport()).toContain(`Orca runtime: lead (${meta} + ${sock})`);
-		fs.rmSync(sock);
-		expect(s.text(await s.run("echo hi"))).toContain("hi");
-		expect(s.profile().filesystem.unix_socket ?? []).not.toContain(sock);
-		expect(s.profile().filesystem.read_file).toContain(meta);
-	});
-
-	it("keeps a worker sealed", async () => {
-		installFakeNono();
-		orcaRuntime();
-		process.env.ORCA_TERMINAL_HANDLE = "structworker_1";
-		const s = setup();
-		await s.start();
-		expect(JSON.stringify(s.profile())).not.toContain("orca");
-		expect(await s.sandboxReport()).toContain("Orca runtime: none");
-	});
-
-	it("retries the start probe once without the grant", async () => {
-		installFakeNono();
-		const { sock } = orcaRuntime();
-		const s = setup();
-		const original = s.fake.exec;
-		let probes = 0;
-		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
-			if (command === "/bin/bash" && ++probes === 1) return { stdout: "", stderr: "dead socket", code: 1, killed: false };
-			return original(command, args, opts);
-		});
-		await s.start();
-		expect(probes).toBe(2);
-		expect(s.lastStatus()).toBe("sandbox: nono");
-		expect(s.profile().filesystem.unix_socket ?? []).not.toContain(sock);
-		// The per-command refresh must not put back the grant the probe just rejected.
-		expect(s.text(await s.run("echo hi"))).toContain("hi");
-		expect(probes).toBe(2);
-		expect(s.profile().filesystem.unix_socket ?? []).not.toContain(sock);
-		expect(await s.sandboxReport()).toContain("Orca runtime: rejected by probe");
-	});
-
-	it("probes a changed grant before using it and remembers a rejected one", async () => {
-		installFakeNono();
-		const { meta } = orcaRuntime();
-		const s = setup();
-		await s.start();
-		const original = s.fake.exec;
-		let probes = 0;
-		let failProbes = true;
-		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
-			if (command === "/bin/bash") {
-				probes++;
-				if (failProbes) return { stdout: "", stderr: "refused", code: 1, killed: false };
+		fs.writeFileSync(path.join(data, "orca-runtime.json"), JSON.stringify({ authToken: "AUTHSECRET", transports: [{ kind: "unix", endpoint: sock }] }));
+		const names = { ORCA_USER_DATA_PATH: data, ORCA_CHAT_SCRATCH_DIR: path.join(scratch, "chat"), ORCA_PANE_KEY: "p1", ORCA_BOT_TOOLS_TOKEN: "BOTSECRET", TERM_PROGRAM: "Orca" };
+		const saved = Object.fromEntries(Object.keys(names).map((k) => [k, process.env[k]]));
+		Object.assign(process.env, names);
+		try {
+			for (const platform of ["darwin", "linux"] as const) {
+				const s = setup();
+				await withPlatform(platform, () => s.start());
+				const json = JSON.stringify(s.profile());
+				expect(json, platform).not.toMatch(/orca|AUTHSECRET|BOTSECRET/i);
+				expect(json).not.toContain(sock);
+				expect(await s.sandboxReport()).not.toMatch(/orca/i);
 			}
-			return original(command, args, opts);
-		});
-		const moveSocket = (name: string) => {
-			const sock = path.join(scratch, name);
-			fs.writeFileSync(sock, "");
-			fs.writeFileSync(meta, JSON.stringify({ transports: [{ kind: "unix", endpoint: sock }] }));
-			return sock;
-		};
-
-		const second = moveSocket("o2.sock");
-		expect(s.text(await s.run("echo one"))).toContain("one");
-		expect(probes).toBe(1);
-		expect(s.profile().filesystem.read_file ?? []).not.toContain(meta);
-		expect(JSON.stringify(s.profile())).not.toContain(second);
-
-		expect(s.text(await s.run("echo two"))).toContain("two");
-		expect(probes).toBe(1);
-
-		failProbes = false;
-		const third = moveSocket("o3.sock");
-		expect(s.text(await s.run("echo three"))).toContain("three");
-		expect(probes).toBe(2);
-		expect(s.profile().filesystem.unix_socket).toContain(third);
-		expect(s.profile().filesystem.read_file).toContain(meta);
-
-		// A pass clears the memory: the once-rejected grant is probed again instead of keeping the old one.
-		failProbes = true;
-		expect(moveSocket("o2.sock")).toBe(second);
-		expect(s.text(await s.run("echo four"))).toContain("four");
-		expect(probes).toBe(3);
-		expect(JSON.stringify(s.profile())).not.toContain(third);
-		expect(s.profile().filesystem.read_file ?? []).not.toContain(meta);
-	});
-
-	it("treats a probe that cannot run as a rejection and keeps bash working", async () => {
-		installFakeNono();
-		const { meta } = orcaRuntime();
-		const s = setup();
-		await s.start();
-		const original = s.fake.exec;
-		s.fake.exec = vi.fn(async (command: string, args: string[], opts: unknown) => {
-			if (command === "/bin/bash") throw new Error("spawn failed");
-			return original(command, args, opts);
-		});
-		const sock = path.join(scratch, "o5.sock");
-		fs.writeFileSync(sock, "");
-		fs.writeFileSync(meta, JSON.stringify({ transports: [{ kind: "unix", endpoint: sock }] }));
-		expect(s.text(await s.run("echo alive"))).toContain("alive");
-		expect(s.profile().filesystem.read_file ?? []).not.toContain(meta);
-		expect(await s.sandboxReport()).toContain("Orca runtime: rejected by probe");
-	});
-
-	it("reports the orca command policy for a Linux lead", async () => {
-		installFakeNono();
-		const { meta } = orcaRuntime();
-		const data = path.dirname(meta);
-		fs.mkdirSync(path.join(data, "cli", "bin"), { recursive: true });
-		fs.writeFileSync(path.join(data, "cli", "bin", "orca"), "#!/bin/sh\n");
-		fs.mkdirSync(path.join(data, "orcad-artifacts", "linux-x64-glibc", "runtimes"), { recursive: true });
-		const s = setup();
-		await withPlatform("linux", () => s.start());
-		const sandbox = s.profile().platform_overrides.linux.command_policies.commands.orca.from.session.sandbox;
-		expect(sandbox.exec_paths).toEqual([path.join(data, "cli", "bin", "orca"), path.join(data, "orcad-artifacts", "linux-x64-glibc", "runtimes")]);
-		expect(await s.sandboxReport()).toContain(" + orca command policy)");
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
 	});
 });

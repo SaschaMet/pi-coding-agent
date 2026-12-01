@@ -98,7 +98,7 @@ describe("sandboxed-bash skill", () => {
             expect(text).toMatch(/access.*`read` \(default\) or `write`/);
             expect(text).toMatch(/no owner prompt/);
             expect(text).toContain("~/Projects");
-            expect(text).toContain("~/orca/workspaces");
+            expect(text).not.toMatch(/orca/i);
             expect(text).toMatch(/`\.git`, `\.pi` and `\.claude`/);
             expect(text).toContain("~/server");
             expect(text).toContain("60 minutes");

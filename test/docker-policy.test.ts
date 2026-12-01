@@ -154,6 +154,80 @@ describe("checkDockerArgs: AC10 host-takeover forms are refused on both hosts", 
 		expect(check(["run", "-v", "named:/d", "--rm", "alpine", "true"], "mac")).toEqual({ allow: true });
 	});
 
+	describe("protected project folders (.git, .pi, .claude) are never bind-mounted", () => {
+		const sources = [
+			`${W}/.git`, `${W}/.git/hooks`, `${W}/.git/config`, `${W}/.pi`, `${W}/.pi/security`, `${W}/.claude`, `${W}/.claude/settings.json`,
+			`${W}/.GIT/hooks`, `${W}/.Pi`, `${W}/.CLAUDE`, `${W}/src/../.git/hooks`, `${W}/./.pi`,
+		];
+		for (const src of sources) {
+			for (const host of HOSTS) {
+				it(`${host} refuses ${src} via -v, --volume, --mount and compose`, () => {
+					for (const argv of [
+						["run", "-v", `${src}:/h`, "alpine"],
+						["run", "--volume", `${src}:/h:ro`, "alpine"],
+						["run", "--volume", `${src}:/h`, "alpine"],
+						["run", "--mount", `type=bind,src=${src},dst=/h`, "alpine"],
+						["run", "--mount", `type=bind,source=${src},target=/h`, "alpine"],
+						["create", "-v", `${src}:/h`, "alpine"],
+					]) refused(check(argv, host));
+					const config = fixtureConfig({ service: { volumes: [{ type: "bind", source: src, target: "/h" }] } });
+					refused(check(["compose", "up", "-d"], host, { config }));
+				});
+			}
+		}
+
+		it("refuses a relative source that resolves into a protected folder", () => {
+			refused(check(["run", "-v", ".git/hooks:/h", "alpine"], "mac", { cwd: W }));
+			refused(check(["run", "-v", "../.pi:/h", "alpine"], "mac", { cwd: `${W}/src` }));
+		});
+
+		it("follows a symlink that points into a protected folder", () => {
+			const realpath = (p: string) => (p === `${W}/hooks-link` ? `${W}/.git/hooks` : p);
+			refused(check(["run", "-v", `${W}/hooks-link:/h`, "alpine"], "mac", { realpath }));
+		});
+
+		it("still allows ./src, lookalike names and the whole project", () => {
+			for (const src of [`${W}/src`, `${W}/.github`, `${W}/.gitignore-dir`, `${W}/.pixel`, W]) {
+				expect(check(["run", "-v", `${src}:/d`, "alpine"], "mac"), src).toEqual({ allow: true });
+				expect(check(["run", "--mount", `type=bind,src=${src},dst=/d`, "alpine"], "mac"), src).toEqual({ allow: true });
+			}
+			expect(check(["run", "-v", "./src:/d", "alpine"], "mac", { cwd: W })).toEqual({ allow: true });
+			const config = fixtureConfig({ service: { volumes: [{ type: "bind", source: W, target: "/app" }] } });
+			expect(check(["compose", "up", "-d"], "mac", { config })).toEqual({ allow: true });
+		});
+
+		it("refuses compose short syntax, a volume-opt device and a trailing slash", () => {
+			for (const host of HOSTS) {
+				const short = fixtureConfig({ service: { volumes: ["./.git:/h"] } });
+				refused(check(["compose", "up", "-d"], host, { config: short, cwd: W }));
+				refused(check(["run", "--mount", `type=volume,src=v,dst=/d,volume-opt=device=${W}/.git`, "alpine"], host));
+				refused(check(["run", "-v", `${W}/.git/:/h`, "alpine"], host));
+				refused(check(["run", "--mount", `type=bind,src=${W}/.pi/,dst=/h`, "alpine"], host));
+			}
+		});
+
+		describe("docker cp host side", () => {
+			const hostSides = [`${W}/.git/hooks/pre-commit`, `${W}/.pi/x`, `${W}/.claude/settings.json`, ".git/hooks/pre-commit"];
+			// The server lets nobody run docker cp, so the host-side rule is the Mac's.
+			for (const host of ["mac"] as DockerHost[]) {
+				for (const side of hostSides) {
+					it(`${host} refuses ${side} in both directions`, () => {
+						expect(refused(check(["cp", "ctr:/pre-commit", side], host, { cwd: W }))).toMatch(/protected/);
+						refused(check(["cp", side, "ctr:/pre-commit"], host, { cwd: W }));
+					});
+				}
+				it(`${host} still allows ./src/x in both directions`, () => {
+					expect(check(["cp", "ctr:/x", "./src/x"], host, { cwd: W })).toEqual({ allow: true });
+					expect(check(["cp", "./src/x", "ctr:/x"], host, { cwd: W })).toEqual({ allow: true });
+				});
+			}
+		});
+
+		it("uses the existing refusal wording and names the folder", () => {
+			expect(refused(check(["run", "-v", `${W}/.git/hooks:/h`, "alpine"], "mac"))).toMatch(/bind source .*\.git/);
+		});
+	});
+
 	it("resolves relative bind sources against the real cwd, not the workdir", () => {
 		refused(check(["run", "-v", ".:/host", "alpine"], "mac", { cwd: "/" }));
 		expect(check(["run", "-v", "./data:/d", "alpine"], "mac", { cwd: `${W}/sub` })).toEqual({ allow: true });

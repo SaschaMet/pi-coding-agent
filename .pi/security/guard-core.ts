@@ -75,7 +75,25 @@ function credentialPathReason(input: string, call: ToolCall, policy: Policy): st
 	return blocked ? `Credential path '${input}' is blocked for agents.` : undefined;
 }
 
+// Compiled once per policy object (and home): the regex is built from policy lists, not from the
+// command. It carries no g/y flag, so sharing it keeps no lastIndex state between calls.
+const credentialRegexes = new WeakMap<Policy, Map<string, RegExp>>();
+
 function credentialCommandRegex(call: ToolCall, policy: Policy): RegExp {
+	let byHome = credentialRegexes.get(policy);
+	if (!byHome) {
+		byHome = new Map();
+		credentialRegexes.set(policy, byHome);
+	}
+	let regex = byHome.get(call.home);
+	if (!regex) {
+		regex = buildCredentialCommandRegex(call, policy);
+		byHome.set(call.home, regex);
+	}
+	return regex;
+}
+
+function buildCredentialCommandRegex(call: ToolCall, policy: Policy): RegExp {
 	const home = String.raw`(?:~|\$HOME|\$\{HOME\}|` + escapeRegExp(call.home) + ")";
 	const homeEntries = [...policy.credentialHomeDirs, ...policy.credentialHomeFiles].map(escapeRegExp).join("|");
 	const extensions = policy.credentialExtensions.map((ext) => escapeRegExp(ext.slice(1))).join("|");
@@ -377,9 +395,19 @@ function normalizeRmTarget(target: string, home: string): string {
 	return normalized.slice(0, end) || "/";
 }
 
+const rmRegexes = new WeakMap<Policy, { flag: RegExp; dangerous: RegExp }>();
+
+function rmRegexesFor(policy: Policy): { flag: RegExp; dangerous: RegExp } {
+	let compiled = rmRegexes.get(policy);
+	if (!compiled) {
+		compiled = { flag: new RegExp(policy.rmFlag), dangerous: new RegExp(policy.rmDangerousTarget) };
+		rmRegexes.set(policy, compiled);
+	}
+	return compiled;
+}
+
 function rmDecision(words: string[], call: ToolCall, policy: Policy): Decision {
-	const flag = new RegExp(policy.rmFlag);
-	const dangerous = new RegExp(policy.rmDangerousTarget);
+	const { flag, dangerous } = rmRegexesFor(policy);
 	// A dangerous target starts with `/` or `~`, never `-`, so an `rm`'s first dangerous
 	// target is simply the first dangerous word after it. One backward pass finds them all.
 	const nextDanger = new Array<number>(words.length + 1).fill(-1);
@@ -752,8 +780,10 @@ function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, d
 	const tool = call.tool.toLowerCase();
 	if (mentionsBlockedEnvFile(command, policy, tool === "bash" ? SH_ENV_RE : ENV_RE)) return deny(envReason());
 	if (credentialCommandRegex(call, policy).test(command)) return deny("Command touches a credential path.");
-	for (const rule of policy.commandRules) {
-		if (new RegExp(rule.source, rule.flags).test(command)) return deny(`Blocked: ${rule.name}.`);
+	for (const rule of commandRules(policy)) {
+		// A rule may carry g or y; reset so a shared regex never resumes from an earlier match.
+		rule.regex.lastIndex = 0;
+		if (rule.regex.test(command)) return deny(`Blocked: ${rule.name}.`);
 	}
 	const parsed = splitShellWords(command, tool);
 	const commands = parsed.map((words) => words.map((word) => word.text));
@@ -787,6 +817,17 @@ export interface ScanResult {
 	blocked: string[];
 	warned: string[];
 	tooLarge: boolean;
+}
+
+const compiledCommandRules = new WeakMap<Policy, { name: string; regex: RegExp }[]>();
+
+function commandRules(policy: Policy): { name: string; regex: RegExp }[] {
+	let compiled = compiledCommandRules.get(policy);
+	if (!compiled) {
+		compiled = policy.commandRules.map((r) => ({ name: r.name, regex: new RegExp(r.source, r.flags) }));
+		compiledCommandRules.set(policy, compiled);
+	}
+	return compiled;
 }
 
 const compiledPatterns = new WeakMap<Policy, { name: string; mode: string; regex: RegExp }[]>();

@@ -446,23 +446,43 @@ function grantPaths(filesystem: unknown, platform: NodeJS.Platform): string[] {
    );
 }
 
+// Parsed grants per file path, valid while the file's mtime and size stay the same: a human edit
+// lands on the next call, and a changed path (env override) is a different key.
+const grantCache = new Map<string, { mtimeMs: number; size: number; paths: string[] }>();
+
+function cachedGrants(file: string, load: () => unknown, platform: NodeJS.Platform): string[] {
+   const key = `${file}\0${platform}`;
+   let stat: fs.Stats;
+   try {
+      stat = fs.statSync(file);
+   } catch {
+      grantCache.delete(key);
+      return [];
+   }
+   const hit = grantCache.get(key);
+   if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.paths;
+   let paths: string[] = [];
+   try {
+      paths = grantPaths(load(), platform);
+   } catch {
+      // unreadable or invalid: adds nothing, and is re-read only after the file changes
+   }
+   grantCache.set(key, { mtimeMs: stat.mtimeMs, size: stat.size, paths });
+   return paths;
+}
+
 /**
  * Folders sandboxed bash may read by profile grant: the base profile's read and allow entries for
  * this platform (temp, caches, Mac ~/Projects and vault) plus pi-local.json read paths. The file
  * tools pass there without a prompt. A missing or broken file adds nothing (the prompt stays).
  */
 export function bashReadRoots(vars: ProfilePathVars, platform: NodeJS.Platform = process.platform): string[] {
-   const raw: string[] = [];
-   try {
-      raw.push(...grantPaths((JSON.parse(fs.readFileSync(defaultBaseProfilePath(), "utf8")) as Record<string, unknown>).filesystem, platform));
-   } catch {
-      // no base profile: no extra reach
-   }
-   try {
-      const local = loadPiLocal(defaultPiLocalPath());
-      if (local) raw.push(...grantPaths(local.filesystem, platform));
-   } catch {
+   const base = defaultBaseProfilePath();
+   const localFile = defaultPiLocalPath();
+   const raw = [
+      ...cachedGrants(base, () => (JSON.parse(fs.readFileSync(base, "utf8")) as Record<string, unknown>).filesystem, platform),
       // an invalid pi-local.json blocks bash; here its paths simply keep the prompt
-   }
+      ...cachedGrants(localFile, () => loadPiLocal(localFile)?.filesystem, platform),
+   ];
    return [...new Set(raw.map((entry) => expandProfilePath(entry, vars)).filter((p) => !p.includes("$") && path.isAbsolute(p)))];
 }
