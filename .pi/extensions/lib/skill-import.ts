@@ -130,9 +130,10 @@ type WalkedFile = StagedFile & { bytes: Buffer; mode: number };
 /**
  * Reads every file under `root` once. Never follows a link: a link could point
  * the copy at any file on disk. `O_NOFOLLOW` plus `fstat` closes the gap between
- * the `lstat` and the read.
+ * the `lstat` and the read. Exported for the audit gate, which must hash skill
+ * folders with the very same traversal so ledger hashes cannot diverge.
  */
-function walkTree(root: string, skipGit: boolean): WalkedFile[] | ImportError {
+export function walkTree(root: string, skipGit: boolean): WalkedFile[] | ImportError {
 	const out: WalkedFile[] = [];
 	let total = 0;
 	const walk = (dir: string, rel: string): ImportError | undefined => {

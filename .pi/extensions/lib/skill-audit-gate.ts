@@ -1,0 +1,774 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+	expandHomePath,
+	isWithinRoot,
+	resolveInputPath,
+	resolvePathWithRealAncestor,
+	toPosix,
+} from "./extension-helpers.ts";
+import {
+	MARKER_FILE,
+	MAX_FILES,
+	MAX_TOTAL_BYTES,
+	NAME_PATTERN,
+	isError,
+	readSkillName,
+	treeHash,
+	walkTree,
+} from "./skill-import.ts";
+
+// Pure logic for the skill audit gate: the ledger (trust store), the path
+// classifier for every skill root, and the verification verdicts. fs, path, os
+// and crypto only, so the wiring in ../skill-audit-gate.ts stays thin and every
+// rule here can be tested without a runtime.
+
+export const LEDGER_SCHEMA = 1;
+const LEDGER_DIR = path.join(".pi", "skill-audit");
+const LEDGER_FILE = "ledger.json";
+const SKILL_FILE = "SKILL.md";
+const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+const STANDALONE_PLACES = ["/skill-import"] as const;
+
+export type LocationKind =
+	| "project-skills"
+	| "library"
+	| "global-skills"
+	| "agents-skills"
+	| `package:${string}@${string}`;
+
+export type LedgerEntry = {
+	/** `${locationKind}:${name}`; the identity a skill folder is verified against. */
+	key: string;
+	name: string;
+	locationKind: LocationKind;
+	treeSha256: string;
+	verdict: "PASS" | "REVIEW";
+	auditedAt: string;
+	source: string;
+	commit: string | null;
+	approvedBy: "human-dialog";
+};
+
+/** Loaded trust store: entries by key, or an error that blocks every skill (fail closed). */
+export type LedgerState = { entries: Map<string, LedgerEntry> } | { error: string };
+
+export type RootKind = "project-skills" | "library" | "global-skills" | "agents-skills" | "package";
+
+export type SkillRoot = {
+	/** Absolute skill root, symlink-resolved the same way tool paths are resolved. */
+	root: string;
+	kind: RootKind;
+	/** Package coordinates for `package` roots. */
+	pkg?: { name: string; version: string };
+	/** True where the loader scans root-level `.md` files as standalone skills. */
+	scanned: boolean;
+	/** The ledger file that verifies skills under this root. */
+	ledgerPath: string;
+};
+
+export type PathClass =
+	| { kind: "skill-folder"; root: SkillRoot; skillDir: string }
+	| { kind: "standalone-skill"; root: SkillRoot; file: string }
+	| { kind: "root-level-file"; root: SkillRoot }
+	| { kind: "root-dir"; root: SkillRoot }
+	| { kind: "outside" };
+
+export type VerifyResult = { ok: boolean; reason?: string };
+
+export type GateCache = {
+	/** Parsed ledgers by path, keyed on the file's mtime+size so an install lands instantly. */
+	ledger: Map<string, { stamp: string; state: LedgerState }>;
+	/** Folder tree hashes by dir, keyed on the folder's stat stamp (AC3 re-hash). */
+	hashes: Map<string, { stamp: string; treeSha256: string }>;
+};
+
+export type GateState = {
+	repoRoot: string;
+	agentDir: string;
+	home: string;
+	cache: GateCache;
+	/** Root snapshot, built once per event so package versions cannot shift mid-event. */
+	roots?: SkillRoot[];
+};
+
+export function createGateCache(): GateCache {
+	return { ledger: new Map(), hashes: new Map() };
+}
+
+export function projectLedgerPath(repoRoot: string): string {
+	return path.join(repoRoot, LEDGER_DIR, LEDGER_FILE);
+}
+
+export function globalLedgerPath(agentDir: string): string {
+	return path.join(agentDir, "skill-audit", LEDGER_FILE);
+}
+
+/**
+ * Which ledger verifies project-side roots: the project ledger once `.pi/skill-audit/`
+ * exists (git-tracked source of truth), else the synced global copy, so the gate still
+ * enforces in a repo that has not bootstrapped its own ledger.
+ */
+function projectLedgerFor(repoRoot: string, agentDir: string): string {
+	return fs.existsSync(path.join(repoRoot, LEDGER_DIR))
+		? projectLedgerPath(repoRoot)
+		: globalLedgerPath(agentDir);
+}
+
+function ancestorsOf(start: string): string[] {
+	const out: string[] = [];
+	let cursor = path.resolve(start);
+	for (;;) {
+		out.push(cursor);
+		const parent = path.dirname(cursor);
+		if (parent === cursor) return out;
+		cursor = parent;
+	}
+}
+
+// --- Ledger -----------------------------------------------------------------
+
+export function loadLedger(ledgerPath: string): LedgerState {
+	let raw: string;
+	try {
+		raw = fs.readFileSync(ledgerPath, "utf8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return {
+			error: `skill-audit ledger unavailable at ${ledgerPath} (${code ?? "read failed"}): every skill is blocked; restore it with git checkout or run ${STANDALONE_PLACES[0]} --audit-all`,
+		};
+	}
+	return parseLedger(raw, ledgerPath);
+}
+
+function parseLedger(raw: string, ledgerPath: string): LedgerState {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (error) {
+		return { error: `skill-audit ledger unparsable at ${ledgerPath}: ${(error as Error).message}` };
+	}
+	const holder = parsed as Record<string, unknown> | null;
+	if (holder === null || typeof holder !== "object" || Array.isArray(holder)) {
+		return { error: `skill-audit ledger invalid at ${ledgerPath}: expected an object` };
+	}
+	if (holder.schema !== LEDGER_SCHEMA) {
+		return { error: `skill-audit ledger invalid at ${ledgerPath}: schema must be ${LEDGER_SCHEMA}` };
+	}
+	if (!Array.isArray(holder.entries)) {
+		return { error: `skill-audit ledger invalid at ${ledgerPath}: entries must be an array` };
+	}
+	const entries = new Map<string, LedgerEntry>();
+	for (const candidate of holder.entries) {
+		const validated = validateEntry(candidate, ledgerPath);
+		if (validated === undefined) {
+			return { error: `skill-audit ledger invalid at ${ledgerPath}: an entry does not match the schema` };
+		}
+		if (entries.has(validated.key)) {
+			return { error: `skill-audit ledger invalid at ${ledgerPath}: duplicate key ${validated.key}` };
+		}
+		entries.set(validated.key, validated);
+	}
+	return { entries };
+}
+
+function isLocationKind(value: string): boolean {
+	if (value === "project-skills" || value === "library" || value === "global-skills" || value === "agents-skills") {
+		return true;
+	}
+	return value.startsWith("package:") && /^package:.+@.+$/.test(value);
+}
+
+/** Strict, whole-ledger validation: one bad entry makes the whole store untrusted (D3). */
+function validateEntry(candidate: unknown, ledgerPath: string): LedgerEntry | undefined {
+	if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) return undefined;
+	const raw = candidate as Record<string, unknown>;
+	const strings = ["key", "name", "locationKind", "treeSha256", "auditedAt", "source"] as const;
+	for (const field of strings) {
+		if (typeof raw[field] !== "string") return undefined;
+	}
+	if (raw.verdict !== "PASS" && raw.verdict !== "REVIEW") return undefined;
+	if (raw.approvedBy !== "human-dialog") return undefined;
+	if (raw.commit !== null && typeof raw.commit !== "string") return undefined;
+	const entry = candidate as LedgerEntry;
+	if (!isLocationKind(entry.locationKind)) return undefined;
+	if (!NAME_PATTERN.test(entry.name)) return undefined;
+	if (!SHA256_PATTERN.test(entry.treeSha256)) return undefined;
+	if (entry.key !== `${entry.locationKind}:${entry.name}`) return undefined;
+	if (entry.auditedAt === "" || entry.source === "") return undefined;
+	void ledgerPath;
+	return entry;
+}
+
+/**
+ * The only sanctioned ledger writer (the extension side of D8): temp file plus
+ * rename, entries sorted by key. Duplicate keys refuse the write.
+ */
+export function writeLedgerAtomic(repoRoot: string, entries: LedgerEntry[]): void {
+	const sorted = [...entries].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+	const seen = new Set<string>();
+	for (const entry of sorted) {
+		if (seen.has(entry.key)) throw new Error(`duplicate ledger key ${entry.key}`);
+		seen.add(entry.key);
+	}
+	const dir = path.join(repoRoot, LEDGER_DIR);
+	fs.mkdirSync(dir, { recursive: true });
+	const file = path.join(dir, LEDGER_FILE);
+	const temp = path.join(dir, `.${LEDGER_FILE}.tmp-${crypto.randomBytes(6).toString("hex")}`);
+	try {
+		fs.writeFileSync(temp, `${JSON.stringify({ schema: LEDGER_SCHEMA, entries: sorted }, null, 2)}\n`);
+		fs.renameSync(temp, file);
+	} catch (error) {
+		try {
+			fs.rmSync(temp, { force: true });
+		} catch {
+			// The rename failure is the error that matters.
+		}
+		throw error;
+	}
+}
+
+// --- Skill roots and classification ------------------------------------------
+
+function packageCandidates(npmModulesDir: string, name: string): string[] {
+	const dir = path.join(npmModulesDir, name);
+	if (!name.startsWith("@")) return [dir];
+	try {
+		return fs
+			.readdirSync(dir)
+			.filter((child) => !child.startsWith("."))
+			.map((child) => path.join(dir, child));
+	} catch {
+		return [];
+	}
+}
+
+function readPackageManifest(pkgDir: string): { name: string; version: string; skillDirs: string[] } {
+	const manifest: { name?: unknown; version?: unknown; pi?: { skills?: unknown } } = {};
+	try {
+		Object.assign(manifest, JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")));
+	} catch {
+		// Unreadable manifest: fall through with the convention dir, version unknown.
+	}
+	const name = typeof manifest.name === "string" && manifest.name !== "" ? manifest.name : path.basename(pkgDir);
+	const version = typeof manifest.version === "string" && manifest.version !== "" ? manifest.version : "unknown";
+	const declared = manifest.pi?.skills;
+	const skillDirs: string[] = [];
+	if (Array.isArray(declared)) {
+		for (const entry of declared) {
+			if (typeof entry === "string" && entry.trim() !== "") skillDirs.push(entry);
+		}
+	} else if (fs.existsSync(path.join(pkgDir, "skills"))) {
+		skillDirs.push("skills");
+	}
+	return { name, version, skillDirs };
+}
+
+function packageSkillRoots(npmModulesDir: string, ledgerPath: string): SkillRoot[] {
+	const roots: SkillRoot[] = [];
+	let names: string[];
+	try {
+		names = fs.readdirSync(npmModulesDir);
+	} catch {
+		return roots;
+	}
+	for (const name of names) {
+		if (name.startsWith(".")) continue;
+		for (const pkgDir of packageCandidates(npmModulesDir, name)) {
+			const { name: pkgName, version, skillDirs } = readPackageManifest(pkgDir);
+			for (const relative of skillDirs) {
+				roots.push({
+					root: resolvePathWithRealAncestor(path.join(pkgDir, relative)),
+					kind: "package",
+					pkg: { name: pkgName, version },
+					scanned: true,
+					ledgerPath,
+				});
+			}
+		}
+	}
+	return roots;
+}
+
+export function skillRoots(repoRoot: string, agentDir: string, home = os.homedir()): SkillRoot[] {
+	const projectLedger = projectLedgerFor(repoRoot, agentDir);
+	const globalLedger = globalLedgerPath(agentDir);
+	const roots: SkillRoot[] = [];
+	roots.push(...packageSkillRoots(path.join(repoRoot, ".pi", "npm", "node_modules"), projectLedger));
+	roots.push(...packageSkillRoots(path.join(agentDir, "npm", "node_modules"), globalLedger));
+	roots.push({
+		root: resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skills")),
+		kind: "project-skills",
+		scanned: true,
+		ledgerPath: projectLedger,
+	});
+	roots.push({
+		root: resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skill-library")),
+		kind: "library",
+		scanned: false,
+		ledgerPath: projectLedger,
+	});
+	for (const ancestor of ancestorsOf(repoRoot)) {
+		roots.push({
+			root: resolvePathWithRealAncestor(path.join(ancestor, ".agents", "skills")),
+			kind: "agents-skills",
+			scanned: true,
+			ledgerPath: isWithinRoot(ancestor, path.resolve(repoRoot)) ? projectLedger : globalLedger,
+		});
+	}
+	roots.push({
+		root: resolvePathWithRealAncestor(path.join(agentDir, "skills")),
+		kind: "global-skills",
+		scanned: true,
+		ledgerPath: globalLedger,
+	});
+	roots.push({
+		root: resolvePathWithRealAncestor(path.join(agentDir, "skill-library")),
+		kind: "library",
+		scanned: false,
+		ledgerPath: globalLedger,
+	});
+	roots.push({
+		root: resolvePathWithRealAncestor(path.join(home, ".agents", "skills")),
+		kind: "agents-skills",
+		scanned: true,
+		ledgerPath: globalLedger,
+	});
+	return roots;
+}
+
+function rootsOf(state: GateState): SkillRoot[] {
+	if (state.roots === undefined) {
+		state.roots = skillRoots(state.repoRoot, state.agentDir, state.home);
+	}
+	return state.roots;
+}
+
+export function loadGateState(
+	repoRoot: string,
+	agentDir: string,
+	home = os.homedir(),
+	cache = createGateCache(),
+): GateState {
+	return { repoRoot: path.resolve(repoRoot), agentDir: path.resolve(agentDir), home: path.resolve(home), cache };
+}
+
+function isDirectoryPath(p: string): boolean {
+	try {
+		return fs.statSync(p).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+function fileExists(p: string): boolean {
+	try {
+		return fs.statSync(p).isFile();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Maps any path to its skill-root classification (AC6, AC7). Deeper paths belong to the
+ * direct child folder of the root — a folder inside a skill root without a ledger entry
+ * is unreadable whether or not it holds a SKILL.md, which is the fail-closed reading.
+ */
+export function classifyPath(
+	repoRoot: string,
+	agentDir: string,
+	p: string,
+	home = os.homedir(),
+	cache?: GateCache,
+): PathClass {
+	const state = cache === undefined ? loadGateState(repoRoot, agentDir, home) : { repoRoot: path.resolve(repoRoot), agentDir: path.resolve(agentDir), home: path.resolve(home), cache };
+	return classifyInState(state, resolveInputPath(p, state.repoRoot));
+}
+
+function classifyInState(state: GateState, resolved: string): PathClass {
+	for (const root of rootsOf(state)) {
+		if (!isWithinRoot(resolved, root.root)) continue;
+		if (resolved === root.root) return { kind: "root-dir", root };
+		if (fileExists(path.join(root.root, SKILL_FILE))) {
+			// The root itself is one skill (loader rule: a directory containing SKILL.md
+			// is a skill root and is not recursed into).
+			return { kind: "skill-folder", root, skillDir: root.root };
+		}
+		const segments = path.relative(root.root, resolved).split(path.sep);
+		if (segments.length === 1 && segments[0] !== "") {
+			if (isDirectoryPath(resolved)) return { kind: "skill-folder", root, skillDir: resolved };
+			if (root.scanned && segments[0]!.endsWith(".md")) {
+				return { kind: "standalone-skill", root, file: resolved };
+			}
+			return { kind: "root-level-file", root };
+		}
+		return { kind: "skill-folder", root, skillDir: path.join(root.root, segments[0]!) };
+	}
+	return { kind: "outside" };
+}
+
+// --- Hashing ------------------------------------------------------------------
+
+type StatFile = { relPath: string; mtimeMs: number; size: number };
+
+/**
+ * Stat-only walk mirroring `walkTree`'s traversal rules exactly (same skips, same
+ * refusals), so the stamp below can never go stale against the hashed file set.
+ */
+function statWalk(root: string, skipGit: boolean): { files: StatFile[] } | { error: string } {
+	const files: StatFile[] = [];
+	let total = 0;
+	const walk = (dir: string, rel: string): string | undefined => {
+		let names: string[];
+		try {
+			names = fs.readdirSync(dir).sort();
+		} catch (error) {
+			return `Cannot read ${rel || "."}: ${(error as Error).message}`;
+		}
+		for (const name of names) {
+			if (skipGit && name === ".git") continue;
+			if (/[\u0000-\u001f\u007f]/.test(name)) {
+				return `Refused: control character in a file name under ${rel || "."}`;
+			}
+			const full = path.join(dir, name);
+			const relPath = rel ? `${rel}/${name}` : name;
+			let stat: fs.Stats;
+			try {
+				stat = fs.lstatSync(full);
+			} catch (error) {
+				return `Cannot stat ${relPath}: ${(error as Error).message}`;
+			}
+			if (stat.isSymbolicLink()) return `Refused: symlink at ${relPath}`;
+			if (stat.isDirectory()) {
+				const failure = walk(full, relPath);
+				if (failure) return failure;
+				continue;
+			}
+			if (!stat.isFile()) return `Refused: non-regular file at ${relPath}`;
+			if (name === MARKER_FILE) return `Refused: ${MARKER_FILE} at ${relPath}`;
+			if (files.length + 1 > MAX_FILES) return `Refused: more than ${MAX_FILES} files`;
+			total += stat.size;
+			if (total > MAX_TOTAL_BYTES) return `Refused: more than ${MAX_TOTAL_BYTES} bytes in total`;
+			files.push({ relPath, mtimeMs: stat.mtimeMs, size: stat.size });
+		}
+		return undefined;
+	};
+	const failure = walk(root, "");
+	return failure === undefined ? { files } : { error: failure };
+}
+
+function sha256Hex(bytes: Buffer): string {
+	return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Whole-folder tree hash with PR #4's own `treeHash`/`walkTree`, so hashes cannot diverge. */
+export function hashSkillFolder(dir: string): { treeSha256: string } | { error: string } {
+	const walked = walkTree(dir, true);
+	if (isError(walked)) return { error: walked.error };
+	return { treeSha256: treeHash(walked.map((file) => ({ relPath: file.relPath, sha256: file.sha256 }))) };
+}
+
+/** A standalone root-level `.md` skill is hashed as its single file. */
+export function hashSkillFile(file: string): { treeSha256: string } | { error: string } {
+	try {
+		const stat = fs.lstatSync(file);
+		if (stat.isSymbolicLink() || !stat.isFile()) return { error: `not a regular file: ${file}` };
+		return { treeSha256: treeHash([{ relPath: path.basename(file), sha256: sha256Hex(fs.readFileSync(file)) }]) };
+	} catch (error) {
+		return { error: `Cannot read ${file}: ${(error as Error).message}` };
+	}
+}
+
+/** treeHash through the mtime+size cache: an edit changes the stamp and forces a re-hash (AC3). */
+function treeSha256Cached(state: GateState, dir: string): { treeSha256: string } | { error: string } {
+	const walked = statWalk(dir, true);
+	if ("error" in walked) return { error: walked.error };
+	const stamp = walked.files.map((f) => `${f.relPath}\0${f.mtimeMs}\0${f.size}`).join("\n");
+	const cached = state.cache.hashes.get(dir);
+	if (cached !== undefined && cached.stamp === stamp) return { treeSha256: cached.treeSha256 };
+	const hashed = hashSkillFolder(dir);
+	if ("error" in hashed) {
+		state.cache.hashes.delete(dir);
+		return hashed;
+	}
+	state.cache.hashes.set(dir, { stamp, treeSha256: hashed.treeSha256 });
+	return hashed;
+}
+
+// --- Verification --------------------------------------------------------------
+
+function ledgerStateFor(state: GateState, ledgerPath: string): LedgerState {
+	let stamp = "missing";
+	try {
+		const stat = fs.statSync(ledgerPath);
+		stamp = `${stat.mtimeMs}:${stat.size}`;
+	} catch {
+		// Missing ledger: cached as such until the file appears.
+	}
+	const cached = state.cache.ledger.get(ledgerPath);
+	if (cached !== undefined && cached.stamp === stamp) return cached.state;
+	const loaded = loadLedger(ledgerPath);
+	state.cache.ledger.set(ledgerPath, { stamp, state: loaded });
+	return loaded;
+}
+
+function skillNameOfFolder(skillDir: string): string | undefined {
+	try {
+		return readSkillName(fs.readFileSync(path.join(skillDir, SKILL_FILE), "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+function ledgerKeyOf(root: SkillRoot, name: string): string {
+	if (root.kind === "package") return `package:${root.pkg!.name}@${root.pkg!.version}:${name}`;
+	return `${root.kind}:${name}`;
+}
+
+function verifyFolder(state: GateState, root: SkillRoot, skillDir: string): VerifyResult {
+	const name = skillNameOfFolder(skillDir);
+	if (name === undefined) {
+		return { ok: false, reason: `skill folder ${skillDir} has no readable SKILL.md name; run ${STANDALONE_PLACES[0]} to audit it` };
+	}
+	const ledger = ledgerStateFor(state, root.ledgerPath);
+	if ("error" in ledger) return { ok: false, reason: ledger.error };
+	const key = ledgerKeyOf(root, name);
+	const entry = ledger.entries.get(key);
+	if (entry === undefined) {
+		return { ok: false, reason: `skill "${name}" (${key}) is not audited; run ${STANDALONE_PLACES[0]}` };
+	}
+	const hashed = treeSha256Cached(state, skillDir);
+	if ("error" in hashed) {
+		return { ok: false, reason: `cannot hash skill folder ${skillDir}: ${hashed.error}; run ${STANDALONE_PLACES[0]}` };
+	}
+	if (hashed.treeSha256 !== entry.treeSha256) {
+		return {
+			ok: false,
+			reason: `hash mismatch for skill "${name}" — the folder changed after the audit; run ${STANDALONE_PLACES[0]}`,
+		};
+	}
+	return { ok: true };
+}
+
+function verifyStandalone(state: GateState, root: SkillRoot, file: string): VerifyResult {
+	let content: string;
+	try {
+		content = fs.readFileSync(file, "utf8");
+	} catch (error) {
+		return { ok: false, reason: `cannot read ${file}: ${(error as Error).message}` };
+	}
+	const name = readSkillName(content);
+	if (name === undefined) return { ok: true };
+	const ledger = ledgerStateFor(state, root.ledgerPath);
+	if ("error" in ledger) return { ok: false, reason: ledger.error };
+	const key = ledgerKeyOf(root, name);
+	const entry = ledger.entries.get(key);
+	if (entry === undefined) {
+		return { ok: false, reason: `skill "${name}" (${key}) is not audited; run ${STANDALONE_PLACES[0]}` };
+	}
+	const hashed = hashSkillFile(file);
+	if ("error" in hashed) {
+		return { ok: false, reason: `cannot hash ${file}: ${hashed.error}; run ${STANDALONE_PLACES[0]}` };
+	}
+	if (hashed.treeSha256 !== entry.treeSha256) {
+		return {
+			ok: false,
+			reason: `hash mismatch for skill "${name}" — the file changed after the audit; run ${STANDALONE_PLACES[0]}`,
+		};
+	}
+	return { ok: true };
+}
+
+/** Spec entry point: the verdict for one installed skill folder. Never throws. */
+export function verifySkill(state: GateState, skillDir: string): VerifyResult {
+	return verifyPath(state, skillDir);
+}
+
+/**
+ * The verdict for any path: skill folders and standalone files are verified against
+ * their ledger; root-level files and paths outside every root are not gated (AC7).
+ */
+export function verifyPath(state: GateState, p: string): VerifyResult {
+	const cls = classifyInState(state, resolveInputPath(p, state.repoRoot));
+	if (cls.kind === "skill-folder") return verifyFolder(state, cls.root, cls.skillDir);
+	if (cls.kind === "standalone-skill") return verifyStandalone(state, cls.root, cls.file);
+	return { ok: true };
+}
+
+function isDirectory(p: string): boolean {
+	try {
+		return fs.statSync(p).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+function rootLevelMdFiles(root: string): string[] {
+	let names: string[];
+	try {
+		names = fs.readdirSync(root);
+	} catch {
+		return [];
+	}
+	return names
+		.filter((name) => name.endsWith(".md") && name !== SKILL_FILE)
+		.map((name) => path.join(root, name))
+		.filter((file) => {
+			try {
+				return fs.lstatSync(file).isFile();
+			} catch {
+				return false;
+			}
+		});
+}
+
+function skillNameOfFile(file: string): string | undefined {
+	try {
+		return readSkillName(fs.readFileSync(file, "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * `/skill:<name>` resolution: live stat scan across every root; any unverified
+ * candidate blocks, audited or unknown names pass (fail-closed, AC12/AC13).
+ */
+export function verifySkillByName(state: GateState, name: string): VerifyResult {
+	if (!NAME_PATTERN.test(name)) return { ok: true };
+	for (const root of rootsOf(state)) {
+		const folder = path.join(root.root, name);
+		if (isDirectory(folder)) {
+			const verdict = verifyFolder(state, root, folder);
+			if (!verdict.ok) return verdict;
+		}
+		if (root.scanned) {
+			for (const file of rootLevelMdFiles(root.root)) {
+				if (skillNameOfFile(file) === name) {
+					const verdict = verifyStandalone(state, root, file);
+					if (!verdict.ok) return verdict;
+				}
+			}
+		}
+	}
+	return { ok: true };
+}
+
+/** First ledger error across the state's roots, for the one-per-session UI error (AC2). */
+export function firstLedgerError(state: GateState): string | undefined {
+	const seen = new Set<string>();
+	for (const root of rootsOf(state)) {
+		if (seen.has(root.ledgerPath)) continue;
+		seen.add(root.ledgerPath);
+		const ledger = ledgerStateFor(state, root.ledgerPath);
+		if ("error" in ledger) return ledger.error;
+	}
+	return undefined;
+}
+
+// --- Ledger path guard (AC10) --------------------------------------------------
+
+export function isLedgerPath(state: GateState, p: string): boolean {
+	const resolved = resolveInputPath(p, state.repoRoot);
+	const ledgers = [projectLedgerPath(state.repoRoot), globalLedgerPath(state.agentDir)];
+	return ledgers.some((ledger) => resolved === resolvePathWithRealAncestor(ledger));
+}
+
+// --- Bash token rule (AC8) ------------------------------------------------------
+
+const SKILL_ROOT_MARKERS = [
+	".pi/skills",
+	".pi/skill-library",
+	".pi/agent/skills",
+	".pi/agent/skill-library",
+	".pi/skill-audit",
+	".agents/skills",
+	"npm/node_modules",
+];
+
+/** Splits on whitespace and strips quote pairs, so quoted paths still surface as tokens. */
+export function tokenizeCommand(command: string): string[] {
+	return command
+		.split(/\s+/)
+		.map((token) => token.replace(/^["']+|["']+$/g, ""))
+		.filter((token) => token !== "");
+}
+
+function stripShellNoise(token: string): string {
+	return token
+		.replace(/^(?:\d*>{1,2}|<)+/, "")
+		.replace(/^[A-Za-z_][A-Za-z0-9_]*=/, "")
+		.replace(/[;,|&]+$/, "");
+}
+
+/**
+ * One bash command, one verdict: any token carrying a skill-root marker must resolve to a
+ * verified skill folder, a root-level entry, or the root itself. Globs and tokens that
+ * resolve outside every root fail closed; the ledger is untouchable from bash.
+ */
+export function bashCommandReason(state: GateState, command: string): string | undefined {
+	for (const rawToken of tokenizeCommand(command)) {
+		const token = toPosix(rawToken);
+		if (!SKILL_ROOT_MARKERS.some((marker) => token.includes(marker))) continue;
+		if (/[*?[]/.test(token)) {
+			return `bash token '${rawToken}' matches a skill root but is a glob; unresolved globs fail closed; run ${STANDALONE_PLACES[0]}`;
+		}
+		const cleaned = stripShellNoise(token);
+		if (cleaned === "") continue;
+		const resolved = resolveInputPath(expandHomePath(cleaned), state.repoRoot);
+		if (isLedgerPath(state, resolved)) {
+			return `bash token '${rawToken}' targets the skill-audit ledger; the ledger is written by ${STANDALONE_PLACES[0]} only`;
+		}
+		const cls = classifyInState(state, resolved);
+		if (cls.kind === "skill-folder") {
+			const verdict = verifyFolder(state, cls.root, cls.skillDir);
+			if (!verdict.ok) return verdict.reason;
+		} else if (cls.kind === "standalone-skill") {
+			const verdict = verifyStandalone(state, cls.root, cls.file);
+			if (!verdict.ok) return verdict.reason;
+		} else if (cls.kind === "outside") {
+			return `bash token '${rawToken}' names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
+		}
+		// root-dir and root-level-file: metadata only, not blocked (AC7).
+	}
+	return undefined;
+}
+
+// --- Audit-turn exemption (AC11) -----------------------------------------------
+
+const AUDIT_EXEMPTION_KEY = Symbol.for("pi.extensions.skill-audit-gate.audit-exemption");
+
+export type AuditExemption = { active: boolean };
+
+/**
+ * Shared in-process marker for an active `/skill-import` audit turn, keyed with
+ * `Symbol.for` like skill-import's registration guard so any module in this process
+ * reads and writes the same object. The gate sets it when it recognizes the audit
+ * prompt; the `/skill-import` rework may set it directly. Process-wide on purpose: the
+ * audit turn narrows tools to read/grep/find/ls, so no subagent session can run beside
+ * it, and `agent_settled`/`session_start` always clear it.
+ */
+export function auditExemption(): AuditExemption {
+	const holder = globalThis as Record<PropertyKey, unknown>;
+	const existing = holder[AUDIT_EXEMPTION_KEY];
+	if (existing !== null && typeof existing === "object" && "active" in (existing as object)) {
+		return existing as AuditExemption;
+	}
+	const created: AuditExemption = { active: false };
+	holder[AUDIT_EXEMPTION_KEY] = created;
+	return created;
+}
+
+/**
+ * Recognizes the audit prompt PR #4's `/skill-import` sends (`buildAuditPrompt` shape),
+ * independent of name, staging dir, or tree hash.
+ */
+export function looksLikeAuditPrompt(text: string): boolean {
+	return (
+		text.startsWith('Audit the staged skill "') &&
+		text.includes("\nRun the skill-audit skill on the staging folder.\n") &&
+		text.includes("\nYou have read-only tools (read, grep, find, ls) for this turn.\n")
+	);
+}
