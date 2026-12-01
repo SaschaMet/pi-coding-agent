@@ -7,6 +7,7 @@ import {
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
+import { NAME_PATTERN } from "./lib/skill-import.ts";
 import {
 	auditExemption,
 	bashCommandReason,
@@ -15,6 +16,7 @@ import {
 	loadGateState,
 	looksLikeAuditPrompt,
 	verifyPath,
+	verifySkillByName,
 	type GateState,
 	type VerifyResult,
 } from "./lib/skill-audit-gate.ts";
@@ -155,6 +157,27 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 				block: true,
 				reason: `skill-audit-gate: internal error, failing closed: ${(error as Error).message}`,
 			};
+		}
+	});
+
+	pi.on("input", async (event, ctx: ExtensionContext) => {
+		// Runs before Pi expands /skill: commands (agent-session.js runs input handlers
+		// before _expandSkillCommand), so an unverified skill's bytes never enter the context.
+		try {
+			const text = event.text;
+			if (typeof text !== "string" || !text.startsWith("/skill:")) return { action: "continue" };
+			const name = text.slice("/skill:".length).split(/\s+/)[0] ?? "";
+			if (name === "" || !NAME_PATTERN.test(name)) return { action: "continue" };
+			const verdict = verifySkillByName(stateFor(ctx), name);
+			if (verdict.ok) return { action: "continue" };
+			notify(ctx, `skill-audit-gate: /skill:${name} refused: ${verdict.reason}`, "error");
+			return { action: "handled" };
+		} catch (error) {
+			if (typeof event.text === "string" && event.text.startsWith("/skill:")) {
+				notify(ctx, `skill-audit-gate: internal error, /skill: refused: ${(error as Error).message}`, "error");
+				return { action: "handled" };
+			}
+			return { action: "continue" };
 		}
 	});
 }

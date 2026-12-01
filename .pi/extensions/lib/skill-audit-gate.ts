@@ -355,7 +355,7 @@ export function loadGateState(
 	return { repoRoot: path.resolve(repoRoot), agentDir: path.resolve(agentDir), home: path.resolve(home), cache };
 }
 
-function isDirectoryPath(p: string): boolean {
+function isDirectory(p: string): boolean {
 	try {
 		return fs.statSync(p).isDirectory();
 	} catch {
@@ -398,7 +398,7 @@ function classifyInState(state: GateState, resolved: string): PathClass {
 		}
 		const segments = path.relative(root.root, resolved).split(path.sep);
 		if (segments.length === 1 && segments[0] !== "") {
-			if (isDirectoryPath(resolved)) return { kind: "skill-folder", root, skillDir: resolved };
+			if (isDirectory(resolved)) return { kind: "skill-folder", root, skillDir: resolved };
 			if (root.scanned && segments[0]!.endsWith(".md")) {
 				return { kind: "standalone-skill", root, file: resolved };
 			}
@@ -621,14 +621,6 @@ export function verifyPath(state: GateState, p: string): VerifyResult {
 	if (cls.kind === "standalone-skill") return verifyStandalone(state, cls.root, cls.file);
 	if (cls.kind === "root-dir") return verifyRootChildren(state, cls.root);
 	return { ok: true };
-}
-
-function isDirectory(p: string): boolean {
-	try {
-		return fs.statSync(p).isDirectory();
-	} catch {
-		return false;
-	}
 }
 
 function rootLevelMdFiles(root: string): string[] {

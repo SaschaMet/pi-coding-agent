@@ -734,3 +734,104 @@ describe("bash tokenization", () => {
 		expect(tokenizeCommand("echo  'a b'")).toEqual(["echo", "a", "b"]);
 	});
 });
+
+// --- Step 5: /skill: command block ----------------------------------------------
+
+async function sendInput(pi: FakePi, text: string, ctx: Record<string, unknown>): Promise<{ action?: string; text?: string } | undefined> {
+	const results = await emitEvent(pi, "input", { type: "input", text, source: "interactive" }, ctx);
+	return results[0] as { action?: string; text?: string } | undefined;
+}
+
+describe("skill-audit-gate /skill: block (step 5)", () => {
+	it("input: /skill:unaudited → handled (AC12)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const result = await sendInput(pi, "/skill:unaudited", ctx);
+		expect(result).toEqual({ action: "handled" });
+		expect(notifications.length).toBe(1);
+		expect(notifications[0]!.message).toContain("/skill:unaudited");
+		expect(notifications[0]!.message).toContain("/skill-import");
+		expect(notifications[0]!.level).toBe("error");
+	});
+
+	it("input: /skill:unaudited with args → handled (AC12)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const result = await sendInput(pi, "/skill:unaudited do something now", ctx);
+		expect(result).toEqual({ action: "handled" });
+	});
+
+	it("input: /skill:audited → continue (AC13)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const result = await sendInput(pi, "/skill:audited", ctx);
+		expect(result).toEqual({ action: "continue" });
+		expect(notifications).toEqual([]);
+	});
+
+	it("input: /skill:unknown and non-skill text → continue (AC12 pass-through)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		for (const text of ["/skill:never-heard-of-it", "plain question", "/other-command", "what about /skill: mid-sentence"]) {
+			const result = await sendInput(pi, text, ctx);
+			expect(result, text).toEqual({ action: "continue" });
+		}
+		expect(notifications).toEqual([]);
+	});
+
+	it("input: invalid skill names continue (Pi passes them through)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:NotAName!", ctx)).toEqual({ action: "continue" });
+		expect(await sendInput(pi, "/skill:", ctx)).toEqual({ action: "continue" });
+	});
+
+	it("input: missing ledger → /skill: blocked, error names the ledger path (AC2)", async () => {
+		fs.rmSync(projectLedgerPath(repo));
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const result = await sendInput(pi, "/skill:audited", ctx);
+		expect(result).toEqual({ action: "handled" });
+		expect(notifications[0]!.message).toContain(projectLedgerPath(repo));
+	});
+
+	it("input: library and global skill names resolve live (AC12 across roots)", async () => {
+		makeSkill(path.join(repo, ".pi", "skill-library", "libskill"), "libskill");
+		makeSkill(path.join(agentDir, "skills", "gskill2"), "gskill2");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:libskill", ctx)).toEqual({ action: "handled" });
+		expect(await sendInput(pi, "/skill:gskill2", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("input: never transforms text", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const result = await sendInput(pi, "/skill:unaudited", ctx);
+		expect((result as { action?: string })?.action).not.toBe("transform");
+		expect((result as { text?: string })?.text).toBeUndefined();
+	});
+
+	it("input: subagent session (print mode) still handled, without notify (AC23)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx("print");
+		const result = await sendInput(pi, "/skill:unaudited", ctx);
+		expect(result).toEqual({ action: "handled" });
+		expect(notifications).toEqual([]);
+	});
+});
+
+// --- Static no-bypass check (AC20) ----------------------------------------------
+
+describe("skill-audit-gate static checks", () => {
+	it("no bypass identifiers in the gate files (AC20)", () => {
+		const files = [
+			path.join(process.cwd(), ".pi", "extensions", "skill-audit-gate.ts"),
+			path.join(process.cwd(), ".pi", "extensions", "lib", "skill-audit-gate.ts"),
+		];
+		for (const file of files) {
+			const source = fs.readFileSync(file, "utf8");
+			expect(/SKIP|BYPASS|DISABLE/.test(source), file).toBe(false);
+		}
+	});
+});
