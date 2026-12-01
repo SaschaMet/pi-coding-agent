@@ -24,9 +24,6 @@ import { BorderedLoader } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 
-// State for tracking debug session
-let debugOriginId: string | undefined;
-let debugFixAttempts = 0;
 const DEBUG_STATE_TYPE = "debug-session";
 
 type DebugSessionState = {
@@ -80,19 +77,6 @@ function getDebugState(ctx: ExtensionContext): DebugSessionState | undefined {
 		}
 	}
 	return state;
-}
-
-function applyDebugState(ctx: ExtensionContext) {
-	const state = getDebugState(ctx);
-	if (state?.active && state.originId) {
-		debugOriginId = state.originId;
-		debugFixAttempts = state.fixAttempts ?? 0;
-		setDebugWidget(ctx, true, debugFixAttempts);
-		return;
-	}
-	debugOriginId = undefined;
-	debugFixAttempts = 0;
-	setDebugWidget(ctx, false);
 }
 
 // The systematic debugging prompt
@@ -321,6 +305,23 @@ If the bug wasn't fully resolved, note:
 
 export default function debugExtension(pi: ExtensionAPI) {
 	if (isShadowedProjectCopy(import.meta.url)) return;
+	// Per-session state lives here: Pi builds a fresh instance per session, so module scope would leak across a switch.
+	let debugOriginId: string | undefined;
+	let debugFixAttempts = 0;
+
+	function applyDebugState(ctx: ExtensionContext) {
+		const state = getDebugState(ctx);
+		if (state?.active && state.originId) {
+			debugOriginId = state.originId;
+			debugFixAttempts = state.fixAttempts ?? 0;
+			setDebugWidget(ctx, true, debugFixAttempts);
+			return;
+		}
+		debugOriginId = undefined;
+		debugFixAttempts = 0;
+		setDebugWidget(ctx, false);
+	}
+
 	// Restore debug state on session events
 	pi.on("session_start", (_event, ctx) => applyDebugState(ctx));
 	pi.on("session_tree", (_event, ctx) => applyDebugState(ctx));

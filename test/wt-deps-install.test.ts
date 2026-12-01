@@ -114,6 +114,37 @@ describe("wt-deps Pi extension", () => {
         expect((await start()).sentMessages).toHaveLength(0);
     });
 
+    it("keeps the event loop free while the tool runs (no spawnSync)", async () => {
+        fakeBin("sleep 0.5; echo done");
+        const pi = createFakePi();
+        wtDepsExtension(asExtensionAPI(pi));
+        const pending = pi.handlers.get("session_start")![0]({}, { cwd: root });
+        let ticked = false;
+        setTimeout(() => {
+            ticked = true;
+        }, 50);
+        // A blocking call would return only after the timer's due time, with the timer not yet run.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(ticked).toBe(true);
+        expect(pi.sentMessages).toHaveLength(0);
+        await pending;
+        expect(pi.sentMessages).toHaveLength(1);
+        expect(pi.sentMessages[0].message.content).toContain("done");
+    });
+
+    it("does not import or call spawnSync", () => {
+        const source = fs.readFileSync(path.join(process.cwd(), ".pi", "extensions", "wt-deps.ts"), "utf8");
+        expect(source).not.toMatch(/spawnSync|execSync|execFileSync/);
+    });
+
+    it("kills a tool that runs past the timeout and stays quiet", async () => {
+        fakeBin("sleep 30");
+        const started = Date.now();
+        const pi = await start();
+        expect(pi.sentMessages).toHaveLength(0);
+        expect(Date.now() - started).toBeLessThan(25_000);
+    }, 30_000);
+
     it("does nothing when WT_DEPS_DISABLE=1", async () => {
         fakeBin('echo hi');
         process.env.WT_DEPS_DISABLE = "1";

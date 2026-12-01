@@ -1551,6 +1551,68 @@ describe("sync-pi-config", () => {
 			expect(usage.stderr).toContain("Usage:");
 		});
 
+		// Only a prunable folder is pending: no global-only file, so the file-delete gate alone would let it through.
+		function setupPruneOnlyCliFixture(prefix: string) {
+			const fx = setupCliFixture(prefix);
+			fs.rmSync(path.join(fx.agentDir, "skills"), { recursive: true });
+			fs.mkdirSync(path.join(fx.cwd, ".pi", "extensions", "old-ext"), { recursive: true });
+			fs.writeFileSync(path.join(fx.cwd, ".pi", "extensions", "old-ext", "index.ts"), "local ext\n");
+			fs.mkdirSync(path.join(fx.agentDir, "extensions", "old-ext"), { recursive: true });
+			fs.writeFileSync(path.join(fx.agentDir, "extensions", "old-ext", ".pi-managed"), "");
+			return fx;
+		}
+
+		it("push --dry-run lists a folder to prune under Would delete and removes nothing", () => {
+			const { cwd, home, agentDir } = setupPruneOnlyCliFixture("pi-sync-prune-dry-");
+			const folder = path.join(cwd, ".pi", "extensions", "old-ext");
+
+			const result = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+
+			expect(result.status).toBe(0);
+			expect(result.stdout).toMatch(/Would delete[^\n]*\n\s+- extensions\/old-ext/);
+			expect(result.stdout).not.toContain("Would remove");
+			expect(fs.existsSync(folder)).toBe(true);
+		});
+
+		it("push without --allow-delete stops before pruning a folder; --allow-delete prunes it", () => {
+			const { cwd, home, agentDir } = setupPruneOnlyCliFixture("pi-sync-prune-gate-");
+			const folder = path.join(cwd, ".pi", "extensions", "old-ext");
+			const beforeAgent = treeSnapshot(agentDir);
+
+			const blocked = runSyncScript(cwd, home, agentDir, ["push"]);
+
+			expect(blocked.status).toBe(1);
+			expect(blocked.stdout).toContain("extensions/old-ext");
+			expect(blocked.stderr).toContain("--allow-delete");
+			expect(fs.existsSync(path.join(folder, "index.ts"))).toBe(true);
+			expect(treeSnapshot(agentDir)).toEqual(beforeAgent);
+
+			const allowed = runSyncScript(cwd, home, agentDir, ["push", "--allow-delete"]);
+			expect(allowed.status).toBe(0);
+			expect(fs.existsSync(folder)).toBe(false);
+		});
+
+		it("treats a global-only orca-*.ts extension like any other global-only file", () => {
+			const { cwd, home, agentDir } = setupCliFixture("pi-sync-orca-gone-");
+			const orcaFile = path.join(agentDir, "extensions", "orca-agent-status.ts");
+			fs.mkdirSync(path.dirname(orcaFile), { recursive: true });
+			fs.writeFileSync(orcaFile, "// left over\n");
+
+			const dry = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+			expect(dry.status).toBe(0);
+			expect(dry.stdout).toMatch(/Would delete[^\n]*\n(?:\s+- [^\n]*\n)*\s+- extensions\/orca-agent-status\.ts/);
+			expect(fs.existsSync(orcaFile)).toBe(true);
+
+			const blocked = runSyncScript(cwd, home, agentDir, ["push"]);
+			expect(blocked.status).toBe(1);
+			expect(blocked.stderr).toContain("--allow-delete");
+			expect(fs.existsSync(orcaFile)).toBe(true);
+
+			const allowed = runSyncScript(cwd, home, agentDir, ["push", "--allow-delete"]);
+			expect(allowed.status).toBe(0);
+			expect(fs.existsSync(orcaFile)).toBe(false);
+		});
+
 		it("rejects unknown flags and --allow-delete on pull with the usage text", () => {
 			const { cwd, home, agentDir } = setupCliFixture("pi-sync-dry-usage-");
 

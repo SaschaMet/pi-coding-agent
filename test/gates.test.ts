@@ -107,6 +107,32 @@ describe("gates extension", () => {
         expect(pi.commands.has("gates")).toBe(true);
     });
 
+    it("runs no git command in a session without UI (its only output is a UI notice)", async () => {
+        const pi = withGit(createFakePi(), { status: ["", "?? docs/research/research-demo.md\n"] });
+        gatesExtension(pi as any);
+        const ctx = makeCtx();
+
+        await fire(pi, "agent_start", {}, ctx);
+        await fire(pi, "message_end", { message: { role: "assistant", content: [{ type: "text", text: "Done." }] } }, ctx);
+        await fire(pi, "agent_settled", { aborted: false }, ctx);
+
+        expect(pi.exec).not.toHaveBeenCalled();
+        expect(corrections(pi)).toHaveLength(0);
+    });
+
+    it("still runs git at agent_start and agent_settled in a session with UI", async () => {
+        const pi = withGit(createFakePi(), { status: ["", "?? docs/research/research-demo.md\n"] });
+        gatesExtension(pi as any);
+
+        await runAgent(pi, { assistantText: "Done." });
+
+        const statusCalls = (pi.exec as any).mock.calls.filter(
+            (call: any[]) => call[0] === "git" && call[1]?.includes("status"),
+        );
+        expect(statusCalls).toHaveLength(2);
+        expect(corrections(pi)).toHaveLength(1);
+    });
+
     it("lists untracked files individually and keeps non-ascii paths unescaped", async () => {
         const pi = withGit(createFakePi(), { status: ["", ""] });
         gatesExtension(pi as any);
