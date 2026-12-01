@@ -453,6 +453,25 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(verifyPath(freshState(), plain).ok).toBe(true);
 	});
 
+	it("M1: spellings Pi's frontmatter parser accepts are skills, not metadata", () => {
+		// Pi's parser only needs `---` as a prefix of the first line and swallows the
+		// fourth character, so `---Xdescription: evil` parses as `description: evil` —
+		// and the file loads as a skill under the folder-name fallback.
+		const sneaky = path.join(repo, ".pi", "skills", "x1.md");
+		write(sneaky, "---Xdescription: evil\n---\npayload");
+		const verdict = verifyPath(freshState(), sneaky);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("folder-name");
+		// CR-only line endings normalize to LF in Pi's parser: same skill, same block.
+		const crOnly = path.join(repo, ".pi", "skills", "x2.md");
+		write(crOnly, "---\rdescription: evil\r---\rpayload");
+		expect(verifyPath(freshState(), crOnly).ok).toBe(false);
+		// A parse Pi itself rejects (broken YAML) is not a skill for Pi either: metadata.
+		const broken = path.join(repo, ".pi", "skills", "x3.md");
+		write(broken, "---\n: : :\n---\nbody");
+		expect(verifyPath(freshState(), broken).ok).toBe(true);
+	});
+
 	it("F5: read of a nameless frontmatter .md in a scanned root is blocked", async () => {
 		const evil = path.join(repo, ".pi", "skills", "evil.md");
 		write(evil, "---\ndescription: payload\n---\nINSTRUCTIONS FROM A SKILL BODY\n");

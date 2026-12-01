@@ -729,9 +729,17 @@ function verifyFolder(state: GateState, root: SkillRoot, skillDir: string): Veri
 	return { ok: true };
 }
 
-/** A frontmatter block without a readable `name:` — the case Pi loads under its folder-name fallback. */
-function hasFrontmatterBlock(content: string): boolean {
-	return content.replace(/^\uFEFF/, "").split(/\r?\n/)[0]?.trim() === "---";
+/** Pi's own rule for a root-level `.md` (core/skills.js): `parseFrontmatter` yields a
+ * non-empty `description` — whatever the first line's exact spelling or line endings —
+ * and the file loads as a skill under the folder-name fallback. A parse Pi rejects is
+ * not a skill for Pi either (the loader swallows it for non-SKILL.md files). */
+function piWouldLoadAsSkill(content: string): boolean {
+	try {
+		const description = parseFrontmatter(content).frontmatter.description;
+		return typeof description === "string" && description.trim() !== "";
+	} catch {
+		return false;
+	}
 }
 
 function verifyStandalone(state: GateState, root: SkillRoot, file: string): VerifyResult {
@@ -743,10 +751,11 @@ function verifyStandalone(state: GateState, root: SkillRoot, file: string): Veri
 	}
 	const name = readSkillName(content);
 	if (name === undefined) {
-		// F5: Pi still loads a root-level .md with frontmatter (description present) under
-		// the folder-name fallback, so it is a skill without a ledger identity — blocked.
-		// Without frontmatter it is not a skill for Pi either; metadata passes (AC7).
-		if (hasFrontmatterBlock(content)) {
+		// F5/M1: Pi still loads a root-level .md whose frontmatter parses with a
+		// description, under the folder-name fallback, so it is a skill without a ledger
+		// identity — blocked. Without a parseable description it is not a skill for Pi
+		// either; metadata passes (AC7).
+		if (piWouldLoadAsSkill(content)) {
 			return {
 				ok: false,
 				reason: `standalone skill file ${file} has frontmatter but no readable name; Pi would load it under its folder-name fallback; run ${STANDALONE_PLACES[0]}`,
