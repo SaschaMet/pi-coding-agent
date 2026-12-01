@@ -56,6 +56,9 @@ const SETTINGS_RELATIVE_PATH = "settings.json";
 const MACHINE_LOCAL_SETTINGS_KEYS = ["lastChangelogVersion"];
 const MCP_RELATIVE_PATH = "mcp.json";
 const EXTENSIONS_RELATIVE_PATH = "extensions";
+// The trust store the skill-audit gate fails closed on: a pull must not delete a
+// project copy just because the global side has none (Fix A, spec AI-Notes).
+const LEDGER_RELATIVE_PATH = "skill-audit/ledger.json";
 
 function resolveGlobalAgentDir(): string {
 	const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
@@ -429,6 +432,9 @@ function isPreservedTargetOnlyRelativePath(
 		return true;
 	// A skill the audit ledger covers may exist only locally; a pull must not delete it.
 	if (mode === "pull" && isLedgeredSkillPath(ledgeredSkillKeys, relativePath)) return true;
+	// Same for the ledger itself: without it every skill is blocked (fail closed).
+	if (mode === "pull" && relativePath.split(path.sep).join("/") === LEDGER_RELATIVE_PATH)
+		return true;
 	return relativePath === MCP_RELATIVE_PATH;
 }
 

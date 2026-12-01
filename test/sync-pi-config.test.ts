@@ -822,6 +822,25 @@ describe("sync-pi-config", () => {
 		expect(fs.existsSync(path.join(own, "SKILL.md"))).toBe(true);
 	});
 
+	it("pull keeps the project ledger when the global copy has none", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-ledger-no-global-");
+		const imported = path.join(localPiDir, "skill-library", "imp");
+		fs.mkdirSync(imported, { recursive: true });
+		fs.writeFileSync(path.join(imported, "SKILL.md"), "---\nname: imp\n---\n", "utf-8");
+		writeJson(path.join(localPiDir, "skill-audit", "ledger.json"), {
+			schema: 1,
+			entries: [ledgerEntry("library", "imp")],
+		});
+
+		const result = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+
+		// Losing the ledger blocks every skill (the gate fails closed), so a pull without
+		// a global twin keeps the project copy alongside the ledgered folder it covers.
+		expect(result.deleted).toEqual([]);
+		expect(fs.existsSync(path.join(localPiDir, "skill-audit", "ledger.json"))).toBe(true);
+		expect(fs.existsSync(path.join(imported, "SKILL.md"))).toBe(true);
+	});
+
 	it("pull deletes unledgered skill folders, even when a ledger exists", () => {
 		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-unledgered-pull-");
 		const plain = path.join(localPiDir, "skill-library", "plain");
@@ -834,11 +853,11 @@ describe("sync-pi-config", () => {
 
 		const result = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
 
-		// The unledgered folder goes; the local-only ledger itself syncs as a normal file,
-		// so a pull without a global mirror deletes it too (restore it with git checkout).
-		expect(result.deleted).toEqual(["skill-audit/ledger.json", "skill-library/plain/SKILL.md"]);
+		// The unledgered folder goes; the project-only ledger itself stays — without it
+		// every skill is blocked (fail closed), whatever the global side holds.
+		expect(result.deleted).toEqual(["skill-library/plain/SKILL.md"]);
 		expect(fs.existsSync(path.join(plain, "SKILL.md"))).toBe(false);
-		expect(fs.existsSync(path.join(localPiDir, "skill-audit", "ledger.json"))).toBe(false);
+		expect(fs.existsSync(path.join(localPiDir, "skill-audit", "ledger.json"))).toBe(true);
 	});
 
 	it("corrupt ledger aborts sync before any delete (AC18)", () => {
