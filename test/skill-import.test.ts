@@ -1083,6 +1083,26 @@ describe("skill-import: audit-all", () => {
 		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), path.join(pkgDir, "skills", "demo-pkg")).ok).toBe(true);
 	});
 
+	it("audit-all: enumerates a manifest-declared package skill and never an entry that escapes its package", async () => {
+		useCwdAsLibraryRepo();
+		const modules = path.join(cwd, ".pi", "npm", "node_modules");
+		const pkgDir = path.join(modules, "test-pkg");
+		// A manifest entry naming a dir beside the conventional skills/ (noheadroom shape).
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "test-pkg", version: "1.0.0", pi: { skills: ["headroom"] } }));
+		plainSkill(path.join(pkgDir, "headroom"), "demo-pkg");
+		// An entry that leaves its package: Pi would load it, the gate must not trust it.
+		const escaper = path.join(modules, "escaper");
+		write(path.join(escaper, "package.json"), JSON.stringify({ name: "escaper", version: "1.0.0", pi: { skills: ["../escaped"] } }));
+		plainSkill(path.join(modules, "escaped"), "escaped-skill");
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all");
+		await turn(env, "Verdict: PASS");
+
+		const entries = readLedgerEntries();
+		expect(entries.map((entry) => entry.key)).toEqual(["package:test-pkg@1.0.0:demo-pkg"]);
+		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), path.join(pkgDir, "headroom")).ok).toBe(true);
+	});
+
 	// M6 (review 2): cwd counts as the library repo when it is a git worktree of it —
 	// the worktree's `.git` file plus its gitdir's `commondir`, parsed without a git process.
 	function useCwdAsWorktreeOfLibraryRepo(): string {

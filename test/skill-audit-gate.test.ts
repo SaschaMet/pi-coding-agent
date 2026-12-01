@@ -479,6 +479,53 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		const cls = classifyPath(repo, agentDir, path.join(skillDir, "SKILL.md"), home);
 		expect(cls.kind).toBe("skill-folder");
 		if (cls.kind === "skill-folder") expect(cls.skillDir).toBe(real(skillDir));
+		// A manifest-declared dir verifies like any package skill: ledger key, hash, prompt filter.
+		writeProjectLedger([entryFor("package:testpkg@1.0.0", "headroom", skillDir)]);
+		const state = freshState();
+		expect(verifyPath(state, path.join(skillDir, "SKILL.md")).ok).toBe(true);
+		expect(verifyLoadedSkillFile(state, path.join(skillDir, "SKILL.md")).ok).toBe(true);
+	});
+
+	it("a manifest entry that leaves its package dir is not trusted (Pi resolver, fail closed)", () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.0.0", pi: { skills: ["../../../../../evil"] } }));
+		const evilDir = makeSkill(path.join(base, "evil"), "evil");
+		const cls = classifyPath(repo, agentDir, path.join(evilDir, "SKILL.md"), home);
+		expect(cls.kind).toBe("outside");
+		// A ledger entry naming it changes nothing: the folder never classifies as a package
+		// skill, so it can never be verified where it sits.
+		writeProjectLedger([entryFor("package:testpkg@1.0.0", "evil", evilDir)]);
+		expect(verifyLoadedSkillFile(freshState(), path.join(evilDir, "SKILL.md")).ok).toBe(false);
+	});
+
+	it("a manifest that lists other resources but no skills loads no skills (Pi resolver rule)", () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.0.0", pi: { extensions: ["./src/index.ts"] } }));
+		const skillDir = makeSkill(path.join(pkgDir, "skills", "legacy"), "legacy");
+		const cls = classifyPath(repo, agentDir, path.join(skillDir, "SKILL.md"), home);
+		expect(cls.kind).toBe("outside");
+	});
+
+	it("a skills array with a non-string entry is dropped whole, like Pi's manifest parse", () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.0.0", pi: { skills: ["./headroom", 5], extensions: ["./src/index.ts"] } }));
+		makeSkill(path.join(pkgDir, "headroom"), "headroom");
+		const cls = classifyPath(repo, agentDir, path.join(pkgDir, "headroom", "SKILL.md"), home);
+		expect(cls.kind).toBe("outside");
+	});
+
+	it("the real noheadroom layout classifies as a package skill (manifest entry, no skills/ dir)", () => {
+		// The installed package is part of this repo's fixture set, like the preload suite's
+		// pi-subagents import: it exercises the real manifest spelling ("headroom").
+		const realRepo = path.resolve(import.meta.dirname, "..");
+		const skill = path.join(realRepo, ".pi", "npm", "node_modules", "@raquezha", "noheadroom", "headroom", "SKILL.md");
+		const cls = classifyPath(realRepo, agentDir, skill, home);
+		expect(cls.kind).toBe("skill-folder");
+		if (cls.kind === "skill-folder") {
+			expect(cls.root.kind).toBe("package");
+			expect(cls.root.pkg?.name).toBe("@raquezha/noheadroom");
+			expect(cls.skillDir.endsWith(path.join("noheadroom", "headroom"))).toBe(true);
+		}
 	});
 
 	it("classifyPath: root-level non-skill file is not gated (AC7)", () => {

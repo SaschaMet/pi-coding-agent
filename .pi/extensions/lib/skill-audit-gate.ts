@@ -437,25 +437,68 @@ function packageCandidates(npmModulesDir: string, name: string): string[] {
 	}
 }
 
-function readPackageManifest(pkgDir: string): { name: string; version: string; skillDirs: string[] } {
-	const manifest: { name?: unknown; version?: unknown; pi?: { skills?: unknown } } = {};
+function readPackageIdentity(pkgDir: string): { name: string; version: string } {
+	const manifest: { name?: unknown; version?: unknown } = {};
 	try {
 		Object.assign(manifest, JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")));
 	} catch {
-		// Unreadable manifest: fall through with the convention dir, version unknown.
+		// Unreadable manifest: the folder name and an unknown version key the root anyway.
 	}
 	const name = typeof manifest.name === "string" && manifest.name !== "" ? manifest.name : path.basename(pkgDir);
 	const version = typeof manifest.version === "string" && manifest.version !== "" ? manifest.version : "unknown";
-	const declared = manifest.pi?.skills;
-	const skillDirs: string[] = [];
-	if (Array.isArray(declared)) {
-		for (const entry of declared) {
-			if (typeof entry === "string" && entry.trim() !== "") skillDirs.push(entry);
-		}
-	} else if (fs.existsSync(path.join(pkgDir, "skills"))) {
-		skillDirs.push("skills");
+	return { name, version };
+}
+
+/**
+ * The package's skill-root dirs, by Pi's own manifest rules (core/pi-manifest.js
+ * readPiManifest plus package-manager.js collectPackageResources): a `pi` object
+ * decides the package's resources only when it lists at least one resource field — an
+ * array whose every entry is a string — and then ONLY the listed entries load; the
+ * conventional `skills/` dir is not consulted. A `pi` object without resource fields,
+ * an unparseable manifest, or no manifest at all falls back to that conventional dir.
+ * The gate mirrors the parse so its roots are the dirs Pi loads skills from (a manifest
+ * entry may name any dir — the noheadroom layout), and refuses any entry that does not
+ * stay inside the package after symlink resolution: Pi's resolver would follow it
+ * anywhere, but a trust root on ground the model can write is exactly what the gate
+ * must not grow. Override patterns and globs are not source dirs, and the gate refuses
+ * to guess a glob expansion, so skills behind such entries stay unaudited (fail closed).
+ */
+function packageSkillRootDirs(pkgDir: string): string[] {
+	let manifest: { pi?: unknown } | undefined;
+	try {
+		manifest = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")) as { pi?: unknown };
+	} catch {
+		manifest = undefined;
 	}
-	return { name, version, skillDirs };
+	const piField =
+		manifest !== undefined && manifest !== null && typeof manifest.pi === "object" && manifest.pi !== null && !Array.isArray(manifest.pi)
+			? (manifest.pi as Record<string, unknown>)
+			: undefined;
+	const manifestControls =
+		piField !== undefined &&
+		["extensions", "skills", "prompts", "themes"].some((field) => {
+			const entries = piField[field];
+			return Array.isArray(entries) && entries.every((entry) => typeof entry === "string");
+		});
+	const realPkg = resolvePathWithRealAncestor(pkgDir);
+	if (!manifestControls) {
+		const conventional = path.join(pkgDir, "skills");
+		if (!fs.existsSync(conventional)) return [];
+		const realConventional = resolvePathWithRealAncestor(conventional);
+		return isWithinRoot(realConventional, realPkg) ? [realConventional] : [];
+	}
+	const declared = piField!["skills"];
+	if (!Array.isArray(declared) || !declared.every((entry) => typeof entry === "string")) return [];
+	const roots: string[] = [];
+	for (const entry of declared) {
+		if (entry.trim() === "") continue;
+		if (entry.startsWith("!") || entry.startsWith("+") || entry.startsWith("-")) continue;
+		if (entry.includes("*") || entry.includes("?")) continue;
+		const resolved = resolvePathWithRealAncestor(path.resolve(pkgDir, entry));
+		if (!isWithinRoot(resolved, realPkg)) continue;
+		roots.push(resolved);
+	}
+	return roots;
 }
 
 function packageSkillRoots(npmModulesDir: string, ledgerPath: string): SkillRoot[] {
@@ -469,10 +512,10 @@ function packageSkillRoots(npmModulesDir: string, ledgerPath: string): SkillRoot
 	for (const name of names) {
 		if (name.startsWith(".")) continue;
 		for (const pkgDir of packageCandidates(npmModulesDir, name)) {
-			const { name: pkgName, version, skillDirs } = readPackageManifest(pkgDir);
-			for (const relative of skillDirs) {
+			const { name: pkgName, version } = readPackageIdentity(pkgDir);
+			for (const dir of packageSkillRootDirs(pkgDir)) {
 				roots.push({
-					root: resolvePathWithRealAncestor(path.join(pkgDir, relative)),
+					root: dir,
 					kind: "package",
 					pkg: { name: pkgName, version },
 					scanned: true,
@@ -582,12 +625,14 @@ export function classifyPath(
 function classifyInState(state: GateState, resolved: string): PathClass {
 	for (const root of rootsOf(state)) {
 		if (!isWithinRoot(resolved, root.root)) continue;
-		if (resolved === root.root) return { kind: "root-dir", root };
 		if (fileExists(path.join(root.root, SKILL_FILE))) {
-			// The root itself is one skill (loader rule: a directory containing SKILL.md
-			// is a skill root and is not recursed into).
+			// The root itself is one skill (loader rule: a directory containing SKILL.md is
+			// a skill root and is not recursed into) — including the root dir itself, so a
+			// manifest-declared dir verifies and enumerates like any skill folder instead
+			// of passing as root metadata.
 			return { kind: "skill-folder", root, skillDir: root.root };
 		}
+		if (resolved === root.root) return { kind: "root-dir", root };
 		const segments = path.relative(root.root, resolved).split(path.sep);
 		if (segments.length === 1 && segments[0] !== "") {
 			if (isDirectory(resolved)) return { kind: "skill-folder", root, skillDir: resolved };
@@ -801,9 +846,14 @@ function verifyStandalone(state: GateState, root: SkillRoot, file: string): Veri
 
 /**
  * A read into a skill root itself reaches every child folder (grep/find recurse), so the
- * root passes only while every direct child skill is verified (fail closed).
+ * root passes only while every direct child skill is verified (fail closed). A root that
+ * holds SKILL.md itself is one skill (the loader rule), so it is verified as that skill
+ * — an ancestor read reaches its bytes too.
  */
 function verifyRootChildren(state: GateState, root: SkillRoot): VerifyResult {
+	if (fileExists(path.join(root.root, SKILL_FILE))) {
+		return verifyFolder(state, root, root.root);
+	}
 	let names: string[];
 	try {
 		names = fs.readdirSync(root.root);
