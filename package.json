@@ -13,6 +13,7 @@
         "smoke": "tsx scripts/smoke.ts",
         "pi:patch-retry": "tsx scripts/patch-retry.ts",
         "pi:package-patches": "tsx scripts/pi-package-patches.ts",
+        "worktree:gc": "bash scripts/worktree-gc.sh",
         "typecheck": "tsc --noEmit",
         "test": "vitest run",
         "test:coverage": "vitest run --coverage",
