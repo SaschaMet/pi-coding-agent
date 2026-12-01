@@ -15,7 +15,7 @@ One long-lived gateway per profile, on localhost only, started by launchd (`Keep
 
 - Command: `docker mcp gateway run --profile <p> --transport streaming --host 127.0.0.1 --port <n>` (wrapper: `scripts/mcp-gateway-run.sh`). Pi supports streamable HTTP only, not SSE, so `streaming` is the transport.
 - Auth: the gateway requires a bearer token on HTTP (`MCP_GATEWAY_AUTH_TOKEN`). The token lives in `~/.config/pi-mcp-gateway/token` (0600), is created by the installer, and is passed by environment, never argv. `mcp.json` reads it with `"Authorization": "!echo Bearer $(cat ~/.config/pi-mcp-gateway/token)"`.
-- Playwright (disabled) and sandbox stay per-session stdio entries.
+- Playwright (disabled) stays a per-session stdio entry. The sandbox server was removed from `.pi/mcp.json` on 2026-12-01 (see below).
 
 ## Install (human step: writes `~/Library/LaunchAgents`, which the sandbox blocks)
 
@@ -28,9 +28,9 @@ npm run pi:sync-global                      # then /reload in Pi
 
 Logs: `~/Library/Logs/pi-mcp-gateway/<profile>.log`. Check: `launchctl print gui/$(id -u)/com.pi.mcp-gateway.context7`, `pgrep -fl "mcp gateway" | wc -l`.
 
-## Sandbox sharing
+## Sandbox (removed)
 
-Not shared. Live check on 2026-11-30 against `node-code-sandbox`: `run_js` requires a `container_id` (error `container_id: Required`), so containers are stateful and addressed by id from `sandbox_initialize`. One shared server would hold every session's containers in one registry and stop them all when it exits. Per-session stdio keeps that isolation. Fail-safe default.
+Removed from `.pi/mcp.json` on 2026-12-01: nono guards host commands, nothing in the repo called `run_js`/`sandbox_exec`, and every enabled session spawned its own gateway pair that held dead daemon connections after Docker restarts. Historical note: it was never shared because `run_js` needs stateful containers addressed by `container_id` from `sandbox_initialize`.
 
 ## Revert
 

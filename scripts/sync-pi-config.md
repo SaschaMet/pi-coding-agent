@@ -35,6 +35,7 @@ All files under `.pi/` except:
 | `compact-tools-notices/` | pi-compact-tools release-notice markers |
 | `sandbox-run/` | Live per-session profile and docker config of running sandboxed sessions; deleting one kills that session's bash |
 | `sandbox.json` | Legacy srt policy override, per machine; ignored by nono, removed by hand in step 7 of the nono spec |
+| `subagents.json` | pi-subagents per-machine runtime settings (e.g. `showModel`), written by the extension at runtime |
 
 Sync leaves `sandbox-run/` files of crashed sessions behind. Files whose pid no longer runs are safe to delete by hand; never delete the file of a running session.
 

@@ -34,12 +34,6 @@ describe("mcp gateways", () => {
         }
     });
 
-    it("sandbox stays a per-session stdio gateway (stateful containers are not shared)", () => {
-        const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, ".pi", "mcp.json"), "utf8"));
-        expect(cfg.mcpServers.MCP_DOCKER_Sandbox.command).toBe("docker");
-        expect(cfg.mcpServers.MCP_DOCKER_Sandbox.url).toBeUndefined();
-    });
-
     it("run wrapper prints the long-lived streaming gateway command and keeps the token out of argv", () => {
         const token = path.join(dir, "token");
         fs.writeFileSync(token, "s3cret\n");

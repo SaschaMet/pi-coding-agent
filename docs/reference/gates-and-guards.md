@@ -12,6 +12,7 @@ How the quality gates and path guards in `.pi/extensions/` decide. Source of tru
 | `security-guard.ts` | Before every tool call, and on each prompt (`input`) | Blocks `.env` and credential paths, dangerous shell commands, protected-branch and force pushes, hook bypasses, and secrets in prompts. Shares one policy with the Claude hook and the global git hook. | Blocked, and prompts dropped |
 | `sandbox-bash.ts` | Every `bash` call and every user `!` command | Runs the command inside the nono OS sandbox: limits file reads/writes, env vars and sockets, and checks every `docker` call. | Blocked (bash refuses to run) |
 | `tool-guards.ts` | Before every tool call; records every tool result | Blocks a call that keeps returning the same result, and a `cmux send` whose target pane is not traceable. | Blocked |
+| `graphify-first-guard.ts` | Before `bash`, `grep`, `find` calls | Blocks the session's first text search while `graphify-out/graph.json` exists and no graphify query has run, redirecting to the graph. `# no-graphify` in the command bypasses. | Open when no graph exists |
 | `degenerate-output.ts` | After each `iqRouter` reply (`message_end`) and before the run settles | Replaces an unreadable final reply with a notice, keeps the original in a hidden entry, warns, and retries once per run. | Continue (reply kept) |
 | `subagent-delegation-policy.ts` | On input and before each agent start | Routes explicit delegation requests to the `Agent` tool. Adds delegation rules. | Continue |
 | `subagent-rules-injection.ts` | Before a subagent starts | Adds `.pi/SYSTEM.md` to a subagent that lacks it. | Continue |
@@ -145,6 +146,7 @@ One policy for PI, Claude Code, and git on this machine. History, decisions, and
 
 - `.pi/security/policy.ts` holds the rules as data. `guard-core.ts` evaluates them. It is pure and runs under plain `node`.
 - Adapters: the PI extension `security-guard.ts`, the Claude hook `guard-cli.ts`, and the git pre-commit hook (`guard-cli.ts pre-commit`, reached through `git-hooks/dispatch`).
+- Tool names: an MCP tool `mcp__<server>__<tool>` is checked as `<tool>`, in both adapters. Through claude-bridge Pi's guard checks the call as `bash` first; the Claude hook now checks `mcp__custom-tools__bash` too. A shell call without a string `command` is denied. Known limit: `mcp__custom-tools__codemode` runs JavaScript that can call tools; the hook sees only the `codemode` call, not the calls inside it.
 - Install: sync ships the files to `~/.pi/agent/security/`. The human runs the one-time git and Claude commands in `scripts/sync-pi-config.md`. Sync never writes global git config or `~/.claude/settings.json`.
 
 What it blocks:
@@ -303,6 +305,18 @@ Logic in `lib/tool-guards.ts` (repeat guard, read-only bash filter) and `lib/cmu
 - Heredoc bodies are skipped before the check. Blocked: a heredoc with no end tag, a `cmux send` inside a heredoc body, and here-strings (`<<<`).
 
 Rollback: delete `tool-guards.ts`, `lib/tool-guards.ts` and `lib/cmux-guard.ts`, then `npm run pi:sync-global`.
+
+## Graphify-first guard (`graphify-first-guard.ts`)
+
+Logic in `lib/graphify-first.ts`. Runs on every model.
+
+- Guards the session's first text or file search: a `bash` command whose program word — judged per simple command, after splitting on `|`, `;`, `&&`, `||`, `&`, and newlines, with `$(…)`/backtick bodies parsed as commands, heredoc bodies and comments skipped — is `grep`/`egrep`/`fgrep`/`rg`/`ag`/`ack`/`find`/`fd` or `git grep`, plus the native `grep` and `find` tools. `read`, `ls`, pi-lens tools, pipe filters (a grep-family tool behind a `|` with no path operand), searches whose every path operand resolves outside the session cwd, and non-search bash pass. An unparseable command (unbalanced quotes) falls back to the raw word match, failing closed.
+- While `graphify-out/graph.json` exists and no real graphify command has run this session, each such call is blocked with a `[GRAPHIFY-FIRST]` reason that redirects to `graphify query`.
+- One real graphify use lifts the guard for the rest of the session: `graphify query|path|explain|add`, or any `graphify … --update`. `graphify --version`, `graphify --help`, `which graphify`, and `command -v graphify` do not lift it.
+- Appending `# no-graphify` to a bash command is an explicit bypass; the reply declares the skip.
+- State resets on `session_start`, so the guard re-arms per session. A bash command that is not a string is blocked while the graph exists and is unused (fail closed).
+
+Rollback: delete `graphify-first-guard.ts` and `lib/graphify-first.ts`, then `npm run pi:sync-global`.
 
 ## Degenerate output (`degenerate-output.ts`)
 

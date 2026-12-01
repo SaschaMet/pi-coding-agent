@@ -45,6 +45,9 @@ const EXCLUDED_TOP_LEVEL_PATHS = new Set([
 	// /skill-import config: holds a per-machine absolute repo path.
 	// A push must not delete it; a pull must not copy it into the project.
 	"skill-import.json",
+	// pi-subagents per-machine runtime settings (e.g. showModel display flags),
+	// written by the extension at runtime — never mirrored in either direction.
+	"subagents.json",
 ]);
 // Extension directories containing this marker file are considered
 // system-managed and will be pruned from local during sync.
