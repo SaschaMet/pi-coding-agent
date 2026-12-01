@@ -21,18 +21,6 @@
       "exposure": "codemode",
       "description": "Current library and framework documentation (Context7)"
     },
-    "MCP_DOCKER_Sandbox": {
-      "command": "docker",
-      "args": [
-        "mcp",
-        "gateway",
-        "run",
-        "--profile",
-        "sandbox"
-      ],
-      "exposure": "codemode",
-      "description": "Run code in isolated Docker sandbox containers"
-    },
     "MCP_DOCKER_FETCH_WEB_SEARCH": {
       "url": "http://127.0.0.1:8813/mcp",
       "headers": {

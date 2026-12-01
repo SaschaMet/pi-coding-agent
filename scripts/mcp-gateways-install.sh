@@ -14,7 +14,7 @@
 #
 set -euo pipefail
 
-# sandbox stays per-session stdio: its containers are stateful and addressed by id (docs/reference/mcp-gateways.md).
+# sandbox was removed from .pi/mcp.json on 2026-12-01 (docs/reference/mcp-gateways.md); only shared profiles belong here.
 PROFILES=(context7:8812 fetch_web_search:8813)
 LABEL_PREFIX="com.pi.mcp-gateway"
 

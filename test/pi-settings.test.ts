@@ -97,11 +97,10 @@ describe("models.json", () => {
 
 describe("mcp.json", () => {
     const file = path.join(piDir, "mcp.json");
-    const names = ["MCP_DOCKER_PLAYWRIGHT", "MCP_DOCKER_CONTEXT7", "MCP_DOCKER_Sandbox", "MCP_DOCKER_FETCH_WEB_SEARCH"];
+    const names = ["MCP_DOCKER_PLAYWRIGHT", "MCP_DOCKER_CONTEXT7", "MCP_DOCKER_FETCH_WEB_SEARCH"];
     const profiles: Record<string, string> = {
         MCP_DOCKER_PLAYWRIGHT: "playwright",
         MCP_DOCKER_CONTEXT7: "context7",
-        MCP_DOCKER_Sandbox: "sandbox",
         MCP_DOCKER_FETCH_WEB_SEARCH: "fetch_web_search",
     };
 
@@ -110,18 +109,19 @@ describe("mcp.json", () => {
         expect(Object.keys(readJson(file))).toEqual(["mcpServers"]);
     });
 
-    it("has the four docker servers plus the atlassian remote", () => {
+    it("has the three docker servers plus the atlassian remote", () => {
         expect(Object.keys(readJson(file).mcpServers).sort()).toEqual([...names, "atlassian"].sort());
     });
 
     // context7 and fetch_web_search share one launchd-run gateway each (scripts/mcp-gateways-install.sh);
-    // test/mcp-gateways.test.ts pins their URLs. Playwright and sandbox stay per-session stdio gateways.
+    // test/mcp-gateways.test.ts pins their URLs. Playwright stays a per-session stdio gateway.
+    // The sandbox server was removed on 2026-12-01: nono guards host commands and nothing called its tools.
     // atlassian is a remote, not a docker gateway; its own test pins it.
     it("runs each server through the docker gateway with codemode exposure", () => {
         const servers = readJson(file).mcpServers;
         for (const name of names) {
             const s = servers[name];
-            if (name === "MCP_DOCKER_PLAYWRIGHT" || name === "MCP_DOCKER_Sandbox") {
+            if (name === "MCP_DOCKER_PLAYWRIGHT") {
                 expect(s.command, name).toBe("docker");
                 expect(s.args, name).toEqual(["mcp", "gateway", "run", "--profile", profiles[name]]);
             } else {
