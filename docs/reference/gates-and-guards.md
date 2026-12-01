@@ -13,7 +13,6 @@ How the quality gates and path guards in `.pi/extensions/` decide. Source of tru
 | `sandbox-bash.ts` | Every `bash` call and every user `!` command | Runs the command inside the nono OS sandbox: limits file reads/writes, env vars and sockets, and checks every `docker` call. | Blocked (bash refuses to run) |
 | `tool-guards.ts` | Before every tool call; records every tool result | Blocks a call that keeps returning the same result, and a `cmux send` whose target pane is not traceable. | Blocked |
 | `degenerate-output.ts` | After each `iqRouter` reply (`message_end`) and before the run settles | Replaces an unreadable final reply with a notice, keeps the original in a hidden entry, warns, and retries once per run. | Continue (reply kept) |
-| `model-whitelist.ts` | At startup | Shows only the OpenRouter models listed in `models.json`. | No-op |
 | `subagent-delegation-policy.ts` | On input and before each agent start | Routes explicit delegation requests to the `Agent` tool. Adds delegation rules. | Continue |
 | `subagent-rules-injection.ts` | Before a subagent starts | Adds `.pi/SYSTEM.md` to a subagent that lacks it. | Continue |
 
@@ -333,13 +332,6 @@ Rollback: delete `degenerate-output.ts` and `lib/degenerate-output.ts`, then `np
 - Detected: `>`, `>>`, `2>`, `&>`, `sed -i`, `mv`, `git mv`, `cp` (destination only, including `-t DIR` and `--target-directory=DIR`; sources are only read), `rm`, `touch`, `tee`, `mkdir`, `ln`.
 - Ignored: `/dev/*`, the system temp directory, tokens with shell metacharacters, options, and any command containing an unquoted heredoc (`<<`).
 - Anything it does not recognize yields nothing. It misses some changes. It never blocks.
-
-## Model whitelist (`model-whitelist.ts`)
-
-- Reads `~/.pi/agent/models.json`, provider `openrouter` (or `openRouter`).
-- Replaces the built-in OpenRouter model catalog with the models listed there.
-- If the file is missing, invalid, or has no models, it does nothing.
-- Run `/reload` after editing `models.json`.
 
 ## Subagent delegation policy (`subagent-delegation-policy.ts`)
 

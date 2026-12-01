@@ -74,13 +74,16 @@ describe("settings.json", () => {
 
     it("scopes the model picker to the models in daily use", () => {
         // The z.ai pattern covers glm-5.3, -flash, -highspeed, and 5.4 ("5.3 and
-        // higher"); the others keep the default model and the lead provider
-        // visible in /model and Ctrl+P. No openrouter pattern: the key was
-        // removed on 2026-11-30, and a pattern with no matching models makes
-        // every session start print "No models match pattern".
+        // higher"); the claude pattern covers 5.2 and higher (fable-5-2,
+        // opus/sonnet/haiku-5-5, and the gated mythos-5-2) and excludes
+        // fable-5-1, fable-5, opus-5, sonnet-5, all 4.x, and mythos-5-1;
+        // iqRouter keeps the default model visible in /model and Ctrl+P.
+        // No openrouter pattern: the key was removed on 2026-11-30, and a
+        // pattern with no matching models makes every session start print
+        // "No models match pattern".
         expect(settings().enabledModels).toEqual([
             "zai/glm-5.[3-9]*",
-            "claude-bridge/*",
+            "claude-bridge/claude-*-5-[2-9]*",
             "iqRouter/*",
         ]);
     });
