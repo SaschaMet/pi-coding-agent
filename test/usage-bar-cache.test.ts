@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import cacheStatsExtension from "../.pi/extensions/cache-stats.ts";
+import usageBarExtension from "../.pi/extensions/usage-bar.ts";
 import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
 type Fake = ReturnType<typeof createFakePi>;
@@ -18,7 +18,7 @@ const localDay = (ms: number): string => {
 
 function setup() {
     const pi = createFakePi();
-    cacheStatsExtension(asExtensionAPI(pi));
+    usageBarExtension(asExtensionAPI(pi));
     const ctx = { mode: "print", hasUI: false, ui: {} };
     return { pi, ctx };
 }
