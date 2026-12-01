@@ -1250,6 +1250,37 @@ export function startAuditTurn(session: object, prompt: string): void {
 	auditTurns().set(session, { prompt });
 }
 
+const RUN_PROMPTS_KEY = Symbol.for("pi.extensions.skill-audit-gate.run-prompts");
+
+/** The prompt of the run currently in flight for one session (review 2 L3). */
+function runPrompts(): WeakMap<object, string> {
+	const holder = globalThis as Record<PropertyKey, unknown>;
+	const existing = holder[RUN_PROMPTS_KEY];
+	if (existing instanceof WeakMap) return existing as WeakMap<object, string>;
+	const created: WeakMap<object, string> = new WeakMap();
+	holder[RUN_PROMPTS_KEY] = created;
+	return created;
+}
+
+/** Remembers the last run prompt seen for one session (`before_agent_start`). */
+export function recordRunPrompt(session: object | undefined, prompt: string): void {
+	if (session === undefined) return;
+	runPrompts().set(session, prompt);
+}
+
+/**
+ * Ends the audit turn on settle only when the settled run is the turn's own (L3):
+ * load order must not decide whether skill-import's just-registered NEXT turn
+ * survives. A run the gate never saw (the turn never started) ends it — fail closed.
+ */
+export function endAuditTurnOnSettle(session: object | undefined): void {
+	if (session === undefined) return;
+	const registered = auditTurns().get(session);
+	if (registered === undefined) return;
+	const inFlight = runPrompts().get(session);
+	if (inFlight === undefined || inFlight === registered.prompt) endAuditTurn(session);
+}
+
 /** Ends the audit turn for one session: settle, abort, reject, session_start. */
 export function endAuditTurn(session: object): void {
 	auditTurns().delete(session);

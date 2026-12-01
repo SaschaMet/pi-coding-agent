@@ -10,7 +10,7 @@ import {
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath, resolvePathWithRealAncestor } from "./lib/extension-helpers.ts";
-		import {
+	import {
 	agentConfigDisablesGate,
 	agentDefinitionNonCompliance,
 	agentFileResult,
@@ -19,9 +19,11 @@ import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath, resolvePa
 	bashCommandReason,
 	createGateCache,
 	endAuditTurn,
+	endAuditTurnOnSettle,
 	isAgentDefinitionFile,
 	isProtectedAuditPath,
 	loadGateState,
+	recordRunPrompt,
 	verifyAncestorPath,
 	verifyLoadedSkillFile,
 	verifyPath,
@@ -130,6 +132,11 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
+		// L3: remember this session's in-flight run prompt — the settle check compares
+		// it against the registered audit turn (audit turns are user-prompt runs).
+		if (event.messageType === "user" && typeof event.prompt === "string") {
+			recordRunPrompt(ctx.sessionManager, event.prompt);
+		}
 		try {
 			if (event.messageType === "user" && auditTurnPromptMatches(ctx.sessionManager, event.prompt)) {
 				// /skill-import registered this exact prompt for this session (read-only tools):
@@ -183,9 +190,10 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_settled", async (_event, ctx: ExtensionContext) => {
-		// The audit turn ends with the run, whatever its outcome (AC11); only this session's
-		// turn is touched, so a child session never disarms a parent's or its own (F1).
-		if (ctx.sessionManager !== undefined) endAuditTurn(ctx.sessionManager);
+		// The audit turn ends with the run that carries its prompt (AC11, L3); only this
+		// session's turn is touched, so a child session never disarms a parent's or its own
+		// (F1), and skill-import's next registered turn survives whatever load order runs.
+		endAuditTurnOnSettle(ctx.sessionManager);
 	});
 
 	pi.on("tool_call", async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {

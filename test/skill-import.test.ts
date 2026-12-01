@@ -1151,6 +1151,52 @@ describe("skill-import: audit-all", () => {
 		}
 	});
 
+	it("L3: the gate ends a turn only for the run that started it (flipped extension order)", async () => {
+		useCwdAsLibraryRepo();
+		plainSkill(path.join(cwd, ".pi", "skills", "alpha"), "alpha");
+		plainSkill(path.join(cwd, ".pi", "skills", "beta"), "beta");
+		// Flipped order: skill-import's agent_settled registers the NEXT audit turn before
+		// the gate's handler runs. Today that works only because Node loads
+		// skill-audit-gate.ts before skill-import.ts alphabetically — the gate must instead
+		// end a turn only when the settled run is the turn's own (review 2 L3).
+		const pi = createFakePi();
+		(pi as any).getAllTools = () => ["read", "bash", "write", "edit", "grep", "find", "ls"].map((name) => ({ name }));
+		(pi as any).activeTools.splice(0, 0, "read", "bash", "write", "edit", "grep", "find", "ls");
+		skillImportExtension(pi as any);
+		skillAuditGateExtension(pi as any);
+		const sessionManager: object = {};
+		const ctx = {
+			cwd,
+			hasUI: true,
+			mode: "tui",
+			isIdle: () => true,
+			sessionManager,
+			ui: { notify: () => undefined, confirm: async () => true, input: async () => undefined },
+		};
+		const emit = async (event: string, payload: any) => {
+			for (const handler of (pi as any).handlers.get(event) ?? []) await handler(payload, ctx);
+		};
+		const startLast = async () => emit("before_agent_start", { messageType: "user", prompt: (pi as any).sentUserMessages.at(-1) });
+		await (pi as any).commands.get("skill-import")!.handler("--audit-all", ctx);
+		// Turn 1 (alpha) settles: skill-import registers turn 2 (beta) inside the same
+		// settle, before the gate's handler — the registered turn must survive it.
+		await startLast();
+		await emit("message_end", assistant("Verdict: PASS"));
+		await emit("agent_settled", { aborted: false });
+		expect(auditTurnActive(sessionManager)).toBe(true);
+		// Turn 2 (beta) starts; its audit read is exempt because the turn survived.
+		await startLast();
+		const during: unknown[] = [];
+		for (const handler of (pi as any).handlers.get("tool_call") ?? []) {
+			during.push(await handler({ toolName: "read", input: { path: path.join(cwd, ".pi", "skills", "beta", "SKILL.md") } }, ctx));
+		}
+		expect(during.every((result) => !(result as { block?: boolean } | undefined)?.block)).toBe(true);
+		await emit("message_end", assistant("Verdict: PASS"));
+		await emit("agent_settled", { aborted: false });
+		expect(auditTurnActive(sessionManager)).toBe(false);
+		expect(readLedgerEntries().map((entry: any) => entry.key).sort()).toEqual(["project-skills:alpha", "project-skills:beta"]);
+	});
+
 	it("audit-all: notifies and does nothing when every skill already verifies", async () => {
 		useCwdAsLibraryRepo();
 		const good = path.join(cwd, ".pi", "skills", "good");
