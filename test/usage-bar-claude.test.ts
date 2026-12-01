@@ -2,11 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import claudeUsageExtension, {
+import usageBarExtension, {
     formatUsage,
     mergeUsage,
     parseUsageHeaders,
-} from "../.pi/extensions/claude-usage.ts";
+} from "../.pi/extensions/usage-bar.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
 const STATUS_KEY = "claude-usage";
@@ -31,7 +31,7 @@ type Fake = ReturnType<typeof createFakePi>;
 
 function setup(mode = "tui") {
     const pi = createFakePi();
-    claudeUsageExtension(asExtensionAPI(pi));
+    usageBarExtension(asExtensionAPI(pi));
     const ui = createFakeUi();
     const ctx = { mode, hasUI: true, ui };
     return { pi, ui, ctx };

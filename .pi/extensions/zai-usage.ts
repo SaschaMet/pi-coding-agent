@@ -18,10 +18,10 @@
  * rather than failing the turn.
  */
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { usageBarDir, writeJsonAtomic } from "./lib/usage-bar.ts";
 import {
     buildSnapshot,
     formatUsage,
@@ -58,14 +58,7 @@ type SnapshotData = { updatedAt?: unknown } & Record<string, unknown>;
 
 type ModelRef = { provider?: string; api?: string; baseUrl?: string } | undefined;
 
-/** Same directory rule as claude-usage.ts, so the app finds both next to each other. */
-const snapshotPath = (): string => {
-    const override = process.env.AGENT_USAGE_BAR_SNAPSHOT?.trim();
-    const usageFile = override
-        ? path.resolve(override)
-        : path.join(process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(os.homedir(), ".claude"), "usage-bar", "usage.json");
-    return path.join(path.dirname(usageFile), "zai.json");
-};
+const snapshotPath = (): string => path.join(usageBarDir(), "zai.json");
 
 const readSnapshotFile = (): SnapshotData | undefined => {
     try {
@@ -82,16 +75,7 @@ const snapshotUpdatedAt = (raw: SnapshotData | undefined): number => {
 
 /** Same shape and permissions as agent-usage-bar's own writer; never throws. */
 function writeSnapshot(usage: Parameters<typeof buildSnapshot>[0], now: number): void {
-    try {
-        const target = snapshotPath();
-        const dir = path.dirname(target);
-        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-        const temp = path.join(dir, `.zai.${process.pid}.tmp`);
-        fs.writeFileSync(temp, JSON.stringify(buildSnapshot(usage, now)), { encoding: "utf8", mode: 0o600 });
-        fs.renameSync(temp, target);
-    } catch {
-        // A failed write must never fail the turn; the bar keeps its last reading.
-    }
+    writeJsonAtomic(snapshotPath(), `.zai.${process.pid}.tmp`, buildSnapshot(usage, now));
 }
 
 const authCandidateIds = (model: ModelRef): string[] => {

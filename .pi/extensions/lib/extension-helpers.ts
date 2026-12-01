@@ -162,7 +162,10 @@ export function isOutsideWorkingDirectory(
  * subagent sessions and disarm their guards. An unresolvable URL, a module
  * outside any `.pi/extensions/` directory, or a missing global twin → `false`.
  */
-export function isShadowedProjectCopy(ownModuleUrl: string): boolean {
+export function isShadowedProjectCopy(
+   ownModuleUrl: string,
+   twinNames: readonly string[] = [],
+): boolean {
    let ownPath: string;
    try {
       ownPath = fileURLToPath(ownModuleUrl);
@@ -189,8 +192,16 @@ export function isShadowedProjectCopy(ownModuleUrl: string): boolean {
    const relativeSegments = segments.slice(markerIndex + 2);
    if (relativeSegments.length === 0) return false;
 
-   return fs.existsSync(
-      path.join(globalExtensionsRoot, ...relativeSegments),
+   if (fs.existsSync(path.join(globalExtensionsRoot, ...relativeSegments))) {
+      return true;
+   }
+
+   // `twinNames` are top-level files of the global folder that did the same job
+   // under an older name (an extension that was merged or renamed). Until the
+   // global folder is synced they still run there, so this copy must stand down
+   // or both would act at once.
+   return twinNames.some((name) =>
+      fs.existsSync(path.join(globalExtensionsRoot, name)),
    );
 }
 
