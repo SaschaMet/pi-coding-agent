@@ -1089,6 +1089,7 @@ describe("skill-import: audit-all", () => {
 		write(path.join(lib, ".git", "HEAD"), "ref: refs/heads/main\n");
 		const gitdir = path.join(lib, ".git", "worktrees", "wt");
 		write(path.join(gitdir, "commondir"), "../..\n");
+		write(path.join(gitdir, "gitdir"), `${path.join(cwd, ".git")}\n`);
 		write(path.join(cwd, ".git"), `gitdir: ${gitdir}\n`);
 		write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: lib }));
 		return gitdir;

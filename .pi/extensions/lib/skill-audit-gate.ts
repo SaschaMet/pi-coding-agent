@@ -166,7 +166,23 @@ function isWorktreeOf(repoRoot: string, realLibrary: string): boolean {
 	}
 	const realCommon = realPathOrNull(common);
 	const realLibraryGit = realPathOrNull(path.join(realLibrary, ".git"));
-	return realCommon !== undefined && realCommon === realLibraryGit;
+	if (realCommon === undefined || realCommon !== realLibraryGit) return false;
+	// N4 (review 3): a forged `.git` file plus a forged gitdir could name any commondir. A
+	// real linked worktree's gitdir sits directly under `<library>/.git/worktrees/` and its
+	// `gitdir` file points back at this checkout's `.git` file.
+	const realGitdir = realPathOrNull(gitdir);
+	const realWorktrees = realPathOrNull(path.join(realLibrary, ".git", "worktrees"));
+	if (realGitdir === undefined || realWorktrees === undefined) return false;
+	if (path.dirname(realGitdir) !== realWorktrees) return false;
+	try {
+		const back = fs.readFileSync(path.join(gitdir, "gitdir"), "utf8").trim();
+		if (back === "") return false;
+		const realBack = realPathOrNull(path.resolve(gitdir, back));
+		const realEntry = realPathOrNull(path.join(repoRoot, ".git"));
+		return realBack !== undefined && realBack === realEntry;
+	} catch {
+		return false;
+	}
 }
 
 export function realPathOrNull(p: string): string | undefined {

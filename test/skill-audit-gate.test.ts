@@ -644,6 +644,8 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 			write(path.join(main, ".git", "HEAD"), "ref: refs/heads/main\n");
 			const gitdir = path.join(main, ".git", "worktrees", "wt");
 			write(path.join(gitdir, "commondir"), "../..\n");
+			// git's back-pointer from the worktree admin dir to the checkout's `.git` file (N4).
+			write(path.join(gitdir, "gitdir"), `${path.join(wt, ".git")}\n`);
 			write(path.join(wt, ".git"), `gitdir: ${gitdir}\n`);
 			write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: main }));
 			return { main, wt, gitdir };
@@ -685,6 +687,38 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 			write(path.join(wt, ".git"), `gitdir: ${gitdir}\n`);
 			fs.rmSync(path.join(gitdir, "commondir"));
 			expect(verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md")).ok).toBe(true);
+		});
+
+		// N4 (review 3): a forged `.git` file plus a forged gitdir in tmp must not promote a
+		// folder's shipped ledger; the gitdir must live under the library's .git/worktrees/
+		// and its `gitdir` back-pointer must name this checkout.
+		it("a forged gitdir outside <library>/.git/worktrees does not count (N4)", () => {
+			const { main, wt } = worktreeFixture();
+			const wtSkill = makeSkill(path.join(wt, ".pi", "skills", "audited"), "audited");
+			writeGlobalLedger([]);
+			write(path.join(wt, ".pi", "skill-audit", "ledger.json"),
+				`${JSON.stringify({ schema: 1, entries: [entryFor("project-skills", "audited", wtSkill)] }, null, 2)}\n`);
+			const forged = path.join(base, "forged-gitdir");
+			write(path.join(forged, "commondir"), `${path.join(main, ".git")}\n`);
+			write(path.join(forged, "gitdir"), `${path.join(wt, ".git")}\n`);
+			write(path.join(wt, ".git"), `gitdir: ${forged}\n`);
+			const verdict = verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).not.toContain("hash mismatch");
+		});
+
+		it("a gitdir whose back-pointer names another checkout, or none, does not count (N4)", () => {
+			const { wt, gitdir } = worktreeFixture();
+			const wtSkill = makeSkill(path.join(wt, ".pi", "skills", "audited"), "audited");
+			writeGlobalLedger([]);
+			write(path.join(wt, ".pi", "skill-audit", "ledger.json"),
+				`${JSON.stringify({ schema: 1, entries: [entryFor("project-skills", "audited", wtSkill)] }, null, 2)}\n`);
+			const state = () => loadGateState(wt, agentDir, home);
+			expect(verifyPath(state(), path.join(wtSkill, "SKILL.md")).ok).toBe(true);
+			write(path.join(gitdir, "gitdir"), `${path.join(base, "elsewhere", ".git")}\n`);
+			expect(verifyPath(state(), path.join(wtSkill, "SKILL.md")).ok).toBe(false);
+			fs.rmSync(path.join(gitdir, "gitdir"));
+			expect(verifyPath(state(), path.join(wtSkill, "SKILL.md")).ok).toBe(false);
 		});
 
 		it("a commondir pointing at another repo's .git does not count", () => {
