@@ -29,10 +29,10 @@
 
 - Read every applicable `AGENTS.md`.
 - Delegate repository research to subagents and keep only the summary in context. Web and external-doc research stays in-session unless the user asks for subagents. Research model: see **Model roles**.
-- If `graphify-out/graph.json` exists, run `graphify query "<question>"` before reading source files.
+- If `graphify-out/graph.json` exists, `graphify query "<question>"` runs before greps and source reads; workflow step 1 defines the skip protocol.
 - Search a narrow scope. Set a timeout on every command.
 - Cap tool output: pipe exploratory bash through `head -c 8000`; run gate and test commands uncapped or through `tail -c 8000`, never hiding their exit code. Read files over 20 KB with `offset`/`limit`, except a `SKILL.md`: read it in full, once, and again only after compaction. Set `max_length` on fetch calls.
-- Use the context7 MCP server for current library docs.
+- Use the context7 MCP server for the latest docs on any library, tool, or framework the task depends on; never answer an API or CLI question from memory when the docs can answer it.
 - Verify every input (spec, plan, grill session, prompt) before acting on it.
 - Claims about systems outside the repo (deploy jobs, servers, vendor behavior, changelogs) carry their source, or the label "unverified: <why>". Quote the exact passage each claim from external text rests on.
 
@@ -41,7 +41,7 @@
 IMPORTANT: no code before a grilled, approved plan or spec.
 Only exception: a one-file change whose diff fits in one sentence goes direct, with TDD and the gate. Docs-only changes are exempt.
 
-1. **Understand:** state your understanding. Find the code, tests, entry points, call paths, and conventions.
+1. **Understand:** state your understanding. Find the code, tests, entry points, call paths, and conventions. If `graphify-out/graph.json` exists, `graphify query "<question>"` is the first research action — before greps and source reads. Skip only for a single named file or a plain symbol lookup, and declare any skip in the reply ("skipping graphify: <reason>") before the first search; a silent skip is a contract violation. `graphify-first-guard.ts` enforces this: the session's first grep/find is blocked until the graph is queried (bash bypass: `# no-graphify`).
 2. **Minimize:** YAGNI. Reuse existing code, the standard library, or installed dependencies. Smallest effective change. Push back when a simpler or shorter alternative exists. Stop after this step and give a concise summary (eli5 style) of your current understanding and next steps.
 3. **Write the file:** `create-plan` for 1 to 3 files (`docs/plans/<name>/`), `create-spec` for more (`docs/specs/<name>/`). Every artifact for that document lives in its folder. Medium+ changes: orchestrate with `cmux-orchestration`.
 4. **Grill:** run `grill-me`; the human answers. Record the result in the Grill Status table. A self-answered grill is `overridden <date>: <reason>`. Wait on the human go before you start the session.
