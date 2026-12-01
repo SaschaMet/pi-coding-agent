@@ -376,6 +376,19 @@ describe("buildSessionProfile", () => {
 			expect(denied("file-write*", `${agentDir}/skill-import.json.bak`)).toBe(false);
 		});
 
+		it("F2: the cwd and agentDir anchors match any letter case", () => {
+			// macOS disks ignore case, so a different spelling of the same path must not
+			// slip past the anchors (review 4 F2).
+			for (const p of [
+				"/USERS/ME/PROJECTS/A.B+C/.pi",
+				"/USERS/ME/PROJECTS/A.B+C/.pi/skill-audit/ledger.json",
+				"/users/me/projects/a.b+c/.worktrees/x/.pi",
+				"/Users/Me/Projects/A.B+C/.pi/subagent-schedules/session-1.json",
+				"/USERS/ME/.PI/AGENT/skill-audit/ledger.json",
+				"/Users/ME/.pi/agent/Skill-Import.json",
+			]) expect(denied("file-write*", p), p).toBe(true);
+		});
+
 		it("B2: denies .pi/subagent-schedules and its contents at any depth under cwd (schedule store)", () => {
 			// pi-subagents re-arms these files on every session_start and fires them from
 			// its own timer, with no tool call the gate could see (review 4 B2).

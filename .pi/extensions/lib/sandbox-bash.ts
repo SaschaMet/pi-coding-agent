@@ -540,9 +540,11 @@ export function tmpDotenvRule(realTmpdir: string): string {
  * a path holds a character a Seatbelt string cannot carry: no rule beats a broken profile.
  */
 export function auditSeatbeltRules(realCwd: string, agentDir: string): string[] | null {
-	if ([realCwd, agentDir].some((p) => p === "" || /["\r\n\0]/.test(p))) return null;
-	const cwd = seatbeltRegexEscape(realCwd);
-	const agent = seatbeltRegexEscape(agentDir);
+if ([realCwd, agentDir].some((p) => p === "" || /["\r\n\0]/.test(p))) return null;
+// F2 (review 4): the anchors are case-insensitive like the rest of each rule —
+// macOS disks ignore case, so another spelling of the same path must not slip past.
+const cwd = pathRegex(realCwd);
+const agent = pathRegex(agentDir);
 	const dotPi = `\\.${anyCase("pi")}`;
 	const auditDir = anyCase("skill-audit");
 	const scheduleDir = anyCase("subagent-schedules");
