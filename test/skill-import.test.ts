@@ -976,6 +976,10 @@ describe("skill-import: audit-all", () => {
 		};
 	}
 
+	function writeLedger(file: string, entries: Array<Record<string, unknown>>): void {
+		write(file, `${JSON.stringify({ schema: 1, entries }, null, 2)}\n`);
+	}
+
 	it("audit-all: one dialog, BLOCK not written", async () => {
 		useCwdAsLibraryRepo();
 		const alpha = path.join(cwd, ".pi", "skills", "alpha");
@@ -1137,6 +1141,41 @@ describe("skill-import: audit-all", () => {
 		expect(entries.map((entry: any) => entry.key)).toEqual(["project-skills:alpha"]);
 		expect(fs.existsSync(path.join(lib, ".pi", "skill-audit", "ledger.json"))).toBe(false);
 		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), path.join(cwd, ".pi", "skills", "alpha")).ok).toBe(true);
+	});
+
+	it("mirror rule: --audit-all never enumerates a global copy that verifies through its project entry", async () => {
+		useCwdAsLibraryRepo();
+		const project = path.join(cwd, ".pi", "skills", "synced");
+		const global = path.join(agentDir, "skills", "synced");
+		plainSkill(project, "synced");
+		plainSkill(global, "synced");
+		// The synced state: the project ledger holds the entry, and the global ledger is
+		// its sync-push copy, so the global folder verifies through the project spelling.
+		writeLedger(path.join(cwd, ".pi", "skill-audit", "ledger.json"), [validEntry("synced", "project-skills", project)]);
+		writeLedger(path.join(agentDir, "skill-audit", "ledger.json"), [validEntry("synced", "project-skills", global)]);
+		const state = loadGateState(cwd, agentDir, os.homedir());
+		expect(verifySkill(state, project).ok).toBe(true);
+		expect(verifySkill(state, global).ok).toBe(true);
+
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all");
+
+		// Nothing to audit: no audit turn, no dialog, no ledger rewrite.
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(env.confirm).not.toHaveBeenCalled();
+		expect(env.notifications.join("\n")).toContain("nothing to audit");
+	});
+
+	it("a corrupt global ledger refuses --audit-all naming the global scope and remedy", async () => {
+		useCwdAsLibraryRepo();
+		write(path.join(agentDir, "skill-audit", "ledger.json"), "{ not json");
+		const env = setup();
+		await run(env, "--audit-all");
+		const text = env.notifications.join("\n");
+		expect(text).toContain("refused");
+		expect(text).toContain("skills under ~/.pi/agent and ~/.agents");
+		expect(text).toContain("npm run pi:sync-global");
+		expect(env.pi.sentUserMessages).toHaveLength(0);
 	});
 
 	it("item 11: --audit-all --only restricts the batch to the named skills", async () => {

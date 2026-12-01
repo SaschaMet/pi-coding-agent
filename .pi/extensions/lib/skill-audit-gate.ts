@@ -234,11 +234,34 @@ function ledgerGuardError(ledgerPath: string): string | undefined {
 	return undefined;
 }
 
-export function loadLedger(ledgerPath: string): LedgerState {
+/**
+ * Which trust store a ledger path is: the global one at `<agentDir>/skill-audit/ledger.json`,
+ * or a checkout's project ledger. The scope decides only the wording of a load failure —
+ * which skills that failure blocks, and the remedy that actually restores this store.
+ */
+export type LedgerScope = "project" | "global";
+
+export function ledgerScopeFor(ledgerPath: string, agentDir: string): LedgerScope {
+	return ledgerPath === globalLedgerPath(agentDir) ? "global" : "project";
+}
+
+/**
+ * The tail every ledger load failure carries: the skills the failed store blocks and the
+ * remedy that restores it. A missing global ledger is one sync-push away (the library repo
+ * holds the audited copy); a project ledger is git-tracked, so checkout or a fresh
+ * --audit-all brings it back. Never echoes ledger contents.
+ */
+function blockedScopeClause(scope: LedgerScope): string {
+	return scope === "global"
+		? "skills under ~/.pi/agent and ~/.agents are blocked; run `npm run pi:sync-global` from the library repo to copy the ledger"
+		: `every project skill is blocked; restore it with git checkout or run ${STANDALONE_PLACES[0]} --audit-all`;
+}
+
+export function loadLedger(ledgerPath: string, scope: LedgerScope = "project"): LedgerState {
 	const guarded = ledgerGuardError(ledgerPath);
 	if (guarded !== undefined) {
 		return {
-			error: `skill-audit ledger refused at ${ledgerPath}: ${guarded}; every skill is blocked; remove the link or restore the real ${STANDALONE_PLACES[0]} ledger, then run ${STANDALONE_PLACES[0]} --audit-all`,
+			error: `skill-audit ledger refused at ${ledgerPath}: ${guarded}; remove the link first — ${blockedScopeClause(scope)}`,
 		};
 	}
 	let raw: string;
@@ -247,37 +270,37 @@ export function loadLedger(ledgerPath: string): LedgerState {
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		return {
-			error: `skill-audit ledger unavailable at ${ledgerPath} (${code ?? "read failed"}): every skill is blocked; restore it with git checkout or run ${STANDALONE_PLACES[0]} --audit-all`,
+			error: `skill-audit ledger unavailable at ${ledgerPath} (${code ?? "read failed"}): ${blockedScopeClause(scope)}`,
 		};
 	}
-	return parseLedger(raw, ledgerPath);
+	return parseLedger(raw, ledgerPath, scope);
 }
 
-function parseLedger(raw: string, ledgerPath: string): LedgerState {
+function parseLedger(raw: string, ledgerPath: string, scope: LedgerScope): LedgerState {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(raw);
 	} catch (error) {
-		return { error: `skill-audit ledger unparsable at ${ledgerPath}: ${(error as Error).message}` };
+		return { error: `skill-audit ledger unparsable at ${ledgerPath}: ${(error as Error).message}; ${blockedScopeClause(scope)}` };
 	}
 	const holder = parsed as Record<string, unknown> | null;
 	if (holder === null || typeof holder !== "object" || Array.isArray(holder)) {
-		return { error: `skill-audit ledger invalid at ${ledgerPath}: expected an object` };
+		return { error: `skill-audit ledger invalid at ${ledgerPath}: expected an object; ${blockedScopeClause(scope)}` };
 	}
 	if (holder.schema !== LEDGER_SCHEMA) {
-		return { error: `skill-audit ledger invalid at ${ledgerPath}: schema must be ${LEDGER_SCHEMA}` };
+		return { error: `skill-audit ledger invalid at ${ledgerPath}: schema must be ${LEDGER_SCHEMA}; ${blockedScopeClause(scope)}` };
 	}
 	if (!Array.isArray(holder.entries)) {
-		return { error: `skill-audit ledger invalid at ${ledgerPath}: entries must be an array` };
+		return { error: `skill-audit ledger invalid at ${ledgerPath}: entries must be an array; ${blockedScopeClause(scope)}` };
 	}
 	const entries = new Map<string, LedgerEntry>();
 	for (const candidate of holder.entries) {
 		const validated = validateEntry(candidate, ledgerPath);
 		if (validated === undefined) {
-			return { error: `skill-audit ledger invalid at ${ledgerPath}: an entry does not match the schema` };
+			return { error: `skill-audit ledger invalid at ${ledgerPath}: an entry does not match the schema; ${blockedScopeClause(scope)}` };
 		}
 		if (entries.has(validated.key)) {
-			return { error: `skill-audit ledger invalid at ${ledgerPath}: duplicate key ${validated.key}` };
+			return { error: `skill-audit ledger invalid at ${ledgerPath}: duplicate key ${validated.key}; ${blockedScopeClause(scope)}` };
 		}
 		entries.set(validated.key, validated);
 	}
@@ -413,7 +436,7 @@ export function upsertLedgerEntries(repoRoot: string, entries: LedgerEntry[]): v
 	fs.mkdirSync(dir, { recursive: true });
 	withLedgerLock(dir, () => {
 		const loaded: LedgerState = fs.existsSync(file)
-			? loadLedger(file)
+			? loadLedger(file, "project")
 			: { entries: new Map<string, LedgerEntry>() };
 		if ("error" in loaded) throw new Error(loaded.error);
 		const merged = new Map(loaded.entries);
@@ -746,7 +769,7 @@ function ledgerStateFor(state: GateState, ledgerPath: string): LedgerState {
 	}
 	const cached = state.cache.ledger.get(ledgerPath);
 	if (cached !== undefined && cached.stamp === stamp) return cached.state;
-	const loaded = loadLedger(ledgerPath);
+	const loaded = loadLedger(ledgerPath, ledgerScopeFor(ledgerPath, state.agentDir));
 	state.cache.ledger.set(ledgerPath, { stamp, state: loaded });
 	return loaded;
 }
@@ -765,6 +788,18 @@ export function ledgerKeyOf(root: SkillRoot, name: string): string {
 	return `${root.kind}:${name}`;
 }
 
+/**
+ * The ledger keys one skill folder under a root may verify against. A global-skills folder
+ * is the sync-push mirror of the library repo's `.pi/skills/<name>`: `npm run
+ * pi:sync-global` copies the project ledger to the global one, so the mirror's entry
+ * arrives keyed `project-skills:<name>`. One name, hash decides — the mirror verifies
+ * against either spelling; every other kind keeps its single key.
+ */
+function ledgerKeyCandidates(root: SkillRoot, name: string): string[] {
+	const key = ledgerKeyOf(root, name);
+	return root.kind === "global-skills" ? [key, `project-skills:${name}`] : [key];
+}
+
 function verifyFolder(state: GateState, root: SkillRoot, skillDir: string): VerifyResult {
 	const name = skillNameOfFolder(skillDir);
 	if (name === undefined) {
@@ -772,16 +807,18 @@ function verifyFolder(state: GateState, root: SkillRoot, skillDir: string): Veri
 	}
 	const ledger = ledgerStateFor(state, root.ledgerPath);
 	if ("error" in ledger) return { ok: false, reason: ledger.error, ledgerError: true };
-	const key = ledgerKeyOf(root, name);
-	const entry = ledger.entries.get(key);
-	if (entry === undefined) {
-		return { ok: false, reason: `skill "${name}" (${key}) is not audited; run ${STANDALONE_PLACES[0]}` };
+	const keys = ledgerKeyCandidates(root, name);
+	const entries = keys
+		.map((key) => ledger.entries.get(key))
+		.filter((entry): entry is LedgerEntry => entry !== undefined);
+	if (entries.length === 0) {
+		return { ok: false, reason: `skill "${name}" (${keys[0]}) is not audited; run ${STANDALONE_PLACES[0]}` };
 	}
 	const hashed = treeSha256Cached(state, skillDir);
 	if ("error" in hashed) {
 		return { ok: false, reason: `cannot hash skill folder ${skillDir}: ${hashed.error}; run ${STANDALONE_PLACES[0]}` };
 	}
-	if (hashed.treeSha256 !== entry.treeSha256) {
+	if (!entries.some((entry) => entry.treeSha256 === hashed.treeSha256)) {
 		return {
 			ok: false,
 			reason: `hash mismatch for skill "${name}" — the folder changed after the audit; run ${STANDALONE_PLACES[0]}`,

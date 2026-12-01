@@ -609,6 +609,9 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 	it("verifyPath: every root is enforced (AC6)", () => {
 		const globalSkill = makeSkill(path.join(agentDir, "skills", "gskill"), "gskill");
 		const globalLib = makeSkill(path.join(agentDir, "skill-library", "glib"), "glib");
+		// An empty global ledger keeps this test on the not-audited path, not on the
+		// missing-global-ledger wording (which has its own tests below).
+		writeGlobalLedger([]);
 		const projectLib = makeSkill(path.join(repo, ".pi", "skill-library", "plib"), "plib");
 		const agentsSkill = makeSkill(path.join(repo, ".agents", "skills", "askill"), "askill");
 		const homeSkill = makeSkill(path.join(home, ".agents", "skills", "hskill"), "hskill");
@@ -813,6 +816,8 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		const blocked = verifySkillByName(state, "unaudited");
 		expect(blocked.ok).toBe(false);
 		expect(blocked.reason).toContain("/skill-import");
+		// An empty global ledger keeps the name test on the not-audited path.
+		writeGlobalLedger([]);
 		const globalBlocked = verifySkillByName(state, "byname");
 		expect(globalBlocked.ok).toBe(false);
 		expect(verifySkillByName(state, "audited").ok).toBe(true);
@@ -820,6 +825,80 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(verifySkillByName(state, "NotAName!").ok).toBe(true);
 	});
 
+});
+
+// --- Mirror rule and per-ledger failure wording (post-review fixes) -------------
+
+describe("skill-audit-gate mirror rule: a global copy verifies against the project entry", () => {
+	it("a global copy matching only a project-skills entry in the global ledger verifies", () => {
+		const mirror = makeSkill(path.join(agentDir, "skills", "mirror"), "mirror");
+		writeGlobalLedger([entryFor("project-skills", "mirror", mirror)]);
+		const state = freshState();
+		expect(verifySkill(state, mirror).ok).toBe(true);
+		// It passed through the project spelling, not through a rewritten global-skills entry.
+		const loaded = loadLedger(globalLedgerPath(agentDir));
+		expect("entries" in loaded && loaded.entries.has("global-skills:mirror")).toBe(false);
+	});
+
+	it("a global copy matching neither key is blocked as unaudited", () => {
+		const mirror = makeSkill(path.join(agentDir, "skills", "mirror"), "mirror");
+		writeGlobalLedger([]);
+		const verdict = verifySkill(freshState(), mirror);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("not audited");
+		expect(verdict.reason).toContain("global-skills:mirror");
+	});
+
+	it("a project-skills entry with a different hash does not verify the global copy", () => {
+		const mirror = makeSkill(path.join(agentDir, "skills", "mirror"), "mirror");
+		writeGlobalLedger([entryFor("project-skills", "mirror", mirror, { treeSha256: "0".repeat(64) })]);
+		const verdict = verifySkill(freshState(), mirror);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("hash mismatch");
+	});
+
+	it("other kinds keep their single key: a project-skills entry never verifies a library copy", () => {
+		const source = makeSkill(path.join(repo, ".pi", "skills", "mirror"), "mirror");
+		const libCopy = makeSkill(path.join(repo, ".pi", "skill-library", "mirror"), "mirror");
+		writeProjectLedger([entryFor("project-skills", "mirror", source)]);
+		const verdict = verifySkill(freshState(), libCopy);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("not audited");
+	});
+});
+
+describe("skill-audit-gate ledger-failure wording: scope and remedy per ledger", () => {
+	it("a missing global ledger names the global scope and the sync remedy, not the project one", () => {
+		const global = makeSkill(path.join(agentDir, "skills", "gskill"), "gskill");
+		const verdict = verifySkill(freshState(), global);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.ledgerError).toBe(true);
+		expect(verdict.reason).toContain("skills under ~/.pi/agent and ~/.agents");
+		expect(verdict.reason).toContain("npm run pi:sync-global");
+		expect(verdict.reason).not.toContain("git checkout");
+		// Only the global store failed: the project ledger is fine, its skills still pass.
+		expect(verifySkill(freshState(), auditedDir).ok).toBe(true);
+	});
+
+	it("a corrupt global ledger carries the same scope and remedy", () => {
+		const global = makeSkill(path.join(agentDir, "skills", "gskill"), "gskill");
+		write(globalLedgerPath(agentDir), "{ not json");
+		const verdict = verifySkill(freshState(), global);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.ledgerError).toBe(true);
+		expect(verdict.reason).toContain("skills under ~/.pi/agent and ~/.agents");
+		expect(verdict.reason).toContain("npm run pi:sync-global");
+	});
+
+	it("a missing project ledger keeps the project scope and remedy", () => {
+		fs.rmSync(projectLedgerPath(repo));
+		const verdict = verifySkill(freshState(), auditedDir);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.ledgerError).toBe(true);
+		expect(verdict.reason).toContain("every project skill");
+		expect(verdict.reason).toContain("git checkout");
+		expect(verdict.reason).toContain("/skill-import --audit-all");
+	});
 });
 
 // --- Step 3: prompt filter ------------------------------------------------------
@@ -1061,6 +1140,9 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		const pi = registerGate();
 		const { ctx } = makeCtx();
 		makeSkill(path.join(agentDir, "skill-library", "glob"), "glob");
+		// An empty global ledger keeps the last command on the not-audited path, not on the
+		// missing-global-ledger wording (which has its own tests above).
+		writeGlobalLedger([]);
 		const commands = [
 			`cat ${unauditedDir}/SKILL.md`,
 			"cat .pi/skills/unaudited/SKILL.md",

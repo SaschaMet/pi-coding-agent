@@ -40,6 +40,7 @@ import {
     hashSkillFile,
     hashSkillFolder,
     ledgerKeyOf,
+    ledgerScopeFor,
     loadGateState,
     loadLedger,
     projectLedgerPath,
@@ -120,6 +121,7 @@ function isFile(p: string): boolean {
 /** Ledger entries of one root, loaded once per run; a missing file is an empty ledger. */
 function loadRootLedgers(
     roots: SkillRoot[],
+    agentDir: string,
 ): Map<string, Map<string, LedgerEntry>> | { error: string } {
     const ledgers = new Map<string, Map<string, LedgerEntry>>();
     for (const root of roots) {
@@ -128,7 +130,7 @@ function loadRootLedgers(
             ledgers.set(root.ledgerPath, new Map());
             continue;
         }
-        const loaded = loadLedger(root.ledgerPath);
+        const loaded = loadLedger(root.ledgerPath, ledgerScopeFor(root.ledgerPath, agentDir));
         if ("error" in loaded) {
             return { error: `the skill-audit ledger is unreadable, refusing to audit: ${loaded.error}` };
         }
@@ -559,7 +561,7 @@ export default function skillImport(pi: ExtensionAPI): void {
         if (candidates.length === 0) {
             return { error: `no installed skill named "${name}" found in any skill root\n${USAGE}` };
         }
-        const ledgers = loadRootLedgers(roots);
+        const ledgers = loadRootLedgers(roots, agentDir);
         if ("error" in ledgers) return ledgers;
         const subjects: SkillSubject[] = [];
         for (const candidate of candidates) {
@@ -618,7 +620,7 @@ export default function skillImport(pi: ExtensionAPI): void {
     const enumerateSubjects = (repoRoot: string, agentDir: string): { subjects: SkillSubject[]; skipped: string[] } | { error: string } => {
         const home = os.homedir();
         const roots = skillRoots(repoRoot, agentDir, home);
-        const ledgers = loadRootLedgers(roots);
+        const ledgers = loadRootLedgers(roots, agentDir);
         if ("error" in ledgers) return ledgers;
         const state = loadGateState(repoRoot, agentDir, home);
         const subjects: SkillSubject[] = [];
