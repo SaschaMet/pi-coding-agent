@@ -15,6 +15,7 @@ How the quality gates and path guards in `.pi/extensions/` decide. Source of tru
 | `degenerate-output.ts` | After each `iqRouter` reply (`message_end`) and before the run settles | Replaces an unreadable final reply with a notice, keeps the original in a hidden entry, warns, and retries once per run. | Continue (reply kept) |
 | `subagent-delegation-policy.ts` | On input and before each agent start | Routes explicit delegation requests to the `Agent` tool. Adds delegation rules. | Continue |
 | `subagent-rules-injection.ts` | Before a subagent starts | Adds `.pi/SYSTEM.md` to a subagent that lacks it. | Continue |
+| `skill-audit-gate.ts` | Before each agent start, on `input` (`/skill:`), and before every tool call | Keeps only ledger-audited skills (name + tree hash) in the prompt; blocks reads, writes and bash tokens on unaudited skill folders and on the ledger. | Blocked (fail closed) |
 
 ## Install requirement
 
@@ -336,15 +337,37 @@ Rollback: delete `degenerate-output.ts` and `lib/degenerate-output.ts`, then `np
 
 ## Skill import (`skill-import.ts`)
 
-- `/skill-import <path> [--target skills]` is the one entry path for new skills, third-party or self-written. It never touches the network and never runs `git` or a file from the source.
+- `/skill-import <path> [--target skills|library]` is the one entry path for new skills, third-party or self-written. `/skill-import --reaudit <name>` re-audits an installed skill after an edit; `/skill-import --audit-all` audits every unrecorded skill in one dialog. It never touches the network and never runs `git` or a file from the source.
 - It installs into the repo named in `~/.pi/agent/skill-import.json` (`{"libraryRepo": "<abs path>"}`, per machine, never synced). No config, no UI, a busy agent, or a pending import: it refuses.
 - It copies the source into a `$TMPDIR` staging folder (no `.git/`, no symlinks, at most 500 files and 10 MiB) and takes a tree hash over every file.
 - During the audit turn the agent holds only `read, grep, find, ls`, so text inside the skill cannot run commands or write files. The saved tool list comes back when the run settles, on every reject, and on `session_start`.
-- Verdict BLOCK, no verdict, or an aborted run rejects. PASS or REVIEW opens a yes/no dialog; chat text cannot approve.
-- On yes it re-checks the tree hash, then copies the staged bytes plus a `.skill-import.json` record. Third-party skills go to `.pi/skill-library/` only; `.pi/skills/` takes only `source: "local"`.
+- Verdict BLOCK, no verdict, or an aborted run rejects. PASS or REVIEW opens a yes/no dialog; chat text cannot approve. BLOCK never gets a ledger entry, so a blocked audit stays unaudited.
+- On yes it re-checks the tree hash, copies the staged bytes, and writes the entry in `.pi/skill-audit/ledger.json`. Third-party skills go to `.pi/skill-library/` only; `.pi/skills/` takes only `source: "local"`.
 - Its own `fs` writes bypass the tool guards by design: the dialog is the gate.
-- A `pull` keeps a local-only skill folder that holds `.skill-import.json` (`scripts/sync-pi-config.md`).
-- Not covered yet: an agent `write` that creates a `SKILL.md` directly, and `npx skills add` typed by a human. A follow-up guard is planned.
+- A `pull` keeps local-only skill folders the ledger covers and the ledger itself (`scripts/sync-pi-config.md`).
+
+## Skill audit gate (`skill-audit-gate.ts`)
+
+Only skills with a ledger entry — same name, whole-folder tree hash, verdict PASS or REVIEW — reach the model. The ledger is `.pi/skill-audit/ledger.json`; until the project has one, the synced global copy in `~/.pi/agent/skill-audit/` decides, and it always covers global and package roots. Logic in `lib/skill-audit-gate.ts`.
+
+What is gated:
+
+- The `<skills>` prompt list (`before_agent_start`): unverified skills are dropped; one notify per session lists them.
+- `/skill:<name>` (`input`): an unverified name is refused before Pi expands the command, so its bytes never enter the context.
+- `read`, `grep`, `find`, `ls`, `write`, `edit` and `bash`/`powershell` (`tool_call`): any path or command token inside an unverified skill folder is vetoed, across every root Pi scans — `.pi/skills`, `.pi/skill-library`, `~/.pi/agent/skills`, `~/.pi/agent/skill-library`, `.agents/skills` (project, ancestors, `~/.agents/skills`) and package `skills/` dirs. A read of a root itself passes only while every child skill is verified; root-level non-skill files (e.g. `AGENTS.md`) pass as metadata.
+- The ledger itself: `write`, `edit` and bash on it are vetoed — only `/skill-import` writes it — and the nono profile denies bash access to the file (`pi-bash.json`).
+
+Fail-closed rules: a missing, unreadable or corrupt ledger blocks every skill, with a session error naming the file. Any byte change in a skill folder (re-hash through an mtime+size cache) makes it unaudited; so does a package version change (`package:<name>@<version>` keys). An internal error drops every skill or blocks the call. There is no bypass flag or env var, and deleting the ledger fail-closes to all-blocked. During a `/skill-import` audit turn the read-only tools are exempt; the exemption ends when the run settles.
+
+How a skill gets in: `/skill-import <path>` (new), `/skill-import --reaudit <name>` (after an edit), `/skill-import --audit-all` (bootstrap). The human dialog is the trust anchor.
+
+Not covered:
+
+- Claude Code sessions: no Pi extension runs there, so `~/.claude/skills` symlinks stay unaudited.
+- Bash env-var or `cd`-chain indirection (`X=.pi/skills/b; cat $X/SKILL.md`): the token check misses it; the `read` tool still blocks the file.
+- `npx skills add` typed by a human in a terminal: outside Pi; its result is blocked at load time only.
+- The Linux nono deny for the ledger is unverified; the macOS rule is checked.
+- The in-session audit can be prompt-injected into a fake verdict; the dialog (verdict, tree hash, flagged scripts, source) is the control.
 
 ## Not covered here
 
@@ -395,4 +418,7 @@ Each behavior above is pinned by a test. Change a guard only together with its t
 - `test/degenerate-output.test.ts`
 - `test/sandbox-bash.integration.test.ts` (real `nono`; skips with `SKIPPED:` when `nono` is missing or it runs inside the sandbox)
 - `test/nono-profile.test.ts`
+- `test/skill-audit-gate.test.ts`
+- `test/skill-import.test.ts`
+- `test/agent-skills-preload.test.ts`
 - `test/docker-policy.test.ts`
