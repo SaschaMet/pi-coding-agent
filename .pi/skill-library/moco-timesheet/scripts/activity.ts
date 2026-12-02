@@ -30,6 +30,8 @@ export interface ProjectEntry {
 	meetingTask?: string;
 	folders: string[];
 	keywords: string[];
+	// Work rows of this project are billed from ticket estimates, never from measured time.
+	estimateRule?: boolean;
 }
 
 // A whole-title rule for a meeting keywords cannot place: it books to one configured project, or is skipped.
@@ -55,6 +57,9 @@ export interface DayRow {
 	kind: "work" | "meeting";
 	// meetingTask for a meeting row when the project has one, else the normal task.
 	task: string;
+	// Work rows only: the ticket keys found in that day's event notes, with the event count per key.
+	// Key "" counts the events that carry no key.
+	items?: { key: string; events: number }[];
 }
 
 export interface Meeting {
@@ -143,12 +148,14 @@ export function parseConfig(text: string, home: string): ProjectMap {
 		const keywords = stringList(raw.keywords, `${label}.keywords`, false);
 		// An internal project has no code folder and is reached by meeting keywords alone; with neither it can never match.
 		if (folders.length === 0 && keywords.length === 0) throw new Error(`${label} needs folders or keywords`);
+		if (raw.estimateRule !== undefined && typeof raw.estimateRule !== "boolean") throw new Error(`${label}.estimateRule must be true or false`);
 		return {
 			project: raw.project.trim(),
 			task: raw.task.trim(),
 			meetingTask: raw.meetingTask?.trim(),
 			folders,
 			keywords,
+			...(raw.estimateRule === true ? { estimateRule: true } : {}),
 		};
 	});
 	return { gitEmails: stringList(data.gitEmails, "gitEmails", false), projects, meetingRules: parseMeetingRules(data.meetingRules, projects) };
@@ -402,6 +409,23 @@ function agentOnly(events: ActivityEvent[]): Map<string, number> {
 	return longest;
 }
 
+const TICKET_KEY = /\b[A-Z][A-Z0-9]*-\d+\b/g;
+
+// Word boundaries, so "xSHOP-5" and "SHOP-41a" are not keys. A false positive such as "UTF-8" is still returned:
+// the estimates file answers it with null instead of the script guessing.
+export function ticketKeys(text: string): string[] {
+	return [...new Set(text.match(TICKET_KEY) ?? [])];
+}
+
+function ticketItems(events: ActivityEvent[]): { key: string; events: number }[] {
+	const counts = new Map<string, number>();
+	for (const e of [...events].sort((a, b) => a.at - b.at)) {
+		const keys = e.note === undefined ? [] : ticketKeys(e.note);
+		for (const key of keys.length > 0 ? keys : [""]) counts.set(key, (counts.get(key) ?? 0) + 1);
+	}
+	return [...counts].map(([key, n]) => ({ key, events: n }));
+}
+
 function describe(events: ActivityEvent[]): string {
 	return joinTitles([...events].sort((a, b) => a.at - b.at).flatMap((e) => (e.note === undefined ? [] : [e.note])));
 }
@@ -632,15 +656,17 @@ export function buildDays(input: BuildInput): DayReport {
 		const work = workMs(spans.get(party)!);
 		for (const day of [...work.keys()].filter(inRange)) {
 			const rawMinutes = (work.get(day) ?? 0) / 60_000;
+			const dayEvents = events.filter((e) => dayKey(e.at) === day);
 			const row: DayRow = {
 				date: day,
 				entry: map.projects[party],
 				rawMinutes,
 				bookedMinutes: roundMinutes(rawMinutes),
-				description: describe(events.filter((e) => dayKey(e.at) === day)),
+				description: describe(dayEvents),
 				agentOnlyMinutes: (flags.get(day) ?? 0) / 60_000,
 				kind: "work",
 				task: map.projects[party].task,
+				items: ticketItems(dayEvents),
 			};
 			if (row.bookedMinutes > 0) rows.push(row);
 			else if (rawMinutes > 0) dropped.push(row);
@@ -662,4 +688,163 @@ export function buildDays(input: BuildInput): DayReport {
 	});
 	unmapped.sort((a, b) => b.minutes - a.minutes || a.cwd.localeCompare(b.cwd));
 	return { rows, dropped, unmapped, cuts, unassigned };
+}
+
+// What JIRA says one ticket is worth. seconds null = JIRA has no estimate; the reason keeps that answer visible.
+export interface TicketEstimate {
+	ticket: string;
+	seconds: number | null;
+	reason?: string;
+}
+
+const ESTIMATE_KEYS = new Set(["ticket", "seconds", "reason"]);
+const TICKET_ONLY = /^[A-Z][A-Z0-9]*-\d+$/;
+
+// Strict on purpose: a typo in a legal value must stop the run, not book something else.
+export function parseEstimates(text: string): TicketEstimate[] {
+	let data: unknown;
+	try {
+		data = JSON.parse(text);
+	} catch {
+		throw new Error("not valid JSON");
+	}
+	if (!Array.isArray(data)) throw new Error("must be a JSON list of estimates");
+	const seen = new Set<string>();
+	return data.map((raw: unknown, i): TicketEstimate => {
+		const label = `estimate ${i + 1}`;
+		if (!isObject(raw)) throw new Error(`${label} must be an object`);
+		const unknown = Object.keys(raw).filter((k) => !ESTIMATE_KEYS.has(k));
+		if (unknown.length > 0) throw new Error(`${label} has unknown keys: ${unknown.join(", ")}`);
+		const { ticket, seconds, reason } = raw;
+		if (typeof ticket !== "string" || !TICKET_ONLY.test(ticket)) throw new Error(`${label}: ticket must look like SHOP-411`);
+		if (seen.has(ticket)) throw new Error(`${label}: ticket ${ticket} appears twice`);
+		seen.add(ticket);
+		if (seconds === null) {
+			if (!isText(reason)) throw new Error(`${label}: reason is required when seconds is null`);
+			return { ticket, seconds: null, reason: reason.trim() };
+		}
+		if (typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds <= 0) {
+			throw new Error(`${label}: seconds must be a whole number above 0, or null with a reason`);
+		}
+		if (reason !== undefined) throw new Error(`${label}: reason is only allowed when seconds is null`);
+		return { ticket, seconds };
+	});
+}
+
+export interface EstimateShare {
+	ticket: string;
+	minutes: number;
+	estimateMinutes: number;
+	// Held days this run splits the ticket over.
+	days: number;
+}
+
+export interface EstimateApplied {
+	row: DayRow;
+	// Log time the estimate replaced.
+	measuredMinutes: number;
+	over: boolean;
+	shares: EstimateShare[];
+}
+
+export interface EstimateResult {
+	rows: DayRow[];
+	revived: DayRow[];
+	applied: EstimateApplied[];
+	noEstimate: { ticket: string; reason: string }[];
+	previous: { ticket: string; seconds: number; dates: string[] }[];
+	unused: TicketEstimate[];
+	// Measured time of a day whose estimate shares were booked instead; listed for the user, never booked.
+	unticketed: { row: DayRow; minutes: number }[];
+}
+
+const SHARE_STEP = 15;
+
+// Keys go in front and are never cut; the title gives way to the cap.
+function withKeys(description: string, keys: string[]): string {
+	const fresh = keys.filter((k) => !description.startsWith(`${k}:`));
+	if (fresh.length === 0) return description;
+	const prefix = fresh.join(", ");
+	const room = DESCRIPTION_MAX - prefix.length - 2;
+	const body = room > 0 ? description.slice(0, room).trimEnd() : "";
+	return body === "" ? prefix : `${prefix}: ${body}`;
+}
+
+// Rows are the work rows of an estimateRule project. A ticket's estimate is its whole booking: shared over the held
+// days it appears on, so the total is exact however often it was worked. Days with an estimated ticket book the
+// shares only; the rest of their measured time is listed, not booked, because one log event carries a title for
+// every message and counting it again would bill the same work twice.
+export function applyEstimates(rows: DayRow[], dropped: DayRow[], estimates: TicketEstimate[], earlierBooked: Map<string, string[]>): EstimateResult {
+	const byTicket = new Map(estimates.map((e) => [e.ticket, e]));
+	const keysOf = (r: DayRow) => (r.items ?? []).map((i) => i.key).filter((k) => k !== "");
+	const missing = [...new Set([...rows, ...dropped].flatMap(keysOf))].filter((k) => !byTicket.has(k));
+	if (missing.length > 0) throw new Error(`no estimate for ${missing.join(", ")}`);
+	const estimated = (key: string) => byTicket.get(key)?.seconds != null;
+	const minutesOf = (key: string) => Math.round((byTicket.get(key)?.seconds ?? 0) / 60);
+
+	// A dropped row that carries an estimated key comes back: its ticket must not end up unbilled.
+	const revived = dropped.filter((r) => keysOf(r).some(estimated));
+	const days = [...rows, ...revived].sort((a, b) => a.date.localeCompare(b.date));
+
+	// A ticket with an earlier own entry is billed already: its days stay in the set but receive no share.
+	const owed = new Map<string, number[]>();
+	days.forEach((row, i) => {
+		for (const key of keysOf(row)) {
+			if (!estimated(key) || earlierBooked.has(key)) continue;
+			owed.set(key, [...(owed.get(key) ?? []), i]);
+		}
+	});
+	const given = new Map<string, number>();
+	for (const [ticket, at] of owed) {
+		const total = minutesOf(ticket);
+		// A share that divides evenly stays exact; otherwise 15-minute shares and the last day takes what is left.
+		const each = total % at.length === 0 ? total / at.length : Math.ceil(total / at.length / SHARE_STEP) * SHARE_STEP;
+		let left = total;
+		at.forEach((rowIndex, n) => {
+			const minutes = n === at.length - 1 ? left : Math.min(each, left);
+			given.set(`${rowIndex}|${ticket}`, minutes);
+			left -= minutes;
+		});
+	}
+
+	const out: DayRow[] = [];
+	const applied: EstimateApplied[] = [];
+	const unticketed: { row: DayRow; minutes: number }[] = [];
+	days.forEach((row, i) => {
+		const items = row.items ?? [];
+		if (!items.some((it) => it.key !== "" && estimated(it.key))) {
+			out.push(row);
+			return;
+		}
+		const shares = items.flatMap((it): EstimateShare[] =>
+			owed.get(it.key)?.includes(i) ? [{ ticket: it.key, minutes: given.get(`${i}|${it.key}`) ?? 0, estimateMinutes: minutesOf(it.key), days: owed.get(it.key)!.length }] : [],
+		);
+		const total = items.reduce((sum, it) => sum + it.events, 0);
+		const loose = items.filter((it) => it.key === "" || !estimated(it.key)).reduce((sum, it) => sum + it.events, 0);
+		const looseMinutes = total > 0 ? (row.rawMinutes * loose) / total : 0;
+		if (Math.round(looseMinutes) > 0) unticketed.push({ row, minutes: looseMinutes });
+		const booked = shares.reduce((sum, s) => sum + s.minutes, 0);
+		if (booked === 0) return;
+		const next: DayRow = { ...row, bookedMinutes: booked, description: withKeys(row.description, shares.filter((s) => s.minutes > 0).map((s) => s.ticket)) };
+		const measuredMinutes = Math.round(row.rawMinutes);
+		out.push(next);
+		applied.push({ row: next, measuredMinutes, over: booked > measuredMinutes, shares });
+	});
+
+	const held = new Set(rows.flatMap(keysOf));
+	const seen = new Set([...held, ...dropped.flatMap(keysOf)]);
+	const inDays = new Set(days.flatMap(keysOf));
+	return {
+		rows: out,
+		revived,
+		applied,
+		noEstimate: estimates.flatMap((e) => (e.seconds === null && held.has(e.ticket) ? [{ ticket: e.ticket, reason: e.reason ?? "" }] : [])),
+		previous: estimates.flatMap((e) =>
+			e.seconds !== null && inDays.has(e.ticket) && earlierBooked.has(e.ticket)
+				? [{ ticket: e.ticket, seconds: e.seconds, dates: [...earlierBooked.get(e.ticket)!].sort() }]
+				: [],
+		),
+		unused: estimates.filter((e) => !seen.has(e.ticket)),
+		unticketed,
+	};
 }

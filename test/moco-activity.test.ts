@@ -1,6 +1,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { run, type Deps } from "../.pi/skill-library/moco-timesheet/scripts/moco.ts";
+import {
+	applyEstimates,
+	buildDays,
+	parseConfig as parseProjectConfig,
+	parseEstimates,
+	ticketKeys,
+	type ActivityEvent,
+	type DayRow,
+	type ProjectEntry,
+	type TicketEstimate,
+} from "../.pi/skill-library/moco-timesheet/scripts/activity.ts";
 
 // Day arithmetic is local-time by contract; pin the zone so results never depend on the machine.
 process.env.TZ = "Europe/Berlin";
@@ -1224,6 +1235,459 @@ describe("suggest: batches of at most 20 rows", () => {
 		const t = setup({ sessions: [pi("a", piSession(A, [at("09:00"), at("09:15"), at("09:30")]))], files: { [`${OUT}.2.json`]: "[]" } });
 		expect(await t.suggest()).toBe(0);
 		expect(t.writes.map((w) => w.path)).toEqual([`${OUT}.1.json`]);
+	});
+});
+
+describe("estimate rule: ticket keys, config flag, estimates file", () => {
+	it("extracts keys on word boundaries, once each, in order of appearance", () => {
+		expect(ticketKeys("SHOP-411: fix, see PLATSVC-29 and xSHOP-5, SHOP-411 again, SHOP-41a, shop-7")).toEqual(["SHOP-411", "PLATSVC-29"]);
+		expect(ticketKeys("no key here")).toEqual([]);
+		// A false positive is still a key: the estimates file answers it with null.
+		expect(ticketKeys("UTF-8 handling")).toEqual(["UTF-8"]);
+	});
+
+	it("parseConfig accepts estimateRule: true and rejects other values", () => {
+		const entry = (extra: object) => JSON.stringify({ projects: [{ project: "GE", task: "Dev", folders: ["/h/ge"], ...extra }] });
+		expect(parseProjectConfig(entry({ estimateRule: true }), "/h").projects[0].estimateRule).toBe(true);
+		expect(parseProjectConfig(entry({}), "/h").projects[0].estimateRule).toBeUndefined();
+		expect(() => parseProjectConfig(entry({ estimateRule: "yes" }), "/h")).toThrow(/estimateRule/);
+	});
+
+	it("buildDays stores the keys of a day's event notes with event counts, key '' for no key", () => {
+		const map = parseProjectConfig(JSON.stringify({ projects: [{ project: "GE", task: "Dev", folders: ["/h/ge"] }] }), "/h");
+		const ev = (hm: string, note?: string): ActivityEvent => ({ at: localMs(at(hm)), cwd: "/h/ge/shop", source: "git", prompt: false, ...(note === undefined ? {} : { note }) });
+		const report = buildDays({
+			events: [ev("09:00", "SHOP-411: add class"), ev("09:10", "SHOP-411: add class"), ev("09:20", "tidy up"), ev("09:30", "SHOP-390, UTF-8 fix"), ev("09:40")],
+			map,
+			from: D,
+			to: D,
+		});
+		expect(report.rows[0].items).toEqual([
+			{ key: "SHOP-411", events: 2 },
+			{ key: "", events: 2 },
+			{ key: "SHOP-390", events: 1 },
+			{ key: "UTF-8", events: 1 },
+		]);
+	});
+
+	it("parseEstimates accepts seconds, and null with a reason", () => {
+		expect(parseEstimates(JSON.stringify([{ ticket: "SHOP-411", seconds: 14400 }, { ticket: "UTF-8", seconds: null, reason: "not a JIRA ticket" }]))).toEqual([
+			{ ticket: "SHOP-411", seconds: 14400 },
+			{ ticket: "UTF-8", seconds: null, reason: "not a JIRA ticket" },
+		]);
+	});
+
+	it.each([
+		["not JSON", "nope", /JSON/],
+		["not a list", "{}", /list/],
+		["an unknown key", JSON.stringify([{ ticket: "SHOP-1", seconds: 60, project: "GE" }]), /estimate 1.*project/],
+		["a malformed ticket", JSON.stringify([{ ticket: "shop-1", seconds: 60 }]), /estimate 1.*ticket/],
+		["zero seconds", JSON.stringify([{ ticket: "SHOP-1", seconds: 0 }]), /estimate 1.*seconds/],
+		["fractional seconds", JSON.stringify([{ ticket: "SHOP-1", seconds: 1.5 }]), /estimate 1.*seconds/],
+		["a text duration", JSON.stringify([{ ticket: "SHOP-1", seconds: "4h" }]), /estimate 1.*seconds/],
+		["missing seconds", JSON.stringify([{ ticket: "SHOP-1" }]), /estimate 1.*seconds/],
+		["null without reason", JSON.stringify([{ ticket: "SHOP-1", seconds: null }]), /estimate 1.*reason/],
+		["a reason next to seconds", JSON.stringify([{ ticket: "SHOP-1", seconds: 60, reason: "x" }]), /estimate 1.*reason/],
+		["a duplicate ticket", JSON.stringify([{ ticket: "SHOP-1", seconds: 60 }, { ticket: "SHOP-1", seconds: 120 }]), /estimate 2.*SHOP-1/],
+	])("parseEstimates rejects %s, naming the row", (_label, text, why) => {
+		expect(() => parseEstimates(text)).toThrow(why);
+	});
+});
+
+describe("estimate rule: applyEstimates", () => {
+	const GE: ProjectEntry = { project: "Grüne Erde", task: "Development", folders: [], keywords: [], estimateRule: true };
+	const row = (date: string, rawMinutes: number, items: { key: string; events: number }[], description = ""): DayRow => ({
+		date,
+		entry: GE,
+		rawMinutes,
+		bookedMinutes: Math.round(rawMinutes / 30) * 30,
+		description,
+		agentOnlyMinutes: 0,
+		kind: "work",
+		task: "Development",
+		items,
+	});
+	const est = (ticket: string, seconds: number | null, reason?: string): TicketEstimate => ({ ticket, seconds, ...(reason === undefined ? {} : { reason }) });
+	const none = new Map<string, string[]>();
+	const booked = (rows: DayRow[]) => rows.map((r) => r.bookedMinutes);
+
+	it("[AC2] books the estimate instead of the measured time and records what it replaced", () => {
+		const res = applyEstimates([row(D, 180, [{ key: "SHOP-411", events: 12 }], "add class")], [], [est("SHOP-411", 14400)], none);
+		expect(booked(res.rows)).toEqual([240]);
+		expect(res.applied).toHaveLength(1);
+		expect(res.applied[0]).toMatchObject({ measuredMinutes: 180, over: true });
+		expect(res.applied[0].shares).toEqual([{ ticket: "SHOP-411", minutes: 240, estimateMinutes: 240, days: 1 }]);
+	});
+
+	it("rounds seconds to the nearest minute", () => {
+		expect(booked(applyEstimates([row(D, 60, [{ key: "SHOP-1", events: 1 }])], [], [est("SHOP-1", 5429)], none).rows)).toEqual([90]);
+		expect(booked(applyEstimates([row(D, 60, [{ key: "SHOP-1", events: 1 }])], [], [est("SHOP-1", 5431)], none).rows)).toEqual([91]);
+	});
+
+	it("[AC3] splits an even estimate evenly over the days", () => {
+		const days = ["2026-11-02", "2026-11-03", "2026-11-04"].map((d) => row(d, 60, [{ key: "SHOP-411", events: 4 }]));
+		expect(booked(applyEstimates(days, [], [est("SHOP-411", 18000)], none).rows)).toEqual([100, 100, 100]);
+	});
+
+	it("[AC3] gives 15-minute shares and lets the last day carry the remainder, total exact", () => {
+		const days = ["2026-11-02", "2026-11-03", "2026-11-04"].map((d) => row(d, 60, [{ key: "SHOP-411", events: 4 }]));
+		const got = booked(applyEstimates(days, [], [est("SHOP-411", 17400)], none).rows);
+		expect(got).toEqual([105, 105, 80]);
+		expect(got.reduce((a, b) => a + b, 0)).toBe(290);
+	});
+
+	it("never hands out more than the estimate when shares round up", () => {
+		const days = Array.from({ length: 7 }, (_, i) => row(`2026-11-0${i + 1}`, 60, [{ key: "SHOP-1", events: 1 }]));
+		const res = applyEstimates(days, [], [est("SHOP-1", 3600)], none);
+		const got = booked(res.rows);
+		expect(got.every((m) => m >= 0)).toBe(true);
+		expect(got.reduce((a, b) => a + b, 0)).toBe(60);
+	});
+
+	it("[AC3] splits each ticket on its own days; a day with two tickets books both shares", () => {
+		const rows = [
+			row("2026-11-02", 60, [{ key: "SHOP-1", events: 2 }, { key: "SHOP-2", events: 2 }], "a, b"),
+			row("2026-11-03", 60, [{ key: "SHOP-2", events: 2 }], "b"),
+		];
+		const res = applyEstimates(rows, [], [est("SHOP-1", 3600), est("SHOP-2", 7200)], none);
+		// SHOP-1: 60 on one day. SHOP-2: 120 over two days = 60 + 60.
+		expect(booked(res.rows)).toEqual([120, 60]);
+		expect(res.applied[0].shares.map((s) => s.ticket)).toEqual(["SHOP-1", "SHOP-2"]);
+	});
+
+	it("[AC4] books only the estimate on a mixed day and lists the unticketed measured time", () => {
+		const res = applyEstimates([row(D, 120, [{ key: "SHOP-411", events: 6 }, { key: "", events: 6 }])], [], [est("SHOP-411", 7200)], none);
+		expect(booked(res.rows)).toEqual([120]);
+		expect(res.unticketed).toHaveLength(1);
+		expect(res.unticketed[0]).toMatchObject({ minutes: 60 });
+		expect(res.unticketed[0].row.date).toBe(D);
+	});
+
+	it("[AC5] a null estimate leaves measured time as it was and is listed with its reason", () => {
+		const original = row(D, 95, [{ key: "UTF-8", events: 3 }], "encoding");
+		const res = applyEstimates([original], [], [est("UTF-8", null, "not a JIRA ticket")], none);
+		expect(res.rows).toEqual([original]);
+		expect(res.applied).toEqual([]);
+		expect(res.noEstimate).toEqual([{ ticket: "UTF-8", reason: "not a JIRA ticket" }]);
+		expect(res.unticketed).toEqual([]);
+	});
+
+	it("[AC5] a null key does not turn a day with an estimated ticket into measured time", () => {
+		const res = applyEstimates([row(D, 120, [{ key: "SHOP-411", events: 3 }, { key: "UTF-8", events: 3 }])], [], [est("SHOP-411", 3600), est("UTF-8", null, "n/a")], none);
+		expect(booked(res.rows)).toEqual([60]);
+		expect(res.unticketed[0].minutes).toBe(60);
+	});
+
+	it("leaves a day without any ticket key as measured time", () => {
+		const original = row(D, 95, [{ key: "", events: 5 }]);
+		expect(applyEstimates([original], [], [est("SHOP-1", 3600)], none).rows).toEqual([original]);
+	});
+
+	it("[AC9] gives an already billed ticket no new share and lists it with the earlier dates", () => {
+		const earlier = new Map([["SHOP-411", ["2026-10-20", "2026-10-02"]]]);
+		const res = applyEstimates([row(D, 90, [{ key: "SHOP-411", events: 5 }])], [], [est("SHOP-411", 14400)], earlier);
+		expect(res.rows).toEqual([]);
+		expect(res.previous).toEqual([{ ticket: "SHOP-411", seconds: 14400, dates: ["2026-10-02", "2026-10-20"] }]);
+		// Its events are billed work, not "unticketed" time.
+		expect(res.unticketed).toEqual([]);
+	});
+
+	it("[AC9] a billed ticket next to a new one: only the new one books", () => {
+		const earlier = new Map([["SHOP-411", ["2026-10-20"]]]);
+		const res = applyEstimates([row(D, 90, [{ key: "SHOP-411", events: 3 }, { key: "SHOP-390", events: 3 }], "x")], [], [est("SHOP-411", 14400), est("SHOP-390", 3600)], earlier);
+		expect(booked(res.rows)).toEqual([60]);
+		expect(res.rows[0].description).toBe("SHOP-390: x");
+	});
+
+	it("[AC10] revives a dropped row that carries an estimated key", () => {
+		const dropped = row(D, 10, [{ key: "SHOP-411", events: 2 }], "tiny");
+		const res = applyEstimates([], [dropped], [est("SHOP-411", 3600)], none);
+		expect(booked(res.rows)).toEqual([60]);
+		expect(res.revived).toEqual([dropped]);
+	});
+
+	it("[AC10] keeps a dropped row without an estimated key dropped", () => {
+		const keyless = row(D, 10, [{ key: "", events: 2 }]);
+		const nulled = row("2026-11-11", 10, [{ key: "UTF-8", events: 2 }]);
+		const res = applyEstimates([], [keyless, nulled], [est("UTF-8", null, "n/a")], none);
+		expect(res.rows).toEqual([]);
+		expect(res.revived).toEqual([]);
+	});
+
+	it("[AC8] lists an estimate whose ticket is in no held row as unused", () => {
+		const res = applyEstimates([row(D, 60, [{ key: "SHOP-1", events: 1 }])], [], [est("SHOP-1", 3600), est("SHOP-9", 7200)], none);
+		expect(res.unused).toEqual([est("SHOP-9", 7200)]);
+		expect(booked(res.rows)).toEqual([60]);
+	});
+
+	it("refuses a held key that the estimates do not cover", () => {
+		expect(() => applyEstimates([row(D, 60, [{ key: "SHOP-1", events: 1 }])], [], [], none)).toThrow(/SHOP-1/);
+	});
+
+	it("[AC6] prefixes the estimated keys in order of appearance, inside the 250-character cap", () => {
+		const items = [{ key: "SHOP-411", events: 1 }, { key: "", events: 1 }, { key: "SHOP-390", events: 1 }];
+		const res = applyEstimates([row(D, 60, items, "add class, tidy up")], [], [est("SHOP-411", 3600), est("SHOP-390", 3600)], none);
+		expect(res.rows[0].description).toBe("SHOP-411, SHOP-390: add class, tidy up");
+		const long = applyEstimates([row(D, 60, items, "x".repeat(250))], [], [est("SHOP-411", 3600), est("SHOP-390", 3600)], none).rows[0].description;
+		expect(long.length).toBeLessThanOrEqual(250);
+		expect(long.startsWith("SHOP-411, SHOP-390: x")).toBe(true);
+	});
+
+	it("[AC6] writes bare keys for an empty description, and never cuts a key", () => {
+		const keys = Array.from({ length: 30 }, (_, i) => `SHOP-${1000 + i}`);
+		const items = keys.map((key) => ({ key, events: 1 }));
+		const res = applyEstimates([row(D, 60, items, "some title")], [], keys.map((k) => est(k, 3600)), none);
+		for (const k of keys) expect(res.rows[0].description).toContain(k);
+		expect(res.rows[0].description.startsWith(keys.join(", "))).toBe(true);
+		expect(applyEstimates([row(D, 60, [{ key: "SHOP-1", events: 1 }], "")], [], [est("SHOP-1", 3600)], none).rows[0].description).toBe("SHOP-1");
+	});
+
+	it("[AC6] does not prefix a key that a title already starts with", () => {
+		const res = applyEstimates([row(D, 60, [{ key: "SHOP-411", events: 1 }], "SHOP-411: add class")], [], [est("SHOP-411", 3600)], none);
+		expect(res.rows[0].description).toBe("SHOP-411: add class");
+	});
+
+	it("[AC11] marks only rows booking more than measured", () => {
+		const rows = [row("2026-11-02", 30, [{ key: "SHOP-1", events: 1 }]), row("2026-11-03", 300, [{ key: "SHOP-2", events: 1 }])];
+		const res = applyEstimates(rows, [], [est("SHOP-1", 7200), est("SHOP-2", 3600)], none);
+		expect(res.applied.map((a) => a.over)).toEqual([true, false]);
+	});
+});
+
+describe("suggest: estimate rule", () => {
+	const EST = "/e/estimates.json";
+	const FLAGGED = { ...CONFIG, projects: [{ ...CONFIG.projects[0], estimateRule: true }, CONFIG.projects[1]] };
+	const estimates = (list: unknown[]) => ({ [EST]: JSON.stringify(list) });
+	const withEstimates = (t: ReturnType<typeof setup>, from = D, to = D) => t.suggestWith(["--from", from, "--to", to, "--estimates", EST]);
+	const HELD = "Held back (estimate rule, no --estimates yet):";
+	const hour = (day: string, title: string, name = day) => pi(name, piSession(A, everyFifteen("09:00", "10:00", day), { title }));
+
+	it("holds back flagged work rows without --estimates, lists their keys, and books everything else as today", async () => {
+		const t = setup({
+			config: FLAGGED,
+			sessions: [pi("a", piSession(A, everyFifteen("14:00", "15:00"), { title: "SHOP-411: add class" })), pi("b", piSession(B, everyFifteen("14:00", "15:00"), { title: "plain support" }))],
+			meetings: [{ date: D, start: "10:00", end: "11:00", title: "Relaunch Sync" }],
+		});
+		expect(await t.suggest()).toBe(0);
+		// The flagged work row is not written; its meeting and the other project are.
+		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 60`, `${D} Website Support 60`]);
+		expect(t.rows().find((r) => r.project === "Website Relaunch")?.description).toBe("Relaunch Sync");
+		expect(t.stdout()).toContain(HELD);
+		expect(t.stdout()).toContain(`${HELD}\n  ${D}  Website Relaunch  SHOP-411\n`);
+	});
+
+	it("holds back a flagged work row without keys too, and names it as having none", async () => {
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "tidy up")] });
+		expect(await t.suggest()).toBe(0);
+		expect(t.rows()).toEqual([]);
+		expect(t.stdout()).toContain(`${D}  Website Relaunch  no ticket keys`);
+	});
+
+	it("holds back a dropped flagged row that carries a key, so its ticket is covered", async () => {
+		const t = setup({ config: FLAGGED, sessions: [pi("a", piSession(A, [at("09:00"), at("09:05")], { title: "SHOP-411: tiny" }))] });
+		expect(await t.suggest()).toBe(0);
+		expect(t.stdout()).toContain(`${HELD}\n  ${D}  Website Relaunch  SHOP-411`);
+		expect(t.stdout()).not.toContain("Left out");
+	});
+
+	it("leaves an unflagged project alone and lists its keys under Tickets", async () => {
+		const t = setup({ sessions: [hour(D, "SHOP-1: fix cart")] });
+		expect(await t.suggest()).toBe(0);
+		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 60`]);
+		expect(t.stdout()).not.toContain(HELD);
+		expect(t.stdout()).toMatch(new RegExp(`Tickets \\(from commits and session titles\\):\\n  ${D}  Website Relaunch  SHOP-1`));
+	});
+
+	it("books the estimate instead of the measured time and states what it replaced", async () => {
+		const t = setup({
+			config: FLAGGED,
+			sessions: [pi("a", piSession(A, everyFifteen("09:00", "12:00"), { title: "SHOP-411: add class" }))],
+			files: estimates([{ ticket: "SHOP-411", seconds: 14400 }]),
+		});
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows()).toEqual([{ date: D, project: "Website Relaunch", task: "Development", hours: "4:00", description: "SHOP-411: add class" }]);
+		expect(t.stdout()).toMatch(/Estimate rule applied[^\n]*\n  2026-11-10  Website Relaunch  booked 4:00  SHOP-411 4:00 of 4:00 over 1 day  measured replaced 180 min  over measured/);
+		expect(t.stdout()).not.toContain(HELD);
+	});
+
+	it("prefixes the keys in front of the description", async () => {
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "fix SHOP-411 cart")], files: estimates([{ ticket: "SHOP-411", seconds: 3600 }]) });
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows()[0].description).toBe("SHOP-411: fix SHOP-411 cart");
+	});
+
+	it.each([
+		[18000, ["1:40", "1:40", "1:40"]],
+		[17400, ["1:45", "1:45", "1:20"]],
+	])("splits an estimate of %i s over the three held days", async (seconds, hours) => {
+		const days = ["2026-11-02", "2026-11-03", "2026-11-04"];
+		const t = setup({ config: FLAGGED, sessions: days.map((d) => hour(d, "SHOP-411: add class")), files: estimates([{ ticket: "SHOP-411", seconds }]) });
+		expect(await withEstimates(t, days[0], days[2])).toBe(0);
+		expect(t.rows().map((r) => r.hours)).toEqual(hours);
+		expect(t.stdout()).toContain("over 3 days");
+	});
+
+	it("exits 1 and writes nothing when a key on a held row is missing from the file", async () => {
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "SHOP-411 and SHOP-390")], files: estimates([{ ticket: "SHOP-411", seconds: 3600 }]) });
+		expect(await withEstimates(t)).toBe(1);
+		expect(t.stderr()).toContain("SHOP-390");
+		expect(t.stderr()).not.toContain("SHOP-411");
+		expect(t.writes).toEqual([]);
+	});
+
+	it("also requires the keys of a dropped held row", async () => {
+		const t = setup({ config: FLAGGED, sessions: [pi("a", piSession(A, [at("09:00"), at("09:05")], { title: "SHOP-77: tiny" }))], files: estimates([]) });
+		expect(await withEstimates(t)).toBe(1);
+		expect(t.stderr()).toContain("SHOP-77");
+		expect(t.writes).toEqual([]);
+	});
+
+	it.each([
+		["not JSON", "nope", /JSON/],
+		["an unknown key", JSON.stringify([{ ticket: "SHOP-1", seconds: 60, project: "GE" }]), /estimate 1.*project/],
+		["null without a reason", JSON.stringify([{ ticket: "SHOP-1", seconds: null }]), /estimate 1.*reason/],
+	])("rejects an estimates file that is %s before any request", async (_label, text, why) => {
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "SHOP-1: x")], files: { [EST]: text } });
+		expect(await withEstimates(t)).toBe(1);
+		expect(t.stderr()).toContain(EST);
+		expect(t.stderr()).toMatch(why);
+		expect(t.calls).toEqual([]);
+		expect(t.writes).toEqual([]);
+	});
+
+	it("rejects an estimates file that cannot be read before any request", async () => {
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "SHOP-1: x")] });
+		expect(await withEstimates(t)).toBe(1);
+		expect(t.stderr()).toContain(EST);
+		expect(t.calls).toEqual([]);
+	});
+
+	it("gives a ticket with an earlier own entry no new share and lists it", async () => {
+		const earlier = { ...own(7, "2026-10-20", 100, 60), description: "SHOP-411: first part" };
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "SHOP-411: more")], existing: [earlier], files: estimates([{ ticket: "SHOP-411", seconds: 14400 }]) });
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows()).toEqual([]);
+		expect(t.stdout()).toMatch(/Previously booked \(no new share\):\n  SHOP-411  estimate 4:00  booked on 2026-10-20/);
+		expect(t.stdout()).not.toContain("Unticketed");
+		// One read of the user's own entries of the flagged project, a year back.
+		const reads = t.calls.filter((c) => c.path === "/api/v1/activities" && c.params.get("project_id") !== null);
+		expect(reads).toHaveLength(1);
+		expect(reads[0].params.get("project_id")).toBe("100");
+		expect(reads[0].params.get("user_id")).toBe("42");
+		expect(reads[0].params.get("from")).toBe("2025-11-19");
+		expect(reads[0].params.get("to")).toBe("2026-11-19");
+	});
+
+	it("does not let another project's entry or a word-boundary near miss spend an estimate", async () => {
+		const near = { ...own(7, "2026-10-20", 100, 60), description: "xSHOP-411 and SHOP-4110" };
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "SHOP-411: more")], existing: [near], files: estimates([{ ticket: "SHOP-411", seconds: 3600 }]) });
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows().map((r) => r.hours)).toEqual(["1:00"]);
+		expect(t.stdout()).not.toContain("Previously booked");
+	});
+
+	it("reads the year back only with --estimates, only for flagged projects, and only when rows are held", async () => {
+		const yearReads = (t: ReturnType<typeof setup>) => t.calls.filter((c) => c.params.get("project_id") !== null);
+		const plain = setup({ config: FLAGGED, sessions: [hour(D, "SHOP-411: x")] });
+		expect(await plain.suggest()).toBe(0);
+		expect(yearReads(plain)).toEqual([]);
+		const unflagged = setup({ sessions: [hour(D, "SHOP-411: x")], files: estimates([{ ticket: "SHOP-411", seconds: 3600 }]) });
+		expect(await withEstimates(unflagged)).toBe(0);
+		expect(yearReads(unflagged)).toEqual([]);
+		const nothingHeld = setup({ config: FLAGGED, sessions: [], files: estimates([{ ticket: "SHOP-411", seconds: 3600 }]) });
+		expect(await withEstimates(nothingHeld)).toBe(0);
+		expect(yearReads(nothingHeld)).toEqual([]);
+	});
+
+	it("books only the estimate on a mixed day and lists the unticketed measured time", async () => {
+		const t = setup({
+			config: FLAGGED,
+			sessions: [
+				pi("a", piSession(A, everyFifteen("09:00", "10:00"), { title: "SHOP-411: x" })),
+				pi("b", piSession(A, everyFifteen("10:10", "11:10"), { title: "tidy" })),
+			],
+			files: estimates([{ ticket: "SHOP-411", seconds: 7200 }]),
+		});
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows().map((r) => r.hours)).toEqual(["2:00"]);
+		expect(t.stdout()).toContain(`Unticketed time (not booked):\n  ${D}  Website Relaunch  65 min`);
+	});
+
+	it("books measured time for a null estimate and lists it with its reason", async () => {
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "fix UTF-8 handling")], files: estimates([{ ticket: "UTF-8", seconds: null, reason: "not a JIRA ticket" }]) });
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows()).toEqual([{ date: D, project: "Website Relaunch", task: "Development", hours: "1:00", description: "fix UTF-8 handling" }]);
+		expect(t.stdout()).toContain("No estimate (measured time):\n  UTF-8  not a JIRA ticket");
+	});
+
+	it("books flagged rows without any key as measured time when an estimates file is given", async () => {
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "tidy up")], files: estimates([]) });
+		expect(await withEstimates(t)).toBe(0);
+		expect(summary(t.rows())).toEqual([`${D} Website Relaunch 60`]);
+	});
+
+	it("lists an estimate whose ticket is in no held row as unused and changes nothing else", async () => {
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "SHOP-411: x")], files: estimates([{ ticket: "SHOP-411", seconds: 3600 }, { ticket: "SHOP-9", seconds: 7200 }]) });
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows().map((r) => r.hours)).toEqual(["1:00"]);
+		expect(t.stdout()).toContain("Estimates unused (ticket not in logs):\n  SHOP-9  2:00");
+	});
+
+	it("revives a dropped held row with its share, and marks the row", async () => {
+		const t = setup({ config: FLAGGED, sessions: [pi("a", piSession(A, [at("09:00"), at("09:05")], { title: "SHOP-411: tiny" }))], files: estimates([{ ticket: "SHOP-411", seconds: 3600 }]) });
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows().map((r) => r.hours)).toEqual(["1:00"]);
+		expect(t.stdout()).toContain("revived");
+		expect(t.stdout()).not.toContain("Left out");
+	});
+
+	it("keeps a dropped row without an estimated key dropped", async () => {
+		const t = setup({ config: FLAGGED, sessions: [pi("a", piSession(A, [at("09:00"), at("09:05")], { title: "UTF-8 tiny" }))], files: estimates([{ ticket: "UTF-8", seconds: null, reason: "n/a" }]) });
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows()).toEqual([]);
+		expect(t.stdout()).toContain("Left out");
+	});
+
+	it("does not revive a dropped row on a project-day MOCO already has", async () => {
+		const t = setup({
+			config: FLAGGED,
+			sessions: [pi("a", piSession(A, [at("09:00"), at("09:05")], { title: "SHOP-411: tiny" }))],
+			existing: [own(7, D, 100, 60)],
+			files: estimates([{ ticket: "SHOP-411", seconds: 3600 }]),
+		});
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows()).toEqual([]);
+		// Held back is also empty without --estimates: the booked day takes the dropped row out of the rule.
+		const plain = setup({ config: FLAGGED, sessions: [pi("a", piSession(A, [at("09:00"), at("09:05")], { title: "SHOP-411: tiny" }))], existing: [own(7, D, 100, 60)] });
+		expect(await plain.suggest()).toBe(0);
+		expect(plain.stdout()).not.toContain(HELD);
+	});
+
+	it("marks a day over 8:00 across projects and never caps it", async () => {
+		const t = setup({
+			config: FLAGGED,
+			sessions: [hour(D, "SHOP-1: big"), pi("b", piSession(B, everyFifteen("09:00", "13:00"), { title: "support" }))],
+			files: estimates([{ ticket: "SHOP-1", seconds: 18000 }]),
+		});
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.rows().map((r) => r.hours).sort()).toEqual(["4:00", "5:00"]);
+		expect(t.stdout()).toContain(`Days over 8:00 (not capped):\n  ${D}  9:00  day over 8:00`);
+	});
+
+	it("lists the tickets of the written rows, not of held or omitted ones", async () => {
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "SHOP-411, SHOP-390: x")], files: estimates([{ ticket: "SHOP-411", seconds: 3600 }, { ticket: "SHOP-390", seconds: 3600 }]) });
+		expect(await withEstimates(t)).toBe(0);
+		expect(t.stdout()).toContain(`Tickets (from commits and session titles):\n  ${D}  Website Relaunch  SHOP-411, SHOP-390`);
+		const held = setup({ config: FLAGGED, sessions: [hour(D, "SHOP-411: x")] });
+		expect(await held.suggest()).toBe(0);
+		expect(held.stdout()).not.toContain("Tickets (from commits");
+	});
+
+	it("still refuses an existing --out target with estimates", async () => {
+		const t = setup({ config: FLAGGED, sessions: [hour(D, "SHOP-411: x")], files: { ...estimates([{ ticket: "SHOP-411", seconds: 3600 }]), [`${OUT}.1.json`]: "[]" } });
+		expect(await withEstimates(t)).toBe(1);
+		expect(t.stderr()).toContain(`${OUT}.1.json`);
+		expect(t.writes).toEqual([]);
 	});
 });
 
