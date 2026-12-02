@@ -9,6 +9,7 @@ How the quality gates and path guards in `.pi/extensions/` decide. Source of tru
 | `gates.ts` | After each agent run settles (`agent_settled`) | Checks the final message against what actually happened. Shows a UI warning. | Open when git cannot answer |
 | `read-boundary-guard.ts` | Before `read`, `write`, `edit`, `grep`, `find`, `ls` | Blocks paths outside the working directory unless approved or trusted. | Blocked |
 | `write-boundary-guard.ts` | Before `write`, `edit` | Limits writes to the armed spec or plan scope. | Blocked once armed. Open while not armed. |
+| `config-write-guard.ts` | Before `write`, `edit`, `ast_grep_replace` (apply) and `lsp_navigation` rename (apply) | Asks the human before a write to protected config (entries under any `.pi` and under `~/.pi/agent` that later sessions load, execute or route); blocks without a UI. | Blocked |
 | `security-guard.ts` | Before every tool call, and on each prompt (`input`) | Blocks `.env` and credential paths, dangerous shell commands, protected-branch and force pushes, hook bypasses, and secrets in prompts. Shares one policy with the Claude hook and the global git hook. | Blocked, and prompts dropped |
 | `sandbox-bash.ts` | Every `bash` call and every user `!` command | Runs the command inside the nono OS sandbox: limits file reads/writes, env vars and sockets, and checks every `docker` call. | Blocked (bash refuses to run) |
 | `tool-guards.ts` | Before every tool call; records every tool result | Blocks a call that keeps returning the same result, and a `cmux send` whose target pane is not traceable. | Blocked |
@@ -140,6 +141,19 @@ A write to the armed spec that changes its Modify or Forbid lists needs a Yes fr
 - After the write lands, the guard re-arms only if the file on disk matches the approved lists.
 - Notes and status markers in the spec do not trigger this.
 
+## Config write guard (`config-write-guard.ts`)
+
+The bash deny rules cannot reach the `write` and `edit` tools: they run in the Pi process, outside nono. This guard asks the human before a write to protected config lands.
+
+- Protected config: the entries of a `.pi` folder — any `.pi`, at any depth, this repo or another, case-insensitive — and of `~/.pi/agent`: `extensions/`, `nono/`, `security/`, `bin/`, `npm/`, `local-packages/`, `settings.json`, `agents/`, `subagents.json`, `mcp.json`, `mcp-adapter.json`, `models.json`, `model-roles.json`, `patches/`, `headroom/`. Why these: later sessions load, execute or route them (extensions and guards are code; `nono`, `security` and `bin` are sandbox rules; the json files configure tools and model routing). One list (`lib/protected-config.ts`) feeds the Seatbelt rules, this guard and the sync listing, so they cannot drift. Symlinks are resolved before the check, so a link cannot smuggle a target in.
+- Guarded tools: `write` and `edit`; `ast_grep_replace` with `apply: true`; `lsp_navigation` with `operation: "rename"` and `apply: true`. Nested calls (codemode's `tools.write`, any event with a `parentToolCallId`) run the same check. Reads never block. A missing or unresolvable path blocks, and so does an internal error in the guard (fail closed).
+- With a UI the human sees a dialog with three choices: "Allow once" (this call only; the next protected call asks again), "Allow config edits for this session", or "No". No answer within 120 s counts as "No". The session choice covers only the session's own project `.pi` — paths inside the session cwd; `~/.pi/agent` and other repos' `.pi` ask on every call. The flag lives in memory and resets on `session_start`.
+- Without a UI (subagents, print mode) the call is blocked with `NEEDS_HUMAN` in the reason, no dialog. There is no bypass flag or env var.
+- Stacks with the other guards: the read boundary guard blocks `write`/`edit` under `~/.pi` on its own (see Read boundary guard), and a protected edit outside the cwd can draw both prompts (accepted risk).
+- Linux: Landlock cannot deny inside the project folder, so the bash rules do not exist there; this tool guard is the only layer (known gap, accepted).
+
+Rollback: delete `config-write-guard.ts`, then `npm run pi:sync-global`.
+
 ## Security guard (`security-guard.ts`, `.pi/security/`)
 
 One policy for PI, Claude Code, and git on this machine. History, decisions, and verification: [security-guard-history.md](security-guard-history.md).
@@ -183,7 +197,7 @@ The security guard reads command text. Code that the command starts (`node -e`, 
 - Engine: `nono` (>= 0.82.0), found on `PATH` outside every writable folder. macOS: `brew install nono` (Seatbelt). Linux server: the `.deb` from the nono releases (Landlock). Details and updates: [server-procedures.md](server-procedures.md).
 - Profile: `.pi/nono/pi-bash.json`, synced to `~/.pi/agent/nono/`. Each session renders it into `~/.pi/agent/sandbox-run/<pid>-<hex>.json` (plus a rendered docker config) and adds `~/.config/nono/pi-local.json` when present. Sync never touches `sandbox-run/` or `sandbox.json`. A vanished session file blocks bash until restart.
 - Threat model: untrusted code that bash runs. It does not stop a prompt-injected agent (see accepted risks).
-- Scope: synced globally. `PROJECT_ONLY_EXTENSION_FILES` in `scripts/sync-pi-config.ts` is empty, so a push copies `sandbox-bash.ts`, `lib/sandbox-bash.ts`, `nono/`, `bin/docker-guard`, `bin/gh-guard`, `bin/ssh-guard` and `security/` to `~/.pi/agent`. The sync is a human step on the Mac and on the server (`git pull`, then `npm run pi:sync-global -- --dry-run`, review the `Would delete` list, then the real run).
+- Scope: synced globally. `PROJECT_ONLY_EXTENSION_FILES` in `scripts/sync-pi-config.ts` is empty, so a push copies `sandbox-bash.ts`, `lib/sandbox-bash.ts`, `nono/`, `bin/docker-guard`, `bin/gh-guard`, `bin/ssh-guard` and `security/` to `~/.pi/agent`. The sync is a human step on the Mac and on the server (`git pull`, then `npm run pi:sync-global -- --dry-run`, review the `Would delete` list, then the real run). Push and `--dry-run` print a `Protected config changes (<n>)` heading with one line per file before the change summary; review them before they go live.
 - `/sandbox` shows the state, the profile path, the sockets, the project access (`no project access` for an unsafe start folder), whether `pi-local.json` is loaded with its extra paths, the `Git guards:` line (macOS: the agent socket the ssh sandbox got, and the write allowlist as `<n> repos`, `missing` or `invalid`), and the hint `nono why --self --path <path> --op read`. The footer shows `sandbox: …`, `sandbox OFF`, or `bash blocked: nono unavailable`. The extension sets `SANDBOX_RUNTIME=1` in the command env; nono sets `NONO_CAP_FILE`.
 - Fail-safe on a failed load: Pi skips an extension whose load throws. At startup it then exits, but on `/reload` and in subagent sessions it continues with the built-in, unsandboxed `bash`. `sandbox-failsafe.ts` closes that gap: it blocks `bash` calls and user `!` commands ("bash blocked: the sandbox extension did not load; restart pi after fixing the load error") unless `sandbox-bash.ts` answers a ping on the session event bus. The check runs at call time, and the file imports nothing from `lib/` or `security/`.
 - Start-up: the docker config render runs as an async child process, concurrently with the nono probe; bash stays inactive until both settle. The `launchctl getenv` and `ssh -G github.com` calls in `lib/sandbox-bash.ts` stay synchronous (2 s timeout each; they sit inside synchronous profile building).
@@ -195,6 +209,7 @@ Default policy:
 | Network | Everything (no deny list: a deny list would switch nono to proxy mode and block direct connections) | — |
 | Read | The project, temp folders, caches, `~/.pi/agent/{bin,skills,skill-library,security,nono,npm/node_modules,extensions,local-packages}`, and on macOS `~/Projects`, the Obsidian vault and `~/Library/Preferences` | `~/.ssh`, `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`, `~/.secrets`, dot-env files (macOS: any `.env*` path except the `.example`-style suffixes and, for tests, files under the real temp folder; Linux: Landlock cannot deny inside a granted folder, so server dot-env files live under `~/.secrets/env/` behind symlinks) |
 | Write | The project, `$TMPDIR`, `/tmp`, `/var/tmp`, `~/.pi-sandbox` (npm and Playwright caches) | `.git/config`, `.git/hooks` and git pointer files (macOS), everything outside the grants |
+| Protected config | Reads pass, like the rest of the project | Writes and links (macOS, case-insensitive) to the protected entries — see the Config write guard section for the list — under any `.pi` at any depth in the start folder. Git steps that rewrite those files (`checkout`, `rebase`, `stash pop`, `pull`) and `npm run pi:pull-global` fail from sandboxed bash; run them in a human terminal or `pi --no-sandbox`. Linux: Landlock cannot deny inside the project folder, so on Linux only the config write guard applies |
 | Env vars | Everything else | Names matching `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `_KEY`, `CREDENTIAL`, `AUTH`, so `SSH_AUTH_SOCK` too (the ssh command sandbox gets it set at render time) |
 | Unix sockets | cmux's socket (lead or worker), `$TMPDIR/tsx-<uid>/` (tsx IPC for tests) | All others, including the Docker socket and the SSH agent. macOS nono leaves pathname sockets open while the network is open (`nono why --unix-socket` says `macos_socket_unrestricted`), so each session denies the SSH agent's launchd folder (or the exact socket) at render time, plus every agent the ssh config names for `github.com` (`IdentityAgent`) and the 1Password and Secretive agent sockets when they exist |
 | Commands | `docker` only through `docker-guard`; macOS: `gh` only through `gh-guard`, `ssh` only through `ssh-guard` | `sudo`, `su`, `doas`; nono's default `dangerous_commands` groups are excluded so `rm`, `mv`, `cp`, `npm` run |
@@ -277,7 +292,7 @@ Invariant: AskClaude `allowFullMode` stays `false` in `~/.pi/agent/claude-bridge
 
 Accepted risks:
 
-- The `write`/`edit` tools can create `.pi/extensions/*.ts`. pi loads it unsandboxed on the next start.
+- The `write`/`edit` tools can create `.pi/extensions/*.ts` — the config write guard asks first, and a yes still lands the file. pi loads it unsandboxed on the next start.
 - The cmux socket is allowed, so `cmux new-split --command` can start an unsandboxed terminal.
 - A hijacked agent could use credentials through flows the human runs outside the sandbox.
 - Files written in the project (`node_modules/`, `package.json` scripts, git config and hooks) run unsandboxed when a human runs them outside pi: review them first.
@@ -398,7 +413,7 @@ Not covered:
 - Git history and working-tree search from bash (`git show`, `git log -p`, `git grep` over old revisions, and — after the bash ancestor check was dropped — `rg -uu` / `git grep` with no path) can print an unaudited skill's bytes; no token resolves into a skill root, and the grep tool keeps the ancestor rule.
 - Renaming `.pi` aside (`mv .pi .px`): denied by the per-session seatbelt `.pi`-entry rule on macOS — every `.pi` entry at any depth under the session cwd, so a parent-checkout session cannot swap a nested worktree's `.pi` either (review 4 F1) — and the renamed folder never resolves as the audit folder; but on Linux no seatbelt rule exists, so the token rule and the fail-closed ledger loader are the remaining layers there.
 - The audit-folder seatbelt denies are rendered per session from the session's real cwd (review 3 N2): every `.pi` entry at any depth under cwd (review 4 F1), any `.pi/skill-audit` or `.pi/subagent-schedules` folder or content at any depth under cwd (review 4 B2), `<agentDir>/skill-audit`, and `<agentDir>/skill-import.json` — write and link denies in bracket character classes only (no inline flags, anchors included: every letter case of the cwd and agent dir matches, review 4 F2; unverified against the Seatbelt engine). A static profile rule would match every `.pi` on the machine and break temp fixtures, `git clone` and `git worktree add` inside sandboxed bash. They are rendered and pinned by unit tests (`test/nono-profile.test.ts`, `nono profile validate` passes); a live nested-sandbox check could not run inside the Pi sandbox and is still pending. On Linux the denies are dropped: Landlock cannot express a write-only deny, and nono refuses deny-within-grant — the gate's own token rule still blocks writes.
-- The `write`/`edit` tools can edit extension source itself — including this gate and the guards. No guard covers extension files; out of scope for this spec (the running process keeps its loaded code, and a sync push is a human step).
+- The `write`/`edit` tools can edit extension source itself — including this gate and the guards. Only the config write guard covers extension files, by asking first (see its section); blocking them outright stayed out of scope for this spec (the running process keeps its loaded code, and a sync push is a human step).
 - `npx skills add` typed by a human in a terminal: outside Pi; its result is blocked at load time only.
 - The in-session audit can be prompt-injected into a fake verdict; the dialog (verdict, tree hash, flagged scripts, source) is the control.
 
@@ -438,6 +453,8 @@ Each behavior above is pinned by a test. Change a guard only together with its t
 - `test/gates.test.ts`
 - `test/read-boundary-guard.test.ts`
 - `test/write-boundary-guard.test.ts`
+- `test/protected-config.test.ts`
+- `test/config-write-guard.test.ts`
 - `test/spec-scope.test.ts`
 - `test/subagent-delegation-policy.test.ts`
 - `test/security-guard.test.ts`

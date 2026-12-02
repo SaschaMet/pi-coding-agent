@@ -10,6 +10,7 @@ import {
 	isManagedRelativePath,
 	isProjectOnlyExtensionPath,
 	PROJECT_ONLY_EXTENSION_FILES,
+	protectedConfigChanges,
 } from "../scripts/sync-pi-config.ts";
 import { fakeSecrets } from "./fixtures/security/cases.ts";
 
@@ -1689,6 +1690,41 @@ describe("sync-pi-config", () => {
 			expect(fs.existsSync(path.join(home, ".claude"))).toBe(false);
 		});
 
+		it("push --dry-run lists protected config changes before the summary", () => {
+			const { cwd, home, agentDir } = setupCliFixture("pi-sync-protected-cli-");
+			fs.mkdirSync(path.join(cwd, ".pi", "extensions"), { recursive: true });
+			fs.writeFileSync(path.join(cwd, ".pi", "extensions", "sample-guard.ts"), "// local\n");
+			fs.mkdirSync(path.join(cwd, ".pi", "nono"), { recursive: true });
+			fs.writeFileSync(path.join(cwd, ".pi", "nono", "pi-bash.json"), "{}\n");
+			const beforeAgent = treeSnapshot(agentDir);
+			const beforeHome = treeSnapshot(home);
+
+			const result = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+
+			expect(result.status).toBe(0);
+			expect(result.stdout).toContain(
+				"Protected config changes (2) — review before they go live:",
+			);
+			expect(result.stdout).toContain("  - extensions/sample-guard.ts");
+			expect(result.stdout).toContain("  - nono/pi-bash.json");
+			// the heading must come before the plain change summary, not after it
+			expect(result.stdout.indexOf("Protected config changes")).toBeLessThan(
+				result.stdout.indexOf("Mode: push"),
+			);
+			expect(treeSnapshot(agentDir)).toEqual(beforeAgent);
+			expect(treeSnapshot(home)).toEqual(beforeHome);
+		});
+
+		it("push --dry-run prints no protected heading when nothing protected changes", () => {
+			const { cwd, home, agentDir } = setupCliFixture("pi-sync-protected-none-");
+
+			const result = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+
+			expect(result.status).toBe(0);
+			expect(result.stdout).toContain("Would update files");
+			expect(result.stdout).not.toContain("Protected config changes");
+		});
+
 		it("push with pending global deletes exits 1 and writes nothing until --allow-delete", () => {
 			const { cwd, home, agentDir } = setupCliFixture("pi-sync-dry-delete-");
 			const beforeAgent = treeSnapshot(agentDir);
@@ -1795,6 +1831,42 @@ describe("sync-pi-config", () => {
 		expect(pushResult.deleted).not.toContain("mcp.log");
 		expect(fs.existsSync(path.join(globalAgentDir, "mcp-auth.json"))).toBe(true);
 		expect(fs.existsSync(path.join(globalAgentDir, "mcp.log"))).toBe(true);
+	});
+
+	describe("protected config changes", () => {
+		// The CLI dry-run tests above check the printed heading; these pin the filter
+		// itself, which decides what counts as security-relevant in a change set.
+		it("returns the protected subset of a change set, in change-set order", () => {
+			const changes = protectedConfigChanges(
+				{
+					updated: ["extensions/x.ts", "docs/y.md"],
+					deleted: ["nono/pi-bash.json"],
+					directoriesRemoved: [],
+				},
+				"/Users/dev/.pi/agent",
+			);
+			expect(changes).toEqual(["extensions/x.ts", "nono/pi-bash.json"]);
+		});
+
+		it("returns nothing when the change set has no protected entries", () => {
+			const changes = protectedConfigChanges(
+				{
+					updated: ["docs/y.md", "skills/z/SKILL.md"],
+					deleted: [],
+					directoriesRemoved: [],
+				},
+				"/Users/dev/.pi/agent",
+			);
+			expect(changes).toEqual([]);
+		});
+
+		it("counts a removed protected folder, not only files", () => {
+			const changes = protectedConfigChanges(
+				{ updated: [], deleted: [], directoriesRemoved: ["npm"] },
+				"/Users/dev/.pi/agent",
+			);
+			expect(changes).toEqual(["npm"]);
+		});
 	});
 
 });
