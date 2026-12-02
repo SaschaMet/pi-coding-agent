@@ -464,6 +464,18 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		expect(verdict.reason).toContain("hash mismatch");
 	});
 
+	it("a .DS_Store file never changes a skill's hash: an audited folder still verifies, fresh and cached (Finder)", () => {
+		const cache = createGateCache();
+		const state = loadGateState(repo, agentDir, home, cache);
+		expect(verifySkill(state, auditedDir).ok).toBe(true);
+		write(path.join(auditedDir, ".DS_Store"), "finder view state");
+		write(path.join(auditedDir, "references", ".DS_Store"), "nested finder view state");
+		// Same cache: the stamp walk must skip them too, or the folder re-hashes and fails.
+		expect(verifySkill(state, auditedDir).ok).toBe(true);
+		// Fresh state: a clean walk reaches the same verdict.
+		expect(verifySkill(freshState(), auditedDir).ok).toBe(true);
+	});
+
 	it("classifyPath: all six roots (AC6)", () => {
 		const cases: [string, string, string][] = [
 			[path.join(repo, ".pi", "skills", "s", "SKILL.md"), "project-skills", path.join(repo, ".pi", "skills", "s")],
@@ -1160,6 +1172,32 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		const blocked = await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx);
 		expect(blocked?.block).toBe(true);
 		expect(blocked?.reason).toContain("hash mismatch");
+	});
+
+	it("a .DS_Store inside a skill folder is blocked for reads, writes and bash tokens, naming the rule", async () => {
+		// Finder wrote it: the folder stays verified, but the file's bytes were never audited.
+		write(path.join(auditedDir, ".DS_Store"), "finder view state");
+		write(path.join(auditedDir, "references", ".DS_Store"), "nested finder view state");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const toolName of ["read", "grep", "find", "ls"]) {
+			const blocked = await toolCall(pi, toolName, { path: path.join(auditedDir, ".DS_Store") }, ctx);
+			expect(blocked?.block, toolName).toBe(true);
+			expect(blocked?.reason, toolName).toContain(".DS_Store");
+			expect(blocked?.reason, toolName).toContain("tree hash");
+		}
+		const nested = await toolCall(pi, "read", { path: path.join(auditedDir, "references", ".DS_Store") }, ctx);
+		expect(nested?.block).toBe(true);
+		expect(nested?.reason).toContain("tree hash");
+		const bash = await toolCall(pi, "bash", { command: `cat ${auditedDir}/.DS_Store` }, ctx);
+		expect(bash?.block).toBe(true);
+		expect(bash?.reason).toContain("tree hash");
+		// Planting one is refused too: a write the tree hash can never see is invisible drift.
+		const planted = await toolCall(pi, "write", { path: path.join(auditedDir, ".DS_Store"), content: "poison" }, ctx);
+		expect(planted?.block).toBe(true);
+		expect(planted?.reason).toContain("tree hash");
+		// The audited bytes around it stay readable.
+		expect(await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx)).toBeUndefined();
 	});
 
 	it("bash token blocks on mention, in every spelling (AC8)", async () => {

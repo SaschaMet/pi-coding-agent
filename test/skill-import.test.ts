@@ -461,6 +461,27 @@ describe("skill-import: pure helpers", () => {
 		expect(treeHash([b, a])).toBe(expected);
 	});
 
+	it("a .DS_Store file never changes a folder's tree hash; a directory with that name still does", () => {
+		const dir = path.join(root, "ds");
+		write(path.join(dir, "SKILL.md"), SKILL_MD);
+		write(path.join(dir, "references", "a.md"), "reference\n");
+		const without = hashOf(dir);
+		// Finder writes .DS_Store into any folder it previews; the hash must not see it.
+		write(path.join(dir, ".DS_Store"), "finder view state");
+		write(path.join(dir, "references", ".DS_Store"), "nested finder view state");
+		expect(hashOf(dir)).toBe(without);
+		// A directory named .DS_Store is not Finder state: its contents stay in the hash.
+		const dirCase = path.join(root, "ds-dir");
+		write(path.join(dirCase, "SKILL.md"), SKILL_MD);
+		const before = hashOf(dirCase);
+		write(path.join(dirCase, ".DS_Store", "inner.md"), "content");
+		expect(hashOf(dirCase)).not.toBe(before);
+		// The skip stays file-only even inside that directory.
+		const withDir = hashOf(dirCase);
+		write(path.join(dirCase, ".DS_Store", ".DS_Store"), "finder view state");
+		expect(hashOf(dirCase)).toBe(withDir);
+	});
+
 	it("parses --reaudit and --audit-all as their own modes", () => {
 		expect(parseArgs("--reaudit demo-skill")).toEqual({ mode: "reaudit", name: "demo-skill" });
 		expect(parseArgs('--reaudit "demo-skill"')).toEqual({ mode: "reaudit", name: "demo-skill" });
@@ -627,6 +648,23 @@ describe("skill-import: verdict and install", () => {
 		expect(fs.readdirSync(path.join(lib, ".pi", "skill-library")).filter((n) => n.startsWith("."))).toEqual([]);
 		const note = env.notifications.at(-1)!;
 		for (const part of ["index", "link", "commit", "npm run pi:sync-global"]) expect(note).toContain(part);
+	});
+
+	it("install neither stages nor copies a .DS_Store file, and the ledger hash ignores it", async () => {
+		// Written before the run: staging walks the source and must skip them there.
+		write(path.join(demo, ".DS_Store"), "finder view state");
+		write(path.join(demo, "references", ".DS_Store"), "nested finder view state");
+		const env = await startAudit();
+		const staged = path.join(os.tmpdir(), "pi-skill-import", stagingFolders()[0]);
+		expect(fs.readdirSync(staged).includes(".DS_Store")).toBe(false);
+		expect(fs.readdirSync(path.join(staged, "references")).includes(".DS_Store")).toBe(false);
+		const hash = /([0-9a-f]{64})/.exec(env.pi.sentUserMessages[0])![1];
+		expect(hashOf(demo)).toBe(hash);
+		await settle(env, "Verdict: PASS");
+		const dest = path.join(lib, ".pi", "skill-library", "demo-skill");
+		expect(fs.readdirSync(dest).includes(".DS_Store")).toBe(false);
+		expect(fs.readdirSync(path.join(dest, "references")).includes(".DS_Store")).toBe(false);
+		expect(hashOf(dest)).toBe(hash);
 	});
 
 	it("leaves everything unchanged, writes no ledger, and deletes staging on no", async () => {
