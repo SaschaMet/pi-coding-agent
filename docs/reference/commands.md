@@ -61,6 +61,8 @@ These register only from the **global** copy in `~/.pi/agent/extensions/` — ru
 
 Debug workflow detail: [.pi/docs/debug-extension-guide.md](../../.pi/docs/debug-extension-guide.md).
 
+Skill re-audit detail: `/skill-import --reaudit <name>` re-audits an installed skill after an edit, and a byte-identical `~/.pi/agent/skills/<name>` copy (the sync mirror) counts as the same skill — one audit, one dialog, one ledger entry under the project key. Copies that differ in bytes refuse as ambiguous. `--reaudit` and `--audit-all` run only inside the library repo or one of its git worktrees.
+
 ## Slash commands from installed packages
 
 Versions are what is installed on this machine right now; `pi update` and reinstalls change them, and only `@raquezha/noheadroom` is version-pinned (`@latest`) in `.pi/settings.json`.
@@ -149,7 +151,7 @@ From `package.json`; all run from the repo root.
 | `test` / `test:coverage` | `vitest run` (with v8 coverage); max 2 workers via `TEST_WORKERS` | Quality gate |
 | `pi:patch-retry` | Re-apply the retry patch on demand | After global Pi updates |
 | `pi:package-patches` | `check`/`apply` the patches in `.pi/patches/` onto installed packages; exit 0 applied/absent, 1 needed, 2 conflict | After `pi update`, a reinstall, or a sync |
-| `pi:sync-global` | `scripts/sync-pi-config.ts push` — repo `.pi/` → `~/.pi/agent` (mirrors and deletes; `--dry-run`, `--allow-delete`) | After every repo config change; human step in a normal terminal |
+| `pi:sync-global` | `scripts/sync-pi-config.ts push` — repo `.pi/` → `~/.pi/agent` (mirrors and deletes; `--dry-run`, `--allow-delete`). A push — real or `--dry-run` — prints a `Protected config changes (<n>)` list (one line per file) of the protected entries it makes live, before the change summary | After every repo config change; human step in a normal terminal |
 | `pi:pull-global` | `scripts/sync-pi-config.ts pull` — global → repo | After hand edits in the global runtime |
 | `headroom:up` / `headroom:down` | Start/stop the Headroom compression proxy container (`127.0.0.1:8788`) | Daily use / troubleshooting |
 | `presidio:up` / `presidio:down` | Start/stop the Presidio PII analyzer (first up builds a ~1.5 GB image; `127.0.0.1:5002`) | Before private sessions |
@@ -192,9 +194,10 @@ Run from the repo root unless noted. Sync and container scripts are also reachab
 | `docker-guard` | nono exec-intercept for `docker` — calls `security/docker-guard-cli.ts`, which allows only the project compose lifecycle, `ps`, `logs`; every other docker subcommand is refused |
 | `gh-guard` | nono exec-intercept for `gh` — calls `security/gh-guard-cli.ts`; reads the write allowlist (`~/.config/nono/pi-git-write.json`), sets `GH_CONFIG_DIR` from its `ghConfig` map |
 | `ssh-guard` | nono exec-intercept for `ssh` (as git passes it) — calls `security/ssh-guard-cli.ts`; same allowlist |
+| `glab-guard` | nono exec-intercept for `glab` (macOS, read-only) — calls `security/glab-guard-cli.ts`; allows `mr view\|list\|diff` (each needs `-R group/project` or a full https URL), `api` forced to `--method GET`, `auth status`, `version`; fixes `HOME`, `PATH`, and `GLAB_CONFIG_DIR` (`~/.config/glab-cli`), drops caller variables (`GITLAB_TOKEN`, `GITLAB_HOST`, proxies); everything else — writes, `--web`, GraphQL, URLs as endpoints — refuses with `glab refused: <reason>` and exit 126 |
 | `fd`, `rg` | arm64 Mach-O binaries shipped so the sandbox has file-search tools |
 
-The three guards run automatically as nono command intercepts — you never invoke them by hand. They are the reason `docker`, `gh`, and `ssh` still work inside sandboxed bash, and the reason everything else through them is refused.
+The four guards run automatically as nono command intercepts — you never invoke them by hand. They are the reason `docker`, `gh`, `ssh`, and `glab` still work inside sandboxed bash (glab read-only, macOS), and the reason everything else through them is refused.
 
 ## Tools this stack adds
 

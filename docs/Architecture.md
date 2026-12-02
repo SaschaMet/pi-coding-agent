@@ -23,8 +23,8 @@ Structural overview of the system. Read before any change to understand componen
 | Skill Library | `.pi/skill-library/` | On-demand skills, not auto-discovered; loaded by name via the `use-skill-library` skill (`init-project`, `add-coding-standard`, `archify`, …) |
 | Skill Audit Ledger | `.pi/skill-audit/ledger.json` | Per-skill whole-folder hash and verdict; the audit gate blocks every skill without a matching entry |
 | Model Roles | `.pi/model-roles.json` | Which model and thinking level each agent role uses, with ordered fallbacks; resolved by `.pi/bin/model-role` |
-| Quality-Gate Extensions | `.pi/extensions/` | 27 extension files: `gates` (post-run quality warnings), `read/write-boundary-guard` (path boundaries), `security-guard`, `sandbox-bash` (+ `sandbox-failsafe`) wrapping bash in the nono sandbox, `tool-guards`, `degenerate-output`, `graphify-first-guard`, `model-roles-guard`, `skill-audit-gate` + `skill-import`, `subagent-delegation-policy`, `subagent-rules-injection`, `hindsight-repo` / `hindsight-personal`, `cmux-status`, `debug`, `wt-deps`, `package-patches`, UX footers (`usage-bar`, `zai-usage`, `cache-clock`), …; shared helpers in `lib/`. Per-file contracts: `.pi/extensions/AGENTS.md` |
-| Security Policy | `.pi/security/` | Security rules as data (`policy.ts`, `guard-core.ts`), the Claude/git hook CLI, and the docker/gh/ssh command allow-list checkers (`docker-policy.ts`, `gh-policy.ts`, `ssh-policy.ts` + their CLI files); consumed by `security-guard` and the `.pi/bin/*-guard` shims |
+| Quality-Gate Extensions | `.pi/extensions/` | 28 extension files: `gates` (post-run quality warnings), `read/write-boundary-guard` (path boundaries), `config-write-guard` (dialog before protected-config writes), `security-guard`, `sandbox-bash` (+ `sandbox-failsafe`) wrapping bash in the nono sandbox, `tool-guards`, `degenerate-output`, `graphify-first-guard`, `model-roles-guard`, `skill-audit-gate` + `skill-import`, `subagent-delegation-policy`, `subagent-rules-injection`, `hindsight-repo` / `hindsight-personal`, `cmux-status`, `debug`, `wt-deps`, `package-patches`, UX footers (`usage-bar`, `zai-usage`, `cache-clock`), …; shared helpers in `lib/`. Per-file contracts: `.pi/extensions/AGENTS.md` |
+| Security Policy | `.pi/security/` | Security rules as data (`policy.ts`, `guard-core.ts`), the Claude/git hook CLI, and the docker/gh/ssh/glab command allow-list checkers (`docker-policy.ts`, `gh-policy.ts`, `ssh-policy.ts`, `glab-policy.ts` + their CLI files); consumed by `security-guard` and the `.pi/bin/*-guard` shims |
 | Pi Packages | `.pi/settings.json` `packages` | 12 entries: `@tintinweb/pi-subagents`, `pi-claude-bridge`, `@raquezha/noheadroom`, `pi-lens`, `pi-spark`, `@juicesharp/rpiv-ask-user-question`, `@juicesharp/rpiv-todo`, `pi-cache-optimizer`, `pi-insomnia`, `pi-compact-tools`, `pi-zentui`, and the local `./local-packages/pii-redaction.ts` |
 | Config Sync | `scripts/sync-pi-config.ts` | Bidirectional sync of `.pi/` ↔ `~/.pi/agent/` with exclusions, managed-extension pruning, and `SYSTEM.md → CLAUDE.md` copy |
 | Headroom | `headroom-compose.yml`, `scripts/headroom-up.sh` | Docker-based token-optimization service started before agent runs (port 8788) |
@@ -66,7 +66,7 @@ Key: `src/` depends only on the PI packages. Extensions depend on the PI package
 - **Session continuity**: `SessionManager.continueRecent()` resumes sessions based on working directory, enabling persistent context across invocations
 - **Extension-based architecture**: Plugins for skills, subagents, tools, and diagnostics loaded dynamically via `resourceLoader.getExtensions()`
 - **Repo is the config source of truth**: `npm run pi:sync-global` (push) mirrors repo `.pi/` onto `~/.pi/agent` and is the primary direction — edit in the repo, then push. `npm run pi:pull-global` (pull) is the exception for hand edits made directly in the global runtime. Per-machine files (credentials, sessions, caches) are excluded in both directions
-- **Sandboxed bash, fail closed**: every bash call runs inside the nono sandbox (`.pi/nono/pi-bash.json`); docker/gh/ssh go through the `.pi/bin/*-guard` shims; a missing or broken sandbox blocks bash rather than falling back to the built-in
+- **Sandboxed bash, fail closed**: every bash call runs inside the nono sandbox (`.pi/nono/pi-bash.json`); docker/gh/ssh/glab go through the `.pi/bin/*-guard` shims (glab read-only); a missing or broken sandbox blocks bash rather than falling back to the built-in
 - **Skill audit gate, fail closed**: only skills with a matching `.pi/skill-audit/ledger.json` entry (name + whole-folder hash, verdict PASS or REVIEW) reach the model; `/skill-import` is the only entry path
 - **Symlink skill distribution**: Skills in `~/.pi/agent/skills/` are symlinked into Claude Code, Codex, and Copilot skill directories for cross-agent parity via `pisync`
 - **Token-efficiency layering**: the noheadroom extension sends tool-result text to the local Docker Headroom proxy for compression before each model call; no other output rewriting happens in this repo
@@ -88,7 +88,7 @@ Typical session lifecycle:
 
 ### Runtime
 
-How one session is assembled and where its calls end up. The extension list shows the guard set; the full 27-file contract lives in `.pi/extensions/AGENTS.md`.
+How one session is assembled and where its calls end up. The extension list shows the guard set; the full 28-file contract lives in `.pi/extensions/AGENTS.md`.
 
 ```mermaid
 flowchart TD
@@ -97,8 +97,8 @@ flowchart TD
     core["Pi core — SessionManager,<br/>agent services, InteractiveMode"]
 
     subgraph exts[".pi/extensions — guards (fail closed)"]
-        sandbox["sandbox-bash (nono sandbox) + sandbox-failsafe<br/>docker/gh/ssh via .pi/bin guards"]
-        boundary["read-boundary-guard, write-boundary-guard"]
+        sandbox["sandbox-bash (nono sandbox) + sandbox-failsafe<br/>docker/gh/ssh/glab via .pi/bin guards"]
+        boundary["read-boundary-guard, write-boundary-guard,<br/>config-write-guard (protected config)"]
         security["security-guard (.pi/security/policy.ts)"]
         quality["gates, tool-guards, degenerate-output"]
         graphfirst["graphify-first-guard, model-roles-guard"]
