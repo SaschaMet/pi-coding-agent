@@ -8,6 +8,10 @@ import path from "node:path";
 
 export const NAME_PATTERN = /^[a-z0-9-]{1,64}$/;
 export const MARKER_FILE = ".skill-import.json";
+// macOS Finder writes this file into every folder it previews: machine-local view
+// state, never skill content. Both tree walks skip it (regular files only), so the
+// audited hash stays stable across Finder use.
+export const DS_STORE_FILE = ".DS_Store";
 export const CONFIG_FILE = "skill-import.json";
 export const AUDIT_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const MAX_FILES = 500;
@@ -205,6 +209,12 @@ export function walkTree(root: string, skipGit: boolean): WalkedFile[] | ImportE
 				continue;
 			}
 			if (!stat.isFile()) return { error: `Refused: non-regular file at ${relPath}` };
+			// A .DS_Store file is Finder view state, not skill content: Finder rewrites it at
+			// will, so hashing it would flag every audited skill as changed the moment a human
+			// opens its folder. Skipping regular files with this exact name keeps the tree hash
+			// stable and keeps the bytes out of staging and install copies. A directory with
+			// this name is not Finder state: it stays walked and can still be refused below.
+			if (name === DS_STORE_FILE) continue;
 			if (name === MARKER_FILE) return { error: `Refused: source carries its own ${MARKER_FILE} at ${relPath}` };
 			if (out.length + 1 > MAX_FILES) return { error: `Refused: more than ${MAX_FILES} files` };
 			total += stat.size;

@@ -10,6 +10,7 @@ import {
 	toPosix,
 } from "./extension-helpers.ts";
 import {
+	DS_STORE_FILE,
 	isError,
 	MARKER_FILE,
 	MAX_FILES,
@@ -707,6 +708,9 @@ function statWalk(root: string, skipGit: boolean): { files: StatFile[] } | { err
 				continue;
 			}
 			if (!stat.isFile()) return `Refused: non-regular file at ${relPath}`;
+			// Mirrors walkTree's Finder skip: the stamp must track exactly the hashed file
+			// set, or a rewritten .DS_Store would force needless re-hashes and drift the cache.
+			if (name === DS_STORE_FILE) continue;
 			if (name === MARKER_FILE) return `Refused: ${MARKER_FILE} at ${relPath}`;
 			if (files.length + 1 > MAX_FILES) return `Refused: more than ${MAX_FILES} files`;
 			total += stat.size;
@@ -956,12 +960,35 @@ export function verifySkill(state: GateState, skillDir: string): VerifyResult {
 }
 
 /**
+ * Why a resolved path naming a `.DS_Store` file inside a skill folder is refused: the
+ * tree hash exempts those files (Finder rewrites them at will, so an audited folder
+ * stays verified), which also means their bytes were never audited. The exemption
+ * must not open an unaudited-bytes door next to a verified folder — and a write the
+ * hash can never see is invisible drift — so reads, writes and bash tokens naming
+ * such a path are refused. A skill folder itself named .DS_Store is a directory, not
+ * Finder state, and stays outside this rule.
+ */
+function dsStoreSkillPathReason(resolved: string, cls: PathClass): string | undefined {
+	if (cls.kind !== "skill-folder" || resolved === cls.skillDir) return undefined;
+	if (path.basename(resolved) !== DS_STORE_FILE) return undefined;
+	return `${resolved} is a ${DS_STORE_FILE} file inside skill folder ${cls.skillDir}; ${DS_STORE_FILE} is exempt from the audited tree hash (Finder rewrites it at will), so its bytes were never audited and are refused`;
+}
+
+/**
  * The verdict for any path: skill folders and standalone files are verified against
  * their ledger; root-level files and paths outside every root are not gated (AC7).
  */
 export function verifyPath(state: GateState, p: string): VerifyResult {
-	const cls = classifyInState(state, resolveInputPath(p, state.repoRoot));
-	if (cls.kind === "skill-folder") return verifyFolder(state, cls.root, cls.skillDir);
+	const resolved = resolveInputPath(p, state.repoRoot);
+	const cls = classifyInState(state, resolved);
+	if (cls.kind === "skill-folder") {
+		const verdict = verifyFolder(state, cls.root, cls.skillDir);
+		if (!verdict.ok) return verdict;
+		// The folder verifies; a .DS_Store inside it never entered the hash, so the path
+		// itself stays refused instead of riding the folder's verdict.
+		const ds = dsStoreSkillPathReason(resolved, cls);
+		return ds === undefined ? verdict : { ok: false, reason: ds };
+	}
 	if (cls.kind === "standalone-skill") return verifyStandalone(state, cls.root, cls.file);
 	if (cls.kind === "root-dir") return verifyRootChildren(state, cls.root);
 	return { ok: true };
@@ -1156,6 +1183,8 @@ export function bashCommandReason(state: GateState, command: string): string | u
 		if (cls.kind === "skill-folder") {
 			const verdict = verifyFolder(state, cls.root, cls.skillDir);
 			if (!verdict.ok) return verdict.reason;
+			const ds = dsStoreSkillPathReason(resolved, cls);
+			if (ds !== undefined) return ds;
 		} else if (cls.kind === "standalone-skill") {
 			const verdict = verifyStandalone(state, cls.root, cls.file);
 			if (!verdict.ok) return verdict.reason;
