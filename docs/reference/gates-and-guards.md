@@ -350,11 +350,11 @@ Rollback: delete `tool-guards.ts`, `lib/tool-guards.ts` and `lib/cmux-guard.ts`,
 
 Logic in `lib/graphify-first.ts`. Runs on every model.
 
-- Guards the session's first text or file search: a `bash` command whose program word — judged per simple command, after splitting on `|`, `;`, `&&`, `||`, `&`, and newlines, with `$(…)`/backtick bodies parsed as commands, heredoc bodies and comments skipped — is `grep`/`egrep`/`fgrep`/`rg`/`ag`/`ack`/`find`/`fd` or `git grep`, plus the native `grep` and `find` tools. `read`, `ls`, pi-lens tools, pipe filters (a grep-family tool behind a `|` with no path operand), searches whose every path operand resolves outside the session cwd, and non-search bash pass. An unparseable command (unbalanced quotes) falls back to the raw word match, failing closed.
+- Guards the session's first text or file search: a `bash` command whose program word — judged per simple command, after splitting on `|`, `;`, `&&`, `||`, `&`, and newlines, with `$(…)`/backtick bodies parsed as commands, heredoc bodies and comments skipped — is `grep`/`egrep`/`fgrep`/`rg`/`ag`/`ack`/`find`/`fd` or `git grep`, plus the native `grep` and `find` tools. `read`, `ls`, pi-lens tools, pipe filters (a grep-family tool behind a `|` with no path operand), searches whose every path operand resolves outside the session cwd, and non-search bash pass. Path operands expand `~`, `$HOME`, `$TMPDIR` (only when pi itself has it set), and variables the same command line set once in a standalone assignment in the current shell (`F=$TMPDIR/run.log; until grep -q DONE "$F"; …`). A name set twice, with `+=`, by `for`/`read`/`unset`/`printf -v`, in a subshell (pipe stage, `&` job, `( … )`/`$( … )` body), as a command prefix, or to a value with whitespace stays unresolved and fails closed; `eval`, `source`, `.`, and an `IFS` change distrust every variable. Control flow is not tracked. `if`/`elif`/`while`/`until` are skipped like `do`/`then`, so the command behind them is judged. An unparseable command (unbalanced quotes) falls back to the raw word match, failing closed.
 - While `graphify-out/graph.json` exists and no real graphify command has run this session, each such call is blocked with a `[GRAPHIFY-FIRST]` reason that redirects to `graphify query`.
 - One real graphify use lifts the guard for the rest of the session: `graphify query|path|explain|add`, or any `graphify … --update`. `graphify --version`, `graphify --help`, `which graphify`, and `command -v graphify` do not lift it.
 - Appending `# no-graphify` to a bash command is an explicit bypass; the reply declares the skip.
-- State resets on `session_start`, so the guard re-arms per session. A bash command that is not a string is blocked while the graph exists and is unused (fail closed).
+- The lift is stored as a `graphify-first-used` custom entry in the session, so a reload, resume, or compaction of the same session stays lifted; a new session whose branch has no entry re-arms, and an unreadable session counts as unused. A bash command that is not a string is blocked while the graph exists and is unused (fail closed).
 
 Rollback: delete `graphify-first-guard.ts` and `lib/graphify-first.ts`, then `npm run pi:sync-global`.
 
@@ -400,6 +400,18 @@ Rollback: delete `degenerate-output.ts` and `lib/degenerate-output.ts`, then `np
 - On yes it re-checks the tree hash, copies the staged bytes, and writes the entry in `.pi/skill-audit/ledger.json` under an exclusive `ledger.json.lock` (a lock held by another writer is retried for 5 seconds; a lock still held after that refuses, naming the exact `rm <lock>` command for a normal terminal — the sandbox blocks removing it from Pi). Third-party skills go to `.pi/skill-library/` only; `.pi/skills/` takes only `source: "local"`.
 - Its own `fs` writes bypass the tool guards by design: the dialog is the gate.
 - A `pull` keeps local-only skill folders the ledger covers and the ledger itself (`scripts/sync-pi-config.md`).
+- Refusals name their remedy: `name taken` points to the update flow below, a byte-different global copy (`differ in bytes`, or a stale `.pi/skills` mirror under its own ledger key) points to `npm run pi:sync-global`, and an empty source answer repeats what the prompt expects (a URL or `local`).
+- The audit prompt prints the tree hash in eight space-separated groups of eight hex characters. Secret-scanning prompt hooks (for example a Claude `UserPromptSubmit` hook) block any contiguous 64-hex run, and a blocked audit turn ends with no verdict.
+
+### Updating an installed library skill
+
+`/skill-import <path>` refuses a name that is already installed; an update re-audits the new bytes in place:
+
+1. Land the new bytes in the project copy (`.pi/skill-library/<name>/` or `.pi/skills/<name>/`) from a normal terminal or by copying a staging folder in. The gate blocks model edits to an audited skill between audits.
+2. Run `npm run pi:sync-global` so the global mirror is byte-identical. `--reaudit` refuses while the copies differ.
+3. Run `/skill-import --reaudit <name>` in an interactive Pi session in the library repo. The audit turn plus the human dialog writes the ledger entry.
+4. Run `npm run pi:sync-global` again to push the updated ledger.
+5. Restart running Pi sessions so they load the new skill and ledger.
 
 ## Skill audit gate (`skill-audit-gate.ts`)
 
@@ -460,6 +472,7 @@ Known gaps of the security guard:
 - A `git push` whose branch is built at run time (`$(...)`, `$VAR`, backticks) is blocked; type the branch name.
 - Code review is not automatic: the `code-review` skill runs only when invoked. In pi, `review_ran` warns when an armed plan is finished without a review file.
 - No injection warning on tool results yet.
+- A Claude `UserPromptSubmit` hook that blocks a prompt shows up through claude-bridge as a silent 0-token turn, not as a hook error (upstream pi/claude-bridge issue).
 - `init-project` and `add-coding-standard` check the install with `check-install.ts` but never install it; the user runs the commands. Details: [security-guard-repo-setup.md](security-guard-repo-setup.md).
 
 ## Tests
