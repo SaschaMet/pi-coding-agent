@@ -17,6 +17,8 @@ What the sandbox allows, in short:
 - GitHub (macOS): `gh` only through `gh-guard`, `ssh` (so `git fetch`/`push` over SSH) only through `ssh-guard`. Only those two sandboxes reach the gh token and the SSH agent. Reads work on any repo; writes only on repos in the human's `~/.config/nono/pi-git-write.json`. With `gh`, name the repo with `-R owner/repo`, pass text with `--body-file -` (stdin), and use `git clone`/`git fetch` instead of `gh repo clone`/`gh pr checkout`. On Linux both stay human steps.
 - `sudo`, `su`, `doas`: denied.
 
+On macOS, the session's commands run through one long-lived `nono` (a sandbox runner, started on the first bash command). Each command is still a fresh shell — its own `/bin/bash -c`, so no `cd` or exported variables carry over — and nothing a command starts outlives it: `cmd &` dies when its command ends. A rule change (a `sandbox_grant`, a cwd change) stops commands still running with "sandbox rules changed; command stopped, run it again"; run them again. After a blocked or failed message naming the sandbox runner, retry once, then report.
+
 | Symptom | Cause | Do this |
 | --- | --- | --- |
 | `Operation not permitted` or a permission error on a path | Outside the profile (nono denial) | Find the rule: `nono why --self --path <path> --op read` (or `--op write`). Move the work to the project or `$TMPDIR`. Never try another path or interpreter to get past it |
@@ -45,7 +47,7 @@ At start, the sandbox sets `diff.ignoreSubmodules = all` and `status.submoduleSu
 
 `/sandbox` prints the profile path, the sockets, the project access, whether `pi-local.json` is loaded with its extra paths, and the `Git guards:` line (agent socket, write allowlist: `<n> repos`, `missing` or `invalid`).
 
-Still open: a git repo a session builds outside the repo tree (under `$TMPDIR` or `/tmp`) can carry a planted config. Review agent-written files (git config, hooks, `package.json`, `.husky/`) before running tools on them outside Pi. Before running git yourself in a run worktree, run `npx tsx scripts/git-pointer-check.ts <main checkout>` (in this repo) and expect `ok`. Do not use `isolation: worktree` for subagents in this repo: its unsandboxed `git add -A` enters a nested repo a session planted.
+Still open: a git repo a session builds outside the repo tree (under `$TMPDIR` or `/tmp`) can carry a planted config. Review agent-written files (git config, hooks, `package.json`, `.husky/`) before running tools on them outside Pi. Before running git yourself in a run worktree, run `npx --no-install tsx scripts/git-pointer-check.ts <main checkout>` (in this repo) and expect `ok`; `--no-install` uses the repo's own `tsx` and fails if dependencies are missing, instead of fetching one from the registry. Do not use `isolation: worktree` for subagents in this repo: its unsandboxed `git add -A` enters a nested repo a session planted.
 
 ## Launcher rule
 

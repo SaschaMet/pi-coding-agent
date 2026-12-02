@@ -41,6 +41,20 @@ describe("sandboxed-bash skill", () => {
         expect(text).toContain("~/.config/nono/pi-local.json");
     });
 
+    // One long-lived nono per session (macOS) changes command lifetime; the skill text and the reference must both state it.
+    it("explains the persistent sandbox runner and pins the reference subsection", () => {
+        const { text } = readSkill();
+        expect(text).toContain("still a fresh shell");
+        expect(text).toContain("nothing a command starts outlives it");
+        expect(text).toContain("retry once, then report");
+        const guards = fs.readFileSync(path.join(process.cwd(), "docs", "reference", "gates-and-guards.md"), "utf-8");
+        expect(guards).toContain("Persistent runner (macOS)");
+        expect(guards).toContain("sandbox rules changed; command stopped, run it again");
+        expect(guards).toContain("sandbox runner failed; per-call sandbox");
+        expect(guards).toContain("--no-sandbox-runner");
+        expect(guards).toMatch(/never to unsandboxed/);
+    });
+
     it("names the gh and ssh guards, their refusals and the human-owned write allowlist", () => {
         const { text } = readSkill();
         expect(text).toContain("gh refused: <reason>");

@@ -23,17 +23,18 @@ Script location: `<skill-dir>/scripts/fetch_transcript.py`, where `<skill-dir>` 
 1. Fetch the transcript. Single-quote the URL. If the URL contains a single quote, pass only the 11-character video ID.
 
    ```bash
-   uv run --no-project --with youtube-transcript-api==1.2.4 python <skill-dir>/scripts/fetch_transcript.py '<URL>'
+   UV_CACHE_DIR="${TMPDIR:-/tmp}/uv-cache" uv run --no-project --with youtube-transcript-api==1.2.4 python <skill-dir>/scripts/fetch_transcript.py '<URL>'
    ```
 
    - Set a 120 s tool timeout. The first run downloads the package.
+   - The `UV_CACHE_DIR` prefix keeps uv's cache in the temp folder; the default `~/.cache/uv` is not writable inside the sandbox.
    - Add `--timestamps` only when the user asks about times or wants to jump to a point.
    - Default languages are `en,de`. For another language, add `--languages fr,en`.
    - Exit codes: 0 success, 1 failure (bad URL, no captions, blocked, empty). The reason is on stderr after `Error:`.
 2. Long video (output near the tool limit): redirect to a file and read it in chunks. Note each chunk in the Main ideas shape, then merge the notes by topic.
 
    ```bash
-   uv run --no-project --with youtube-transcript-api==1.2.4 python <skill-dir>/scripts/fetch_transcript.py '<URL>' > "$TMPDIR/yt-<id>.txt"
+   UV_CACHE_DIR="${TMPDIR:-/tmp}/uv-cache" uv run --no-project --with youtube-transcript-api==1.2.4 python <skill-dir>/scripts/fetch_transcript.py '<URL>' > "$TMPDIR/yt-<id>.txt"
    ```
 
 3. Keep the transcript in context for follow-up questions. Do not fetch it again for the same video.
