@@ -127,7 +127,7 @@ Check: `ls ~/.pi/agent/extensions` lists `sandbox-bash.ts` and the other guards.
 
 ## 6. Per-machine files
 
-Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`).
+Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for six of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10) live in [examples/machine-config/](../examples/machine-config/README.md) — copy, replace the placeholders, done.
 
 A dialog guards protected config — the entries of any `.pi` folder (and of `~/.pi/agent`) that later sessions load, execute, or route: `extensions/`, `nono/`, `security/`, `bin/`, `npm/`, `local-packages/`, `settings.json`, `agents/`, `subagents.json`, `mcp.json`, `mcp-adapter.json`, `models.json`, `model-roles.json`, `patches/`, `headroom/`. When a Pi session edits one, the dialog asks: "Allow once", "Allow config edits for this session", or "No" (no answer within 120 s blocks the edit with `NEEDS_HUMAN`). Subagents and print-mode runs get no dialog — they are blocked with `NEEDS_HUMAN` — so approve such edits in an interactive session. Sandboxed bash cannot write them at all. The entry list and every rule: [configuration.md](reference/configuration.md) (Protected config).
 
@@ -379,7 +379,70 @@ pi() {
 
 Reload: `source ~/.zshrc`. The `pisync` helper (link skills into Claude Code, Codex, Copilot) is optional: see the README section "Syncing Skills to Other Agents".
 
-## 10. First session
+## 10. Work on the same projects
+
+Steps 1–9 give you a runnable machine. This section adds what a second person needs to work on the same projects the same way: where repos live, how GitHub and GitLab work from inside Pi, what Docker may do, and how repo memory turns on. Example files for every per-machine file involved: [examples/machine-config/](../examples/machine-config/README.md).
+
+### 10.1 Folder layout
+
+Clone every repo under `~/Projects/<client-or-org>/<repo>` and start Pi inside the repo:
+
+```bash
+mkdir -p ~/Projects/your-org
+git clone git@github.com:your-org/some-repo.git ~/Projects/your-org/some-repo
+cd ~/Projects/your-org/some-repo
+pi
+```
+
+Why: the sandbox profile grants bash read of all of `~/Projects` on macOS, and a lead's `sandbox_grant` write grant accepts only a git checkout under `~/Projects`. A repo somewhere else needs a standing read grant in `~/.config/nono/pi-local.json` (step 6.5) and can never get a write grant.
+
+Start Pi inside a repo, never in `~`, `/`, `~/.pi`, `~/.config` or `~/Library` — a session started there gets `no project access`: temp folders work, the project does not (the shell function in step 9 refuses `$HOME` for the same reason).
+
+Folders agents must read that sit outside `~/Projects`: one `read` grant each in `~/.config/nono/pi-local.json` (example: `examples/machine-config/nono/pi-local.json`).
+
+Check: `/sandbox` in Pi shows the project access. Every denial carries the hint `nono why --self --path <path> --op read`. A worker that hits a block stops with `NEEDS_LEAD: <path> read`; the lead grants itself the path with `sandbox_grant` and runs the command.
+
+### 10.2 GitHub from Pi
+
+Log in once, in a normal terminal (step 1):
+
+```bash
+gh auth login
+```
+
+Pi's sandbox reaches the token only inside the `gh` command sandbox, so the login stays a human step.
+
+**Remotes: SSH only.** A push to an `https://` remote has no credentials in the sandbox and stays a human step (`gh auth git-credential` is refused); fetch works over both. Give each GitHub account its own key and `Host` block in `~/.ssh/config` — example: [examples/machine-config/ssh/config.snippet](../examples/machine-config/ssh/config.snippet). ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com`; the `IdentityFile` the config picks decides the GitHub account. `ssh-add` each key and keep its `.pub` file next to it, or the per-host key is never offered.
+
+**Writes: the allowlist.** `~/.config/nono/pi-git-write.json` lists the repos agents may push to (example: `examples/machine-config/nono/pi-git-write.json`). Missing or invalid: no writes anywhere; reads and fetch keep working. Create the file before you start Pi, or restart Pi afterwards — nono drops a missing path from the grant.
+
+**One gh account per GitHub owner.** A second account maps in the same file: `"ghConfig": {"your-org": "/Users/<you>/Projects/your-org/.gh"}` — the folder must be named `.gh` and sit at that owner's project root. Log it in once, in a normal terminal, with the token in the folder (the gh sandbox cannot reach the macOS Keychain):
+
+```bash
+GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --web --insecure-storage
+```
+
+**What agents may do:** read any repo (`gh` reads, `git fetch` over ssh), and push plus PR, issue, release, run and workflow writes only on the allowlisted repos. Everything else — repo create or delete, secrets, org, gist, auth, `gh api` writes outside listed repos — is refused with `gh refused: <reason>` or `ssh refused: <reason>` and exit 126. Full command lists: [gates-and-guards.md](reference/gates-and-guards.md) (GitHub section).
+
+Check: `/sandbox` shows `Git guards: <n> repos`. Live check of both guards, in a normal terminal (nono cannot start inside Pi):
+
+```bash
+bash scripts/git-guards-e2e.sh
+```
+
+### 10.3 GitLab (read-only)
+
+glab from inside Pi is read-only on macOS: `mr view|list|diff` and `api` as GET, nothing else. The one-time login with a `read_api` token is step 1 (`GLAB_CONFIG_DIR=~/.config/glab-cli glab auth login --insecure-storage --hostname <host> --stdin < tokenfile`); restart Pi afterwards so the sandbox grants the new folder. Details: [gates-and-guards.md](reference/gates-and-guards.md) (GitLab section).
+
+### 10.4 Docker from Pi
+
+Every `docker` call passes the docker guard. Works: `run`, `build`, `compose`, `-e`, `-p`, `--env-file` inside the project. Refused: host binds outside the project, `--privileged`, `--cap-add`, `--device`, `--security-opt`, `--volumes-from`, host namespaces, `-H`/`--context`, direct Docker-socket connections, unknown flags, and any bind at or below the project's `.git`, `.pi` or `.claude` folder. A refusal prints `docker refused: <reason>` and exits 126. `docker login` and pulls from a private registry are human steps in a normal terminal (the guard answers `NEEDS_HUMAN`; credential helpers do not run in the sandbox). Details: [gates-and-guards.md](reference/gates-and-guards.md) (Docker section).
+
+### 10.5 Repo memory
+
+Hindsight needs the machine setup first: the config from step 6.7 and the server and runtime from step 8. Then opt each repo in — `piSettings.json` with `{ "useMemory": true }` at the repo's top folder (example: `examples/machine-config/repo/piSettings.json`). Memory is decided when Pi starts, so start Pi inside the repo. A repo you clone can carry the file and switch memory on for itself — check `piSettings.json` in repos you clone. Details: [hindsight.md](reference/hindsight.md).
+
+## 11. First session
 
 Start in a project directory, never `$HOME` (the shell function above refuses it, and Pi's bash loses project access from `$HOME`):
 
@@ -405,7 +468,7 @@ graphify update .
 graphify hook install
 ```
 
-## 11. The audited-skill gate on day one
+## 12. The audited-skill gate on day one
 
 Only skills with an entry in `.pi/skill-audit/ledger.json` — same name, whole-folder hash, verdict PASS or REVIEW — reach the model. The ledger ships with the repo, so skills work right after clone. There is no bypass flag; a missing or corrupt ledger blocks every skill.
 
@@ -415,7 +478,7 @@ Only skills with an entry in `.pi/skill-audit/ledger.json` — same name, whole-
 
 Details: [gates-and-guards.md](reference/gates-and-guards.md) (Skill audit gate).
 
-## 12. Final verify checklist
+## 13. Final verify checklist
 
 ```bash
 cd ~/Projects/pi-coding-agent

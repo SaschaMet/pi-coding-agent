@@ -1,0 +1,25 @@
+# ~/.ssh/config — two GitHub accounts, one key each.
+# Append this block to your existing ~/.ssh/config; do not replace the file.
+#
+# Pi's ssh-guard accepts any host whose `ssh -G` hostname is github.com, so the
+# alias below counts as GitHub. The IdentityFile the config picks decides which
+# GitHub account git talks to — the guard never chooses a key. Private key
+# files are unreadable everywhere in Pi's sandbox, the SSH agent signs: load
+# each key with `ssh-add` and keep its .pub file next to it (without the .pub,
+# a per-host key is never offered).
+#
+# Remotes that use these blocks:
+#   default account:  git@github.com:your-github-user/pi-coding-agent.git
+#   second account:   git@github-business:your-org/some-repo.git
+
+Host github.com
+    HostName github.com
+    User git
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+
+Host github-business
+    HostName github.com
+    User git
+    IdentityFile ~/.ssh/id_ed25519_business
+    IdentitiesOnly yes

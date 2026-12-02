@@ -25,6 +25,7 @@ cd pi-coding-agent
 | Doc | What it covers |
 | --- | --- |
 | [`docs/setup.md`](docs/setup.md) | Ordered install guide for a fresh machine |
+| [`examples/machine-config/README.md`](examples/machine-config/README.md) | Anonymized example configs for the per-machine files (setup steps 6 and 10) |
 | [`docs/Architecture.md`](docs/Architecture.md) | Stack architecture: components, data flow, decisions |
 | [`docs/reference/configuration.md`](docs/reference/configuration.md) | Every config file, setting, and environment variable |
 | [`docs/reference/commands.md`](docs/reference/commands.md) | Commands, tools, and npm scripts |

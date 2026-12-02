@@ -1,0 +1,98 @@
+# Machine config examples
+
+Anonymized templates for the per-machine files behind [docs/setup.md](../../docs/setup.md). A second person copies each file to its target path, replaces the placeholders, and works on the same projects the same way. No real data is in this folder: every name, path, host, and token is a placeholder.
+
+- Placeholders: `<you>` (your macOS user name), `your-github-user` and `your-org` (GitHub owner names), `<host>` (gateway host), `<your-key>` (API key).
+- Subfolders mirror the target paths: `pi-agent/` → `~/.pi/agent/`, `hindsight/` → `~/.hindsight/`, `nono/` → `~/.config/nono/`, `ssh/` → `~/.ssh/`, `repo/` → a repo's top folder.
+- Everything here is a grants-only, fail-safe file: when one is missing or invalid, the stack runs with fewer rights, never more. Guards and rules: [gates-and-guards.md](../../docs/reference/gates-and-guards.md).
+
+## Files
+
+| Example file | Target path | What to edit | Secret | Setup step |
+| --- | --- | --- | --- | --- |
+| `pi-agent/models.json` | `~/.pi/agent/models.json` | `<host>`, `<your-key>` | yes (API key) | 6.1 |
+| `pi-agent/skill-import.json` | `~/.pi/agent/skill-import.json` | `<you>` | no | 6.4 |
+| `pi-agent/subagents.json` | `~/.pi/agent/subagents.json` | nothing | no | 6.3 |
+| `pi-agent/zentui.json` | `~/.pi/agent/zentui.json` | nothing | no | 6.10 |
+| `pi-agent/themes/my-dark.json` | `~/.pi/agent/themes/my-dark.json` | nothing | no | 6.10 |
+| `hindsight/coding-agent.json` | `~/.hindsight/coding-agent.json` | `apiToken` | yes (token) | 6.7 |
+| `nono/pi-local.json` | `~/.config/nono/pi-local.json` | the example read grant | no | 6.5 |
+| `nono/pi-git-write.json` | `~/.config/nono/pi-git-write.json` | repos, `.gh` path | no (tokens live in `.gh`) | 10 |
+| `ssh/config.snippet` | append to `~/.ssh/config` | key file names | no | 10 |
+| `repo/piSettings.json` | `<repo>/piSettings.json` | nothing | no | 10 |
+| `repo/.cmux/cmux.json` | `<repo>/.cmux/cmux.json` | nothing (optional) | no | — |
+
+## Copy commands
+
+Run from the repo root. `cp -n` copies only when the target is missing — it never overwrites a file you already have. `chmod 600` marks the two files that hold a secret.
+
+```bash
+mkdir -p ~/.pi/agent/themes ~/.hindsight ~/.config/nono
+cp -n examples/machine-config/pi-agent/models.json ~/.pi/agent/models.json
+chmod 600 ~/.pi/agent/models.json
+cp -n examples/machine-config/pi-agent/skill-import.json ~/.pi/agent/skill-import.json
+cp -n examples/machine-config/pi-agent/subagents.json ~/.pi/agent/subagents.json
+cp -n examples/machine-config/pi-agent/zentui.json ~/.pi/agent/zentui.json
+cp -n examples/machine-config/pi-agent/themes/my-dark.json ~/.pi/agent/themes/my-dark.json
+cp -n examples/machine-config/hindsight/coding-agent.json ~/.hindsight/coding-agent.json
+chmod 600 ~/.hindsight/coding-agent.json
+cp -n examples/machine-config/nono/pi-local.json ~/.config/nono/pi-local.json
+cp -n examples/machine-config/nono/pi-git-write.json ~/.config/nono/pi-git-write.json
+```
+
+Per repo, and only when you want them:
+
+```bash
+cp -n examples/machine-config/repo/piSettings.json ~/Projects/<org>/<repo>/piSettings.json
+cp -n examples/machine-config/repo/.cmux/cmux.json ~/Projects/<org>/<repo>/.cmux/cmux.json
+```
+
+The ssh snippet is not a file copy — append its block to `~/.ssh/config` and edit it there.
+
+## File notes
+
+**`pi-agent/models.json`** — Replace `<host>` with the gateway base URL and `<your-key>` with its key; the shipped settings default to provider `iqRouter`, model `grunt`, so keep the provider name. z.ai needs no entry here: set `ZAI_API_KEY` in your shell (Pi's built-in provider). Details: setup step 6.1.
+
+**`pi-agent/skill-import.json`** — Replace `<you>` with your macOS user name. `/skill-import` installs skills into that repo's library; without the file it refuses to run.
+
+**`pi-agent/subagents.json`** — Copy as is. Without `"schedulingEnabled": false`, every `Agent` call in any repo other than this one is blocked.
+
+**`pi-agent/zentui.json`, `pi-agent/themes/my-dark.json`** — Copies of the reference UI files; nothing to edit. Without them you get the default UI — nothing breaks.
+
+**`hindsight/coding-agent.json`** — Replace `apiToken` with a token you generate once (`openssl rand -hex 32`). Do not set `optInPaths`, `bankId`, or `bankIdTemplate` — the repo's wrapper owns those. The server and runtime install is setup step 8; the config must exist before the install.
+
+**`nono/pi-local.json`** — Grants only: any other key, a `deny`, or invalid JSON blocks every bash call. The example grants read of one extra code folder outside `~/Projects`; remove the entry if you have none. A grant for a folder that does not exist is harmless — it matches nothing and bash keeps running. You own this file; agents never write it.
+
+**`nono/pi-git-write.json`** — The repos agents may write to, lowercase `owner/repo`. Missing or invalid: no writes anywhere; reads and fetch keep working. Create it before you start Pi, or restart Pi afterwards — nono drops a missing path from the grant. `ghConfig` gives a GitHub owner its own gh login: the folder must be named `.gh` (anything else makes the file invalid) and sit at that owner's project root, like `~/Projects/your-org/.gh`. Log that account in once, in a normal terminal:
+
+```bash
+GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --web --insecure-storage
+```
+
+`--insecure-storage` is required: the gh sandbox cannot reach the macOS Keychain, so the token must land in the folder's `hosts.yml`. A mapped folder that does not exist grants nothing; Pi warns.
+
+**`ssh/config.snippet`** — One GitHub account per key. `Host github.com` is the default account; `github-business` is an alias for the same host with its own key. ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com`; the `IdentityFile` the config picks decides the GitHub account. Private key files are unreadable everywhere in Pi's sandbox — the SSH agent signs: `ssh-add` each key and keep its `.pub` file next to it, or the per-host key is never offered.
+
+**`repo/piSettings.json`** — Per-repo memory opt-in; only the exact boolean `true` turns memory on. A repo you clone can carry this file and switch memory on for itself — check `piSettings.json` in repos you clone.
+
+**`repo/.cmux/cmux.json`** — Optional cmux preset that boots two worker panes. Copy it into a repo's `.cmux/` folder if you use cmux.
+
+## Not shipped on purpose
+
+| File | Why it is not here | How it appears on your machine |
+| --- | --- | --- |
+| `~/.pi/agent/trust.json` | Pi writes it when you answer the project trust prompt or run `/trust`; a copy would leak another person's trusted folders. | Start `pi` in a repo and answer the prompt. |
+| `~/.pi/agent/auth.json` | Login state, written by Pi's own flows. | `/login` (or `pi login <provider>`). |
+| `~/.config/gh` | gh CLI config with its token. | `gh auth login` in a normal terminal (setup step 1). |
+| `~/.config/glab-cli` | glab CLI config with its token. | The glab login in setup step 1. |
+| `~/.local/state/pi-pii-redaction/hmac.key` | The PII redaction key. | Created automatically on the first private session. |
+| `~/.config/pi-mcp-gateway/token` | The MCP gateway bearer token. | `scripts/mcp-gateways-install.sh` creates it (setup step 6.8). |
+
+## Check
+
+```bash
+jq . examples/machine-config/pi-agent/models.json   # parses; repeat for every .json
+ssh -G github-business | grep -i '^hostname'        # prints: hostname github.com
+```
+
+Then follow setup step 10 and the final verify checklist ([docs/setup.md](../../docs/setup.md)).

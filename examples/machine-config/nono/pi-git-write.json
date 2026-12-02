@@ -1,0 +1,9 @@
+{
+  "write": [
+    "your-github-user/pi-coding-agent",
+    "your-org/some-repo"
+  ],
+  "ghConfig": {
+    "your-org": "/Users/<you>/Projects/your-org/.gh"
+  }
+}

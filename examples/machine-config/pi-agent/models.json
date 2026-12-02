@@ -1,0 +1,10 @@
+{
+  "providers": {
+    "iqRouter": {
+      "baseUrl": "https://<host>/v1",
+      "api": "openai-responses",
+      "apiKey": "<your-key>",
+      "models": [{ "id": "grunt", "name": "Grunt", "reasoning": true }]
+    }
+  }
+}
