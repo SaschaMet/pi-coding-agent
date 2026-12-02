@@ -489,9 +489,9 @@
       "key": "library:moco-timesheet",
       "name": "moco-timesheet",
       "locationKind": "library",
-      "treeSha256": "24a237fb508a1fe4c8d42510848ce822a68b5df9e4576a27b2906294cfad3869",
+      "treeSha256": "c7a6641597c21eb18e47429cee919d2e977ef8f0df3fda4ed76f5ee159a4f1a9",
       "verdict": "REVIEW",
-      "auditedAt": "2026-12-01T22:09:45.470Z",
+      "auditedAt": "2026-12-02T18:49:40.853Z",
       "source": "global",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -896,9 +896,9 @@
       "key": "project-skills:sandboxed-bash",
       "name": "sandboxed-bash",
       "locationKind": "project-skills",
-      "treeSha256": "5342ff3fad44f8ef20f9cbc6a3f0fc033ff12ed99214db938d83252b4584a0ef",
+      "treeSha256": "a95aaa5a6d8d9161222f2cf3b8a44a287f4588f5bc90d29edc3d484f22929990",
       "verdict": "PASS",
-      "auditedAt": "2026-12-02T14:44:20.107Z",
+      "auditedAt": "2026-12-02T19:02:49.145Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
