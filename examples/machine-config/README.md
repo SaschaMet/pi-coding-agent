@@ -44,6 +44,7 @@ Per repo, and only when you want them:
 
 ```bash
 cp -n examples/machine-config/repo/piSettings.json ~/Projects/<org>/<repo>/piSettings.json
+mkdir -p ~/Projects/<org>/<repo>/.cmux
 cp -n examples/machine-config/repo/.cmux/cmux.json ~/Projects/<org>/<repo>/.cmux/cmux.json
 ```
 
@@ -69,13 +70,13 @@ The ssh snippet is not a file copy — append its block to `~/.ssh/config` and e
 GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --web --insecure-storage
 ```
 
-`--insecure-storage` is required: the gh sandbox cannot reach the macOS Keychain, so the token must land in the folder's `hosts.yml`. A mapped folder that does not exist grants nothing; Pi warns.
+`--insecure-storage` is required: the gh sandbox cannot reach the macOS Keychain, so the token must land in the folder's `hosts.yml`. A mapped folder that does not exist grants nothing; Pi warns. Run this login with every Pi session closed, or restart them afterwards: Pi hides a `.gh` folder from session bash only at session start, and `~/Projects` is readable to bash.
 
-**`ssh/config.snippet`** — One GitHub account per key. `Host github.com` is the default account; `github-business` is an alias for the same host with its own key. ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com`; the `IdentityFile` the config picks decides the GitHub account. Private key files are unreadable everywhere in Pi's sandbox — the SSH agent signs: `ssh-add` each key and keep its `.pub` file next to it, or the per-host key is never offered.
+**`ssh/config.snippet`** — One GitHub account per key. `Host github.com` is the default account; `github-business` is an alias for the same host with its own key. ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com`; the `IdentityFile` the config picks decides the GitHub account. Private key files are unreadable everywhere in Pi's sandbox — the SSH agent signs: `ssh-add` each key and keep its `.pub` as a regular file directly in `~/.ssh` (no subfolder, no symlink), or the per-host key is never offered.
 
 **`repo/piSettings.json`** — Per-repo memory opt-in; only the exact boolean `true` turns memory on. A repo you clone can carry this file and switch memory on for itself — check `piSettings.json` in repos you clone.
 
-**`repo/.cmux/cmux.json`** — Optional cmux preset that boots two worker panes. Copy it into a repo's `.cmux/` folder if you use cmux.
+**`repo/.cmux/cmux.json`** — Optional cmux preset that boots two worker panes. Copy it into a repo's `.cmux/` folder if you use cmux. It works only in a clone of this repo (it runs `npm run agent`); in other repos replace each `command` with your own `pi` launch.
 
 ## Not shipped on purpose
 

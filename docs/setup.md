@@ -412,7 +412,7 @@ gh auth login
 
 Pi's sandbox reaches the token only inside the `gh` command sandbox, so the login stays a human step.
 
-**Remotes: SSH only.** A push to an `https://` remote has no credentials in the sandbox and stays a human step (`gh auth git-credential` is refused); fetch works over both. Give each GitHub account its own key and `Host` block in `~/.ssh/config` — example: [examples/machine-config/ssh/config.snippet](../examples/machine-config/ssh/config.snippet). ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com`; the `IdentityFile` the config picks decides the GitHub account. `ssh-add` each key and keep its `.pub` file next to it, or the per-host key is never offered.
+**Remotes: SSH only.** A push to an `https://` remote has no credentials in the sandbox and stays a human step (`gh auth git-credential` is refused); fetch works over both. Give each GitHub account its own key and `Host` block in `~/.ssh/config` — example: [examples/machine-config/ssh/config.snippet](../examples/machine-config/ssh/config.snippet). ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com`; the `IdentityFile` the config picks decides the GitHub account. `ssh-add` each key and keep its `.pub` as a regular file directly in `~/.ssh` (no subfolder, no symlink), or the per-host key is never offered.
 
 **Writes: the allowlist.** `~/.config/nono/pi-git-write.json` lists the repos agents may push to (example: `examples/machine-config/nono/pi-git-write.json`). Missing or invalid: no writes anywhere; reads and fetch keep working. Create the file before you start Pi, or restart Pi afterwards — nono drops a missing path from the grant.
 
@@ -422,9 +422,11 @@ Pi's sandbox reaches the token only inside the `gh` command sandbox, so the logi
 GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --web --insecure-storage
 ```
 
+Run this login with every Pi session closed, or restart them afterwards: Pi hides a `.gh` folder from session bash only at session start, and `~/Projects` is readable to bash.
+
 **What agents may do:** read any repo (`gh` reads, `git fetch` over ssh), and push plus PR, issue, release, run and workflow writes only on the allowlisted repos. Everything else — repo create or delete, secrets, org, gist, auth, `gh api` writes outside listed repos — is refused with `gh refused: <reason>` or `ssh refused: <reason>` and exit 126. Full command lists: [gates-and-guards.md](reference/gates-and-guards.md) (GitHub section).
 
-Check: `/sandbox` shows `Git guards: <n> repos`. Live check of both guards, in a normal terminal (nono cannot start inside Pi):
+Check: `/sandbox` shows `write allowlist: <n> repos` in its `Git guards:` line. Live check of both guards, in a normal terminal (nono cannot start inside Pi):
 
 ```bash
 bash scripts/git-guards-e2e.sh

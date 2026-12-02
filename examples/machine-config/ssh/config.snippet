@@ -5,8 +5,8 @@
 # alias below counts as GitHub. The IdentityFile the config picks decides which
 # GitHub account git talks to — the guard never chooses a key. Private key
 # files are unreadable everywhere in Pi's sandbox, the SSH agent signs: load
-# each key with `ssh-add` and keep its .pub file next to it (without the .pub,
-# a per-host key is never offered).
+# each key with `ssh-add` and keep its .pub as a regular file directly in
+# ~/.ssh (no subfolder, no symlink), or the per-host key is never offered.
 #
 # Remotes that use these blocks:
 #   default account:  git@github.com:your-github-user/pi-coding-agent.git
