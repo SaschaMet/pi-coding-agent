@@ -17,6 +17,7 @@ import {
 import type * as AllowlistModule from "../security/git-write-allowlist.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { runGitWorktree } from "./lib/git-worktree.ts";
+import { startRunner, type Runner } from "./lib/sandbox-runner.ts";
 import {
 	buildSessionProfile,
 	canonicalPath,
@@ -69,6 +70,51 @@ const GUIDELINE =
 // The `sandbox OFF` prefix is a contract: the cmux one-shot recipe verifies a pane by it.
 const OFF_MESSAGE = "sandbox OFF: bash runs unsandboxed this session (--no-sandbox)";
 const RELOCATE_COMMAND = "bash scripts/server-env-relocate.sh --apply";
+const RUNNER_FALLBACK_NOTICE = "sandbox runner failed; per-call sandbox";
+const RULES_CHANGED_MESSAGE = "sandbox rules changed; command stopped, run it again";
+
+// The runner child's source is read once from this folder, which no sandbox write
+// grant can reach, and passed inline to node inside the sandbox.
+let runnerChildSource: string | undefined;
+function childRunnerSource(): string {
+	runnerChildSource ??= fs.readFileSync(
+		path.join(path.dirname(fileURLToPath(import.meta.url)), "lib", "sandbox-runner-child.mjs"),
+		"utf8",
+	);
+	return runnerChildSource;
+}
+
+// Exactly the names the SDK sets per call. SANDBOX_RUNTIME and GIT_CONFIG_* are not
+// here: the runner's start env already carries sandboxEnv's values, and the SDK's
+// per-call env (the full process env) would override them.
+const RUNNER_ENV_NAMES = ["PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"];
+
+function runnerEnvOverlay(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+	const overlay: NodeJS.ProcessEnv = {};
+	for (const name of RUNNER_ENV_NAMES) {
+		const value = env?.[name];
+		if (value !== undefined) overlay[name] = value;
+	}
+	return overlay;
+}
+
+// One exit handler serves every session of this module: a handler per session would
+// trip Node's >10-listener warning, and every runner dies with pi anyway.
+const liveRunners = new Set<Runner>();
+// Stopped runners whose nono has not exited yet (grace period); the exit handler SIGKILLs them.
+const dyingRunners = new Set<Runner>();
+// Timers never fire inside an exit handler, so the kill there must be synchronous.
+process.on("exit", () => {
+	for (const runner of [...liveRunners, ...dyingRunners]) {
+		try {
+			runner.kill({ now: true });
+		} catch {
+			// A dead runner no longer accepts kill().
+		}
+	}
+});
+
+const localBash = createLocalBashOperations();
 
 type Json = Record<string, unknown>;
 
@@ -140,7 +186,7 @@ function isRealDirectory(target: string): boolean {
 
 type Report = { status: string; notice?: string; level: "warning" | "error"; extraNotices?: string[] };
 
-function describeState(state: State): Report | undefined {
+function describeState(state: State, runnerFallback = false): Report | undefined {
 	if (state.kind === "off") return { status: "sandbox OFF", notice: OFF_MESSAGE, level: "warning" };
 	if (state.kind === "blocked") return { status: "bash blocked: nono unavailable", notice: blockedMessage(state.reason), level: "error" };
 	if (state.kind !== "active") return undefined;
@@ -148,7 +194,8 @@ function describeState(state: State): Report | undefined {
 	const leadGrants = state.input.leadGrants ?? [];
 	const writes = leadGrants.filter((g) => g.access === "write").length;
 	const grants = leadGrants.length ? ` +${leadGrants.length} grants${writes ? ` (${writes} write)` : ""}` : "";
-	return { status: `sandbox: nono${noAccess}${grants}`, level: "warning", extraNotices: state.warnings };
+	const fallback = runnerFallback ? ` (${RUNNER_FALLBACK_NOTICE})` : "";
+	return { status: `sandbox: nono${noAccess}${grants}${fallback}`, level: "warning", extraNotices: state.warnings };
 }
 
 // SANDBOX_RUNTIME=1 lets an agent's skill check see the sandbox; nono enforces the real rules.
@@ -209,6 +256,11 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		// No default: "not passed" must stay distinguishable from "passed empty".
 		type: "string",
 	});
+	pi.registerFlag("no-sandbox-runner", {
+		description: "Start one nono per bash command instead of keeping a session-long sandboxed runner",
+		type: "boolean",
+		default: false,
+	});
 
 	let state: State = { kind: "pending" };
 	let markReady: () => void = () => undefined;
@@ -226,9 +278,184 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		return state.kind === "pending" ? blocked("sandbox did not start") : state;
 	}
 
+	// Session-long sandboxed runner: one nono for every command of this session,
+	// keyed by profile generation and the command's real folder, because a running
+	// nono keeps the rules and cwd it started with. One restart per death; a failed
+	// start plus its one retry switches the session to per-call nono.
+	let runner: Runner | undefined;
+	let runnerKey: string | undefined;
+	let profileGeneration = 0;
+	let runnerFallback = false;
+	let warnedRunnerFallback = false;
+	const retiredRunners = new WeakSet<Runner>();
+
+	function runnerMode(current: State): boolean {
+		// No project access: nono cannot even read its cwd, so a runner could not start; the per-call path stays as it was.
+		return (
+			current.kind === "active" &&
+			current.input.access !== "none" &&
+			process.platform === "darwin" &&
+			pi.getFlag("no-sandbox-runner") !== true &&
+			!runnerFallback
+		);
+	}
+
+	// A deliberate stop retires the runner, so its running commands end with the
+	// rule-change message instead of the lost-runner message.
+	// Returns once nono has exited (graceful stop, or SIGKILL after the grace period).
+	function stopRunner(instance: Runner | undefined): Promise<void> {
+		if (!instance) return Promise.resolve();
+		retiredRunners.add(instance);
+		liveRunners.delete(instance);
+		dyingRunners.add(instance);
+		void instance.stopped.then(() => dyingRunners.delete(instance));
+		try {
+			instance.kill();
+		} catch {
+			// A dead runner no longer accepts kill().
+		}
+		return instance.stopped;
+	}
+
+	function notifyRunnerFallback(ctx: ExtensionContext | undefined): void {
+		if (!runnerFallback || warnedRunnerFallback) return;
+		warnedRunnerFallback = true;
+		const line = describeState(state, true);
+		if (line) ctx?.ui?.setStatus(STATUS_KEY, line.status);
+		ctx?.ui?.notify(RUNNER_FALLBACK_NOTICE, "warning");
+		if (!ctx?.hasUI) process.stderr.write(`${RUNNER_FALLBACK_NOTICE}\n`);
+	}
+
+	function readyOrTimeout(instance: Runner): Promise<void> {
+		return new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("sandbox runner did not become ready")), READY_TIMEOUT_MS);
+			instance.ready.then(
+				() => {
+					clearTimeout(timer);
+					resolve();
+				},
+				(error) => {
+					clearTimeout(timer);
+					reject(error);
+				},
+			);
+		});
+	}
+
+	// The one start in flight: commands arriving while it runs share it, and any
+	// retire (rule change, other folder, session start or end) abandons it.
+	interface RunnerStart {
+		key: string;
+		candidate?: Runner;
+		promise: Promise<Runner | undefined>;
+	}
+	let starting: RunnerStart | undefined;
+
+	function abandonStart(): Promise<void> {
+		const abandoned = starting;
+		starting = undefined;
+		return stopRunner(abandoned?.candidate);
+	}
+
+	function retireRunner(): Promise<void> {
+		const abandoned = abandonStart();
+		const stopped = stopRunner(runner);
+		runner = undefined;
+		runnerKey = undefined;
+		return Promise.all([abandoned, stopped]).then(() => undefined);
+	}
+
+	async function startRunnerFor(entry: RunnerStart, active: Active, cwd: string): Promise<Runner | undefined> {
+		for (let attempt = 0; attempt < 2; attempt++) {
+			let candidate: Runner | undefined;
+			try {
+				candidate = startRunner(
+					{ nonoPath: active.nonoPath, profilePath: active.profilePath, cwd, env: sandboxEnv(process.env, active.linkedWorktree) },
+					childRunnerSource(),
+				);
+				entry.candidate = candidate;
+				liveRunners.add(candidate);
+				await readyOrTimeout(candidate);
+			} catch {
+				// A synchronous throw (unreadable child source, spawn failure) counts as a failed start.
+				stopRunner(candidate);
+				if (starting !== entry) throw new Error(RULES_CHANGED_MESSAGE);
+				continue;
+			}
+			if (starting !== entry) {
+				stopRunner(candidate);
+				throw new Error(RULES_CHANGED_MESSAGE);
+			}
+			runner = candidate;
+			runnerKey = entry.key;
+			return candidate;
+		}
+		runnerFallback = true;
+		return undefined;
+	}
+
+	function runnerFor(active: Active, cwd: string): Promise<Runner | undefined> {
+		const key = `${profileGeneration}:${safely(() => realPath(cwd), cwd)}`;
+		if (runner?.alive && runnerKey === key) return Promise.resolve(runner);
+		if (starting?.key === key) return starting.promise;
+		retireRunner();
+		const entry = { key } as RunnerStart;
+		starting = entry;
+		entry.promise = startRunnerFor(entry, active, cwd).finally(() => {
+			if (starting === entry) starting = undefined;
+		});
+		return entry.promise;
+	}
+
+	// An abort during a runner start must not wait for ready or the 30 s timeout.
+	function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+		if (!signal) return promise;
+		if (signal.aborted) {
+			promise.catch(() => undefined);
+			return Promise.reject(new Error("aborted"));
+		}
+		return new Promise<T>((resolve, reject) => {
+			const onAbort = () => reject(new Error("aborted"));
+			signal.addEventListener("abort", onAbort, { once: true });
+			promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+		});
+	}
+
+	// Commands run through the session's runner; a fallen-back session runs
+	// per-call through nono exactly as before.
+	async function runnerExec(
+		command: string,
+		cwd: string,
+		options: Parameters<BashOperations["exec"]>[2],
+	): Promise<{ exitCode: number | null }> {
+		const current = await refreshed(undefined);
+		if (current.kind !== "active") {
+			throw new Error(blockedMessage(current.kind === "blocked" ? current.reason : "sandbox not ready"));
+		}
+		if (runnerMode(current)) {
+			const instance = await abortable(runnerFor(current, cwd), options.signal);
+			if (instance) {
+				try {
+					return await instance.exec(command, cwd, { ...options, env: runnerEnvOverlay(options.env) });
+				} catch (error) {
+					if (retiredRunners.has(instance) && error instanceof Error && error.message.includes("sandbox runner")) {
+						throw new Error(RULES_CHANGED_MESSAGE);
+					}
+					throw error;
+				}
+			}
+		}
+		return localBash.exec(wrapCommand(command, current.profilePath, current.nonoPath), cwd, {
+			...options,
+			env: sandboxEnv(options.env, current.linkedWorktree),
+		});
+	}
+
 	const spawnHook: BashSpawnHook = (context) => {
 		if (state.kind === "off") return context;
 		if (state.kind !== "active") throw new Error(blockedMessage(state.kind === "blocked" ? state.reason : "sandbox not ready"));
+		// Runner mode never spawns through the hook; reaching it means the wiring is wrong.
+		if (runnerMode(state)) throw new Error(blockedMessage("sandbox runner is not wired"));
 		return {
 			...context,
 			command: wrapCommand(context.command, state.profilePath, state.nonoPath),
@@ -247,15 +474,19 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	const inner = createBashToolDefinition(process.cwd(), { spawnHook });
+	const perCall = createBashToolDefinition(process.cwd(), { spawnHook });
+	const viaRunner = createBashToolDefinition(process.cwd(), { operations: { exec: runnerExec } });
 	pi.registerTool({
-		...inner,
+		...perCall,
 		label: "bash (sandboxed)",
-		promptGuidelines: [...(inner.promptGuidelines ?? []), GUIDELINE],
+		promptGuidelines: [...(perCall.promptGuidelines ?? []), GUIDELINE],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const current = await refreshed(ctx);
 			if (current.kind === "blocked") throw new Error(blockedMessage(current.reason));
-			return counted(() => inner.execute(toolCallId, params, signal, onUpdate, ctx));
+			const tool = runnerMode(current) ? viaRunner : perCall;
+			const result = await counted(() => tool.execute(toolCallId, params, signal, onUpdate, ctx));
+			notifyRunnerFallback(ctx);
+			return result;
 		},
 	});
 
@@ -314,12 +545,28 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	pi.on("user_bash", async (_event, ctx) => {
 		const current = await refreshed(ctx);
 		if (current.kind === "off") return undefined;
-		if (current.kind === "active") return { operations: sandboxedOperations(current) };
+		if (current.kind === "active") {
+			notifyRunnerFallback(ctx);
+			return { operations: runnerMode(current) ? runnerOperations() : sandboxedOperations(current) };
+		}
 		const reason = current.kind === "blocked" ? current.reason : "sandbox not ready";
 		return { result: { output: blockedMessage(reason), exitCode: 1, cancelled: false, truncated: false } };
 	});
 
+	// user_bash goes through the same runner as the bash tool.
+	function runnerOperations(): BashOperations {
+		return {
+			exec: (command, cwd, options) => counted(() => runnerExec(command, cwd, options)),
+		};
+	}
+
 	function writeProfile(file: string, base: Json, input: SessionProfileInput): void {
+		// A running nono keeps the rules it started with: every rewrite of the live
+		// profile retires the runner at once; probe siblings must not.
+		if (state.kind === "active" && file === state.profilePath) {
+			profileGeneration++;
+			retireRunner();
+		}
 		const temp = `${file}.tmp`;
 		fs.writeFileSync(temp, JSON.stringify(buildSessionProfile(base, input), null, 2), { mode: 0o600 });
 		fs.renameSync(temp, file);
@@ -580,7 +827,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 
 	// Only the footer: report() would repeat the start warnings.
 	function updateStatus(ctx: ExtensionContext | undefined): void {
-		const line = describeState(state);
+		const line = describeState(state, runnerFallback);
 		if (line) ctx?.ui?.setStatus(STATUS_KEY, line.status);
 	}
 
@@ -670,7 +917,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	});
 
 	function report(ctx: ExtensionContext): void {
-		const line = describeState(state);
+		const line = describeState(state, runnerFallback);
 		if (!line) return;
 		ctx.ui?.setStatus(STATUS_KEY, line.status);
 		const notices = [...(line.notice ? [line.notice] : []), ...(line.extraNotices ?? [])];
@@ -681,6 +928,11 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
+		// A restart kills the old runner first: nothing may run under rules that are about to be replaced.
+		retireRunner();
+		profileGeneration = 0;
+		runnerFallback = false;
+		warnedRunnerFallback = false;
 		removeProfileFile();
 		// Calls already waiting hold the pending promise, so only a settled one is replaced.
 		if (state.kind !== "pending") {
@@ -699,6 +951,8 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
+		// A graceful stop lets nono remove its runtime folder; the runner's own grace bounds the wait.
+		await retireRunner();
 		removeProfileFile();
 		if (state.kind === "active") state = blocked("session ended");
 	});

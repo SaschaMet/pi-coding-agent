@@ -126,6 +126,18 @@ describe.skipIf(skipReason !== undefined)("sandboxed bash against real nono", ()
 		expect(out).toMatch(/Operation not permitted|Permission denied/);
 	});
 
+	// Each command's shell is a child of the session's sandbox process; one parent pid means one nono start.
+	it("serves three commands from one sandbox process", async () => {
+		const parents = new Set<string>();
+		for (let i = 0; i < 3; i++) {
+			const out = await s.run('echo "parent=$PPID"');
+			const match = /parent=(\d+)/.exec(out);
+			expect(match, out).not.toBeNull();
+			parents.add(match![1]);
+		}
+		expect(parents.size).toBe(1);
+	});
+
 	it("strips secret-named variables", async () => {
 		expect(await s.run('echo "[${GITHUB_TOKEN-unset}]"')).toContain("[unset]");
 	});

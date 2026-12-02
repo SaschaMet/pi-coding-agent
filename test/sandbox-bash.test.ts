@@ -1142,7 +1142,7 @@ describe("sandbox-bash extension (nono)", () => {
 
 	it("runs commands through nono with SANDBOX_RUNTIME=1 once active", async () => {
 		installFakeNono();
-		const s = setup();
+		const s = setup({ flags: { "no-sandbox-runner": true } });
 		await s.start();
 		const out = s.text(await s.run("echo hi"));
 		expect(out).toContain(`NONO-WRAPPED profile=${s.profileFiles()[0]} runtime=1`);
@@ -1152,7 +1152,7 @@ describe("sandbox-bash extension (nono)", () => {
 
 	it("waits for the startup probe instead of running unsandboxed", async () => {
 		installFakeNono();
-		const s = setup();
+		const s = setup({ flags: { "no-sandbox-runner": true } });
 		const pending = s.run("echo early");
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		await s.start();
@@ -1321,7 +1321,7 @@ describe("sandbox-bash extension (nono)", () => {
 
 	it("ignores --sandbox-grant with a warning: grants are srt-only", async () => {
 		installFakeNono();
-		const s = setup({ flags: { "sandbox-grant": "docker" } });
+		const s = setup({ flags: { "sandbox-grant": "docker", "no-sandbox-runner": true } });
 		await s.start();
 		expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
 		expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/--sandbox-grant is ignored.*pi-local\.json/), "warning");
@@ -1329,7 +1329,7 @@ describe("sandbox-bash extension (nono)", () => {
 
 	it("routes user ! commands through the same sandbox", async () => {
 		installFakeNono();
-		const s = setup();
+		const s = setup({ flags: { "no-sandbox-runner": true } });
 		await s.start();
 		const result = await s.userBash("echo bang");
 		const out: string[] = [];
@@ -1379,7 +1379,7 @@ describe("sandbox-bash extension (nono)", () => {
 
 		it("rebuilds the sandbox with a new profile file on the next session start", async () => {
 			installFakeNono();
-			const s = setup();
+			const s = setup({ flags: { "no-sandbox-runner": true } });
 			await s.start();
 			const [first] = s.profileFiles();
 			await s.start();
@@ -1516,7 +1516,7 @@ describe("sandbox-bash extension (nono)", () => {
 		it("keeps bash when rendering fails, and says docker will report NEEDS_HUMAN", async () => {
 			installFakeNono();
 			fakeRenderCli(`process.stderr.write("boom\\n"); process.exit(1);\n`);
-			const s = setup();
+			const s = setup({ flags: { "no-sandbox-runner": true } });
 			await s.start();
 			expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
 			expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/docker config not rendered.*NEEDS_HUMAN/), "warning");
@@ -2124,7 +2124,7 @@ describe("sandbox_grant", () => {
 	});
 
 	it("AC2: a grant survives later bash commands, and is gone after the next session start", async () => {
-		const s = await lead();
+		const s = await lead({ flags: { "no-sandbox-runner": true } });
 		await s.grant({ path: target });
 		expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
 		expect(s.profile().filesystem.read).toContain(target);
@@ -2201,7 +2201,7 @@ describe("sandbox_grant", () => {
 	});
 
 	it("AC7: a probe failure refuses the grant, keeps the live profile and leaves no probe file", async () => {
-		const s = await lead();
+		const s = await lead({ flags: { "no-sandbox-runner": true } });
 		const before = fs.readFileSync(s.profileFiles()[0], "utf8");
 		s.fake.exec = vi.fn(async () => ({ stdout: "", stderr: "bad profile", code: 7, killed: false }));
 		await expect(s.grant({ path: target })).rejects.toThrow("refused: nono rejected the profile (exit 7)");
@@ -2487,4 +2487,740 @@ describe("Orca integration is gone (narrowing only)", () => {
 			}
 		}
 	});
+});
+
+describe("bash through the persistent sandbox runner", () => {
+	const FALLBACK_NOTICE = "sandbox runner failed; per-call sandbox";
+	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
+	const savedLogEnv = process.env.FAKE_NONO_LOG;
+	let nonoLog: string;
+	let leftovers: number[];
+
+	// Stands in for nono like installFakeNono, but records one line per invocation
+	// (its pid plus every argument, newlines escaped) so starts and wrapped commands
+	// can be counted, and can be told to fail runner starts only.
+	function installLoggingFakeNono(options: { failRunnerStarts?: boolean; slowRunnerStarts?: boolean; hangRunnerStarts?: boolean; markerDir?: string } = {}): void {
+		const nono = path.join(binDir, "nono");
+		// Like a real nono: the runner runs as a child, and only its normal exit lets nono remove
+		// its runtime folder (one marker entry per nono process). The sleep models its cleanup time.
+		const marker = options.markerDir
+			? [
+					'case "$*" in *--input-type=module*)',
+					`mkdir -p "${options.markerDir}/$$"`,
+					"shift 6",
+					'"$@" <&0 &',
+					"child=$!",
+					'wait "$child"',
+					"code=$?",
+					"sleep 0.5",
+					`rm -rf "${options.markerDir}/$$"`,
+					'exit "$code";;',
+					"esac",
+				].join("\n")
+			: "";
+		const fail = options.failRunnerStarts ? 'case "$*" in *--input-type=module*) exit 70;; esac' : "";
+		const slow = options.slowRunnerStarts ? 'case "$*" in *--input-type=module*) sleep 1.5;; esac' : "";
+		// A runner that never reports ready and ignores a closed stdin: only a signal ends it.
+		const hang = options.hangRunnerStarts ? 'case "$*" in *--input-type=module*) exec sleep 60;; esac' : "";
+		const lines = [
+			"#!/bin/bash",
+			'if [ -n "$FAKE_NONO_LOG" ]; then { printf \'%s \' $$; for arg in "$@"; do printf \'<%s>\' "${arg//$\'\\n\'/\\n}"; done; printf \'\\n\'; } >> "$FAKE_NONO_LOG"; fi',
+			fail,
+			slow,
+			hang,
+			marker,
+			'echo "NONO-WRAPPED profile=$4 runtime=$SANDBOX_RUNTIME"',
+			"shift 6",
+			'exec "$@"',
+		].filter(Boolean);
+		fs.writeFileSync(nono, `${lines.join("\n")}\n`, { mode: 0o755 });
+	}
+
+	const logLines = () => (fs.existsSync(nonoLog) ? fs.readFileSync(nonoLog, "utf8").split("\n").filter(Boolean) : []);
+	const runnerStarts = () => logLines().filter((line) => line.includes("<--input-type=module>"));
+	const perCalls = () => logLines().filter((line) => line.includes("</bin/bash><-c>"));
+	const pidFromLine = (line: string) => Number.parseInt(line.slice(0, line.indexOf("<")), 10);
+	const lastRunnerPid = () => pidFromLine(runnerStarts().at(-1)!);
+
+	const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+	async function readPidFile(file: string): Promise<number> {
+		const deadline = Date.now() + 5_000;
+		for (;;) {
+			try {
+				const pid = Number.parseInt(fs.readFileSync(file, "utf8").trim(), 10);
+				if (pid > 0) return pid;
+			} catch {
+				// The command has not written it yet.
+			}
+			if (Date.now() > deadline) throw new Error(`pid file never appeared: ${file}`);
+			await pause(50);
+		}
+	}
+
+	function pidAlive(pid: number): boolean {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	async function expectGone(pid: number, withinMs: number): Promise<void> {
+		const deadline = Date.now() + withinMs;
+		while (pidAlive(pid)) {
+			if (Date.now() > deadline) throw new Error(`process ${pid} still alive after ${withinMs} ms`);
+			await pause(50);
+		}
+	}
+
+	const ended = (attempt: Promise<unknown>, ms: number) =>
+		Promise.race([
+			attempt.then(
+				() => "resolved",
+				(error: Error) => `rejected: ${error.message}`,
+			),
+			pause(ms).then(() => "still running"),
+		]);
+
+	beforeEach(() => {
+		nonoLog = path.join(scratch, "nono.log");
+		leftovers = [];
+		delete process.env.FAKE_NONO_LOG;
+	});
+
+	afterEach(() => {
+		if (savedLogEnv === undefined) delete process.env.FAKE_NONO_LOG;
+		else process.env.FAKE_NONO_LOG = savedLogEnv;
+		for (const pid of leftovers) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				// Already gone.
+			}
+		}
+	});
+
+	it("runs ten commands through one long-lived sandbox process", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			for (let i = 0; i < 10; i++) {
+				const result = await s.run(`echo out-${i}`);
+				expect(s.text(result)).toContain(`out-${i}`);
+			}
+			expect(runnerStarts()).toHaveLength(1);
+			expect(perCalls()).toHaveLength(0);
+		});
+	}, 30_000);
+
+	it("falls back to per-call sandboxing after a failed start and its one retry, and stays there", async () => {
+		installLoggingFakeNono({ failRunnerStarts: true });
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const first = await s.run("echo fallback-one");
+			expect(s.text(first)).toContain("NONO-WRAPPED");
+			expect(s.text(first)).toContain("fallback-one");
+			const second = await s.run("echo fallback-two");
+			expect(s.text(second)).toContain("fallback-two");
+			const statuses = s.ui.setStatus.mock.calls.filter((call: unknown[]) => call[0] === "sandbox").map((call: unknown[]) => String(call[1]));
+			expect(statuses.some((line) => line.includes(FALLBACK_NOTICE))).toBe(true);
+			const notices = s.ui.notify.mock.calls.filter((call: unknown[]) => String(call[0]).includes(FALLBACK_NOTICE));
+			expect(notices).toHaveLength(1);
+			// The failed start plus its retry, then every command through the per-call path.
+			expect(runnerStarts()).toHaveLength(2);
+			expect(perCalls()).toHaveLength(2);
+		});
+	}, 20_000);
+
+	it("restarts the sandbox runner once per death between commands", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			expect(s.text(await s.run("echo first"))).toContain("first");
+			expect(runnerStarts()).toHaveLength(1);
+			process.kill(lastRunnerPid(), "SIGKILL");
+			await pause(150);
+			expect(s.text(await s.run("echo second"))).toContain("second");
+			expect(runnerStarts()).toHaveLength(2);
+			process.kill(lastRunnerPid(), "SIGKILL");
+			await pause(150);
+			expect(s.text(await s.run("echo third"))).toContain("third");
+			expect(runnerStarts()).toHaveLength(3);
+		});
+	}, 20_000);
+
+	it("stops the runner and its running commands at session shutdown", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const pidFile = path.join(scratch, "cmd.pid");
+			const running = s.run(`echo $$ > ${pidFile}; sleep 30`);
+			// Mark the rejection handled now; the test inspects it later.
+			running.catch(() => undefined);
+			const cmdPid = await readPidFile(pidFile);
+			leftovers.push(cmdPid);
+			expect(runnerStarts()).toHaveLength(1);
+			const runnerPid = lastRunnerPid();
+			await s.shutdown();
+			await expectGone(cmdPid, 2_000);
+			await expectGone(runnerPid, 2_000);
+			await running.catch(() => {
+				// The shutdown ends it.
+			});
+		});
+	}, 15_000);
+
+	it("lets nono clean up its runtime folder when the session shuts down", async () => {
+		const markers = path.join(scratch, "nono-markers");
+		fs.mkdirSync(markers);
+		installLoggingFakeNono({ markerDir: markers });
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			expect(s.text(await s.run("echo up"))).toContain("up");
+			expect(fs.readdirSync(markers)).toHaveLength(1);
+			await s.shutdown();
+			// Shutdown waits for the graceful stop, so nono has already cleaned up.
+			expect(fs.readdirSync(markers)).toEqual([]);
+		});
+	}, 20_000);
+
+	it("keeps the per-call wrapped command when the platform is Linux", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("linux", async () => {
+			await s.start();
+			expect(s.text(await s.run("echo linux-per-call"))).toContain("linux-per-call");
+			expect(s.fake.registerFlag.mock.calls.some((call: unknown[]) => call[0] === "no-sandbox-runner")).toBe(true);
+			expect(perCalls()).toHaveLength(1);
+			expect(runnerStarts()).toHaveLength(0);
+			const line = perCalls()[0];
+			const profile = s.profileFiles()[0];
+			expect(line.slice(line.indexOf("<"))).toBe(`<-s><run><--profile><${profile}><--allow-cwd><--></bin/bash><-c><echo linux-per-call>`);
+		});
+	}, 15_000);
+
+	it("keeps the per-call wrapped command when the no-sandbox-runner flag is set", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup({ flags: { "no-sandbox-runner": true } });
+		await withPlatform("darwin", async () => {
+			await s.start();
+			expect(s.text(await s.run("echo flag-per-call"))).toContain("flag-per-call");
+			expect(s.fake.registerFlag.mock.calls.some((call: unknown[]) => call[0] === "no-sandbox-runner")).toBe(true);
+			expect(perCalls()).toHaveLength(1);
+			expect(runnerStarts()).toHaveLength(0);
+			const line = perCalls()[0];
+			const profile = s.profileFiles()[0];
+			expect(line.slice(line.indexOf("<"))).toBe(`<-s><run><--profile><${profile}><--allow-cwd><--></bin/bash><-c><echo flag-per-call>`);
+		});
+	}, 15_000);
+
+	it("starts no sandbox runner when the session has no project access", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup({ cwd: os.homedir() });
+		await withPlatform("darwin", async () => {
+			await s.start();
+			expect(s.text(await s.run("echo no-access"))).toContain("no-access");
+			expect(runnerStarts()).toHaveLength(0);
+			expect(perCalls()).toHaveLength(1);
+			expect(s.lastStatus()).toBe("sandbox: nono, no project access");
+			expect(s.ui.notify.mock.calls.some((call: unknown[]) => String(call[0]).includes(FALLBACK_NOTICE))).toBe(false);
+		});
+	}, 15_000);
+
+	it("refuses git_worktree while a runner command is running", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const pidFile = path.join(scratch, "worktree-cmd.pid");
+			const running = s.run(`echo $$ > ${pidFile}; sleep 1.5`);
+			leftovers.push(await readPidFile(pidFile));
+			expect(runnerStarts()).toHaveLength(1);
+			await expect(
+				s.fake.tools.get("git_worktree")!.execute("w", { action: "add", path: "x" }, undefined, undefined, s.toolCtx),
+			).rejects.toThrow(/a sandboxed bash command is running/);
+			await running;
+		});
+	}, 15_000);
+
+	it("serves every session with one process exit handler that stops all live groups", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const beforeImport = process.listeners("exit");
+		vi.resetModules();
+		const mod = await import("../.pi/extensions/sandbox-bash.ts");
+		const mkSession = () => {
+			const fake = createFakePi();
+			fake.exec = vi.fn(async (command: string, args: string[]) =>
+				command === "git"
+					? { stdout: "", stderr: "", code: 128, killed: false }
+					: args.includes("--version")
+						? { stdout: "nono 0.82.0\n", stderr: "", code: 0, killed: false }
+						: { stdout: "", stderr: "probe output", code: 0, killed: false },
+			);
+			fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: extensionPath } }];
+			mod.default(asExtensionAPI(fake));
+			const ui = createFakeUi();
+			const sessionCtx = { cwd: projectDir, hasUI: true, ui };
+			const toolCtx = { cwd: projectDir, hasUI: true, ui, sessionManager: { getSessionId: () => "test", getSessionFile: () => undefined } };
+			return { fake, ui, sessionCtx, toolCtx };
+		};
+		const first = mkSession();
+		const _secondSession = mkSession();
+		const afterImport = process.listeners("exit");
+		// One handler for the whole module, however many sessions load it.
+		const moduleHandlers = afterImport.filter((listener) => !beforeImport.includes(listener));
+		expect(moduleHandlers).toHaveLength(1);
+		expect(process.listeners("exit").filter((listener) => !afterImport.includes(listener))).toHaveLength(0);
+
+		await withPlatform("darwin", async () => {
+			await Promise.all((first.fake.handlers.get("session_start") ?? []).map((handler: (event: unknown, ctx: unknown) => unknown) => handler({}, first.sessionCtx)));
+			const pidFile = path.join(scratch, "exit-cmd.pid");
+			const running = first.fake.tools.get("bash")!.execute("c1", { command: `echo $$ > ${pidFile}; sleep 30` }, undefined, undefined, first.toolCtx);
+			// Mark the rejection handled now; the test inspects it later.
+			running.catch(() => undefined);
+			const cmdPid = await readPidFile(pidFile);
+			leftovers.push(cmdPid);
+			expect(runnerStarts()).toHaveLength(1);
+			const runnerPid = lastRunnerPid();
+			(moduleHandlers[0] as () => void).call(process);
+			await expectGone(cmdPid, 2_000);
+			await expectGone(runnerPid, 2_000);
+			await running.catch(() => {
+				// The exit handler ends it.
+			});
+		});
+	}, 25_000);
+
+	// A fresh copy of the module with its own exit handler and its own sessions.
+	async function freshModuleSession() {
+		const beforeImport = process.listeners("exit");
+		vi.resetModules();
+		const mod = await import("../.pi/extensions/sandbox-bash.ts");
+		const fake = createFakePi();
+		fake.exec = vi.fn(async (command: string, args: string[]) =>
+			command === "git"
+				? { stdout: "", stderr: "", code: 128, killed: false }
+				: args.includes("--version")
+					? { stdout: "nono 0.82.0\n", stderr: "", code: 0, killed: false }
+					: { stdout: "", stderr: "probe output", code: 0, killed: false },
+		);
+		fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: extensionPath } }];
+		mod.default(asExtensionAPI(fake));
+		const ui = createFakeUi();
+		const sessionCtx = { cwd: projectDir, hasUI: true, ui };
+		const toolCtx = { cwd: projectDir, hasUI: true, ui, sessionManager: { getSessionId: () => "test", getSessionFile: () => undefined } };
+		const exitHandler = process.listeners("exit").filter((listener) => !beforeImport.includes(listener))[0] as () => void;
+		const fire = (name: string) => Promise.all((fake.handlers.get(name) ?? []).map((handler: (event: unknown, ctx: unknown) => unknown) => handler({}, sessionCtx)));
+		const run = (command: string, signal?: AbortSignal) => fake.tools.get("bash")!.execute("c1", { command }, signal, undefined, toolCtx);
+		return { ui, exitHandler, start: () => fire("session_start"), shutdown: () => fire("session_shutdown"), run };
+	}
+
+	async function waitForRunnerStart(): Promise<void> {
+		const deadline = Date.now() + 5_000;
+		while (runnerStarts().length === 0) {
+			if (Date.now() > deadline) throw new Error("the runner never started");
+			await pause(20);
+		}
+	}
+
+	const allRunnerPids = () => runnerStarts().map(pidFromLine);
+
+	it("kills a runner that ignores a closed stdin from the process exit handler itself, not from a timer", async () => {
+		installLoggingFakeNono({ hangRunnerStarts: true });
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = await freshModuleSession();
+		await withPlatform("darwin", async () => {
+			try {
+				await s.start();
+				const running = s.run("echo never-needed");
+				running.catch(() => undefined);
+				await waitForRunnerStart();
+				const runnerPid = lastRunnerPid();
+				s.exitHandler();
+				// Timers never fire inside a real exit handler, and the old delayed kill fires at 100 ms.
+				await pause(60);
+				expect(pidAlive(runnerPid)).toBe(false);
+			} finally {
+				leftovers.push(...allRunnerPids());
+				await s.shutdown();
+			}
+		});
+	}, 20_000);
+
+	it("kills a runner at process exit even when it was stopped within the last 100 ms", async () => {
+		installLoggingFakeNono({ hangRunnerStarts: true });
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = await freshModuleSession();
+		await withPlatform("darwin", async () => {
+			try {
+				await s.start();
+				const running = s.run("echo never-needed");
+				running.catch(() => undefined);
+				await waitForRunnerStart();
+				const runnerPid = lastRunnerPid();
+				await s.shutdown();
+				s.exitHandler();
+				await pause(60);
+				expect(pidAlive(runnerPid)).toBe(false);
+			} finally {
+				leftovers.push(...allRunnerPids());
+			}
+		});
+	}, 20_000);
+
+	it("falls back to the per-call sandbox when starting the runner throws synchronously", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const realRead = fs.readFileSync;
+		const s = await freshModuleSession();
+		const spy = vi.spyOn(fs, "readFileSync").mockImplementation(((file: unknown, ...rest: unknown[]) => {
+			if (String(file).includes("sandbox-runner-child.mjs")) throw new Error("EIO: cannot read the runner child");
+			return (realRead as (...args: unknown[]) => unknown)(file, ...rest);
+		}) as typeof fs.readFileSync);
+		try {
+			await withPlatform("darwin", async () => {
+				await s.start();
+				const result = await ended(s.run("echo sync-throw"), 5_000);
+				expect(result).toBe("resolved");
+				expect(perCalls()).toHaveLength(1);
+				const notices = s.ui.notify.mock.calls.filter((call: unknown[]) => String(call[0]).includes(FALLBACK_NOTICE));
+				expect(notices).toHaveLength(1);
+			});
+		} finally {
+			spy.mockRestore();
+			await s.shutdown();
+		}
+	}, 20_000);
+
+	it("rejects an aborted command within a second while the runner is still starting", async () => {
+		installLoggingFakeNono({ slowRunnerStarts: true });
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const controller = new AbortController();
+			const running = s.fake.tools.get("bash")!.execute("c1", { command: "echo never-needed" }, controller.signal, undefined, s.toolCtx);
+			running.catch(() => undefined);
+			await waitForRunnerStart();
+			leftovers.push(lastRunnerPid());
+			controller.abort();
+			expect(await ended(running, 1_000)).toMatch(/^rejected: .*abort/i);
+			await s.shutdown();
+		});
+	}, 20_000);
+
+	it("restarts the sandbox process when the live profile is rewritten, ending running commands with the rule-change message", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const top = path.join(projectDir, "repo");
+		fs.mkdirSync(path.join(top, ".git", "hooks"), { recursive: true });
+		const gitStdout = `${top}/.git\n${top}/.git\n${top}\n`;
+		const s = setup({ cwd: top, git: { stdout: gitStdout, code: 0 } });
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const pidFile = path.join(scratch, "old-cmd.pid");
+			const running = s.run(`echo $$ > ${pidFile}; sleep 8`);
+			// Mark the rejection handled now; the test inspects it later.
+			running.catch(() => undefined);
+			const cmdPid = await readPidFile(pidFile);
+			leftovers.push(cmdPid);
+			expect(runnerStarts()).toHaveLength(1);
+			const oldRunnerPid = lastRunnerPid();
+
+			// A new worktree pointer file makes the next command rewrite the live profile.
+			const wt = path.join(scratch, "wt1");
+			fs.mkdirSync(wt);
+			fs.mkdirSync(path.join(top, ".git", "worktrees", "wt1"), { recursive: true });
+			fs.writeFileSync(path.join(top, ".git", "worktrees", "wt1", "gitdir"), `${wt}/.git\n`);
+
+			expect(s.text(await s.run("echo after-rewrite"))).toContain("after-rewrite");
+			expect(runnerStarts()).toHaveLength(2);
+			expect(await ended(running, 3_000)).toMatch(/sandbox rules changed; command stopped, run it again/);
+			await expectGone(cmdPid, 2_000);
+			await expectGone(oldRunnerPid, 2_000);
+		});
+	}, 20_000);
+
+	it("starts a new sandbox process for a command in a different folder and ends the old runner's commands", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const firstCwd = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "cwd-a-")));
+		const secondCwd = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "cwd-b-")));
+		const s = setup({ cwd: firstCwd });
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const pidFile = path.join(scratch, "old-cmd.pid");
+			const running = s.run(`echo $$ > ${pidFile}; sleep 8`);
+			// Mark the rejection handled now; the test inspects it later.
+			running.catch(() => undefined);
+			const cmdPid = await readPidFile(pidFile);
+			leftovers.push(cmdPid);
+			expect(runnerStarts()).toHaveLength(1);
+			const oldRunnerPid = lastRunnerPid();
+
+			s.toolCtx.cwd = secondCwd;
+			expect(s.text(await s.run("echo other-folder"))).toContain("other-folder");
+			expect(runnerStarts()).toHaveLength(2);
+			expect(await ended(running, 3_000)).toMatch(/sandbox rules changed; command stopped, run it again/);
+			await expectGone(cmdPid, 2_000);
+			await expectGone(oldRunnerPid, 2_000);
+		});
+	}, 20_000);
+
+	it("keeps one runner per session: a folder change in one session does not kill the other's commands", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const cwdA1 = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "sess-a1-")));
+		const cwdA2 = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "sess-a2-")));
+		const cwdB = fs.realpathSync(fs.mkdtempSync(path.join(scratch, "sess-b-")));
+		const a = setup({ cwd: cwdA1 });
+		const b = setup({ cwd: cwdB });
+		await withPlatform("darwin", async () => {
+			await Promise.all([a.start(), b.start()]);
+			const pidFile = path.join(scratch, "b-cmd.pid");
+			const running = b.run(`echo $$ > ${pidFile}; sleep 3; echo b-done`);
+			const bPid = await readPidFile(pidFile);
+			leftovers.push(bPid);
+			expect(a.text(await a.run("echo a-one"))).toContain("a-one");
+			expect(runnerStarts()).toHaveLength(2);
+			a.toolCtx.cwd = cwdA2;
+			expect(a.text(await a.run("echo a-two"))).toContain("a-two");
+			expect(runnerStarts()).toHaveLength(3);
+			// Session B's command is untouched by session A's runner change.
+			expect(pidAlive(bPid)).toBe(true);
+			expect(b.text(await running)).toContain("b-done");
+		});
+	}, 20_000);
+
+	// A lead session on darwin with a fake home: sandbox_grant works against it.
+	async function withLeadSession(
+		nonoOptions: { failRunnerStarts?: boolean; markerDir?: string },
+		run: (s: ReturnType<typeof setup>, grant: (target: string) => Promise<any>) => Promise<void>,
+	): Promise<void> {
+		installLoggingFakeNono(nonoOptions);
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const savedHome = process.env.HOME;
+		const savedHooksDisabled = process.env.CMUX_PI_HOOKS_DISABLED;
+		const savedPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		const fakeHome = path.join(scratch, "home");
+		fs.mkdirSync(path.join(fakeHome, ".ssh"), { recursive: true });
+		delete process.env.CMUX_PI_HOOKS_DISABLED;
+		process.env.HOME = fakeHome;
+		Object.defineProperty(process, "platform", { ...savedPlatform, value: "darwin" });
+		try {
+			const s = setup();
+			s.fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: extensionPath } }, subagentsTool];
+			await s.start();
+			const ctx = { ...s.toolCtx, mode: "tui", getSystemPrompt: () => "You are pi." };
+			await run(s, (target) =>
+				s.fake.tools.get("sandbox_grant")!.execute("g1", { path: target, reason: "needed by the task" }, undefined, undefined, ctx),
+			);
+		} finally {
+			Object.defineProperty(process, "platform", savedPlatform);
+			process.env.HOME = savedHome;
+			if (savedHooksDisabled === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
+			else process.env.CMUX_PI_HOOKS_DISABLED = savedHooksDisabled;
+		}
+	}
+
+	const newGrantTarget = () => fs.realpathSync(fs.mkdtempSync(path.join(scratch, "grant-")));
+
+	it("keeps the runner and its running command when a grant's probe fails, and writes no live profile", async () => {
+		await withLeadSession({}, async (s, grant) => {
+			const pidFile = path.join(scratch, "probe-cmd.pid");
+			const running = s.run(`echo $$ > ${pidFile}; sleep 6; echo finished`);
+			running.catch(() => undefined);
+			const cmdPid = await readPidFile(pidFile);
+			leftovers.push(cmdPid);
+			expect(runnerStarts()).toHaveLength(1);
+			const runnerPid = lastRunnerPid();
+			const liveBefore = fs.readFileSync(s.profileFiles()[0], "utf8");
+
+			// From here on every probe fails.
+			s.fake.exec = vi.fn(async () => ({ stdout: "", stderr: "probe output", code: 1, killed: false }));
+			await expect(grant(newGrantTarget())).rejects.toThrow(/refused: nono rejected the profile/);
+
+			expect(fs.readFileSync(s.profileFiles()[0], "utf8")).toBe(liveBefore);
+			expect(pidAlive(runnerPid)).toBe(true);
+			expect(pidAlive(cmdPid)).toBe(true);
+			expect(await ended(running, 200)).toBe("still running");
+			expect(runnerStarts()).toHaveLength(1);
+		});
+	}, 20_000);
+
+	it("stops the runner at once after a grant is written, ending the running command with the rule-change message before any next command", async () => {
+		await withLeadSession({}, async (s, grant) => {
+			const pidFile = path.join(scratch, "grant-cmd.pid");
+			const running = s.run(`echo $$ > ${pidFile}; sleep 8`);
+			running.catch(() => undefined);
+			const cmdPid = await readPidFile(pidFile);
+			leftovers.push(cmdPid);
+			expect(runnerStarts()).toHaveLength(1);
+			const oldRunnerPid = lastRunnerPid();
+			const target = newGrantTarget();
+
+			expect(s.text(await grant(target))).toContain(`granted read ${target}`);
+
+			// No command ran after the grant: the old rules must already be gone.
+			expect(await ended(running, 3_000)).toMatch(/sandbox rules changed; command stopped, run it again/);
+			await expectGone(cmdPid, 2_000);
+			await expectGone(oldRunnerPid, 2_000);
+			expect(runnerStarts()).toHaveLength(1);
+
+			expect(s.text(await s.run("echo after-grant"))).toContain("after-grant");
+			expect(runnerStarts()).toHaveLength(2);
+		});
+	}, 25_000);
+
+	it("lets the retired runner's nono clean up its runtime folder after a grant", async () => {
+		const markers = path.join(scratch, "nono-markers");
+		fs.mkdirSync(markers);
+		await withLeadSession({ markerDir: markers }, async (s, grant) => {
+			expect(s.text(await s.run("echo before-grant"))).toContain("before-grant");
+			expect(fs.readdirSync(markers)).toHaveLength(1);
+			await grant(newGrantTarget());
+			const deadline = Date.now() + 3_000;
+			while (fs.readdirSync(markers).length > 0 && Date.now() < deadline) await pause(50);
+			expect(fs.readdirSync(markers)).toEqual([]);
+		});
+	}, 25_000);
+
+	it("keeps the runner-failed notice in the footer after a later status update", async () => {
+		await withLeadSession({ failRunnerStarts: true }, async (s, grant) => {
+			expect(s.text(await s.run("echo fell-back"))).toContain("fell-back");
+			expect(s.lastStatus()).toContain(FALLBACK_NOTICE);
+			await grant(newGrantTarget());
+			const statuses = s.ui.setStatus.mock.calls.filter((call: unknown[]) => call[0] === "sandbox").map((call: unknown[]) => String(call[1]));
+			expect(statuses.at(-1)).toContain("+1 grants");
+			expect(statuses.at(-1)).toContain(FALLBACK_NOTICE);
+		});
+	}, 25_000);
+
+	it("starts one runner when two commands arrive together before any runner is ready", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const [a, b] = await Promise.all([s.run("echo together-a"), s.run("echo together-b")]);
+			expect(s.text(a)).toContain("together-a");
+			expect(s.text(b)).toContain("together-b");
+			// Two parallel starts can interleave their log lines, so count the marker, not the lines.
+			const startMarkers = (fs.readFileSync(nonoLog, "utf8").match(/<--input-type=module>/g) ?? []).length;
+			expect(startMarkers).toBe(1);
+			expect(perCalls()).toHaveLength(0);
+		});
+	}, 20_000);
+
+	it("stops a runner that is still starting when the session shuts down", async () => {
+		installLoggingFakeNono({ slowRunnerStarts: true });
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const running = s.run("echo never-needed");
+			running.catch(() => undefined);
+			const deadline = Date.now() + 5_000;
+			while (runnerStarts().length === 0) {
+				if (Date.now() > deadline) throw new Error("the runner never started");
+				await pause(20);
+			}
+			const runnerPid = lastRunnerPid();
+			leftovers.push(runnerPid);
+			await s.shutdown();
+			await ended(running, 4_000);
+			await expectGone(runnerPid, 2_000);
+		});
+	}, 20_000);
+
+	it("does not stay alive as an orphan when a restart replaces a runner that is still starting", async () => {
+		installLoggingFakeNono({ slowRunnerStarts: true });
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const running = s.run("echo first-session");
+			running.catch(() => undefined);
+			const deadline = Date.now() + 5_000;
+			while (runnerStarts().length === 0) {
+				if (Date.now() > deadline) throw new Error("the runner never started");
+				await pause(20);
+			}
+			const firstRunnerPid = lastRunnerPid();
+			leftovers.push(firstRunnerPid);
+			await s.start();
+			await ended(running, 4_000);
+			await expectGone(firstRunnerPid, 2_000);
+		});
+	}, 25_000);
+
+	it("routes user ! commands through the runner without extra sandbox starts", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			expect(s.text(await s.run("echo warm-up"))).toContain("warm-up");
+			const result = (await s.userBash("echo bang")) as { operations: { exec: (command: string, cwd: string, options: unknown) => Promise<{ exitCode: number | null }> } };
+			const out: Buffer[] = [];
+			const exec = await result.operations.exec("echo bang", projectDir, { onData: (data: Buffer) => out.push(data) });
+			expect(exec.exitCode).toBe(0);
+			expect(Buffer.concat(out).toString("utf8")).toContain("bang");
+			expect(runnerStarts()).toHaveLength(1);
+			expect(perCalls()).toHaveLength(0);
+		});
+	}, 15_000);
+
+	it("filters the per-command environment to the five session names and keeps the runner's own sandbox values", async () => {
+		installLoggingFakeNono();
+		process.env.FAKE_NONO_LOG = nonoLog;
+		const savedGitCount = process.env.GIT_CONFIG_COUNT;
+		delete process.env.GIT_CONFIG_COUNT;
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			expect(s.text(await s.run("echo warm-up"))).toContain("warm-up");
+			const result = (await s.userBash("print env")) as { operations: { exec: (command: string, cwd: string, options: unknown) => Promise<{ exitCode: number | null }> } };
+			const out: Buffer[] = [];
+			const command =
+				'printf \'sid=%s|file=%s|prov=%s|model=%s|level=%s|runtime=%s|token=%s|other=%s|gitcount=%s\\n\' "$PI_SESSION_ID" "$PI_SESSION_FILE" "$PI_PROVIDER" "$PI_MODEL" "$PI_REASONING_LEVEL" "$SANDBOX_RUNTIME" "${PI_TEST_TOKEN:-unset}" "${OTHER_SECRET:-unset}" "${GIT_CONFIG_COUNT:-unset}"';
+			await result.operations.exec(command, projectDir, {
+				onData: (data: Buffer) => out.push(data),
+				env: {
+					PI_SESSION_ID: "sess-1",
+					PI_SESSION_FILE: "/tmp/sess-file.json",
+					PI_PROVIDER: "acme",
+					PI_MODEL: "big",
+					PI_REASONING_LEVEL: "low",
+					SANDBOX_RUNTIME: "2",
+					PI_TEST_TOKEN: "secret-token",
+					OTHER_SECRET: "also-secret",
+					GIT_CONFIG_COUNT: "1",
+				},
+			});
+			expect(Buffer.concat(out).toString("utf8")).toBe(
+				"sid=sess-1|file=/tmp/sess-file.json|prov=acme|model=big|level=low|runtime=1|token=unset|other=unset|gitcount=unset\n",
+			);
+		}).finally(() => {
+			if (savedGitCount === undefined) delete process.env.GIT_CONFIG_COUNT;
+			else process.env.GIT_CONFIG_COUNT = savedGitCount;
+		});
+	}, 15_000);
 });

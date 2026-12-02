@@ -896,9 +896,9 @@
       "key": "project-skills:sandboxed-bash",
       "name": "sandboxed-bash",
       "locationKind": "project-skills",
-      "treeSha256": "b010ed7644889323fb5b4adfe8f2ddbb346c52dad477a4b350858a710e2ee964",
+      "treeSha256": "5342ff3fad44f8ef20f9cbc6a3f0fc033ff12ed99214db938d83252b4584a0ef",
       "verdict": "PASS",
-      "auditedAt": "2026-12-02T10:27:22.765Z",
+      "auditedAt": "2026-12-02T14:44:20.107Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -1006,9 +1006,9 @@
       "key": "project-skills:youtube-transcript",
       "name": "youtube-transcript",
       "locationKind": "project-skills",
-      "treeSha256": "7fefdfeeb890081a91d5710d24be173745b6e461730e5be792084b25f189f0c1",
+      "treeSha256": "2320448b36e70578d22c194ee617ca96d9c5a7613af0979de8afed761c688255",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:25.089Z",
+      "auditedAt": "2026-12-02T12:14:54.511Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
