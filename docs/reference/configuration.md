@@ -34,12 +34,25 @@ Two files merge instead of overwrite:
 - **`settings.json`**: repo keys win over global keys, the `packages` array is merged by npm package name (the global entry's version spec wins for a name it already has), and machine-local keys (`lastChangelogVersion`) stay. Any other key you edit in the global file is overwritten by the next push, so make durable changes in the repo's `.pi/settings.json` and push; pick a model per session with `/model` (it never changes the startup default) or per run with `pi --model <pattern>`.
 - **`mcp.json`**: servers merge by name; on a conflict the global entry wins.
 
+## Protected config
+
+Entries of any `.pi` folder — this repo's, a nested project's, any depth, case-insensitive — and of `~/.pi/agent`: `extensions/`, `nono/`, `security/`, `bin/`, `npm/`, `local-packages/`, `settings.json`, `agents/`, `subagents.json`, `mcp.json`, `mcp-adapter.json`, `models.json`, `model-roles.json`, `patches/`, `headroom/`. Why these: later sessions load, execute, or route them (extensions and guards are code; `nono`, `security`, `bin` are sandbox rules; the JSON files configure tools and model routing). One list (`lib/protected-config.ts`) feeds every consumer below, so they cannot drift.
+
+Three layers guard them:
+
+- **Tool dialog** (`config-write-guard.ts`): before `write`, `edit`, `ast_grep_replace` (apply), or `lsp_navigation` `rename`/`rename_file`/`executeCommand` (apply) touches one, Pi asks: "Allow once", "Allow config edits for this session", or "No". No answer within 120 s blocks the call with `NEEDS_HUMAN`. The session choice covers only the session's own project `.pi`; `~/.pi/agent` and other repos' `.pi` ask on every call. Without a UI — subagents, print mode — the call is blocked with `NEEDS_HUMAN`; there is no bypass flag. Reads never block.
+- **Bash sandbox**: per-session Seatbelt rules (macOS) deny writes and links to the protected entries under any `.pi` in the session folder, so sandboxed bash cannot change them; `git checkout`, `rebase`, `stash pop`, `pull`, and `npm run pi:pull-global` fail from sandboxed bash when they rewrite one. On Linux no such deny exists (Landlock cannot deny inside a granted folder); the tool guard is the only layer there.
+- **Sync listing**: a push — real or `--dry-run` — prints a `Protected config changes (<n>)` heading with one line per file before the change summary, so nothing goes live unreviewed.
+
+Details: [gates-and-guards.md](gates-and-guards.md) (Config write guard).
+
 ## Repo-tracked config files
 
 ### `.pi/settings.json` — Pi settings and package list
 
 - **Paths**: `.pi/settings.json` (repo, tracked) → `~/.pi/agent/settings.json` (merged).
 - **Synced**: yes, merge-synced (see above).
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo; the runtime adds `lastChangelogVersion` on the global copy; `pi install`/`pi remove` add or drop `packages` entries on the global copy.
 - **Purpose**: default provider and model, the model patterns, the packages Pi installs and loads, and UI switches.
 - **Keys** (defaults per the Pi settings reference, pi 1.7.0):
@@ -68,6 +81,7 @@ The `notices` object needs Pi's newer settings schema (verified against the inst
 
 - **Paths**: `~/.pi/agent/models.json` (per-machine, holds keys; never synced). The repo ships `.pi/models.json` as a tracked placeholder: one `lmstudio` provider (`baseUrl` `http://127.0.0.1:1234/v1/`, `api` `openai-responses`, `apiKey` the literal string `lmstudio`, empty `models`). Copy that shape, not any real key.
 - **Synced**: no (`models.json` is excluded; the repo placeholder is inert to Pi — Pi reads only the agent-dir file).
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, by hand; `pi login`/`/login` writes OAuth flows into `auth.json` instead.
 - **Purpose**: defines providers, their endpoints, and model lists. `defaultProvider`/`defaultModel` in settings must resolve here.
 - **Keys** (`providers.<id>`): `name`, `baseUrl`, `apiKey` (a literal, `"$ENV"` interpolation, or `"!command"` output), `api` (e.g. `openai-responses`, `anthropic-messages`), `oauth`, `headers`, `compat`, `authHeader`, `models[]` (`id` required; plus `name`, `reasoning`, `thinkingLevelMap`, `cost`, `contextWindow`, `maxTokens`, …), `modelOverrides`. Full reference: `node_modules/@earendil-works/pi-coding-agent/docs/models-configuration.md` after `npm install`.
@@ -85,6 +99,7 @@ The `notices` object needs Pi's newer settings schema (verified against the inst
 
 - **Paths**: `.pi/model-roles.json` (tracked) → `~/.pi/agent/model-roles.json`.
 - **Synced**: yes, plain file copy.
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. Edit here, then `npm run pi:sync-global`.
 - **Purpose**: which model and thinking level each agent role uses, with ordered fallbacks. `model-roles-guard.ts` blocks `Agent` calls whose model is not in this file, so it is the allowlist for delegated models.
 - **Keys**: `roles` → one entry per role: `model` (string), `thinking` (`minimal|low|medium|high|xhigh|max`), optional `fallback` (array of `{model, thinking}` in order). Required roles: `lead`, `review`, `implementation`, `research`, `copywriter`; `orchestrator` is optional. `copywriter` may be a bare array instead of an object — then it is read as its own fallback chain (first entry is the primary).
@@ -110,6 +125,7 @@ The `notices` object needs Pi's newer settings schema (verified against the inst
 ### `.pi/mcp.json` — MCP servers
 
 - **Paths**: `.pi/mcp.json` (tracked) → `~/.pi/agent/mcp.json` (merged by server name; the global entry wins on conflict).
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, or `pi mcp add/remove/list` and `/mcp` (they write back to the file that defines the server).
 - **Servers defined here**:
 
@@ -129,12 +145,14 @@ Every server sets `exposure: "codemode"`. A `!`-prefixed header value runs a she
 This file configured the removed `pi-mcp-adapter` package, which replaced Pi's built-in MCP support with direct stdio profiles. Status at this commit:
 
 - It is **not tracked** — a fresh clone does not have it. It survives only as an untracked leftover in older checkouts.
+- **Protected**: a leftover copy still asks first on edits ([Protected config](#protected-config)).
 - The `pi-mcp-adapter` package is not installed on this machine.
 - Pi now uses built-in MCP (`.pi/mcp.json` above). If you find a leftover `.pi/mcp-adapter.json`, it is safe to delete.
 
 ### `.pi/subagents.json` — subagent scheduling switch
 
 - **Paths**: `.pi/subagents.json` (tracked, `{"schedulingEnabled": false}`) and `~/.pi/agent/subagents.json` (per-machine, sync-excluded, runtime display flags like `showModel`).
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, on both levels. The extension writes the global one at runtime.
 - **Purpose**: `"schedulingEnabled": false` turns off pi-subagents' background scheduled jobs (files under `.pi/subagent-schedules/`). The skill-audit gate reads the effective value the same way pi-subagents does: the repo's `.pi/subagents.json` overrides the global `subagents.json`, and only boolean `false` turns scheduling off.
 - **What breaks if missing**: this repo's copy disables scheduling here. **Until the global `~/.pi/agent/subagents.json` also has `"schedulingEnabled": false`, every `Agent`/`SubagentWorkflow` call in any other repo is blocked (fail closed).** Set it once per machine — a setup step in [docs/setup.md](../setup.md).
@@ -166,7 +184,7 @@ This file configured the removed `pi-mcp-adapter` package, which replaced Pi's b
 | `commit` | Commit sha or `null` |
 | `approvedBy` | `human-dialog` (the dialog is the trust anchor) |
 
-- **Mirror rule**: a `global-skills:<name>` folder is the sync-push mirror of the repo's `.pi/skills/<name>`, and the push copies the project ledger to the global one — so the mirror verifies against either `global-skills:<name>` or `project-skills:<name>`; one name, hash decides. Every other kind keeps its single key.
+- **Mirror rule**: a `global-skills:<name>` folder is the sync-push mirror of the repo's `.pi/skills/<name>`, and the push copies the project ledger to the global one — so the mirror verifies against either `global-skills:<name>` or `project-skills:<name>`; one name, hash decides. Every other kind keeps its single key. `/skill-import --reaudit <name>` treats a byte-identical `~/.pi/agent/skills/<name>` copy the same way: it is the project skill, not a rival — one audit, one dialog, one ledger entry under the project key; a copy whose bytes differ still refuses as ambiguous. Every approved re-audit writes a fresh `auditedAt`, with the key and hash unchanged when the bytes are.
 - **What breaks**: a missing, unreadable, non-regular, symlinked, or extra-hard-linked ledger blocks **every** skill (fail closed; there is no flag or env-var bypass). A folder that changed after its audit fails with `hash mismatch` — fix with `/skill-import --reaudit <name>`.
 
 ### `trust.json` — three different things
@@ -203,8 +221,9 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 ### `.pi/nono/pi-bash.json` — the bash sandbox profile
 
 - **Paths**: `.pi/nono/pi-bash.json` (tracked) → `~/.pi/agent/nono/pi-bash.json`; each session renders it into `~/.pi/agent/sandbox-run/<pid>-<hex>.json`.
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. The human-side extensions go in `~/.config/nono/pi-local.json` instead.
-- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs and `~/.pi-sandbox`; reads limited to agent dirs plus macOS `~/Projects`, `~/Documents/Documents`, `~/Library/Preferences`; denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh` are intercepted to `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`; macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
+- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs and `~/.pi-sandbox`; reads limited to agent dirs plus macOS `~/Projects`, `~/Documents/Documents`, `~/Library/Preferences`; denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`, `bin/glab-guard` (the last three on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
 - **What breaks**: an invalid profile blocks bash entirely (fail closed), as does a missing `nono` binary (>= 0.82.0). `nono why --self --path <p> --op read` explains any denial.
 
 ### `~/.config/nono/pi-local.json` — human-owned sandbox grants
@@ -235,7 +254,8 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 
 ### `.pi/security/` — machine-wide security rules
 
-- **Paths**: `.pi/security/` (tracked: 11 `.ts` files plus `git-hooks/` and `gitignore-global`) → `~/.pi/agent/security/`.
+- **Paths**: `.pi/security/` (tracked: 13 `.ts` files plus `git-hooks/` and `gitignore-global`) → `~/.pi/agent/security/`.
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. A push refuses to run if `policy.ts` fails to load.
 - **Contents**:
 
@@ -244,8 +264,8 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 | `policy.ts` | The machine-wide rules as data: credential paths and extensions, protected branches, rm flags, command rules, secret regexes |
 | `guard-core.ts` | Pure evaluator for the policy (runs on plain node) |
 | `guard-cli.ts` | Claude hook CLI + git pre-commit scanner, both loading `policy.ts` |
-| `docker-policy.ts`, `gh-policy.ts`, `ssh-policy.ts` | Rule sets for the three command guards |
-| `docker-guard-cli.ts`, `gh-guard-cli.ts`, `ssh-guard-cli.ts` | The allow-list checkers the `bin/` shims call |
+| `docker-policy.ts`, `gh-policy.ts`, `ssh-policy.ts`, `glab-policy.ts` | Rule sets for the four command guards |
+| `docker-guard-cli.ts`, `gh-guard-cli.ts`, `ssh-guard-cli.ts`, `glab-guard-cli.ts` | The allow-list checkers the `bin/` shims call |
 | `git-write-allowlist.ts` | Parser for `~/.config/nono/pi-git-write.json` |
 | `check-install.ts` | Read-only install check (exit 0 = installed) |
 | `git-hooks/dispatch` | Global `core.hooksPath` dispatcher: pre-commit runs the secret/.env scan, then hands over to the repo's own hooks |
@@ -256,6 +276,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 ### `.pi/patches/` — patches for installed packages
 
 - **Paths**: `.pi/patches/<pkg>/*.patch` (tracked) → `~/.pi/agent/patches/<pkg>/`.
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. Each patch carries a `Reviewed-Version:` header naming the package version it was reviewed against.
 - **Contents**: `@tintinweb/pi-subagents/prompt-forwarding.patch`; `pi-compact-tools/{diff-tint, thinking-color, working-row}.patch`; `pi-lens/declaration-walk-ignore.patch`.
 - **Behavior**: at TUI start the runtime auto-applies clean patches onto the installed packages and notifies "restart Pi"; conflicts warn. On demand: `npm run pi:package-patches -- check|apply` (exit 0 applied or absent, 1 needed, 2 conflict; a conflict means run the `package-patches` skill). After `pi update`, a reinstall, or a sync, run `check`.
@@ -264,6 +285,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 ### `.pi/headroom/settings.json` — the noheadroom guard
 
 - **Paths**: `.pi/headroom/settings.json` (tracked) → `~/.pi/agent/headroom/settings.json`.
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: the sync. **Run `npm run pi:sync-global` before the first Pi session** on a machine.
 - **Keys**: `{"autoStart": false}`.
 - **Purpose**: noheadroom's `autoStart` defaults to `true`; if the Docker proxy on `127.0.0.1:8788` is down, it would spawn a native, orphaned `headroom proxy` that takes the port forever. This file turns that off so only the Docker container serves. A hand-written copy in the global dir is overwritten by the next push.
@@ -286,6 +308,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 ### `.pi/agents/*.md` — subagent role definitions
 
 - **Paths**: `.pi/agents/` (tracked) → `~/.pi/agent/agents/`. Custom agents must live in one of the two.
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo.
 - **Frontmatter keys**: `description` (when the agent applies), `tools` (comma list, `ext:<name>` for extension tools), `exclude_extensions` (e.g. `builtin:mcp`), `skills` (`false` blocks skill loading), `prompt_mode` (`replace` or `append`), `isolated` (`true` = no engineering prompts/extensions/skills), `model`, `thinking`.
 - **This repo**: `generic-readonly` (read-only research/planning; prompt replaced), `generic-worker` (mutating implementation; prompt appended), `copywriter` (isolated German copywriter, `zai/glm-5.3`, never applies text; its folder holds voice references and `check_text.py`).
@@ -306,6 +329,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 ### `.pi/local-packages/` — local Pi packages
 
 - **Path**: `.pi/local-packages/` (tracked). Currently one entry: `pii-redaction.ts`.
+- **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you. Load one by adding `"./local-packages/<file>.ts"` to `packages` in `.pi/settings.json`; local packages run before npm packages.
 - **What breaks**: a local package that throws at load is skipped (and `sandbox-failsafe.ts` then blocks bash rather than let an unsandboxed bash through).
 
@@ -322,6 +346,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 | `~/.claude/usage-bar/usage.json`, `zai.json`, `cache.d/` | Snapshots for the agent-usage-bar menu-bar app (mode 0600 in a 0700 folder; never a key) |
 | `~/.claude/CLAUDE.md` | Copy of `.pi/SYSTEM.md` (written by the sync) |
 | `~/.config/gh` | gh CLI config with its token — denied to the sandbox |
+| `~/.config/glab-cli` | glab CLI config with its token — readable only inside the glab command sandbox (macOS) |
 | `~/.claude/.credentials.json` | Claude Code login — denied to the sandbox |
 | `.cmux/cmux.json` | cmux workspace command presets (untracked; e.g. a "pi Team" preset that boots workers with `npm run agent -- --new-session --model zai/glm-5.3:medium`) |
 | `graphify-out/graph.json` | The repo code graph; its presence arms the graphify-first guard (created by the `graphify` CLI) |

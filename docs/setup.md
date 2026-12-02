@@ -18,6 +18,7 @@ Commands marked *unverified* could not be checked from this machine (Homebrew re
 | Docker Desktop | Runs the Headroom, Presidio, and Hindsight containers (step 8). | `brew install --cask docker` (*unverified*) | `docker ps` |
 | `nono` `>= 0.82.0` | The OS sandbox for Pi's bash. Without it **every bash call in Pi is blocked** (fail closed). | `brew install nono` | `nono --version` |
 | `gh` | GitHub CLI. Pi's sandbox reads its token only inside the `gh` guard, so log in outside Pi. | `brew install gh` (*unverified*) | `gh auth status` |
+| `glab` (optional) | GitLab CLI, read-only from Pi through the `glab` guard (macOS). | `brew install glab` (*unverified*) | `glab --version` |
 | `graphify` CLI | Code-graph tool: the `graphify` skill, the first-search guard (once the repo graph exists), and `pisync` need it. | see below | `graphify --version` |
 | `jq` | The Hindsight start script and runtime cleanup read JSON with it (step 8). | `brew install jq` (*unverified*) | `jq --version` |
 | `cmux` (optional) | Pane workers and sidebar pills ([cmux-sidebar.md](reference/cmux-sidebar.md)). Needs macOS 14 or later. | `brew install --cask cmux` | `cmux --version` |
@@ -38,6 +39,14 @@ gh auth login
 ```
 
 Optional, for pushes from inside Pi: create `~/.config/nono/pi-git-write.json` with the repos agents may push to — see [gates-and-guards.md](reference/gates-and-guards.md) (GitHub section).
+
+Optional, for GitLab read access from inside Pi (macOS): log glab in once with a `read_api` token (a personal access token whose scope is `read_api`), then restart Pi so the sandbox grants the new config folder:
+
+```bash
+GLAB_CONFIG_DIR=~/.config/glab-cli glab auth login --insecure-storage --hostname <host> --stdin < tokenfile
+```
+
+glab 1.134 defaults to the macOS Keychain (unreachable from the sandbox) and to `~/Library/Application Support/glab-cli`, so the token must land in `~/.config/glab-cli` — the guard always sets `GLAB_CONFIG_DIR`. Inside Pi, `glab` is read-only (`mr view|list|diff`, `api` as GET). Details: [gates-and-guards.md](reference/gates-and-guards.md) (GitLab section).
 
 **Linux notes:** install `nono` from the `.deb` on the nono releases page (`sudo dpkg -i`), then run `bash scripts/nono-probe.sh` from the repo; dot-env files must move to `~/.secrets/env/` (`scripts/server-env-relocate.sh`); `gh`, `git push`, and SSH fetch stay human steps. Details: [server-procedures.md](reference/server-procedures.md).
 
@@ -119,6 +128,8 @@ Check: `ls ~/.pi/agent/extensions` lists `sandbox-bash.ts` and the other guards.
 ## 6. Per-machine files
 
 Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`).
+
+A dialog guards protected config — the entries of any `.pi` folder (and of `~/.pi/agent`) that later sessions load, execute, or route: `extensions/`, `nono/`, `security/`, `bin/`, `npm/`, `local-packages/`, `settings.json`, `agents/`, `subagents.json`, `mcp.json`, `mcp-adapter.json`, `models.json`, `model-roles.json`, `patches/`, `headroom/`. When a Pi session edits one, the dialog asks: "Allow once", "Allow config edits for this session", or "No" (no answer within 120 s blocks the edit with `NEEDS_HUMAN`). Subagents and print-mode runs get no dialog — they are blocked with `NEEDS_HUMAN` — so approve such edits in an interactive session. Sandboxed bash cannot write them at all. The entry list and every rule: [configuration.md](reference/configuration.md) (Protected config).
 
 ### 6.1 Model providers — `~/.pi/agent/models.json`
 
@@ -398,7 +409,7 @@ graphify hook install
 
 Only skills with an entry in `.pi/skill-audit/ledger.json` — same name, whole-folder hash, verdict PASS or REVIEW — reach the model. The ledger ships with the repo, so skills work right after clone. There is no bypass flag; a missing or corrupt ledger blocks every skill.
 
-- **You edited a skill** (`.pi/skills/` or `.pi/skill-library/`): the gate blocks it until you re-audit it with `/skill-import --reaudit <name>`.
+- **You edited a skill** (`.pi/skills/` or `.pi/skill-library/`): the gate blocks it until you re-audit it with `/skill-import --reaudit <name>`. After a push, `~/.pi/agent/skills/<name>` holds a byte-identical copy of the project skill; `--reaudit` treats it as the same skill (one audit, one dialog, one ledger entry) and still refuses when the copies differ in bytes.
 - **A skill from another repo or vendor**: bring it in with `/skill-import <path>` — read-only audit, a dialog you approve, then a ledger entry. That is the only install path.
 - **Right after clone**, a skill can still fail with `hash mismatch … run /skill-import`: the committed ledger is older than the committed skill folder. At the time of writing `graphify` and `obsidian-search` (project) and `impeccable` (library) are in that state; run `/skill-import --reaudit <name>` for each, or `/skill-import --audit-all` from inside this repo.
 
