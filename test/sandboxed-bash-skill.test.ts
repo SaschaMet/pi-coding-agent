@@ -62,6 +62,12 @@ describe("sandboxed-bash skill", () => {
         expect(text).toMatch(/same read (rule|reach)/i);
     });
 
+    it("says protected config entries are write-denied and routes the deny to a human", () => {
+        const { text } = readSkill();
+        expect(text).toMatch(/protected config entries[^\n]*are denied/i);
+        expect(text).toContain("NEEDS_HUMAN: <path> write");
+    });
+
     it("keeps the unsandboxed one-shot sentinel and drops the srt-only rows", () => {
         const { text } = readSkill();
         expect(text).toContain("NEEDS_UNSANDBOXED: <command> — <reason>");

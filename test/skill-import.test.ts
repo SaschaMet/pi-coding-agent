@@ -802,6 +802,37 @@ describe("skill-import: reaudit", () => {
 		return path.join(cwd, ".pi", "skills", "demo-skill");
 	}
 
+	it("reaudit treats a byte-identical global mirror as the project skill", async () => {
+		const dir = setupReaudit();
+		const { staleHash, currentHash } = makeSkillFolder(dir, "demo-skill");
+		const mirror = path.join(agentDir, "skills", "demo-skill");
+		write(path.join(mirror, "SKILL.md"), fs.readFileSync(path.join(dir, "SKILL.md"), "utf8"));
+		expect(hashOf(mirror)).toBe(currentHash);
+		writeStaleLedger("demo-skill", staleHash);
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+		expect(env.pi.sentUserMessages[0]).toContain(dir);
+		await settle(env, "Report\nVerdict: PASS");
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		const ledger = readLedgerEntries();
+		expect(ledger).toHaveLength(1);
+		expect(ledger[0]).toMatchObject({ key: "project-skills:demo-skill", treeSha256: currentHash });
+	});
+
+	it("reaudit still refuses a global copy whose bytes differ from the project skill", async () => {
+		const dir = setupReaudit();
+		const { staleHash } = makeSkillFolder(dir, "demo-skill");
+		write(path.join(agentDir, "skills", "demo-skill", "SKILL.md"), `${skillMdFor("demo-skill")}\nA different edit.\n`);
+		writeStaleLedger("demo-skill", staleHash);
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(env.notifications.join("\n")).toContain("ambiguous");
+	});
+
 	it("reaudit replaces entry after dialog", async () => {
 		const dir = setupReaudit();
 		const { staleHash, currentHash } = makeSkillFolder(dir, "demo-skill", { script: true });

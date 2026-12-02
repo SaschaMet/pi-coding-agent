@@ -225,9 +225,9 @@
       "key": "global-skills:sandboxed-bash",
       "name": "sandboxed-bash",
       "locationKind": "global-skills",
-      "treeSha256": "ecb34dba7a44efe9cf4f17b3ace7f24a5ce1290772802815675fd21343994b3d",
+      "treeSha256": "b010ed7644889323fb5b4adfe8f2ddbb346c52dad477a4b350858a710e2ee964",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:04.777Z",
+      "auditedAt": "2026-12-02T09:30:16.768Z",
       "source": "global",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -896,9 +896,9 @@
       "key": "project-skills:sandboxed-bash",
       "name": "sandboxed-bash",
       "locationKind": "project-skills",
-      "treeSha256": "ecb34dba7a44efe9cf4f17b3ace7f24a5ce1290772802815675fd21343994b3d",
+      "treeSha256": "b010ed7644889323fb5b4adfe8f2ddbb346c52dad477a4b350858a710e2ee964",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:04.763Z",
+      "auditedAt": "2026-12-02T09:30:16.768Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"

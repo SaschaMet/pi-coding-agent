@@ -5,6 +5,7 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { loadLedger } from "../.pi/extensions/lib/skill-audit-gate.ts";
+import { protectedConfigEntry } from "../.pi/extensions/lib/protected-config.ts";
 
 export type Mode = "pull" | "push";
 type SyncOptions = { dryRun?: boolean };
@@ -567,6 +568,23 @@ export function syncManagedPiDirectory(
 }
 
 /**
+ * The protected-config files and folders a push change set touches, as relative paths.
+ * Push is the human step that makes repo config live for every later session, so these
+ * get their own heading in the summary. Pure (no fs access) so tests can drive it
+ * without a real sync.
+ */
+export function protectedConfigChanges(
+	result: { updated: string[]; deleted: string[]; directoriesRemoved: string[] },
+	agentDir: string,
+): string[] {
+	// Change-set paths are relative to the global agent dir, so resolve them against
+	// it before asking the shared matcher.
+	return [...result.updated, ...result.deleted, ...result.directoriesRemoved].filter(
+		(relativePath) => protectedConfigEntry(path.join(agentDir, relativePath), agentDir),
+	);
+}
+
+/**
  * PI, Claude, and every git commit fail closed on a policy that does not load,
  * so push refuses to ship one and the last good global copy stays in place.
  */
@@ -620,6 +638,17 @@ export async function main(): Promise<void> {
 	);
 	if (dryRun) console.log("DRY RUN: nothing written");
 	const result = syncManagedPiDirectory(mode, localPiDir, globalAgentDir, { dryRun });
+
+	// A pull only rewrites the repo copy, so only a push highlights what it makes live.
+	if (mode === "push") {
+		const security = protectedConfigChanges(result, globalAgentDir);
+		if (security.length > 0) {
+			console.log(
+				`Protected config changes (${security.length}) — review before they go live:`,
+			);
+			for (const file of security) console.log(`  - ${file}`);
+		}
+	}
 
 	console.log(`Mode: ${mode}`);
 	console.log(`Local: ${localPiDir}`);

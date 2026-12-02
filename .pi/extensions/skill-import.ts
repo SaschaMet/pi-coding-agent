@@ -601,7 +601,14 @@ export default function skillImport(pi: ExtensionAPI): void {
                 prior,
             });
         }
-        const keys = new Set(subjects.map((subject) => subject.key));
+        // A global-skills copy whose bytes match the project copy is the sync mirror: the gate
+        // lets it verify against the project-skills entry, so it is one skill, not a rival.
+        const distinct = subjects.filter(
+            (subject) =>
+                subject.root.kind !== "global-skills" ||
+                !subjects.some((other) => other.root.kind === "project-skills" && other.treeSha256 === subject.treeSha256),
+        );
+        const keys = new Set(distinct.map((subject) => subject.key));
         if (keys.size > 1) {
             return {
                 error: `ambiguous: "${name}" lives under different ledger keys (${[...keys].join(", ")}) at ${subjects.map((subject) => subject.dir).join(", ")}\n${USAGE}`,
@@ -613,7 +620,7 @@ export default function skillImport(pi: ExtensionAPI): void {
             };
         }
         // Byte-identical copies (a synced mirror) are one skill: one key, one hash decides.
-        return subjects[0]!;
+        return distinct[0]!;
     };
 
     /** Every skill in every root the gate would block: no valid entry (missing, hash mismatch, or a version change). */

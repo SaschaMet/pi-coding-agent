@@ -408,6 +408,27 @@ describe("buildSessionProfile", () => {
 			]) expect(denied("file-write*", p), p).toBe(false);
 		});
 
+		it("denies protected config under any .pi at any depth under cwd, write and link, and nothing else", () => {
+			// The protected entries hold code and rules that later sessions load, execute or
+			// route; a sandboxed rewrite of them would go live at the next human sync.
+			for (const op of ["file-write*", "file-link"]) {
+				for (const p of [
+					`${cwd}/.pi/nono/pi-bash.json`,
+					`${cwd}/.pi/extensions/x.ts`,
+					`${cwd}/.pi/settings.json`,
+					`${cwd}/sub/.pi/bin/x`,
+					`${cwd}/.PI/Extensions/x.ts`,
+					`${cwd}/.pi/mcp.json`,
+				]) expect(denied(op, p), `${op} ${p}`).toBe(true);
+			}
+			for (const p of [
+				`${cwd}/.pi/plans-scratch.md`,
+				`${cwd}/docs/x.md`,
+				`${cwd}/.pi/settings.json.bak`,
+				`${cwd}/.pi/extensions-notes.md`,
+			]) expect(denied("file-write*", p), p).toBe(false);
+		});
+
 		it("returns null when the cwd or agent dir cannot be carried in a Seatbelt string", () => {
 			for (const bad of ['/tmp/a"b', "/tmp/a\nb", "/tmp/a\rb"]) {
 				expect(auditSeatbeltRules(bad, agentDir)).toBeNull();

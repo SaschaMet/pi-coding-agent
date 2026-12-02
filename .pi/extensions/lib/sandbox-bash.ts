@@ -5,6 +5,7 @@ import path from "node:path";
 import type { WriteAllowlist } from "../../security/git-write-allowlist.ts";
 import { policy } from "../../security/policy.ts";
 import { expandProfilePath, type PiLocalGrants } from "./extension-helpers.ts";
+import { PROTECTED_CONFIG_ENTRIES } from "./protected-config.ts";
 
 // The pi-local.json and read-reach helpers live in extension-helpers.ts, which the global read
 // guard shares; this project-only file re-exports them so callers keep one import.
@@ -535,8 +536,11 @@ export function tmpDotenvRule(realTmpdir: string): string {
  * session must not swap a nested worktree's `.pi`), any `.pi/skill-audit` folder or content
  * at any depth under cwd (nested worktrees), any `.pi/subagent-schedules` folder or content
  * at any depth under cwd (B2, review 4 — pi-subagents re-arms those files on every session
- * start and fires them from its own timer), and `<agentDir>/skill-audit` plus
- * `<agentDir>/skill-import.json`. Bracket classes, no inline flags, after the cwd. Null when
+ * start and fires them from its own timer), any protected-config entry
+ * (PROTECTED_CONFIG_ENTRIES — code and rules that later sessions load, execute or route;
+ * a sandboxed rewrite of them would reach live config at the next sync) or its content at
+ * any depth under cwd, and `<agentDir>/skill-audit` plus `<agentDir>/skill-import.json`.
+ * Bracket classes, no inline flags, after the cwd. Null when
  * a path holds a character a Seatbelt string cannot carry: no rule beats a broken profile.
  */
 export function auditSeatbeltRules(realCwd: string, agentDir: string): string[] | null {
@@ -551,10 +555,14 @@ const agent = pathRegex(agentDir);
 	const cwdEntry = `^${cwd}/(.*/)?${dotPi}$`;
 	const cwdAudit = `^${cwd}/(.*/)?${dotPi}/${auditDir}(/.*)?$`;
 	const cwdSchedule = `^${cwd}/(.*/)?${dotPi}/${scheduleDir}(/.*)?$`;
+	// Dots are regex metacharacters, so each entry's `.` is escaped like every other rule
+	// escapes it: a single backslash, which the Seatbelt `#"..."` literal passes through raw.
+	const configEntries = PROTECTED_CONFIG_ENTRIES.map((e) => anyCase(e).replace(/\./g, "\\.")).join("|");
+	const cwdConfig = `^${cwd}/(.*/)?${dotPi}/(${configEntries})(/.*)?$`;
 	const agentAudit = `^${agent}/${auditDir}(/.*)?$`;
 	const agentConfig = `^${agent}/${anyCase("skill-import.json")}$`;
 	const rules = [`(deny file-write* (regex #"${cwdEntry}"))`];
-	for (const regex of [cwdAudit, cwdSchedule, agentAudit, agentConfig]) {
+	for (const regex of [cwdAudit, cwdSchedule, cwdConfig, agentAudit, agentConfig]) {
 		for (const op of ["file-write*", "file-link"]) rules.push(`(deny ${op} (regex #"${regex}"))`);
 	}
 	return rules;
