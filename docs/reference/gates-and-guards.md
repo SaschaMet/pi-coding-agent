@@ -247,6 +247,15 @@ Every `docker` call runs a checker (`.pi/security/docker-policy.ts`, launched by
 - Live check and deploy: `bash scripts/git-guards-e2e.sh [--deploy]`, in a normal terminal (nono cannot start inside Pi). It renders the session profile per test repo, stages the guards in `~/.pi-e2e/agent`, runs every live acceptance check through `nono run`, and with `--deploy` copies the guard files to `~/.pi/agent` only after zero failures. `nono profile validate` and `nono why` do not catch runtime errors such as a file under `fs_read`.
 - Accepted risks: inside a listed repo an agent may do what the commands above allow, including a force push by script and a workflow push that reaches that repo's Actions secrets (list only repos whose secrets you would hand an agent). The token keeps its `admin:public_key` and `gist` scopes; the guard refuses the commands that use them.
 
+### GitLab (`glab-guard`, macOS, read-only)
+
+`glab` runs in its own nono command sandbox; only there can it read `~/.config/glab-cli` (the token). It runs in `/` with no `git`; it may write only `~/.config/glab-cli` (glab takes a `config.lock` there on every run). The guard refuses with `glab refused: <reason>` and exit 126.
+
+- Allowed: `mr view <id>`, `mr list`, `mr diff <id>` (each needs `-R group/project` or `-R https://host/group/project`), `api <path>` forced to `--method GET`, `auth status` (no `--show-token`), `version`, `--help`.
+- Refused: every write, `--web`, `api` with another method, `--input`, `--form`, `--header`, `-F key=@file`, GraphQL, a URL or `//`, `.`, `..` path as endpoint, and anything unknown.
+- The guard fixes `HOME`, `PATH`, `GLAB_CONFIG_DIR` (`~/.config/glab-cli`) and drops caller variables (`GITLAB_TOKEN`, `GITLAB_HOST`, proxies).
+- Setup (human, once): `brew install glab`; `GLAB_CONFIG_DIR=~/.config/glab-cli glab auth login --insecure-storage --hostname <host> --stdin < tokenfile` with a `read_api` token. glab 1.134 defaults to the Keychain (unreachable from the sandbox) and, on macOS, to `~/Library/Application Support/glab-cli`; the guard always sets `GLAB_CONFIG_DIR`; restart Pi so nono grants the new folder.
+
 Fails closed. Bash is blocked for the session, with the reason in the notice (`bash blocked: nono unavailable (<reason>)`), when:
 
 - `nono` is missing, older than 0.82.0, or its probe fails.

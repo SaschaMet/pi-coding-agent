@@ -766,7 +766,7 @@ function addLeadGrants(profile: Json, filesystem: Json, grants: readonly LeadGra
 function addGuardHome(profile: Json): void {
 	const overrides = profile.platform_overrides;
 	const commands = isPlainObject(overrides) && isPlainObject(overrides.macos) && isPlainObject(overrides.macos.command_policies) ? overrides.macos.command_policies.commands : undefined;
-	for (const name of ["gh", "ssh"]) {
+	for (const name of ["gh", "ssh", "glab"]) {
 		const policy = isPlainObject(commands) ? commands[name] : undefined;
 		const session = isPlainObject(policy) && isPlainObject(policy.from) ? policy.from.session : undefined;
 		if (!isPlainObject(session) || !isPlainObject(session.sandbox)) continue;

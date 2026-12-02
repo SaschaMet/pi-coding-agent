@@ -7,7 +7,7 @@ import path from "node:path";
  * Runs a copy of a guard launcher whose checker is `cliSource`, so a test controls how the checker ends
  * (crash, refusal, the real tool's exit code) and sees what the launcher makes of it.
  */
-export function runLauncherWithCli(guardPath: string, tool: "gh" | "ssh" | "docker", cliSource: string, args: string[]) {
+export function runLauncherWithCli(guardPath: string, tool: "gh" | "ssh" | "docker" | "glab", cliSource: string, args: string[]) {
 	const agent = fs.mkdtempSync(path.join(os.tmpdir(), `${tool}-guard-fixture-`));
 	try {
 		fs.mkdirSync(path.join(agent, "bin"));

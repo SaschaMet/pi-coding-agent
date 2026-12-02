@@ -34,6 +34,7 @@
       { "path": "$HOME/Documents/Documents", "when": "macos" },
       { "path": "$HOME/Library/Preferences", "when": "macos" }
     ],
+    "read_file": ["$HOME/.pi/agent/model-roles.json"],
     "deny": [
       "$HOME/.pi/agent/auth.json",
       "$HOME/.pi/agent/models.json",
@@ -157,6 +158,33 @@
             },
             "intercept": [
               { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/gh-guard"] } }
+            ]
+          },
+          "glab": {
+            "from": {
+              "session": {
+                "sandbox": {
+                  "fs_read": [
+                    "$HOME/.config/glab-cli", "$HOME/.pi/agent/bin", "$HOME/.pi/agent/security", "$HOME/.nvm", "/opt/homebrew"
+                  ],
+                  "fs_write": ["$HOME/.config/glab-cli"],
+                  "network": { "allow_all": true },
+                  "environment": {
+                    "allow_vars": ["PATH", "USER", "LOGNAME", "LANG", "LC_*", "TERM", "TMPDIR", "NO_COLOR"]
+                  },
+                  "unsafe_macos_seatbelt_rules": [
+                    "(allow process-exec* (literal \"/bin/bash\"))",
+                    "(allow process-exec* (literal \"/opt/homebrew/bin/glab\"))",
+                    "(allow process-exec* (subpath \"/opt/homebrew/Cellar/glab\"))",
+                    "(allow process-exec* (regex #\"^/Users/[^/]+/\\.nvm/versions/node/[^/]+/bin/node$\"))",
+                    "(allow process-exec* (literal \"/opt/homebrew/bin/node\"))",
+                    "(allow process-exec* (regex #\"^/opt/homebrew/Cellar/node(@[0-9]+)?/[^/]+/bin/node$\"))"
+                  ]
+                }
+              }
+            },
+            "intercept": [
+              { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/glab-guard"] } }
             ]
           }
         }

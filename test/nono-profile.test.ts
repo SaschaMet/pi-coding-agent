@@ -225,6 +225,12 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(deny).toEqual(expect.arrayContaining(["$HOME/.pi/agent/auth.json", "$HOME/.pi/agent/models.json"]));
 	});
 
+	// model-role reads only the synced global copy, so a sandboxed session needs this one file, not its folder.
+	it("profile: reads the global model-roles file so model-role works in the sandbox", () => {
+		const readFile = (loadProfile().filesystem?.read_file ?? []).map(entryPath);
+		expect(readFile).toContain("$HOME/.pi/agent/model-roles.json");
+	});
+
 	it("never grants a parent of a secret path on Linux (profile entries)", () => {
 		const grants = profileGrants(loadProfile(), "linux").map(expand);
 		const offending = grants.flatMap((g) => SECRETS.filter((s) => isParentOrSame(g, s)).map((s) => `${g} -> ${s}`));
@@ -398,6 +404,25 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(gh?.can_use).toBeUndefined();
 	});
 
+	// glab runs in / with -R, so it needs no project folder and no git. It writes config.lock into its own
+	// config folder on every run, so that folder (and only it) is writable.
+	it("routes every macOS glab call to glab-guard, the only place the GitLab token is readable", () => {
+		const profile = loadProfile();
+		expect(profile.command_policies?.commands?.glab).toBeUndefined();
+		const glab = profile.platform_overrides?.macos?.command_policies?.commands?.glab;
+		expect(glab?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/glab-guard"] } }]);
+		const sandbox = (glab?.from as Record<string, { sandbox: CommandSandbox }>).session.sandbox;
+		expect(sandbox.fs_read).toEqual(expect.arrayContaining(["$HOME/.config/glab-cli", "$HOME/.pi/agent/bin", "$HOME/.pi/agent/security"]));
+		expect(sandbox.fs_read).not.toContain("$WORKDIR");
+		expect(sandbox.fs_write).toEqual(["$HOME/.config/glab-cli"]);
+		expect(JSON.stringify(sandbox)).not.toMatch(/unix_socket|keychain|\.ssh|config\/gh|Cellar\/git\b/);
+		const env = sandbox.environment as { allow_vars?: string[]; set_vars?: Record<string, string> };
+		expect(env.set_vars).toBeUndefined();
+		for (const v of env.allow_vars ?? []) expect(v).not.toMatch(/^(HOME|GITLAB|GLAB|GIT_|\*)/);
+		expect((sandbox.unsafe_macos_seatbelt_rules as string[]).join("\n")).toContain('(subpath "/opt/homebrew/Cellar/glab")');
+		expect(glab?.can_use).toBeUndefined();
+	});
+
 	it("never prompts: capability elevation off, save prompts suppressed", () => {
 		const profile = loadProfile();
 		expect(profile.security?.capability_elevation).toBe(false);
@@ -448,7 +473,7 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(dockerSandbox(profile.command_policies).fs_read).toContain("$HOME/.pi/agent/sandbox-run/docker-config");
 		const text = JSON.stringify(profile);
 		expect(text).not.toMatch(/keychain_access|docker-credential|Library\/Containers/);
-		const expected: Record<string, string[]> = { macos: ["docker", "ssh", "gh"], linux: ["docker"] };
+		const expected: Record<string, string[]> = { macos: ["docker", "ssh", "gh", "glab"], linux: ["docker"] };
 		for (const os of ["macos", "linux"]) {
 			const commands = profile.platform_overrides?.[os]?.command_policies?.commands ?? {};
 			expect(Object.keys(commands), os).toEqual(expected[os]);
