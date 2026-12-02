@@ -67,6 +67,13 @@ describe("sandboxed-bash skill", () => {
         expect(text).toContain("Only SSH remotes go through `ssh-guard`");
         expect(text).toContain("do not rewrite the remote");
         expect(text.toLowerCase()).not.toContain("insteadof");
+        // A push GitHub refuses names the account the ssh config picked; the remedy routes
+        // through a per-account alias and the ssh-agent, never a wider profile.
+        expect(text).toContain("the ssh config picked a key of another GitHub account");
+        expect(text).toContain("Host <alias>");
+        expect(text).toContain("git@<alias>:<owner>/<repo>.git");
+        expect(text).toContain("the agent signs");
+        expect(text).toContain("ssh-add --apple-use-keychain <key>");
     });
 
     it("names the temp folders and the one shared read rule", () => {
