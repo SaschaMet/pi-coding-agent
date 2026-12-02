@@ -219,6 +219,20 @@ The file tools follow the same read rule for the profile: a path the profile let
 
 Per-machine extras: the human creates `~/.config/nono/pi-local.json` with extra `read`, `allow` and `write` paths (and their `*_file` variants). Grants only: a `deny` removal, a command policy or invalid JSON blocks bash. An agent never writes it. The old `--sandbox-grant` presets and `sandbox.json` domain lists were srt-only; the flag is ignored with a warning.
 
+### Persistent runner (macOS)
+
+On macOS, the first bash command starts one long-lived `nono` for the session; inside it a small Node runner starts each command as its own `/bin/bash -c` in its own process group. The per-call `exec <nono> -s run …` path stays for Linux and for the switch below.
+
+- Restart: the runner is killed and a new one starts when the sandbox profile is rewritten (a `sandbox_grant`) or the cwd changes, because nono applies its rules only at start.
+- Nothing a command starts outlives it: a background `cmd &` dies when its command ends, and no shell state (`cd`, exported variables) reaches the next command.
+- A rule change stops commands still running with "sandbox rules changed; command stopped, run it again".
+- Fail closed on runner death: a command running when the runner dies fails with a message naming the lost sandbox runner, and the next command restarts the runner once per death.
+- A failed start plus one retry falls back to per-call nono for the session (footer and a one-time warning "sandbox runner failed; per-call sandbox"), never to unsandboxed bash.
+- `pi --no-sandbox-runner` restores the per-call path for that session.
+- Idle runners of finished sub-agents live until pi-subagents removes the session (~10-11 min).
+- Linux is unchanged: per-call nono, as before.
+- `nono ps` lists one nono session per runner, not one per command; the pi session file is the per-command record.
+
 ### Lead grants (`sandbox_grant`)
 
 The `sandbox_grant {path, access, reason}` tool (registered only in `sandbox-bash.ts`) adds one path to the calling session's own profile until the session ends (the next `session_start` or shutdown). `access` is `read` (default) or `write`. It works on macOS and Linux and never asks the owner: no grant shows a prompt. `~/.config/nono/pi-local.json` stays human-owned.
