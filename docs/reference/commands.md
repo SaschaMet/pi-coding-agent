@@ -1,0 +1,218 @@
+# Commands, tools, and scripts
+
+Every slash command, launch flag, npm script, and helper a human or agent runs in this stack. Setup order lives in [docs/setup.md](../setup.md); config files in [configuration.md](configuration.md); guards in [gates-and-guards.md](gates-and-guards.md).
+
+Type `/` in Pi's editor to search the commands available in the current session — that menu is the live reference, because it shows exactly what loaded. Run `/reload` after changing any command resource.
+
+Commands come from four sources: Pi core, this repo's extensions, installed Pi packages, and skills.
+
+## Slash commands from Pi core
+
+Verified against the installed Pi 1.7.0 (`pi --version`; upstream list: `node_modules/@earendil-works/pi-coding-agent/docs/slash-commands.md` after `npm install`).
+
+| Command | What it does |
+| --- | --- |
+| `/settings` | Open settings |
+| `/model [provider/model]` | Select a model |
+| `/thinking [level]` | Set the thinking level |
+| `/scoped-models` | Configure the models used by interactive cycling |
+| `/login [provider]` | Add provider authentication (writes `auth.json`) |
+| `/logout` | Remove provider authentication |
+| `/llama` | Manage models on the configured llama.cpp router |
+| `/new` | Start a new session |
+| `/resume` | Resume another session |
+| `/name [name]` | Set or show the session display name |
+| `/session` | Show session information and statistics |
+| `/tree` | Navigate the session tree |
+| `/fork` | New session from an earlier user message |
+| `/clone` | Duplicate the current session |
+| `/compact [instructions]` | Compact the context, optionally with custom instructions |
+| `/import <path>` | Import a JSONL session |
+| `/copy` | Copy the last assistant message |
+| `/export [path]` | Export the session as HTML or JSONL |
+| `/share` | Upload the session and return a viewer link |
+| `/bug [description]` | Prepare a private bug report |
+| `/trust` | Save a project trust decision (writes `~/.pi/agent/trust.json`) |
+| `/mcp` | Manage MCP servers: sign in, reconnect, enable/disable, change exposure |
+| `/reload` | Reload keybindings, extensions, skills, templates, themes, context files |
+| `/hotkeys` | Show active keyboard shortcuts |
+| `/changelog` | Show changelog entries |
+| `/quit` | Quit Pi |
+
+Skills appear as `/skill:<name>` when skill commands are enabled. Only ledger-audited skills load ([configuration.md](configuration.md#piskill-auditledgerjson--the-skill-trust-store)).
+
+## Slash commands from this repo's extensions
+
+These register only from the **global** copy in `~/.pi/agent/extensions/` — run `npm run pi:sync-global` after any change, or they are not active. Project copies disarm themselves when a global copy exists.
+
+| Command | Source | What it does | Arguments |
+| --- | --- | --- | --- |
+| `/gates` | `gates.ts` | Toggle the post-turn quality gates (warn when the final message hides a change or claims unverified success) | `on` \| `off`; none reports status |
+| `/scope` | `write-boundary-guard.ts` | Arm the write boundary from a spec's Scope section | `<spec-path>` \| `off`; none reports status |
+| `/tools` | `tools.ts` | Interactively enable/disable registered tools | none |
+| `/context` | `context-analyzer.ts` | Context-usage overview and breakdown, or scrollable lists | none, or `skills` \| `tools` \| `files` |
+| `/sandbox` | `sandbox-bash.ts` | Show the bash sandbox state, the nono profile, sockets, project access, git guards | none |
+| `/skill-import` | `skill-import.ts` | Stage, audit, and install a new skill; the only path into the ledger | `<path> [--target skills\|library]`, `--reaudit <name>`, `--audit-all [--only <names>]`; needs an interactive, idle session |
+| `/debug` | `debug.ts` | Start a root-cause-first debugging session (interactive mode only) | none |
+| `/fix-attempt` | `debug.ts` | Record a fix attempt (tracks count, warns at 3+) | none |
+| `/end-debug` | `debug.ts` | Complete the debugging session and return to the original position | none |
+| `/trace` | `debug.ts` | Trace a value backwards through the call chain to its origin | a value or error text; prompts if omitted |
+| `/pii` | `.pi/local-packages/pii-redaction.ts` | PII redaction toggle and status (analyzer health, tag count) | `on` \| `off`; none reports status |
+
+Debug workflow detail: [.pi/docs/debug-extension-guide.md](../../.pi/docs/debug-extension-guide.md).
+
+## Slash commands from installed packages
+
+Versions are what is installed on this machine right now; `pi update` and reinstalls change them, and only `@raquezha/noheadroom` is version-pinned (`@latest`) in `.pi/settings.json`.
+
+| Command | Package | What it does |
+| --- | --- | --- |
+| `/headroom` | `@raquezha/noheadroom` 0.3.6 | Token compression control: `on` \| `off` \| `status` \| `health` \| `stats` \| `mode <normal\|quiet\|silent>` |
+| `/headroom-health` | `@raquezha/noheadroom` 0.3.6 | Check the Headroom proxy health |
+| `/agents` | `@tintinweb/pi-subagents` 0.26.3 | Manage agents (menu) |
+| `/lens-toggle` | `pi-lens` 4.5.3 | Toggle pi-lens on/off for the session |
+| `/lens-context-toggle` | `pi-lens` 4.5.3 | Toggle automatic context injection (guards stay active) |
+| `/lens-widget-toggle` | `pi-lens` 4.5.3 | Show/hide the diagnostics widget |
+| `/lens-tdi` | `pi-lens` 4.5.3 | Show Technical Debt Index and health trend |
+| `/lens-map` | `pi-lens` 4.5.3 | Render the review graph as a self-contained HTML map |
+| `/lens-health` | `pi-lens` 4.5.3 | Show pipeline crashes, slow runners, dispatch latency |
+| `/lens-perf` | `pi-lens` 4.5.3 | Show slowest phases by p50/p99 |
+| `/lens-tools` | `pi-lens` 4.5.3 | Show tool installation status |
+| `/lens-allow-edit` | `pi-lens` 4.5.3 | Allow one edit to a file without a prior read: `/lens-allow-edit <path>` |
+| `/silent` | `pi-compact-tools` 0.18.0 | Show only prompts and final answers |
+| `/compact-tools` | `pi-compact-tools` 0.18.0 | Choose compact/Claude/Codex/default tool rows, or show settings |
+| `/recap` | `pi-spark` 1.1.0 | Generate a short recap of the current session (model from `.pi/spark.json`) |
+| `/preset` | `pi-spark` 1.1.0 | Switch model preset |
+| `/codex-resets` | `pi-spark` 1.1.0 | Show OpenAI Codex credit resets |
+| `/todos` | `@juicesharp/rpiv-todo` 2.16.0 | Show all todos on the current branch, grouped by status |
+| `/cache-optimizer` | `pi-cache-optimizer` 2.10.10 | Configure and diagnose Pi cache behavior |
+| `/zentui` | `pi-zentui` 0.35.0 | Configure Zentui (footer, editor styles) |
+
+Packages that add tools but no commands: `@juicesharp/rpiv-ask-user-question` (the `ask_user_question` tool), `pi-insomnia`, `pi-claude-bridge` (the `claude-bridge/...` model provider). `@tintinweb/pi-subagents` adds the `Agent`, `get_subagent_result`, and `steer_subagent` tools.
+
+## Launch flags
+
+### `npm run agent` / `npm run dev` (the local bootstrap, `src/main.ts`)
+
+Both pre-hooks start the Headroom and Hindsight containers first (`scripts/headroom-up.sh --quiet`, `scripts/hindsight-up.sh --quiet`); `dev` adds file watch.
+
+| Flag | Effect |
+| --- | --- |
+| `--private` | PII redaction on (forwarded to the pii-redaction extension flag; `agent:private` uses it and also starts Presidio) |
+| `--new-session` | In-memory session: never written to disk, absent from the resume list (fleet workers use it so they cannot resume the orchestrator's session) |
+| `--model <ref>[:<level>]` | Per-run model, thinking level included; unknown refs stop the boot rather than silently swapping models |
+| `--provider <name>` | Restricts the `--model` lookup to one provider (needs `--model`) |
+
+The bootstrap forwards only `--private` as an extension flag. The flags below belong to the global `pi` command, not to `npm run agent`.
+
+### Global `pi` (the command you run daily)
+
+| Flag | Effect |
+| --- | --- |
+| `--private` | Extension flag (pii-redaction): redaction on, sticky for the session |
+| `--no-sandbox` | Extension flag (sandbox-bash): bash runs unsandboxed for this session |
+| `--sandbox-grant` | Registered but ignored (grant presets were removed): add paths to `~/.config/nono/pi-local.json` instead |
+| `--no-session` | In-memory session, not persisted |
+| `--model <pattern>` / `--provider <name>` | Select the startup model (exact or fuzzy, `provider/id` and `:thinking` suffix); `--provider` requires `--model` |
+| `--thinking <level>` | Set `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` |
+| `-a`, `--approve` / `-na`, `--no-approve` | Trust / ignore trust-gated project-local files for this one run |
+| `--agent-dir <dir>` | Use another config directory; beats `PI_CODING_AGENT_DIR` |
+
+`pi --help` also lists flags registered by loaded extensions.
+
+### Subcommands the repo relies on
+
+```sh
+pi install npm:@tintinweb/pi-subagents   # install a package (adds it to settings.json packages)
+pi remove npm:<package>                  # remove a package and its settings entry
+pi update                                # update Pi itself; a target updates a package
+pi list                                  # list configured packages
+pi config                                # configure which package resources load
+pi mcp add|remove|list|login|logout      # manage MCP servers
+```
+
+**cmux shim trap**: inside cmux, the `pi` on `PATH` is a shim that turns subcommands into prompts. For `pi update`, `pi list`, and similar, call the real binary: `$(npm prefix -g)/bin/pi`.
+
+## npm scripts
+
+From `package.json`; all run from the repo root.
+
+| Script | What it starts | When to run it |
+| --- | --- | --- |
+| `postinstall` | `scripts/patch-retry.ts` — re-applies the retry-backoff patch (LLM retry delay capped at 60 s from the 5th retry) to the repo copy and the global install; idempotent | Automatic on `npm install` |
+| `predev`, `preagent` | Start the Headroom and Hindsight containers quietly | Automatic before `dev`/`agent` |
+| `dev` | `tsx watch src/main.ts` — local bootstrap with file watch | Developing the stack |
+| `agent` | `tsx src/main.ts` — local bootstrap session | Running this stack from the repo (also the cmux worker command) |
+| `agent:private` | Headroom + Presidio, then the bootstrap with `--private` | Private (redacted) sessions |
+| `smoke` | `scripts/smoke.ts` — extension and resource discovery check | After sync or extension changes |
+| `typecheck` | `tsc --noEmit` | Quality gate |
+| `test` / `test:coverage` | `vitest run` (with v8 coverage); max 2 workers via `TEST_WORKERS` | Quality gate |
+| `pi:patch-retry` | Re-apply the retry patch on demand | After global Pi updates |
+| `pi:package-patches` | `check`/`apply` the patches in `.pi/patches/` onto installed packages; exit 0 applied/absent, 1 needed, 2 conflict | After `pi update`, a reinstall, or a sync |
+| `pi:sync-global` | `scripts/sync-pi-config.ts push` — repo `.pi/` → `~/.pi/agent` (mirrors and deletes; `--dry-run`, `--allow-delete`) | After every repo config change; human step in a normal terminal |
+| `pi:pull-global` | `scripts/sync-pi-config.ts pull` — global → repo | After hand edits in the global runtime |
+| `headroom:up` / `headroom:down` | Start/stop the Headroom compression proxy container (`127.0.0.1:8788`) | Daily use / troubleshooting |
+| `presidio:up` / `presidio:down` | Start/stop the Presidio PII analyzer (first up builds a ~1.5 GB image; `127.0.0.1:5002`) | Before private sessions |
+| `hindsight:up` / `hindsight:down` | Start/stop the Hindsight memory server (`127.0.0.1:8888`); `down` passes placeholder env because compose validates the three secret variables | When using memory |
+| `worktree:gc` | `scripts/worktree-gc.sh` — dry run of the stale-worktree cleanup | Manually (the launchd job runs the installed copy) |
+
+## `scripts/` entry points a human runs
+
+Run from the repo root unless noted. Sync and container scripts are also reachable through the npm scripts above.
+
+| Script | What it does | When |
+| --- | --- | --- |
+| `scripts/sync-pi-config.ts` | The bidirectional `.pi/` sync (push/pull) — see [sync-pi-config.md](../../scripts/sync-pi-config.md) | Via `npm run pi:sync-global` / `pi:pull-global`, in a normal terminal |
+| `scripts/patch-retry.ts` | Retry-backoff patch, idempotent | Via `postinstall` / `pi:patch-retry` |
+| `scripts/pi-package-patches.ts` | Package-patch check/apply CLI | Via `pi:package-patches` |
+| `scripts/smoke.ts` | Extension/resource discovery smoke check | Via `npm run smoke` |
+| `scripts/headroom-up.sh` | Ensure the Headroom proxy runs; `--quiet` for pre-hooks | Via npm scripts; health: `curl -fsS http://127.0.0.1:8788/health` |
+| `scripts/headroom-log-rotate.sh` | Rotate the proxy log inside the container | Automatic (weekly cron) |
+| `scripts/presidio-up.sh` | Ensure the Presidio analyzer runs (build if needed, wait for `/health`) | Via `presidio:up` / `agent:private` |
+| `scripts/hindsight-up.sh` | Start the Hindsight server; exits 0 without Docker, the iqRouter key, or the API token | Via `hindsight:up` / pre-hooks |
+| `scripts/mcp-gateways-install.sh` | One-time install: one launchd user agent per Docker MCP gateway profile plus the bearer token file `.pi/mcp.json` reads | Once per machine ([mcp-gateways.md](mcp-gateways.md)) |
+| `scripts/mcp-gateway-run.sh` | launchd entry point for one long-lived gateway on a localhost port | Automatic (launchd) |
+| `scripts/wt-deps-install.sh` | Install the machine-wide `wt-deps` tool (`~/.local/bin/wt-deps`) and its Pi extension; `--claude-hook`, `--dry-run`, `--uninstall` | Once per machine ([wt-deps.md](wt-deps.md)) |
+| `scripts/wt-deps.sh` | The tool itself: shares `node_modules` across worktrees by lockfile hash; `--hook` never installs | Installed by the line above |
+| `scripts/worktree-gc.sh` | Conservative stale-worktree cleanup; `--apply` acts, `--days <n>`, `--root <dir>` | Manually or via launchd ([worktree-gc.md](worktree-gc.md)) |
+| `scripts/worktree-gc-install.sh` | Copies worktree-gc to `~/.local/bin` and installs the `com.pi.worktree-gc` launchd agent (daily 09:30); `--dry-run`, `--no-load`, `--uninstall` | Once per machine |
+| `scripts/nono-probe.sh` | Proves the nono profile: secrets stay unreadable, dev work still runs; `--time` measures startup | Sandbox troubleshooting |
+| `scripts/server-env-relocate.sh` | Moves a server project's real env files to `~/.secrets/env/<project>/` with symlinks back | Once per Linux server project |
+| `scripts/git-guards-e2e.sh` | End-to-end check of the macOS gh/ssh guards against real nono — run in a normal terminal, never inside Pi | Security-guard development |
+| `scripts/git-pointer-check.ts` | Verifies git pointer files (worktrees) without running git; fails closed non-zero | Worktree/trust debugging |
+| `scripts/check-extension-compat.ts` | Extension compatibility check | Developer tooling |
+| `scripts/shell/pi-update.zsh` | `piupdate` zsh function: runs `pi update` from this repo so one run covers global and project packages; honors `PI_REAL_BIN` | After upstream releases |
+
+## `bin/` helpers (`.pi/bin/`, synced to `~/.pi/agent/bin/`)
+
+| File | What it does |
+| --- | --- |
+| `model-role` | Bash launcher for the role-to-model resolver; picks the synced `~/.pi/agent/bin/model-role.ts` over any checkout copy, finds node (nvm first), and execs it. Flags and exit codes: [configuration.md](configuration.md#pimodel-rolesjson--role-to-model-map) |
+| `model-role.ts` | The resolver itself: `model-role -- <role> [--fallback [n]] [--chain] [--thinking <level>] [--json] [--file <path>]` |
+| `docker-guard` | nono exec-intercept for `docker` — calls `security/docker-guard-cli.ts`, which allows only the project compose lifecycle, `ps`, `logs`; every other docker subcommand is refused |
+| `gh-guard` | nono exec-intercept for `gh` — calls `security/gh-guard-cli.ts`; reads the write allowlist (`~/.config/nono/pi-git-write.json`), sets `GH_CONFIG_DIR` from its `ghConfig` map |
+| `ssh-guard` | nono exec-intercept for `ssh` (as git passes it) — calls `security/ssh-guard-cli.ts`; same allowlist |
+| `fd`, `rg` | arm64 Mach-O binaries shipped so the sandbox has file-search tools |
+
+The three guards run automatically as nono command intercepts — you never invoke them by hand. They are the reason `docker`, `gh`, and `ssh` still work inside sandboxed bash, and the reason everything else through them is refused.
+
+## Tools this stack adds
+
+Beyond Pi's built-ins (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`):
+
+| Tool | Source | What it does |
+| --- | --- | --- |
+| `bash` (replaced) | `sandbox-bash.ts` | Every bash call and `!` command runs inside the nono sandbox |
+| `git_worktree` | `sandbox-bash.ts` | Create/remove worktrees under `.worktrees/` on `handsoff/`/`hill-climb/` branches |
+| `sandbox_grant` | `sandbox-bash.ts` | Lead-only: widen this session's bash read (or one write checkout) reach, probed and re-checked per command |
+| `set_pane_title` | `cmux-status.ts` | Set a cmux pane title (no-op outside cmux) |
+| `personal_remember` | `hindsight-personal.ts` | Store one fact in the `personal` memory bank after a confirm dialog |
+| `ask_user_question` | `@juicesharp/rpiv-ask-user-question` | Structured questions with options |
+| `Agent`, `get_subagent_result`, `steer_subagent` | `@tintinweb/pi-subagents` | Delegation (models must come from the roles file) |
+| Hindsight tools (`hindsight_search_pages`, `hindsight_read_page`, …) | official runtime, gated by `piSettings.json` | Per-repo memory, only in trusted interactive sessions |
+
+## Debugging
+
+- The `/debug` extension and its state: `.pi/extensions/debug.ts` and [.pi/docs/debug-extension-guide.md](../../.pi/docs/debug-extension-guide.md).
+- Sandbox problems: `/sandbox`, then `nono why --self --path <path> --op read` ([gates-and-guards.md](gates-and-guards.md)).
+- Gates warnings: `/gates` toggles them; they never block completion.

@@ -4,7 +4,7 @@ Local work contract for `scripts/`. Parent contracts above still bind; this file
 
 ## Purpose
 
-Dev utilities outside the runtime: bidirectional config sync (`.pi/` ↔ `~/.pi/agent`), an extension smoke check, and Docker-based headroom for token optimization.
+Dev utilities outside the runtime: bidirectional config sync (`.pi/` ↔ `~/.pi/agent`), an extension smoke check, Docker sidecar lifecycle (headroom, hindsight, presidio, MCP gateways), sandbox probes, and worktree tooling.
 
 ## Ownership
 
@@ -20,6 +20,12 @@ Dev utilities outside the runtime: bidirectional config sync (`.pi/` ↔ `~/.pi/
 - `hindsight-up.sh` — start the Hindsight memory server without waiting for health; exits 0 when Docker, the iqRouter key, or the API token is missing.
 - `mcp-gateway-run.sh` / `mcp-gateways-install.sh` — launchd-run shared Docker MCP gateways (one per profile) that `.pi/mcp.json` points at; see `docs/reference/mcp-gateways.md` and `test/mcp-gateways.test.ts`.
 - `headroom-log-rotate.sh` — rotates the proxy log inside the headroom container (weekly cron); accepts a local directory argument for deterministic tests (`test/headroom-log-rotate.test.ts`).
+- `nono-probe.sh` — proves the nono bash profile: secrets stay unreadable, everyday dev work still runs; `--time` start-up speed, `--docker` docker-guard rules, `--audit-env <root>` relocated dot-env check, `--git-creds`. See `docs/reference/server-procedures.md`.
+- `server-env-relocate.sh` — on the Linux server, moves each project's real `.env*` into `~/.secrets/env/<project>/` and leaves a symlink (`--root <dir>`, dry run by default, `--apply`, `--undo`); Landlock cannot hide one file inside an allowed folder. See `docs/reference/server-procedures.md`.
+- `git-guards-e2e.sh` — end-to-end check of the macOS gh/ssh guards against real nono; run in a normal terminal, never inside Pi. `git-guards-e2e-profile.ts` renders the session profile it tests against.
+- `git-pointer-check.ts` — verifies git worktree pointer files without running git (git follows the very pointers it checks); fails closed non-zero. Run it over a main checkout before trusting a worktree an agent used.
+- `check-extension-compat.ts` — checks extensions against the installed pi version ranges; shares the managed/project-only path logic with `sync-pi-config.ts`.
+- `shell/pi-update.zsh` — zsh wrapper: runs `pi update` from this repo so one update covers global and project packages (`pi` only updates the cwd's `.pi/npm`).
 
 ## Local Contracts
 

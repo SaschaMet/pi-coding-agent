@@ -40,7 +40,7 @@ Sync writes `~/.pi/agent`, which a sandboxed bash cannot. Run it in a normal ter
 ## 4. AppArmor
 
 - nono needs no AppArmor profile: it uses Landlock, not user namespaces. The step 2 probe passed on `Ionos` without one (unverified for other Ubuntu releases or kernels below 5.13; Landlock needs 5.13+).
-- The only AppArmor file tied to the old sandbox is `/etc/apparmor.d/bwrap`, which let srt's bubblewrap create user namespaces on Ubuntu 24.04. Keep it until the srt removal (step 7 of the nono spec) has run on both machines. Then remove it only if nothing else uses bwrap: `grep -rl bwrap /etc/apparmor.d/` lists other users; after removal run `sudo systemctl reload apparmor`.
+- The only AppArmor file tied to the old sandbox is `/etc/apparmor.d/bwrap`, which let srt's bubblewrap create user namespaces on Ubuntu 24.04. Keep it until the legacy srt sandbox has been retired on both machines: remove the per-machine leftovers by hand (the legacy `~/.pi/agent/sandbox.json` policy override — see the `sandbox.json` row in `scripts/sync-pi-config.md`). Whether that retirement has run is unverified from this repo: the 2026-11-30 rollout status below says the nono sandbox is live on both machines, which does not by itself say the srt leftovers are gone. Then remove the profile only if nothing else uses bwrap: `grep -rl bwrap /etc/apparmor.d/` lists other users; after removal run `sudo systemctl reload apparmor`.
 - If a nono call fails with a permission error that `nono why --self --path <p> --op read` does not explain, check `sudo dmesg | grep -i apparmor` for a denial before changing the profile.
 
 ## 5. Relocate dot-env files

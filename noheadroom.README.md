@@ -61,7 +61,7 @@ sed -i '' 's/if (mode === "silent")/if (mode === "silent" || reason === "no-appl
 
 Verified before applying: the target string `if (mode === "silent")` occurs exactly once in `index.js` (inside `announceGuardSkip`), so this can't collide with the *other* `mode === "silent"` check in `announceAppliedCompression` (that one reads `mode === "quiet" || mode === "silent"`, a different literal string). Confirmed with `node --check` that the patched file is still syntactically valid.
 
-*(Note: if the extension is updated or reinstalled, this patch must be reapplied — it edits installed `node_modules` output, which any reinstall of `@raquezha/noheadroom` will overwrite.)*
+*(Note: this patch is hand-applied and sits **outside the package-patches flow**. `.pi/patches/` holds no noheadroom entry, so the TUI auto-apply and `npm run pi:package-patches` never re-apply it. Any reinstall or update of `@raquezha/noheadroom` silently loses the edit, and this section is the only record of it — re-run the `sed` command above after every reinstall, or convert it into a `.pi/patches/@raquezha/noheadroom/*.patch` file to bring it into the flow.)*
 
 ## 3. CCR "Proactive Expansion" Auto-Reinjects Old Content (Disabled)
 
