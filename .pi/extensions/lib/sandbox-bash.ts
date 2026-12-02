@@ -527,6 +527,39 @@ export function tmpDotenvRule(realTmpdir: string): string {
 	return `(allow file-read-data file-write* (regex #"^${seatbeltRegexEscape(realTmpdir)}/(.+/)?\\.env(\\.[^/]+)?$"))`;
 }
 
+/**
+ * Per-session write and link denies for the skill-audit trust store (N2, review 3), from the
+ * session's real cwd and the agent dir. A static profile rule would match every `.pi` on the
+ * machine and break temp fixtures, `git clone` and `git worktree add`. Rules: every `.pi`
+ * entry at any depth under cwd (rename, remove, create — F1, review 4: a parent-checkout
+ * session must not swap a nested worktree's `.pi`), any `.pi/skill-audit` folder or content
+ * at any depth under cwd (nested worktrees), any `.pi/subagent-schedules` folder or content
+ * at any depth under cwd (B2, review 4 — pi-subagents re-arms those files on every session
+ * start and fires them from its own timer), and `<agentDir>/skill-audit` plus
+ * `<agentDir>/skill-import.json`. Bracket classes, no inline flags, after the cwd. Null when
+ * a path holds a character a Seatbelt string cannot carry: no rule beats a broken profile.
+ */
+export function auditSeatbeltRules(realCwd: string, agentDir: string): string[] | null {
+if ([realCwd, agentDir].some((p) => p === "" || /["\r\n\0]/.test(p))) return null;
+// F2 (review 4): the anchors are case-insensitive like the rest of each rule —
+// macOS disks ignore case, so another spelling of the same path must not slip past.
+const cwd = pathRegex(realCwd);
+const agent = pathRegex(agentDir);
+	const dotPi = `\\.${anyCase("pi")}`;
+	const auditDir = anyCase("skill-audit");
+	const scheduleDir = anyCase("subagent-schedules");
+	const cwdEntry = `^${cwd}/(.*/)?${dotPi}$`;
+	const cwdAudit = `^${cwd}/(.*/)?${dotPi}/${auditDir}(/.*)?$`;
+	const cwdSchedule = `^${cwd}/(.*/)?${dotPi}/${scheduleDir}(/.*)?$`;
+	const agentAudit = `^${agent}/${auditDir}(/.*)?$`;
+	const agentConfig = `^${agent}/${anyCase("skill-import.json")}$`;
+	const rules = [`(deny file-write* (regex #"${cwdEntry}"))`];
+	for (const regex of [cwdAudit, cwdSchedule, agentAudit, agentConfig]) {
+		for (const op of ["file-write*", "file-link"]) rules.push(`(deny ${op} (regex #"${regex}"))`);
+	}
+	return rules;
+}
+
 function writeDeny(regex: string): string {
 	return `(deny file-write* (regex #"^${regex}$"))`;
 }
@@ -572,6 +605,8 @@ export interface SessionProfileInput {
 	secretsEnvDir?: string;
 	/** When given, deny-only command policies for commands it reports absent are left out. */
 	commandPresent?: (name: string) => boolean;
+	/** macOS Seatbelt deny rules from auditSeatbeltRules (the skill-audit trust store). */
+	auditRules?: readonly string[];
 	/** macOS: the real path of the temp folder, where dotenv fixtures are allowed. */
 	realTmpdir?: string;
 	/** Paths a lead gave itself with sandbox_grant; real paths, checked by checkLeadGrant. */
@@ -698,6 +733,7 @@ function addSeatbeltRules(profile: Json, input: SessionProfileInput): void {
 	appendList(profile, "unsafe_macos_seatbelt_rules", input.gitRules);
 	// A quote or line break would end the Seatbelt string early; no rule beats a broken one.
 	if (input.realTmpdir && !/["\r\n]/.test(input.realTmpdir)) appendList(profile, "unsafe_macos_seatbelt_rules", [tmpDotenvRule(input.realTmpdir)]);
+	appendList(profile, "unsafe_macos_seatbelt_rules", input.auditRules ?? []);
 }
 
 function isDirectory(target: string): boolean {

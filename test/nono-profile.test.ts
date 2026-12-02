@@ -26,7 +26,7 @@ type Profile = {
 	security?: { capability_elevation?: boolean };
 	groups?: { include?: NameEntry[]; exclude?: string[] };
 	filesystem?: Record<string, PathEntry[] | undefined>;
-	platform_overrides?: Record<string, { filesystem?: Record<string, PathEntry[] | undefined>; command_policies?: CommandPolicies }>;
+	platform_overrides?: Record<string, { filesystem?: Record<string, PathEntry[] | undefined>; command_policies?: CommandPolicies; unsafe_macos_seatbelt_rules?: string[] }>;
 	unsafe_macos_seatbelt_rules?: string[];
 	environment?: { deny_vars?: string[]; case_insensitive_vars?: boolean; set_vars?: Record<string, string> };
 	network?: Record<string, unknown>;
@@ -207,7 +207,7 @@ function dockerSandbox(policies: CommandPolicies | undefined): CommandSandbox {
 function seatbeltRegex(rule: string): RegExp {
 	const m = rule.match(/\(regex #"(.*)"\)\)$/);
 	if (!m) throw new Error(`no regex in rule: ${rule}`);
-	return new RegExp(m[1]);
+	return new RegExp(m[1] as string);
 }
 
 describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
@@ -469,6 +469,20 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		for (const p of ["/p/.env.example", "/p/.env.sample", "/p/.env.template", "/p/.env.dist", "/p/.env.defaults", "/p/.env.vault"])
 			expect(allowRx.test(p)).toBe(true);
 		for (const p of ["/p/.env", "/p/.env.local", "/p/.env.example.local"]) expect(allowRx.test(p)).toBe(false);
+	});
+
+	// The ledger folder is the gate's trust store (AC17, review F2). Review 3 N2: its seatbelt
+	// denies are rendered per session from the real cwd (auditSeatbeltRules), never as static
+	// profile regexes: `/\\.pi$` matched every `.pi` on the machine and broke sandboxed
+	// `npm test` fixtures in tmp, `git clone` and `git worktree add`.
+	it("carries no static .pi or skill-audit seatbelt rule (N2)", () => {
+		const profile = loadProfile();
+		const all = [...(profile.unsafe_macos_seatbelt_rules ?? []), ...(profile.platform_overrides?.macos?.unsafe_macos_seatbelt_rules ?? [])].join("\n");
+		expect(all).not.toContain("skill-audit");
+		expect(all).not.toContain("[pP][iI]");
+		expect(all).not.toContain("(?i)");
+		// Linux (OQ5): filesystem.deny cannot be write-only, so no Linux deny entry exists either.
+		expect((profile.filesystem?.deny ?? []).map(entryPath).join("\n")).not.toContain("skill-audit");
 	});
 
 	it("strips secret-named variables but keeps the cmux variables workers need", () => {

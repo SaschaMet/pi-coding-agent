@@ -4,6 +4,7 @@ import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { loadLedger } from "../.pi/extensions/lib/skill-audit-gate.ts";
 
 export type Mode = "pull" | "push";
 type SyncOptions = { dryRun?: boolean };
@@ -41,6 +42,9 @@ const EXCLUDED_TOP_LEVEL_PATHS = new Set([
 	// A push that deletes them kills bash in every running sandboxed session.
 	"sandbox-run",
 	"sandbox.json",
+	// /skill-import config: holds a per-machine absolute repo path.
+	// A push must not delete it; a pull must not copy it into the project.
+	"skill-import.json",
 	// pi-subagents per-machine runtime settings (e.g. showModel display flags),
 	// written by the extension at runtime — never mirrored in either direction.
 	"subagents.json",
@@ -55,6 +59,9 @@ const SETTINGS_RELATIVE_PATH = "settings.json";
 const MACHINE_LOCAL_SETTINGS_KEYS = ["lastChangelogVersion"];
 const MCP_RELATIVE_PATH = "mcp.json";
 const EXTENSIONS_RELATIVE_PATH = "extensions";
+// The trust store the skill-audit gate fails closed on: a pull must not delete a
+// project copy just because the global side has none (Fix A, spec AI-Notes).
+const LEDGER_RELATIVE_PATH = "skill-audit/ledger.json";
 
 function resolveGlobalAgentDir(): string {
 	const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
@@ -393,12 +400,43 @@ function removeDirectoryIfExists(dirPath: string, dryRun: boolean): boolean {
 	return true;
 }
 
+const SKILL_FOLDER_PARENTS = ["skill-library", "skills"];
+
+// The audit ledger's keys, read once per run: a pull keeps the skill folders the ledger
+// covers, so a skill the project audited never disappears for lack of a global twin.
+function loadLedgeredSkillKeys(piDir: string): ReadonlySet<string> | { error: string } {
+	const ledgerPath = path.join(piDir, "skill-audit", "ledger.json");
+	if (!fs.existsSync(ledgerPath)) return new Set<string>();
+	const loaded = loadLedger(ledgerPath);
+	if ("error" in loaded) {
+		return { error: `the skill-audit ledger is unreadable, aborting sync: ${loaded.error}` };
+	}
+	return new Set(loaded.entries.keys());
+}
+
+// True when relativePath sits inside a skill folder the audit ledger covers (D9).
+function isLedgeredSkillPath(
+	ledgerKeys: ReadonlySet<string>,
+	relativePath: string,
+): boolean {
+	const parts = relativePath.split(path.sep).join("/").split("/");
+	if (parts.length < 3 || !SKILL_FOLDER_PARENTS.includes(parts[0])) return false;
+	const kind = parts[0] === "skills" ? "project-skills" : "library";
+	return ledgerKeys.has(`${kind}:${parts[1]}`);
+}
+
 function isPreservedTargetOnlyRelativePath(
 	mode: Mode,
 	relativePath: string,
+	ledgeredSkillKeys: ReadonlySet<string>,
 ): boolean {
 	if (mode === "pull" && isExtensionsRelativePath(relativePath)) return true;
 	if (mode === "push" && getExtensionDirectoryName(relativePath) !== undefined)
+		return true;
+	// A skill the audit ledger covers may exist only locally; a pull must not delete it.
+	if (mode === "pull" && isLedgeredSkillPath(ledgeredSkillKeys, relativePath)) return true;
+	// Same for the ledger itself: without it every skill is blocked (fail closed).
+	if (mode === "pull" && relativePath.split(path.sep).join("/") === LEDGER_RELATIVE_PATH)
 		return true;
 	return relativePath === MCP_RELATIVE_PATH;
 }
@@ -473,6 +511,14 @@ export function syncManagedPiDirectory(
 } {
 	const sourceRoot = mode === "push" ? localPiDir : globalAgentDir;
 	const targetRoot = mode === "push" ? globalAgentDir : localPiDir;
+	// Fail closed: a pull deletes target-only files and prunes folders, so an unreadable
+	// ledger aborts the run before anything is copied or deleted (AC18).
+	let ledgeredSkillKeys: ReadonlySet<string> = new Set<string>();
+	if (mode === "pull") {
+		const keys = loadLedgeredSkillKeys(targetRoot);
+		if ("error" in keys) throw new Error(keys.error);
+		ledgeredSkillKeys = keys;
+	}
 	if (!dryRun) ensureDir(targetRoot);
 	const directoriesRemoved = pruneLocalExtensionDirectoriesThatExistGlobally(
 		localPiDir,
@@ -510,7 +556,7 @@ export function syncManagedPiDirectory(
 	for (const targetRelativePath of listRelativeFilesRecursive(targetRoot)) {
 		if (sourceSet.has(targetRelativePath)) continue;
 		if (underPruned(targetRelativePath)) continue;
-		if (isPreservedTargetOnlyRelativePath(mode, targetRelativePath)) continue;
+		if (isPreservedTargetOnlyRelativePath(mode, targetRelativePath, ledgeredSkillKeys)) continue;
 		const targetPath = path.join(targetRoot, targetRelativePath);
 		if (removeFileIfExists(targetPath, dryRun)) deleted.push(targetRelativePath);
 	}

@@ -25,6 +25,7 @@ import {
 	startFolderAccess,
 	tmpDotenvRule,
 	tmpDotenvDir,
+	auditSeatbeltRules,
 	SUBAGENT_TAG,
 	leadEvidence,
 	leadGrantLines,
@@ -311,6 +312,115 @@ describe("buildSessionProfile", () => {
 		for (const bad of ['/tmp/a"b', "/tmp/a\nb"]) {
 			expect((buildSessionProfile(base, { ...input, realTmpdir: bad }) as any).unsafe_macos_seatbelt_rules).toEqual(base.unsafe_macos_seatbelt_rules);
 		}
+	});
+
+	// N2 (review 3): the audit-folder and `.pi` entry denies are per session, anchored on
+	// the session's real cwd. A global `/\.pi$` regex broke every sandboxed fixture in tmp.
+	describe("audit-folder seatbelt rules (N2)", () => {
+		const cwd = "/Users/me/Projects/a.b+c";
+		const agentDir = "/Users/me/.pi/agent";
+		const rules = auditSeatbeltRules(cwd, agentDir) as string[];
+		const regexOf = (rule: string): RegExp => new RegExp(rule.match(/regex #"(.*)"\)\)$/)![1]!);
+		const denied = (op: string, p: string): boolean =>
+			rules.filter((r) => r.startsWith(`(deny ${op} `)).some((r) => regexOf(r).test(p));
+
+		it("renders write and link denies without inline flags", () => {
+			expect(rules.length).toBeGreaterThan(0);
+			expect(rules.join("\n")).not.toContain("(?i)");
+			expect(rules.every((r) => /^\(deny file-(write\*|link) \(regex #"\^/.test(r))).toBe(true);
+		});
+
+		it("denies every .pi entry at any depth under cwd (F1), any case, and no other .pi", () => {
+			for (const p of [
+				`${cwd}/.pi`,
+				`${cwd}/.PI`,
+				`${cwd}/.worktrees/x/.pi`,
+				`${cwd}/.worktrees/x/.PI`,
+				`${cwd}/sub/.pi`,
+				`${cwd}/a/b/c/.pi`,
+			]) expect(denied("file-write*", p), p).toBe(true);
+			for (const p of [
+				"/private/var/T/x/.pi",
+				"/private/tmp/repo/.pi",
+				"/Users/me/Projects/axbyc/.pi",
+				`${cwd}/.pix`,
+				`${cwd}/.pi/skills/a/SKILL.md`,
+			]) expect(denied("file-write*", p), p).toBe(false);
+		});
+
+		it("denies the skill-audit folder and its contents at any depth under cwd, nested worktrees included", () => {
+			for (const op of ["file-write*", "file-link"]) {
+				for (const p of [
+					`${cwd}/.pi/skill-audit`,
+					`${cwd}/.pi/skill-audit/ledger.json`,
+					`${cwd}/.pi/Skill-Audit/ledger.json.lock`,
+					`${cwd}/.worktrees/x/.pi/skill-audit/ledger.json`,
+					`${cwd}/.worktrees/x/.PI/SKILL-AUDIT`,
+				]) expect(denied(op, p), `${op} ${p}`).toBe(true);
+			}
+			for (const p of [
+				"/private/var/T/repo/.pi/skill-audit/ledger.json",
+				"/Users/me/Projects/other/.pi/skill-audit/ledger.json",
+				`${cwd}/.pi/skill-auditx`,
+				`${cwd}/.pi/skill-audit.json`,
+			]) expect(denied("file-write*", p), p).toBe(false);
+		});
+
+		it("denies the agent-dir ledger folder and skill-import.json", () => {
+			for (const op of ["file-write*", "file-link"]) {
+				for (const p of [`${agentDir}/skill-audit`, `${agentDir}/skill-audit/ledger.json`, `${agentDir}/Skill-Import.json`, `${agentDir}/skill-import.json`]) {
+					expect(denied(op, p), `${op} ${p}`).toBe(true);
+				}
+			}
+			expect(denied("file-write*", `${agentDir}/settings.json`)).toBe(false);
+			expect(denied("file-write*", `${agentDir}/skill-import.json.bak`)).toBe(false);
+		});
+
+		it("F2: the cwd and agentDir anchors match any letter case", () => {
+			// macOS disks ignore case, so a different spelling of the same path must not
+			// slip past the anchors (review 4 F2).
+			for (const p of [
+				"/USERS/ME/PROJECTS/A.B+C/.pi",
+				"/USERS/ME/PROJECTS/A.B+C/.pi/skill-audit/ledger.json",
+				"/users/me/projects/a.b+c/.worktrees/x/.pi",
+				"/Users/Me/Projects/A.B+C/.pi/subagent-schedules/session-1.json",
+				"/USERS/ME/.PI/AGENT/skill-audit/ledger.json",
+				"/Users/ME/.pi/agent/Skill-Import.json",
+			]) expect(denied("file-write*", p), p).toBe(true);
+		});
+
+		it("B2: denies .pi/subagent-schedules and its contents at any depth under cwd (schedule store)", () => {
+			// pi-subagents re-arms these files on every session_start and fires them from
+			// its own timer, with no tool call the gate could see (review 4 B2).
+			for (const op of ["file-write*", "file-link"]) {
+				for (const p of [
+					`${cwd}/.pi/subagent-schedules`,
+					`${cwd}/.pi/subagent-schedules/session-1.json`,
+					`${cwd}/.pi/Subagent-Schedules/session-1.json`,
+					`${cwd}/.worktrees/x/.pi/subagent-schedules/session-1.json`,
+				]) expect(denied(op, p), `${op} ${p}`).toBe(true);
+			}
+			for (const p of [
+				"/private/var/T/repo/.pi/subagent-schedules/session-1.json",
+				"/Users/me/Projects/other/.pi/subagent-schedules/session-1.json",
+				`${cwd}/.pi/subagent-schedulesx/a.json`,
+				`${cwd}/.pi/subagent-schedule.json`,
+			]) expect(denied("file-write*", p), p).toBe(false);
+		});
+
+		it("returns null when the cwd or agent dir cannot be carried in a Seatbelt string", () => {
+			for (const bad of ['/tmp/a"b', "/tmp/a\nb", "/tmp/a\rb"]) {
+				expect(auditSeatbeltRules(bad, agentDir)).toBeNull();
+				expect(auditSeatbeltRules(cwd, bad)).toBeNull();
+			}
+		});
+
+		it("adds the rules last on macOS only", () => {
+			const git = ['(deny file-write* (regex #"^/r/\\.git/config$"))'];
+			const mac = buildSessionProfile(base, { ...input, gitRules: git, auditRules: rules }) as any;
+			expect(mac.unsafe_macos_seatbelt_rules).toEqual([...base.unsafe_macos_seatbelt_rules, ...git, ...rules]);
+			expect((buildSessionProfile(base, { ...input, platform: "linux", auditRules: rules }) as any).unsafe_macos_seatbelt_rules).toEqual(base.unsafe_macos_seatbelt_rules);
+		});
 	});
 
 	it("on Linux gives the docker sandbox read on the project's own secrets folder only", () => {

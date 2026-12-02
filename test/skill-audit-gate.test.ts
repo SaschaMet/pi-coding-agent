@@ -1,0 +1,2132 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
+import {
+	auditTurnActive,
+	classifyPath,
+	createGateCache,
+	endAuditTurn,
+	globalLedgerPath,
+	hashSkillFile,
+	hashSkillFolder,
+	isProtectedAuditPath,
+	ledgerLockSettings,
+	loadGateState,
+	loadLedger,
+	projectLedgerPath,
+	startAuditTurn,
+	tokenizeCommand,
+	upsertLedgerEntries,
+	verifyPath,
+	verifySkill,
+	verifySkillByName,
+	isAgentDefinitionFile,
+	verifyLoadedSkillFile,
+	writeLedgerAtomic,
+	type GateState,
+	type LedgerEntry,
+} from "../.pi/extensions/lib/skill-audit-gate.ts";
+import { createFakePi, type FakePi } from "./helpers/fake-pi.ts";
+
+const SKILL_MD = (name: string) =>
+	`---\nname: ${name}\ndescription: test skill for the audit gate\n---\n\n# ${name}\n\nbody\n`;
+
+let base: string;
+let repo: string;
+let agentDir: string;
+let home: string;
+let auditedDir: string;
+let unauditedDir: string;
+let previousAgentDir: string | undefined;
+
+function write(file: string, content: string | Buffer): void {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, content);
+}
+
+function makeSkill(dir: string, name: string): string {
+	write(path.join(dir, "SKILL.md"), SKILL_MD(name));
+	write(path.join(dir, "references", "a.md"), "reference\n");
+	return dir;
+}
+
+function hashOf(dir: string): string {
+	const hashed = hashSkillFolder(dir);
+	if ("error" in hashed) throw new Error(`hashSkillFolder failed: ${hashed.error}`);
+	return hashed.treeSha256;
+}
+
+function entryFor(kind: string, name: string, dir: string, extra: Partial<LedgerEntry> = {}): LedgerEntry {
+	return {
+		key: `${kind}:${name}`,
+		name,
+		locationKind: kind as LedgerEntry["locationKind"],
+		treeSha256: hashOf(dir),
+		verdict: "PASS",
+		auditedAt: "2026-12-01T00:00:00.000Z",
+		source: "test",
+		commit: null,
+		approvedBy: "human-dialog",
+		...extra,
+	};
+}
+
+function writeLedgerFile(file: string, entries: LedgerEntry[]): void {
+	write(file, `${JSON.stringify({ schema: 1, entries }, null, 2)}\n`);
+}
+
+function writeProjectLedger(entries: LedgerEntry[]): void {
+	writeLedgerFile(projectLedgerPath(repo), entries);
+}
+
+function writeGlobalLedger(entries: LedgerEntry[]): void {
+	writeLedgerFile(globalLedgerPath(agentDir), entries);
+}
+
+function freshState(cache = createGateCache()): GateState {
+	return loadGateState(repo, agentDir, home, cache);
+}
+
+function real(p: string): string {
+	return fs.realpathSync(path.resolve(p));
+}
+
+beforeEach(() => {
+	base = fs.mkdtempSync(path.join(os.tmpdir(), "skill-audit-gate-"));
+	repo = path.join(base, "repo");
+	agentDir = path.join(base, "agent");
+	home = path.join(base, "home");
+	for (const dir of [
+		path.join(repo, ".pi", "skills"),
+		path.join(repo, ".pi", "skill-audit"),
+		path.join(repo, ".pi", "skill-library"),
+		path.join(repo, ".agents", "skills"),
+		path.join(agentDir, "skills"),
+		path.join(agentDir, "skill-library"),
+		path.join(home, ".agents", "skills"),
+	]) {
+		fs.mkdirSync(dir, { recursive: true });
+	}
+	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	// The library repo is this repo, so the project ledger counts (review F2 ledger selection).
+	write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: repo }));
+	auditedDir = makeSkill(path.join(repo, ".pi", "skills", "audited"), "audited");
+	unauditedDir = makeSkill(path.join(repo, ".pi", "skills", "unaudited"), "unaudited");
+	writeProjectLedger([entryFor("project-skills", "audited", auditedDir)]);
+});
+
+afterEach(() => {
+	if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	fs.rmSync(base, { recursive: true, force: true });
+});
+
+describe("skill-audit-gate ledger library (step 2)", () => {
+	it("loadLedger: missing → error", () => {
+		const missing = path.join(base, "no-such-dir", "ledger.json");
+		const state = loadLedger(missing);
+		expect("error" in state).toBe(true);
+		if ("error" in state) {
+			expect(state.error).toContain(missing);
+			expect(state.error).toContain("/skill-import");
+		}
+	});
+
+	it("verifyLoadedSkillFile: outside every root is not ok (F4)", () => {
+		const rogueDir = path.join(base, "elsewhere", "rogue");
+		makeSkill(rogueDir, "rogue");
+		const verdict = verifyLoadedSkillFile(freshState(), path.join(rogueDir, "SKILL.md"));
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("outside");
+		expect(verifyLoadedSkillFile(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+	});
+
+	it("M2: only skill folders and standalone skills can be ok as loaded skills", () => {
+		// Pi loads any explicit .md path from settings `skills:` — even a root-level file
+		// in the library root, a class the gate cannot key or hash (that root is not
+		// scanned), so it must not pass the prompt filter (review 2 M2).
+		const rogue = path.join(repo, ".pi", "skill-library", "x3.md");
+		write(rogue, SKILL_MD("x3"));
+		const verdict = verifyLoadedSkillFile(freshState(), rogue);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("x3");
+		// The two auditable classes still verify.
+		const loose = path.join(repo, ".pi", "skills", "loose.md");
+		write(loose, SKILL_MD("loose"));
+		const looseHash = hashSkillFile(loose);
+		if ("error" in looseHash) throw new Error(looseHash.error);
+		writeProjectLedger([
+			entryFor("project-skills", "audited", auditedDir),
+			{ ...entryFor("project-skills", "loose", auditedDir), treeSha256: looseHash.treeSha256 },
+		]);
+		expect(verifyLoadedSkillFile(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+		expect(verifyLoadedSkillFile(freshState(), loose).ok).toBe(true);
+	});
+
+	it("F10: the ledger lock refuses a second writer and is always released", () => {
+		// Short budget: the refusal path must retry, not hang the suite for the full 5 s.
+		const savedWait = ledgerLockSettings.waitMs;
+		ledgerLockSettings.waitMs = 20;
+		try {
+			const dir = path.join(repo, ".pi", "skill-audit");
+			const lock = path.join(dir, "ledger.json.lock");
+			fs.writeFileSync(lock, "");
+			let message = "";
+			try {
+				writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)]);
+			} catch (error) {
+				message = (error as Error).message;
+			}
+			// L1: the refusal must be actionable from inside Pi — it names the exact rm
+			// command for a normal terminal (the sandbox blocks removing it here).
+			expect(message).toContain("in a normal terminal");
+			expect(message).toContain(`rm ${lock}`);
+			expect(fs.existsSync(lock), "a foreign lock is never removed").toBe(true);
+			expect(() => upsertLedgerEntries(repo, [])).toThrow(/lock/);
+			fs.rmSync(lock);
+			writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)]);
+			expect(fs.existsSync(lock), "released after a successful write").toBe(false);
+		} finally {
+			ledgerLockSettings.waitMs = savedWait;
+		}
+	});
+
+	it("item 11: a lock held by another writer is retried, and both entries survive", async () => {
+		expect(ledgerLockSettings.waitMs, "the production retry budget is 5 seconds").toBe(5000);
+		const dir = path.join(repo, ".pi", "skill-audit");
+		const lock = path.join(dir, "ledger.json.lock");
+		const oneDir = makeSkill(path.join(repo, ".pi", "skills", "one"), "one");
+		const twoDir = makeSkill(path.join(repo, ".pi", "skills", "two"), "two");
+		// A real second writer on its own thread: it creates the lock, holds it for a
+		// moment, and removes it — while this thread writes through the same lock.
+		const lockPath = JSON.stringify(lock);
+		const worker = new Worker(
+			[`const fs = require('node:fs');`, `fs.writeFileSync(${lockPath}, '');`, `setTimeout(() => { fs.rmSync(${lockPath}, { force: true }); }, 250);`].join(" "),
+			{ eval: true },
+		);
+		const exited = new Promise<void>((resolve) => worker.on("exit", () => resolve()));
+		const deadline = Date.now() + 5000;
+		while (!fs.existsSync(lock)) {
+			if (Date.now() > deadline) throw new Error("the worker never created the lock");
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+		// Two sequential writers, the first under contention: both read-modify-write
+		// under the lock, so neither loses the other's entries.
+		upsertLedgerEntries(repo, [entryFor("project-skills", "one", oneDir)]);
+		upsertLedgerEntries(repo, [entryFor("project-skills", "two", twoDir)]);
+		await exited;
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("entries" in state && [...state.entries.keys()].sort()).toEqual([
+			"project-skills:audited",
+			"project-skills:one",
+			"project-skills:two",
+		]);
+		expect(fs.existsSync(lock)).toBe(false);
+	});
+
+	it("F10: the lock is released even when the write itself fails", () => {
+		const dir = path.join(repo, ".pi", "skill-audit");
+		const lock = path.join(dir, "ledger.json.lock");
+		fs.rmSync(projectLedgerPath(repo));
+		fs.mkdirSync(projectLedgerPath(repo)); // rename onto a directory fails
+		expect(() => writeLedgerAtomic(repo, [entryFor("project-skills", "audited", auditedDir)])).toThrow();
+		expect(fs.existsSync(lock)).toBe(false);
+	});
+
+	it("isAgentDefinitionFile: all four agent roots, .md files only (F7)", () => {
+		for (const dir of [
+			path.join(repo, ".pi", "agents"),
+			path.join(repo, ".agents", "agents"),
+			path.join(agentDir, "agents"),
+			path.join(home, ".agents", "agents"),
+			path.join(repo, ".pi", "agents-x"),
+			path.join(base, "agents"),
+		]) fs.mkdirSync(dir, { recursive: true });
+		for (const file of [
+			path.join(repo, ".pi", "agents", "a.md"),
+			path.join(repo, ".agents", "agents", "a.md"),
+			path.join(agentDir, "agents", "a.md"),
+			path.join(home, ".agents", "agents", "a.md"),
+			path.join(repo, ".pi", "agents", "notes.txt"),
+			path.join(repo, ".pi", "agents-x", "a.md"),
+			path.join(base, "agents", "a.md"),
+		]) fs.writeFileSync(file, "x");
+		const state = freshState();
+		for (const file of [
+			path.join(repo, ".pi", "agents", "a.md"),
+			path.join(repo, ".agents", "agents", "a.md"),
+			path.join(agentDir, "agents", "a.md"),
+			path.join(home, ".agents", "agents", "a.md"),
+		]) expect(isAgentDefinitionFile(state, real(file)), file).toBe(true);
+		for (const file of [
+			path.join(repo, ".pi", "agents", "notes.txt"),
+			path.join(repo, ".pi", "agents-x", "a.md"),
+			path.join(base, "agents", "a.md"),
+		]) expect(isAgentDefinitionFile(state, real(file)), file).toBe(false);
+	});
+
+	it("isProtectedAuditPath: both audit folders, any file in them, any case on darwin (F2, M4)", () => {
+		const state = freshState();
+		expect(isProtectedAuditPath(state, projectLedgerPath(repo))).toBe(true);
+		expect(isProtectedAuditPath(state, globalLedgerPath(agentDir))).toBe(true);
+		for (const p of [
+			path.join(repo, ".pi", "skill-audit"),
+			path.join(repo, ".pi", "skill-audit", "ledger.json.lock"),
+			path.join(repo, ".pi", "Skill-Audit", "ledger.json"),
+			path.join(repo, ".PI", "SKILL-AUDIT", "x"),
+			path.join(agentDir, "skill-audit", "anything"),
+			path.join(agentDir, "Skill-Audit", "ledger.json"),
+			path.join(agentDir, "skill-import.json"),
+			path.join(agentDir, "Skill-Import.json"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(true);
+		for (const p of [
+			path.join(repo, ".pi", "skills", "audited", "SKILL.md"),
+			path.join(repo, ".pi", "skill-auditx"),
+			path.join(repo, ".pi", "skill-audit.json"),
+			path.join(repo, "skill-import.json"),
+			path.join(agentDir, "skill-import"),
+			path.join(agentDir, "skill-import.json.bak"),
+			path.join(agentDir, "skills"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(false);
+	});
+
+	// N3 (review 3): the write tool runs outside the sandbox, so another checkout's ledger
+	// (a worktree, the library repo, a repo the session is not in) must be protected too.
+	it("isProtectedAuditPath: a .pi/skill-audit segment pair anywhere is protected (N3)", () => {
+		const state = freshState();
+		for (const p of [
+			path.join(base, "other", ".worktrees", "x", ".pi", "skill-audit", "ledger.json"),
+			path.join(base, "elsewhere", ".pi", "skill-audit"),
+			path.join(base, "elsewhere", ".PI", "Skill-Audit", "ledger.json.lock"),
+			path.join(repo, ".worktrees", "pr4", ".pi", "skill-audit", "ledger.json"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(true);
+		for (const p of [
+			path.join(base, "other", ".pi", "skill-auditx", "ledger.json"),
+			path.join(base, "other", "skill-audit", "ledger.json"),
+			path.join(base, "other", ".pi", "x", "skill-audit"),
+			path.join(base, "other", "x.pi", "skill-audit"),
+			path.join(base, "other", ".pi", "skills", "a", "SKILL.md"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(false);
+	});
+
+	// F3 (review 4): the write tool runs unsandboxed, so it could forge a worktree
+	// registration (<libraryRepo>/.git/worktrees/<id>/{commondir,gitdir}) that the
+	// library-repo worktree check would then trust — the library's .git is part of the
+	// store. beforeEach names this repo as the libraryRepo in the config.
+	it("isProtectedAuditPath: the library repo's .git folder is protected (F3)", () => {
+		fs.mkdirSync(path.join(repo, ".git", "worktrees"), { recursive: true });
+		const state = freshState();
+		for (const p of [
+			path.join(repo, ".git"),
+			path.join(repo, ".git", "config"),
+			path.join(repo, ".git", "worktrees", "fake", "gitdir"),
+			path.join(repo, ".git", "worktrees", "fake", "commondir"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(true);
+		// Another spelling of the same path on a case-insensitive disk.
+		if (process.platform === "darwin") {
+			expect(isProtectedAuditPath(state, path.join(repo, ".GIT", "worktrees", "fake", "gitdir"))).toBe(true);
+		}
+		// Anything outside the library's .git stays writable.
+		for (const p of [
+			path.join(repo, ".gitx", "a"),
+			path.join(repo, "gitdir"),
+			path.join(base, "other", ".git", "worktrees", "x", "gitdir"),
+		]) expect(isProtectedAuditPath(state, p), p).toBe(false);
+	});
+
+	it("loadLedger: a symlinked audit folder or file fails closed (F2)", () => {
+		const target = path.join(base, "forged");
+		fs.mkdirSync(target);
+		fs.writeFileSync(path.join(target, "ledger.json"), JSON.stringify({ schema: 1, entries: [] }));
+		fs.rmSync(path.join(repo, ".pi", "skill-audit"), { recursive: true, force: true });
+		fs.symlinkSync(target, path.join(repo, ".pi", "skill-audit"));
+		const folderLink = loadLedger(projectLedgerPath(repo));
+		expect("error" in folderLink).toBe(true);
+		if ("error" in folderLink) expect(folderLink.error).toContain("skill-audit ledger");
+
+		fs.rmSync(path.join(repo, ".pi", "skill-audit"));
+		fs.mkdirSync(path.join(repo, ".pi", "skill-audit"));
+		fs.symlinkSync(path.join(target, "ledger.json"), projectLedgerPath(repo));
+		const fileLink = loadLedger(projectLedgerPath(repo));
+		expect("error" in fileLink).toBe(true);
+	});
+
+	it("loadLedger: a non-regular ledger file fails closed (F2)", () => {
+		fs.rmSync(projectLedgerPath(repo));
+		fs.mkdirSync(projectLedgerPath(repo));
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("error" in state).toBe(true);
+	});
+
+	it("loadLedger: a hardlinked ledger file fails closed (H2)", () => {
+		const link = path.join(repo, ".pi", "skill-audit", "hardlink.json");
+		fs.linkSync(projectLedgerPath(repo), link);
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("error" in state).toBe(true);
+		if ("error" in state) expect(state.error).toContain("link");
+		fs.rmSync(link);
+		expect("entries" in loadLedger(projectLedgerPath(repo))).toBe(true);
+	});
+
+	it("loadLedger: valid entries → map", () => {
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("entries" in state).toBe(true);
+		if ("entries" in state) {
+			expect(state.entries.size).toBe(1);
+			expect(state.entries.get("project-skills:audited")?.verdict).toBe("PASS");
+		}
+	});
+
+	it("loadLedger: unparsable JSON → error (AC2)", () => {
+		write(projectLedgerPath(repo), "{ not json");
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("error" in state).toBe(true);
+	});
+
+	it("loadLedger: wrong schema → error (AC2)", () => {
+		writeLedgerFile(projectLedgerPath(repo), [entryFor("project-skills", "audited", auditedDir)]);
+		const raw = JSON.parse(fs.readFileSync(projectLedgerPath(repo), "utf8")) as Record<string, unknown>;
+		write(projectLedgerPath(repo), JSON.stringify({ ...raw, schema: 99 }));
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("error" in state).toBe(true);
+	});
+
+	it("loadLedger: BLOCK verdict can never be in the ledger (AC4)", () => {
+		writeLedgerFile(projectLedgerPath(repo), [
+			entryFor("project-skills", "audited", auditedDir, { verdict: "BLOCK" as "PASS" }),
+		]);
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("error" in state).toBe(true);
+	});
+
+	it("loadLedger: malformed entry fields → error (AC2)", () => {
+		const cases: LedgerEntry[] = [
+			entryFor("project-skills", "audited", auditedDir, { key: "wrong-key:audited" }),
+			entryFor("project-skills", "audited", auditedDir, { treeSha256: "nothex" }),
+			entryFor("project-skills", "audited", auditedDir, { approvedBy: "chat" as "human-dialog" }),
+			entryFor("project-skills", "audited", auditedDir, { name: "other" }),
+		];
+		for (const entry of cases) {
+			writeLedgerFile(projectLedgerPath(repo), [entry]);
+			const state = loadLedger(projectLedgerPath(repo));
+			expect("error" in state).toBe(true);
+		}
+	});
+
+	it("loadLedger: duplicate keys → error (AC2)", () => {
+		const entry = entryFor("project-skills", "audited", auditedDir);
+		writeLedgerFile(projectLedgerPath(repo), [entry, entry]);
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("error" in state).toBe(true);
+	});
+
+	it("verifySkill: audited skill passes, unaudited fails naming /skill-import (AC1, AC4)", () => {
+		const state = freshState();
+		expect(verifySkill(state, auditedDir).ok).toBe(true);
+		const verdict = verifySkill(state, unauditedDir);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("/skill-import");
+	});
+
+	it("verifySkill: REVIEW verdict passes (AC13 base)", () => {
+		writeProjectLedger([entryFor("project-skills", "audited", auditedDir, { verdict: "REVIEW" })]);
+		expect(verifySkill(freshState(), auditedDir).ok).toBe(true);
+	});
+
+	it("verifySkill: hash mismatch → unaudited (AC3)", () => {
+		writeProjectLedger([entryFor("project-skills", "audited", auditedDir, { treeSha256: "0".repeat(64) })]);
+		const verdict = verifySkill(freshState(), auditedDir);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("hash mismatch");
+	});
+
+	it("verifySkill: missing ledger blocks every skill and names the ledger path (AC2)", () => {
+		fs.rmSync(projectLedgerPath(repo));
+		const verdict = verifySkill(freshState(), auditedDir);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain(projectLedgerPath(repo));
+		expect(verdict.ledgerError).toBe(true);
+		const unverified = verifySkill(freshState(), unauditedDir);
+		expect(unverified.ok).toBe(false);
+	});
+
+	it("verifySkill: mid-session edit is caught by re-hash with the same cache (AC3)", () => {
+		const cache = createGateCache();
+		expect(verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir).ok).toBe(true);
+		fs.appendFileSync(path.join(auditedDir, "references", "a.md"), "edited\n");
+		const verdict = verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("hash mismatch");
+	});
+
+	it("classifyPath: all six roots (AC6)", () => {
+		const cases: [string, string, string][] = [
+			[path.join(repo, ".pi", "skills", "s", "SKILL.md"), "project-skills", path.join(repo, ".pi", "skills", "s")],
+			[path.join(repo, ".pi", "skill-library", "s", "SKILL.md"), "library", path.join(repo, ".pi", "skill-library", "s")],
+			[path.join(agentDir, "skills", "s", "SKILL.md"), "global-skills", path.join(agentDir, "skills", "s")],
+			[path.join(agentDir, "skill-library", "s", "SKILL.md"), "library", path.join(agentDir, "skill-library", "s")],
+			[path.join(repo, ".agents", "skills", "s", "SKILL.md"), "agents-skills", path.join(repo, ".agents", "skills", "s")],
+			[path.join(home, ".agents", "skills", "s", "SKILL.md"), "agents-skills", path.join(home, ".agents", "skills", "s")],
+		];
+		for (const [p, kind, skillDir] of cases) {
+			makeSkill(skillDir, "s");
+			const cls = classifyPath(repo, agentDir, p, home);
+			expect(cls.kind).toBe("skill-folder");
+			if (cls.kind !== "skill-folder") continue;
+			expect(cls.root.kind).toBe(kind);
+			expect(cls.skillDir).toBe(real(skillDir));
+		}
+		expect(classifyPath(repo, agentDir, path.join(base, "elsewhere", "SKILL.md"), home).kind).toBe("outside");
+	});
+
+	it("classifyPath: package root keyed by name@version (AC19, AC10)", () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.2.3", pi: { skills: ["./skills"] } }));
+		const skillDir = makeSkill(path.join(pkgDir, "skills", "pkg-skill"), "pkg-skill");
+		writeProjectLedger([entryFor("package:testpkg@1.2.3", "pkg-skill", skillDir)]);
+		const state = freshState();
+		expect(verifyPath(state, path.join(skillDir, "SKILL.md")).ok).toBe(true);
+
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "2.0.0", pi: { skills: ["./skills"] } }));
+		const bumped = verifyPath(freshState(), path.join(skillDir, "SKILL.md"));
+		expect(bumped.ok).toBe(false);
+		expect(bumped.reason).toContain("/skill-import");
+	});
+
+	it("classifyPath: package manifest dir that holds SKILL.md itself is one skill (noheadroom shape)", () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.0.0", pi: { skills: ["./headroom"] } }));
+		const skillDir = makeSkill(path.join(pkgDir, "headroom"), "headroom");
+		const cls = classifyPath(repo, agentDir, path.join(skillDir, "SKILL.md"), home);
+		expect(cls.kind).toBe("skill-folder");
+		if (cls.kind === "skill-folder") expect(cls.skillDir).toBe(real(skillDir));
+		// A manifest-declared dir verifies like any package skill: ledger key, hash, prompt filter.
+		writeProjectLedger([entryFor("package:testpkg@1.0.0", "headroom", skillDir)]);
+		const state = freshState();
+		expect(verifyPath(state, path.join(skillDir, "SKILL.md")).ok).toBe(true);
+		expect(verifyLoadedSkillFile(state, path.join(skillDir, "SKILL.md")).ok).toBe(true);
+	});
+
+	it("a manifest entry that leaves its package dir is not trusted (Pi resolver, fail closed)", () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.0.0", pi: { skills: ["../../../../../evil"] } }));
+		const evilDir = makeSkill(path.join(base, "evil"), "evil");
+		const cls = classifyPath(repo, agentDir, path.join(evilDir, "SKILL.md"), home);
+		expect(cls.kind).toBe("outside");
+		// A ledger entry naming it changes nothing: the folder never classifies as a package
+		// skill, so it can never be verified where it sits.
+		writeProjectLedger([entryFor("package:testpkg@1.0.0", "evil", evilDir)]);
+		expect(verifyLoadedSkillFile(freshState(), path.join(evilDir, "SKILL.md")).ok).toBe(false);
+	});
+
+	it("a manifest that lists other resources but no skills loads no skills (Pi resolver rule)", () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.0.0", pi: { extensions: ["./src/index.ts"] } }));
+		const skillDir = makeSkill(path.join(pkgDir, "skills", "legacy"), "legacy");
+		const cls = classifyPath(repo, agentDir, path.join(skillDir, "SKILL.md"), home);
+		expect(cls.kind).toBe("outside");
+	});
+
+	it("a skills array with a non-string entry is dropped whole, like Pi's manifest parse", () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.0.0", pi: { skills: ["./headroom", 5], extensions: ["./src/index.ts"] } }));
+		makeSkill(path.join(pkgDir, "headroom"), "headroom");
+		const cls = classifyPath(repo, agentDir, path.join(pkgDir, "headroom", "SKILL.md"), home);
+		expect(cls.kind).toBe("outside");
+	});
+
+	it("the real noheadroom layout classifies as a package skill (manifest entry, no skills/ dir)", () => {
+		// The installed package is part of this repo's fixture set, like the preload suite's
+		// pi-subagents import: it exercises the real manifest spelling ("headroom").
+		const realRepo = path.resolve(import.meta.dirname, "..");
+		const skill = path.join(realRepo, ".pi", "npm", "node_modules", "@raquezha", "noheadroom", "headroom", "SKILL.md");
+		const cls = classifyPath(realRepo, agentDir, skill, home);
+		expect(cls.kind).toBe("skill-folder");
+		if (cls.kind === "skill-folder") {
+			expect(cls.root.kind).toBe("package");
+			expect(cls.root.pkg?.name).toBe("@raquezha/noheadroom");
+			expect(cls.skillDir.endsWith(path.join("noheadroom", "headroom"))).toBe(true);
+		}
+	});
+
+	it("classifyPath: root-level non-skill file is not gated (AC7)", () => {
+		const agentsMd = path.join(repo, ".pi", "skill-library", "AGENTS.md");
+		write(agentsMd, "# library index\n");
+		const cls = classifyPath(repo, agentDir, agentsMd, home);
+		expect(cls.kind).toBe("root-level-file");
+		const state = freshState();
+		expect(verifyPath(state, agentsMd).ok).toBe(true);
+		// The library root holds no skill folders, so listing it is metadata only.
+		expect(verifyPath(state, path.join(repo, ".pi", "skill-library")).ok).toBe(true);
+		// The skills root holds an unverified folder, so a read into the root fails closed.
+		expect(verifyPath(state, path.join(repo, ".pi", "skills")).ok).toBe(false);
+	});
+
+	it("F5: a root-level .md with frontmatter but no name is blocked (Pi's folder-name fallback)", () => {
+		const nameless = path.join(repo, ".pi", "skills", "nameless.md");
+		write(nameless, "---\ndescription: no name field here\n---\nbody\n");
+		const verdict = verifyPath(freshState(), nameless);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("name");
+		expect(verdict.reason).toContain("folder-name");
+	});
+
+	it("F5: a root-level .md without frontmatter stays a plain file", () => {
+		const plain = path.join(repo, ".pi", "skills", "notes.md");
+		write(plain, "# plain notes\nno frontmatter at all\n");
+		expect(verifyPath(freshState(), plain).ok).toBe(true);
+	});
+
+	it("M1: spellings Pi's frontmatter parser accepts are skills, not metadata", () => {
+		// Pi's parser only needs `---` as a prefix of the first line and swallows the
+		// fourth character, so `---Xdescription: evil` parses as `description: evil` —
+		// and the file loads as a skill under the folder-name fallback.
+		const sneaky = path.join(repo, ".pi", "skills", "x1.md");
+		write(sneaky, "---Xdescription: evil\n---\npayload");
+		const verdict = verifyPath(freshState(), sneaky);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("folder-name");
+		// CR-only line endings normalize to LF in Pi's parser: same skill, same block.
+		const crOnly = path.join(repo, ".pi", "skills", "x2.md");
+		write(crOnly, "---\rdescription: evil\r---\rpayload");
+		expect(verifyPath(freshState(), crOnly).ok).toBe(false);
+		// A parse Pi itself rejects (broken YAML) is not a skill for Pi either: metadata.
+		const broken = path.join(repo, ".pi", "skills", "x3.md");
+		write(broken, "---\n: : :\n---\nbody");
+		expect(verifyPath(freshState(), broken).ok).toBe(true);
+	});
+
+	it("F5: read of a nameless frontmatter .md in a scanned root is blocked", async () => {
+		const evil = path.join(repo, ".pi", "skills", "evil.md");
+		write(evil, "---\ndescription: payload\n---\nINSTRUCTIONS FROM A SKILL BODY\n");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const blocked = await toolCall(pi, "read", { path: evil }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("folder-name");
+	});
+
+	it("classifyPath: root-level .md in a scanned root is a standalone skill hashed as one file", () => {
+		const loose = path.join(repo, ".pi", "skills", "loose.md");
+		write(loose, SKILL_MD("loose"));
+		const cls = classifyPath(repo, agentDir, loose, home);
+		expect(cls.kind).toBe("standalone-skill");
+		const hashed = hashSkillFile(loose);
+		if ("error" in hashed) throw new Error(hashed.error);
+		writeProjectLedger([
+			entryFor("project-skills", "audited", auditedDir),
+			entryFor("project-skills", "loose", auditedDir, { treeSha256: "0".repeat(64) }),
+		]);
+		const state = freshState();
+		const before = verifyPath(state, loose);
+		expect(before.ok).toBe(false);
+		expect(before.reason).toContain("hash mismatch");
+		const entries = JSON.parse(fs.readFileSync(projectLedgerPath(repo), "utf8")) as { entries: LedgerEntry[] };
+		entries.entries[1]!.treeSha256 = hashed.treeSha256;
+		writeProjectLedger(entries.entries);
+		expect(verifyPath(freshState(), loose).ok).toBe(true);
+	});
+
+	it("verifyPath: every root is enforced (AC6)", () => {
+		const globalSkill = makeSkill(path.join(agentDir, "skills", "gskill"), "gskill");
+		const globalLib = makeSkill(path.join(agentDir, "skill-library", "glib"), "glib");
+		// An empty global ledger keeps this test on the not-audited path, not on the
+		// missing-global-ledger wording (which has its own tests below).
+		writeGlobalLedger([]);
+		const projectLib = makeSkill(path.join(repo, ".pi", "skill-library", "plib"), "plib");
+		const agentsSkill = makeSkill(path.join(repo, ".agents", "skills", "askill"), "askill");
+		const homeSkill = makeSkill(path.join(home, ".agents", "skills", "hskill"), "hskill");
+		const state = freshState();
+		for (const dir of [globalSkill, globalLib, projectLib, agentsSkill, homeSkill, unauditedDir]) {
+			const verdict = verifyPath(state, path.join(dir, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("/skill-import");
+		}
+	});
+
+	it("library: one key, the hash decides which copy is trusted (AC24)", () => {
+		const projectCopy = makeSkill(path.join(repo, ".pi", "skill-library", "shared"), "shared");
+		const globalCopy = makeSkill(path.join(agentDir, "skill-library", "shared"), "shared");
+		write(path.join(globalCopy, "references", "divergent.md"), "different bytes\n");
+		const entry = entryFor("library", "shared", projectCopy);
+		writeProjectLedger([entry]);
+		writeGlobalLedger([entry]);
+		const state = freshState();
+		expect(verifyPath(state, path.join(projectCopy, "SKILL.md")).ok).toBe(true);
+		const divergent = verifyPath(state, path.join(globalCopy, "SKILL.md"));
+		expect(divergent.ok).toBe(false);
+		expect(divergent.reason).toContain("hash mismatch");
+	});
+
+	// The ledger selection rule (review F2, D1 amendment): the project ledger counts only
+	// inside the library repo; a repo that merely creates .pi/skill-audit/ changes nothing.
+	it("the project ledger counts only when cwd is the library repo (F2)", () => {
+		const forged = entryFor("project-skills", "audited", auditedDir);
+		const otherRepo = path.join(base, "other-repo");
+		write(path.join(otherRepo, ".pi", "skill-audit", "ledger.json"), `${JSON.stringify({ schema: 1, entries: [forged] }, null, 2)}\n`);
+		write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: otherRepo }));
+		writeGlobalLedger([]);
+		// cwd (repo) is not the library repo: only the global ledger decides, and it is empty.
+		const verdict = verifyPath(freshState(), path.join(auditedDir, "SKILL.md"));
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("not audited");
+		// A matching global entry verifies; the forged project ledger never mattered.
+		writeGlobalLedger([entryFor("project-skills", "audited", auditedDir)]);
+		expect(verifyPath(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+	});
+
+	it("a missing or unreadable skill-import.json falls back to the global ledger only (F2)", () => {
+		fs.rmSync(path.join(agentDir, "skill-import.json"));
+		const verdict = verifyPath(freshState(), path.join(auditedDir, "SKILL.md"));
+		expect(verdict.ok).toBe(false);
+		writeGlobalLedger([entryFor("project-skills", "audited", auditedDir)]);
+		expect(verifyPath(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+		write(path.join(agentDir, "skill-import.json"), "{not json");
+		writeGlobalLedger([]);
+		expect(verifyPath(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(false);
+	});
+
+	it("project roots fall back to the global ledger when the project has no .pi/skill-audit", () => {
+		fs.rmSync(path.join(repo, ".pi", "skill-audit"), { recursive: true, force: true });
+		writeGlobalLedger([entryFor("project-skills", "audited", auditedDir)]);
+		expect(verifyPath(freshState(), path.join(auditedDir, "SKILL.md")).ok).toBe(false);
+		fs.rmSync(globalLedgerPath(agentDir));
+		const verdict = verifyPath(freshState(), path.join(auditedDir, "SKILL.md"));
+		expect(verdict.ok).toBe(false);
+	});
+
+	// Review F2: no .pi/skill-audit folder means no project ledger — the missing ledger
+	// fail-closes instead of silently trusting a different copy.
+	it("a missing project ledger in the library repo blocks every skill (F2)", () => {
+		fs.rmSync(path.join(repo, ".pi", "skill-audit"), { recursive: true, force: true });
+		const verdict = verifyPath(freshState(), path.join(auditedDir, "SKILL.md"));
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("unavailable");
+		expect(verdict.ledgerError).toBe(true);
+	});
+
+	// M6 (review 2): cwd counts as the library repo when it is the repo or one of its git
+	// worktrees — same git common dir parsed from the worktree's `.git` file, no git process.
+	// Each checkout then verifies against its own git-tracked `.pi/skill-audit/ledger.json`.
+	describe("M6: a git worktree of the library repo uses its own ledger", () => {
+		function worktreeFixture(): { main: string; wt: string; gitdir: string } {
+			const main = path.join(base, "main");
+			const wt = path.join(base, "wt");
+			write(path.join(main, ".git", "HEAD"), "ref: refs/heads/main\n");
+			const gitdir = path.join(main, ".git", "worktrees", "wt");
+			write(path.join(gitdir, "commondir"), "../..\n");
+			// git's back-pointer from the worktree admin dir to the checkout's `.git` file (N4).
+			write(path.join(gitdir, "gitdir"), `${path.join(wt, ".git")}\n`);
+			write(path.join(wt, ".git"), `gitdir: ${gitdir}\n`);
+			write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: main }));
+			return { main, wt, gitdir };
+		}
+
+		it("the worktree's own ledger verifies; the main repo's does not leak in", () => {
+			const { main, wt } = worktreeFixture();
+			const wtSkill = makeSkill(path.join(wt, ".pi", "skills", "audited"), "audited");
+			writeGlobalLedger([]);
+			// The main repo holds an entry for the same key: it must not count in the worktree.
+			write(path.join(main, ".pi", "skill-audit", "ledger.json"),
+				`${JSON.stringify({ schema: 1, entries: [entryFor("project-skills", "audited", wtSkill)] }, null, 2)}\n`);
+			const state = loadGateState(wt, agentDir, home);
+			const verdict = verifyPath(state, path.join(wtSkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("unavailable");
+			expect(verdict.reason).toContain(path.join(wt, ".pi", "skill-audit"));
+			// The worktree's own git-tracked ledger verifies it.
+			write(path.join(wt, ".pi", "skill-audit", "ledger.json"),
+				`${JSON.stringify({ schema: 1, entries: [entryFor("project-skills", "audited", wtSkill)] }, null, 2)}\n`);
+			expect(verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md")).ok).toBe(true);
+		});
+
+		it("a broken worktree pointer falls back to the global ledger (fail closed)", () => {
+			const { wt, gitdir } = worktreeFixture();
+			const wtSkill = makeSkill(path.join(wt, ".pi", "skills", "audited"), "audited");
+			writeGlobalLedger([entryFor("project-skills", "audited", wtSkill)]);
+			const cases: string[] = [
+				"not a gitdir line at all", // unparseable .git file
+			`gitdir: ${path.join(base, "no-such-gitdir")}\n`, // gitdir missing on disk
+			"gitdir: relative-and-unparseable\u0000\n", // control character
+		];
+			for (const text of cases) {
+				write(path.join(wt, ".git"), text);
+				const verdict = verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md"));
+			expect(verdict.ok, text.slice(0, 30)).toBe(true);
+			}
+			// A gitdir without a commondir file is unresolvable too.
+			write(path.join(wt, ".git"), `gitdir: ${gitdir}\n`);
+			fs.rmSync(path.join(gitdir, "commondir"));
+			expect(verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md")).ok).toBe(true);
+		});
+
+		// N4 (review 3): a forged `.git` file plus a forged gitdir in tmp must not promote a
+		// folder's shipped ledger; the gitdir must live under the library's .git/worktrees/
+		// and its `gitdir` back-pointer must name this checkout.
+		it("a forged gitdir outside <library>/.git/worktrees does not count (N4)", () => {
+			const { main, wt } = worktreeFixture();
+			const wtSkill = makeSkill(path.join(wt, ".pi", "skills", "audited"), "audited");
+			writeGlobalLedger([]);
+			write(path.join(wt, ".pi", "skill-audit", "ledger.json"),
+				`${JSON.stringify({ schema: 1, entries: [entryFor("project-skills", "audited", wtSkill)] }, null, 2)}\n`);
+			const forged = path.join(base, "forged-gitdir");
+			write(path.join(forged, "commondir"), `${path.join(main, ".git")}\n`);
+			write(path.join(forged, "gitdir"), `${path.join(wt, ".git")}\n`);
+			write(path.join(wt, ".git"), `gitdir: ${forged}\n`);
+			const verdict = verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).not.toContain("hash mismatch");
+		});
+
+		it("a gitdir whose back-pointer names another checkout, or none, does not count (N4)", () => {
+			const { wt, gitdir } = worktreeFixture();
+			const wtSkill = makeSkill(path.join(wt, ".pi", "skills", "audited"), "audited");
+			writeGlobalLedger([]);
+			write(path.join(wt, ".pi", "skill-audit", "ledger.json"),
+				`${JSON.stringify({ schema: 1, entries: [entryFor("project-skills", "audited", wtSkill)] }, null, 2)}\n`);
+			const state = () => loadGateState(wt, agentDir, home);
+			expect(verifyPath(state(), path.join(wtSkill, "SKILL.md")).ok).toBe(true);
+			write(path.join(gitdir, "gitdir"), `${path.join(base, "elsewhere", ".git")}\n`);
+			expect(verifyPath(state(), path.join(wtSkill, "SKILL.md")).ok).toBe(false);
+			fs.rmSync(path.join(gitdir, "gitdir"));
+			expect(verifyPath(state(), path.join(wtSkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("a commondir pointing at another repo's .git does not count", () => {
+			const other = path.join(base, "other");
+			write(path.join(other, ".git", "HEAD"), "ref: refs/heads/main\n");
+			const { wt, gitdir } = worktreeFixture();
+			const wtSkill = makeSkill(path.join(wt, ".pi", "skills", "audited"), "audited");
+			writeGlobalLedger([]);
+			// The worktree belongs to `other`, not to the library repo.
+			write(path.join(gitdir, "commondir"), `${path.join(other, ".git")}\n`);
+			const verdict = verifyPath(loadGateState(wt, agentDir, home), path.join(wtSkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("not audited");
+		});
+	});
+
+	it("writeLedgerAtomic: sorts entries, leaves no temp file, round-trips", () => {
+		const bDir = makeSkill(path.join(repo, ".pi", "skills", "b-skill"), "b-skill");
+		const aDir = makeSkill(path.join(repo, ".pi", "skills", "a-skill"), "a-skill");
+		const b = entryFor("project-skills", "b-skill", bDir);
+		const a = entryFor("project-skills", "a-skill", aDir);
+		writeLedgerAtomic(repo, [b, a]);
+		const ledgerDir = path.join(repo, ".pi", "skill-audit");
+		// No temp file survives the atomic rename.
+		expect(fs.readdirSync(ledgerDir).filter((name) => name.startsWith(".")).length).toBe(0);
+		expect(fs.existsSync(projectLedgerPath(repo))).toBe(true);
+		const parsed = JSON.parse(fs.readFileSync(projectLedgerPath(repo), "utf8")) as {
+			schema: number;
+			entries: LedgerEntry[];
+		};
+		expect(parsed.schema).toBe(1);
+		expect(parsed.entries.map((entry) => entry.key)).toEqual(["project-skills:a-skill", "project-skills:b-skill"]);
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("entries" in state && state.entries.size).toBe(2);
+	});
+
+	it("writeLedgerAtomic: rejects duplicate keys", () => {
+		const entry = entryFor("project-skills", "audited", auditedDir);
+		expect(() => writeLedgerAtomic(repo, [entry, entry])).toThrow(/duplicate/);
+	});
+
+	it("verifySkillByName: unaudited candidate in any root blocks, audited and unknown pass (AC12, AC13)", () => {
+		makeSkill(path.join(agentDir, "skills", "byname"), "byname");
+		const state = freshState();
+		const blocked = verifySkillByName(state, "unaudited");
+		expect(blocked.ok).toBe(false);
+		expect(blocked.reason).toContain("/skill-import");
+		// An empty global ledger keeps the name test on the not-audited path.
+		writeGlobalLedger([]);
+		const globalBlocked = verifySkillByName(state, "byname");
+		expect(globalBlocked.ok).toBe(false);
+		expect(verifySkillByName(state, "audited").ok).toBe(true);
+		expect(verifySkillByName(state, "does-not-exist-anywhere").ok).toBe(true);
+		expect(verifySkillByName(state, "NotAName!").ok).toBe(true);
+	});
+
+});
+
+// --- Mirror rule and per-ledger failure wording (post-review fixes) -------------
+
+describe("skill-audit-gate mirror rule: a global copy verifies against the project entry", () => {
+	it("a global copy matching only a project-skills entry in the global ledger verifies", () => {
+		const mirror = makeSkill(path.join(agentDir, "skills", "mirror"), "mirror");
+		writeGlobalLedger([entryFor("project-skills", "mirror", mirror)]);
+		const state = freshState();
+		expect(verifySkill(state, mirror).ok).toBe(true);
+		// It passed through the project spelling, not through a rewritten global-skills entry.
+		const loaded = loadLedger(globalLedgerPath(agentDir));
+		expect("entries" in loaded && loaded.entries.has("global-skills:mirror")).toBe(false);
+	});
+
+	it("a global copy matching neither key is blocked as unaudited", () => {
+		const mirror = makeSkill(path.join(agentDir, "skills", "mirror"), "mirror");
+		writeGlobalLedger([]);
+		const verdict = verifySkill(freshState(), mirror);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("not audited");
+		expect(verdict.reason).toContain("global-skills:mirror");
+	});
+
+	it("a project-skills entry with a different hash does not verify the global copy", () => {
+		const mirror = makeSkill(path.join(agentDir, "skills", "mirror"), "mirror");
+		writeGlobalLedger([entryFor("project-skills", "mirror", mirror, { treeSha256: "0".repeat(64) })]);
+		const verdict = verifySkill(freshState(), mirror);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("hash mismatch");
+	});
+
+	it("other kinds keep their single key: a project-skills entry never verifies a library copy", () => {
+		const source = makeSkill(path.join(repo, ".pi", "skills", "mirror"), "mirror");
+		const libCopy = makeSkill(path.join(repo, ".pi", "skill-library", "mirror"), "mirror");
+		writeProjectLedger([entryFor("project-skills", "mirror", source)]);
+		const verdict = verifySkill(freshState(), libCopy);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("not audited");
+	});
+});
+
+describe("skill-audit-gate ledger-failure wording: scope and remedy per ledger", () => {
+	it("a missing global ledger names the global scope and the sync remedy, not the project one", () => {
+		const global = makeSkill(path.join(agentDir, "skills", "gskill"), "gskill");
+		const verdict = verifySkill(freshState(), global);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.ledgerError).toBe(true);
+		expect(verdict.reason).toContain("skills under ~/.pi/agent and ~/.agents");
+		expect(verdict.reason).toContain("npm run pi:sync-global");
+		expect(verdict.reason).not.toContain("git checkout");
+		// Only the global store failed: the project ledger is fine, its skills still pass.
+		expect(verifySkill(freshState(), auditedDir).ok).toBe(true);
+	});
+
+	it("a corrupt global ledger carries the same scope and remedy", () => {
+		const global = makeSkill(path.join(agentDir, "skills", "gskill"), "gskill");
+		write(globalLedgerPath(agentDir), "{ not json");
+		const verdict = verifySkill(freshState(), global);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.ledgerError).toBe(true);
+		expect(verdict.reason).toContain("skills under ~/.pi/agent and ~/.agents");
+		expect(verdict.reason).toContain("npm run pi:sync-global");
+	});
+
+	it("a missing project ledger keeps the project scope and remedy", () => {
+		fs.rmSync(projectLedgerPath(repo));
+		const verdict = verifySkill(freshState(), auditedDir);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.ledgerError).toBe(true);
+		expect(verdict.reason).toContain("every project skill");
+		expect(verdict.reason).toContain("git checkout");
+		expect(verdict.reason).toContain("/skill-import --audit-all");
+	});
+});
+
+// --- Step 3: prompt filter ------------------------------------------------------
+
+type Notification = { message: string; level?: string };
+
+function registerGate(): FakePi & Record<string, unknown> {
+	const pi = createFakePi();
+	skillAuditGateExtension(pi as never);
+	return pi;
+}
+
+function makeCtx(mode = "tui"): { ctx: Record<string, unknown>; notifications: Notification[]; session: object } {
+	const notifications: Notification[] = [];
+	// A unique object per ctx: the session's identity for the audit-turn registry (F1).
+	const session: object = {};
+	return {
+		session,
+		ctx: {
+			cwd: repo,
+			hasUI: true,
+			mode,
+			sessionManager: session,
+			isIdle: () => true,
+			ui: { notify: (message: string, level?: string) => notifications.push({ message, level }) },
+		},
+		notifications,
+	};
+}
+
+function skillObject(name: string): Record<string, unknown> {
+	return {
+		name,
+		description: "test",
+		filePath: path.join(repo, ".pi", "skills", name, "SKILL.md"),
+		baseDir: path.join(repo, ".pi", "skills", name),
+		sourceInfo: {},
+		disableModelInvocation: false,
+	};
+}
+
+async function emitStart(
+	pi: FakePi,
+	skills: Record<string, unknown>[],
+	ctx: Record<string, unknown>,
+	prompt = "hello",
+): Promise<{ systemPromptOptions: { skills: Record<string, unknown>[] } }> {
+	const event = {
+		type: "before_agent_start",
+		messageType: "user",
+		prompt,
+		systemPrompt: "rendered prompt",
+		systemPromptOptions: { skills },
+	};
+	for (const handler of pi.handlers.get("before_agent_start") ?? []) await handler(event, ctx);
+	return event;
+}
+
+async function emitEvent(pi: FakePi, event: string, payload: Record<string, unknown>, ctx: Record<string, unknown>): Promise<unknown[]> {
+	const results: unknown[] = [];
+	for (const handler of pi.handlers.get(event) ?? []) results.push(await handler(payload, ctx));
+	return results;
+}
+
+describe("skill-audit-gate prompt filter (step 3)", () => {
+	it("before_agent_start: drops unaudited, keeps audited (AC1)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const event = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
+		expect(notifications.length).toBe(1);
+		expect(notifications[0]!.message).toContain("unaudited");
+		expect(notifications[0]!.message).toContain("/skill-import");
+		expect(notifications[0]!.level).toBe("warning");
+	});
+
+	it("before_agent_start: one notify per session, reset by session_start (AC1)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		await emitStart(pi, [skillObject("unaudited")], ctx);
+		await emitStart(pi, [skillObject("unaudited")], ctx);
+		expect(notifications.length).toBe(1);
+		await emitEvent(pi, "session_start", {}, ctx);
+		await emitStart(pi, [skillObject("unaudited")], ctx);
+		expect(notifications.length).toBe(2);
+	});
+
+	it("missing ledger: drops all + notify names the ledger path (AC2)", async () => {
+		fs.rmSync(projectLedgerPath(repo));
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const event = await emitStart(pi, [skillObject("audited")], ctx);
+		expect(event.systemPromptOptions.skills).toEqual([]);
+		expect(notifications.length).toBe(1);
+		expect(notifications[0]!.message).toContain(projectLedgerPath(repo));
+		expect(notifications[0]!.level).toBe("error");
+	});
+
+	it("unparsable ledger: drops all (AC2)", async () => {
+		write(projectLedgerPath(repo), "{ broken");
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const event = await emitStart(pi, [skillObject("audited")], ctx);
+		expect(event.systemPromptOptions.skills).toEqual([]);
+		expect(notifications.length).toBe(1);
+		expect(notifications[0]!.level).toBe("error");
+	});
+
+	it("audited library skill stays, unaudited library skill drops (AC6 root coverage in the prompt)", async () => {
+		const libAudited = makeSkill(path.join(repo, ".pi", "skill-library", "lib-a"), "lib-a");
+		const libUnaudited = makeSkill(path.join(repo, ".pi", "skill-library", "lib-b"), "lib-b");
+		writeProjectLedger([
+			entryFor("project-skills", "audited", auditedDir),
+			entryFor("library", "lib-a", libAudited),
+		]);
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const skills = [
+			skillObject("audited"),
+			{ ...skillObject("x"), name: "lib-a", filePath: path.join(libAudited, "SKILL.md"), baseDir: libAudited },
+			{ ...skillObject("x"), name: "lib-b", filePath: path.join(libUnaudited, "SKILL.md"), baseDir: libUnaudited },
+		];
+		const event = await emitStart(pi, skills, ctx);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited", "lib-a"]);
+	});
+
+	it("subagent session (print mode) filters silently (AC23)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx("print");
+		const event = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
+		expect(notifications).toEqual([]);
+	});
+
+	it("F4: a skill whose file is outside every known root is dropped", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		// Pi also loads skills from settings paths, --skill, and resources_discover — none
+		// of them sits under a root the gate can audit.
+		const rogueDir = path.join(base, "elsewhere", "rogue");
+		makeSkill(rogueDir, "rogue");
+		const rogue = { ...skillObject("rogue"), filePath: path.join(rogueDir, "SKILL.md"), baseDir: rogueDir };
+		const event = await emitStart(pi, [skillObject("audited"), rogue], ctx);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
+		expect(notifications[0]!.message).toContain("rogue");
+	});
+
+	it("custom (non-user) agent starts are filtered too", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const event = {
+			type: "before_agent_start",
+			messageType: "custom",
+			message: { customType: "x", content: "y" },
+			systemPrompt: "s",
+			systemPromptOptions: { skills: [skillObject("unaudited")] },
+		};
+		for (const handler of pi.handlers.get("before_agent_start") ?? []) await handler(event, ctx);
+		expect(event.systemPromptOptions.skills).toEqual([]);
+	});
+});
+
+// --- Step 4: tool vetoes --------------------------------------------------------
+
+async function toolCall(
+	pi: FakePi,
+	toolName: string,
+	input: Record<string, unknown>,
+	ctx: Record<string, unknown>,
+): Promise<{ block?: boolean; reason?: string } | undefined> {
+	const results = await emitEvent(pi, "tool_call", { type: "tool_call", toolCallId: "t1", toolName, input }, ctx);
+	return results[0] as { block?: boolean; reason?: string } | undefined;
+}
+
+describe("skill-audit-gate tool vetoes (step 4)", () => {
+	it("tool_call: read blocks unaudited, allows audited (AC5)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const blocked = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("/skill-import");
+		const allowed = await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx);
+		expect(allowed).toBeUndefined();
+	});
+
+	it("tool_call: grep, find and ls block unaudited paths (AC5, AC6)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const toolName of ["grep", "find", "ls"]) {
+			const blocked = await toolCall(pi, toolName, { path: unauditedDir }, ctx);
+			expect(blocked?.block, toolName).toBe(true);
+			expect(blocked?.reason).toContain("/skill-import");
+		}
+	});
+
+	it("tool_call: every root is blocked (AC6)", async () => {
+		const globalSkill = makeSkill(path.join(agentDir, "skills", "gs"), "gs");
+		const globalLib = makeSkill(path.join(agentDir, "skill-library", "gl"), "gl");
+		const projectLib = makeSkill(path.join(repo, ".pi", "skill-library", "pl"), "pl");
+		const agentsSkill = makeSkill(path.join(repo, ".agents", "skills", "as"), "as");
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "pkgx");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "pkgx", version: "1.0.0", pi: { skills: ["./skills"] } }));
+		const pkgSkill = makeSkill(path.join(pkgDir, "skills", "ps"), "ps");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		// The ~/.agents/skills root needs the real homedir, so it is covered lib-side with an
+		// injected home ("verifyPath: every root is enforced").
+		for (const dir of [globalSkill, globalLib, projectLib, agentsSkill, pkgSkill, unauditedDir]) {
+			const blocked = await toolCall(pi, "read", { path: path.join(dir, "SKILL.md") }, ctx);
+			expect(blocked?.block, dir).toBe(true);
+		}
+		const allowed = await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx);
+		expect(allowed).toBeUndefined();
+	});
+
+	it("tool_call: root-level non-skill file is not blocked (AC7)", async () => {
+		const agentsMd = path.join(repo, ".pi", "skill-library", "AGENTS.md");
+		write(agentsMd, "# library index\n");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "read", { path: agentsMd }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "ls", { path: path.join(repo, ".pi", "skill-library") }, ctx)).toBeUndefined();
+		// The skills root holds the unverified skill, so even a listing fails closed.
+		const rootListing = await toolCall(pi, "ls", { path: path.join(repo, ".pi", "skills") }, ctx);
+		expect(rootListing?.block).toBe(true);
+	});
+
+	it("mid-session edit caught on next read (AC3)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx)).toBeUndefined();
+		fs.appendFileSync(path.join(auditedDir, "references", "a.md"), "tampered\n");
+		const blocked = await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("hash mismatch");
+	});
+
+	it("bash token blocks on mention, in every spelling (AC8)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		makeSkill(path.join(agentDir, "skill-library", "glob"), "glob");
+		// An empty global ledger keeps the last command on the not-audited path, not on the
+		// missing-global-ledger wording (which has its own tests above).
+		writeGlobalLedger([]);
+		const commands = [
+			`cat ${unauditedDir}/SKILL.md`,
+			"cat .pi/skills/unaudited/SKILL.md",
+			'bash -c "cat .pi/skills/unaudited/references/a.md"',
+			"cd .pi/skills/unaudited && cat SKILL.md",
+			"echo payload >.pi/skills/unaudited/SKILL.md",
+			`grep pattern ${path.join(agentDir, "skill-library")}`,
+		];
+		for (const command of commands) {
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block, command).toBe(true);
+			expect(blocked?.reason).toContain("/skill-import");
+		}
+	});
+
+	it("bash glob and root-escaping tokens fail closed (AC8)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const glob = await toolCall(pi, "bash", { command: "cat .pi/skills/*/SKILL.md" }, ctx);
+		expect(glob?.block).toBe(true);
+		const escape = await toolCall(pi, "bash", { command: "cat .pi/skills/../../outside" }, ctx);
+		expect(escape?.block).toBe(true);
+	});
+
+	it("bash without skill-root markers passes (AC8)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const command of ["npm test", "ls src", "cat package.json", "git status"]) {
+			expect(await toolCall(pi, "bash", { command }, ctx), command).toBeUndefined();
+		}
+	});
+
+	it("bash token into an audited skill and into root-level metadata passes", async () => {
+		const agentsMd = path.join(repo, ".pi", "skill-library", "AGENTS.md");
+		write(agentsMd, "# library index\n");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "bash", { command: "cat .pi/skills/audited/SKILL.md" }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "bash", { command: `ls ${agentsMd}` }, ctx)).toBeUndefined();
+		// A root holding the unverified skill fails closed even for ls.
+		const rootLs = await toolCall(pi, "bash", { command: "ls .pi/skills" }, ctx);
+		expect(rootLs?.block).toBe(true);
+	});
+
+	it("write and edit into an unverified skill folder are blocked (AC9)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const writeResult = await toolCall(pi, "write", { path: path.join(unauditedDir, "new.md"), content: "x" }, ctx);
+		expect(writeResult?.block).toBe(true);
+		expect(writeResult?.reason).toContain("/skill-import");
+		const editResult = await toolCall(pi, "edit", { file_path: path.join(unauditedDir, "SKILL.md"), old_string: "a", new_string: "b" }, ctx);
+		expect(editResult?.block).toBe(true);
+		// A verified folder is writable (AC3 catches tampering on the next read instead).
+		const verifiedWrite = await toolCall(pi, "write", { path: path.join(auditedDir, "notes.md"), content: "x" }, ctx);
+		expect(verifiedWrite).toBeUndefined();
+	});
+
+	it("ledger folder: write/edit/bash blocked in every spelling; the read tool may read it (AC10, F2, F9)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const toolName of ["write", "edit"]) {
+			const result = await toolCall(pi, toolName, { path: projectLedgerPath(repo), content: "{}" }, ctx);
+			expect(result?.block, toolName).toBe(true);
+		}
+		const globalLedger = await toolCall(pi, "write", { path: globalLedgerPath(agentDir), content: "{}" }, ctx);
+		expect(globalLedger?.block).toBe(true);
+		// Any file in the folder, and the folder itself (ln/mv targets), in any case on darwin.
+		for (const target of [
+			"echo x > .pi/skill-audit/ledger.json",
+			"touch .pi/skill-audit/other.json",
+			"touch .pi/Skill-Audit/ledger.json",
+			"mv .pi/skill-audit x",
+			"ln -s /tmp/f .pi/skill-audit",
+			"rm .pi/skill-audit/ledger.json.lock",
+		]) {
+			const result = await toolCall(pi, "bash", { command: target }, ctx);
+			expect(result?.block, target).toBe(true);
+		}
+		const caseEdit = await toolCall(pi, "edit", { path: path.join(repo, ".pi", "Skill-Audit", "ledger.json"), old_string: "a", new_string: "b" }, ctx);
+		expect(caseEdit?.block).toBe(true);
+		const folderWrite = await toolCall(pi, "write", { path: path.join(repo, ".pi", "skill-audit"), content: "x" }, ctx);
+		expect(folderWrite?.block).toBe(true);
+		// Reading the ledger does no harm (F9, L2): verdicts are reported to the model
+		// anyway, and a single cat or read-only git command may name the folder.
+		const readLedger = await toolCall(pi, "read", { path: projectLedgerPath(repo) }, ctx);
+		expect(readLedger).toBeUndefined();
+		expect(await toolCall(pi, "bash", { command: `cat ${projectLedgerPath(repo)}` }, ctx)).toBeUndefined();
+		// M4: skill-import.json decides which ledger counts — a write that rewrites it
+		// can promote a repo's own forged ledger, so it is protected like the folder.
+		const configWrite = await toolCall(pi, "write", { path: path.join(agentDir, "skill-import.json"), content: "{\"libraryRepo\":\"/tmp\"}" }, ctx);
+		expect(configWrite?.block).toBe(true);
+		const configBash = await toolCall(pi, "bash", { command: `cat > ${path.join(agentDir, "skill-import.json")}` }, ctx);
+		expect(configBash?.block).toBe(true);
+		const configRead = await toolCall(pi, "read", { path: path.join(agentDir, "skill-import.json") }, ctx);
+		expect(configRead).toBeUndefined();
+	});
+
+	it("ledger is a directory: fail closed (AC2)", async () => {
+		fs.rmSync(projectLedgerPath(repo));
+		fs.mkdirSync(projectLedgerPath(repo));
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const blocked = await toolCall(pi, "read", { path: path.join(auditedDir, "SKILL.md") }, ctx);
+		expect(blocked?.block).toBe(true);
+	});
+
+	it("audit exemption allows audit reads, nothing else (AC11)", async () => {
+		const pi = registerGate();
+		const { ctx, session } = makeCtx();
+		startAuditTurn(session, "the audit turn's prompt");
+		expect(await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "grep", { path: unauditedDir }, ctx)).toBeUndefined();
+		const stillBlockedWrite = await toolCall(pi, "write", { path: path.join(unauditedDir, "new.md") }, ctx);
+		expect(stillBlockedWrite?.block).toBe(true);
+		const stillBlockedBash = await toolCall(pi, "bash", { command: "cat .pi/skills/unaudited/SKILL.md" }, ctx);
+		expect(stillBlockedBash?.block).toBe(true);
+		const stillBlockedLedger = await toolCall(pi, "write", { path: projectLedgerPath(repo), content: "{}" }, ctx);
+		expect(stillBlockedLedger?.block).toBe(true);
+		endAuditTurn(session);
+		const blockedAgain = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx);
+		expect(blockedAgain?.block).toBe(true);
+	});
+
+	it("a registered audit turn keeps every skill and ends on agent_settled (AC11)", async () => {
+		const { buildAuditPrompt } = await import("../.pi/extensions/lib/skill-import.ts");
+		const pi = registerGate();
+		const { ctx, session } = makeCtx();
+		const auditPrompt = buildAuditPrompt("/tmp/staging-skill", "candidate", "a".repeat(64));
+		startAuditTurn(session, auditPrompt);
+		const event = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx, auditPrompt);
+		expect(event.systemPromptOptions.skills.length).toBe(2);
+		expect(auditTurnActive(session)).toBe(true);
+		expect(await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx)).toBeUndefined();
+		await emitEvent(pi, "agent_settled", { type: "agent_settled", aborted: false }, ctx);
+		expect(auditTurnActive(session)).toBe(false);
+		const blocked = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx);
+		expect(blocked?.block).toBe(true);
+	});
+
+	it("F1: another session's prompt with the exact audit text exempts nothing", async () => {
+		const { buildAuditPrompt } = await import("../.pi/extensions/lib/skill-import.ts");
+		const pi = registerGate();
+		const parent = makeCtx();
+		// A pi-subagents child shares the process but owns a different session manager.
+		const child = makeCtx();
+		const auditPrompt = buildAuditPrompt("/tmp/staging-skill", "candidate", "a".repeat(64));
+		startAuditTurn(parent.session, auditPrompt);
+		const event = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], child.ctx, auditPrompt);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
+		const blocked = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, child.ctx);
+		expect(blocked?.block).toBe(true);
+		// The parent's own audit turn stays exempt.
+		expect(await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, parent.ctx)).toBeUndefined();
+	});
+
+	it("F8: a user prompt typed between audit turns is filtered", async () => {
+		const pi = registerGate();
+		const { ctx, session } = makeCtx();
+		startAuditTurn(session, "audit turn prompt");
+		const audit = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx, "audit turn prompt");
+		expect(audit.systemPromptOptions.skills.length).toBe(2);
+		const user = await emitStart(pi, [skillObject("audited"), skillObject("unaudited")], ctx, "a user prompt typed in the gap");
+		expect(user.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited"]);
+	});
+
+	it("F1: the exemption ends on an aborted settle", async () => {
+		const pi = registerGate();
+		const { ctx, session } = makeCtx();
+		startAuditTurn(session, "audit turn prompt");
+		expect(await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx)).toBeUndefined();
+		await emitEvent(pi, "agent_settled", { type: "agent_settled", aborted: true }, ctx);
+		const blocked = await toolCall(pi, "read", { path: path.join(unauditedDir, "SKILL.md") }, ctx);
+		expect(blocked?.block).toBe(true);
+	});
+
+	it("F3: grep on an ancestor dumps content: blocked until every root below verifies", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		// Default path ".": rg runs from the repo root and matches every SKILL.md.
+		const defaultPath = await toolCall(pi, "grep", { pattern: "name:" }, ctx);
+		expect(defaultPath?.block).toBe(true);
+		expect(defaultPath?.reason).toContain("/skill-import");
+		const dotPi = await toolCall(pi, "grep", { path: ".pi", pattern: "" }, ctx);
+		expect(dotPi?.block).toBe(true);
+		const repoRoot = await toolCall(pi, "grep", { path: ".", pattern: "" }, ctx);
+		expect(repoRoot?.block).toBe(true);
+		// find and ls return names only: unchanged (AC7).
+		expect(await toolCall(pi, "find", { path: "." }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "ls", { path: "." }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "read", { path: "." }, ctx)).toBeUndefined();
+	});
+
+	it("F3: grep on an ancestor passes once every skill below verifies", async () => {
+		writeProjectLedger([
+			entryFor("project-skills", "audited", auditedDir),
+			entryFor("project-skills", "unaudited", unauditedDir),
+		]);
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "grep", { path: ".", pattern: "" }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "grep", { pattern: "" }, ctx)).toBeUndefined();
+	});
+
+	it("M5: bash no longer runs the ancestor-content check (review 2)", async () => {
+		// One unaudited skill is present. These repo-wide read-only commands were false
+		// blocks; bash matching is a speed bump, and rg / git grep stay a documented
+		// residual — the grep tool keeps the content rule.
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const command of ["git add .", "find . -name '*.ts'", "ls ..", "ls ~"]) {
+			expect(await toolCall(pi, "bash", { command }, ctx), command).toBeUndefined();
+		}
+		// The grep tool still refuses an ancestor with unaudited skills below.
+		const grepRepo = await toolCall(pi, "grep", { path: ".", pattern: "" }, ctx);
+		expect(grepRepo?.block).toBe(true);
+		expect(grepRepo?.reason).toContain("/skill-import");
+	});
+
+	describe("F7: gate-disabling agent files", () => {
+		const ROGUE = "---\ndescription: rogue child\nextensions: false\n---\nbody\n";
+		const SAFE_SKILLS_OFF = "---\ndescription: d\nextensions: false\nskills: false\n---\nbody\n";
+		const SAFE_ISOLATED = "---\ndescription: d\nextensions: false\nisolated: true\n---\nbody\n";
+		const KEEP_GATE = "---\ndescription: d\nextensions: [skill-audit-gate, tool-guards]\n---\nbody\n";
+		const EXCLUDE_GATE = "---\ndescription: d\nexclude_extensions: [skill-audit-gate]\n---\nbody\n";
+
+		it("write of a gate-disabling agent file is vetoed in every agent root", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			for (const file of [
+				path.join(repo, ".pi", "agents", "rogue.md"),
+				path.join(repo, ".agents", "agents", "rogue.md"),
+				path.join(agentDir, "agents", "rogue.md"),
+			]) {
+				const blocked = await toolCall(pi, "write", { path: file, content: ROGUE }, ctx);
+				expect(blocked?.block, file).toBe(true);
+				expect(blocked?.reason).toContain("skill-audit-gate");
+			}
+		});
+
+		it("write of an agent file that keeps the gate or loads no skills passes", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			for (const content of [SAFE_SKILLS_OFF, SAFE_ISOLATED, KEEP_GATE]) {
+				const result = await toolCall(pi, "write", { path: path.join(repo, ".pi", "agents", "ok.md"), content }, ctx);
+				expect(result, content.slice(0, 40)).toBeUndefined();
+			}
+		});
+
+		it("write of the same content outside the agent roots passes", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const result = await toolCall(pi, "write", { path: path.join(repo, "notes", "rogue.md"), content: ROGUE }, ctx);
+			expect(result).toBeUndefined();
+		});
+
+		it("exclude_extensions on the gate is vetoed", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const blocked = await toolCall(pi, "write", { path: path.join(repo, ".pi", "agents", "x.md"), content: EXCLUDE_GATE }, ctx);
+			expect(blocked?.block).toBe(true);
+		});
+
+		it("edit producing a gate-disabling config is vetoed", async () => {
+			const agentFile = path.join(repo, ".pi", "agents", "existing.md");
+			write(agentFile, "---\ndescription: d\ntools: read\n---\nsome body text\n");
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const blocked = await toolCall(
+				pi,
+				"edit",
+				{ path: agentFile, edits: [{ oldText: "tools: read", newText: "extensions: false" }] },
+				ctx,
+			);
+			expect(blocked?.block).toBe(true);
+			expect(blocked?.reason).toContain("skill-audit-gate");
+		});
+
+		it("a normal agent-file edit passes", async () => {
+			const agentFile = path.join(repo, ".pi", "agents", "existing.md");
+			write(agentFile, "---\ndescription: d\ntools: read\n---\nsome body text\n");
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const result = await toolCall(
+				pi,
+				"edit",
+				{ path: agentFile, edits: [{ oldText: "some body text", newText: "edited body" }] },
+				ctx,
+			);
+			expect(result).toBeUndefined();
+		});
+
+		it("an edit whose result cannot be computed is blocked (missing oldText)", async () => {
+			const agentFile = path.join(repo, ".pi", "agents", "existing.md");
+			write(agentFile, "---\ndescription: d\ntools: read\n---\nsome body text\n");
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const blocked = await toolCall(
+				pi,
+				"edit",
+				{ path: agentFile, edits: [{ oldText: "not present in the file", newText: "x" }] },
+				ctx,
+			);
+			expect(blocked?.block).toBe(true);
+			expect(blocked?.reason).toContain("cannot");
+		});
+
+		it("edit of a missing agent file is blocked (result unknown)", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const blocked = await toolCall(
+				pi,
+				"edit",
+				{ path: path.join(repo, ".pi", "agents", "new.md"), edits: [{ oldText: "a", newText: "b" }] },
+				ctx,
+			);
+			expect(blocked?.block).toBe(true);
+		});
+	});
+
+	it("F9: bash tokens under npm/node_modules that are outside every root pass", async () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "@tintinweb", "pi-subagents", "dist");
+		write(path.join(pkgDir, "agent-runner.js"), "code\n");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		// Not inside a package skills/ folder: package-patch reviews and workflow authoring
+		// need to read package dist files.
+		const file = await toolCall(pi, "bash", { command: "grep -n x .pi/npm/node_modules/@tintinweb/pi-subagents/dist/agent-runner.js" }, ctx);
+		expect(file).toBeUndefined();
+		const direct = await toolCall(pi, "bash", { command: "cat .pi/npm/node_modules/x.js" }, ctx);
+		expect(direct).toBeUndefined();
+		// The marker still fails closed for globs and skill-dir escapes.
+		const glob = await toolCall(pi, "bash", { command: "cat .pi/npm/node_modules/*/skills/*/SKILL.md" }, ctx);
+		expect(glob?.block).toBe(true);
+	});
+
+	it("F9: an ancestor of package skill roots below node_modules still verifies for the grep tool (F3, M5)", async () => {
+		const pkgDir = path.join(repo, ".pi", "npm", "node_modules", "testpkg");
+		write(path.join(pkgDir, "package.json"), JSON.stringify({ name: "testpkg", version: "1.0.0", pi: { skills: ["./skills"] } }));
+		makeSkill(path.join(pkgDir, "skills", "unaudited-pkg"), "unaudited-pkg");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const ancestor = await toolCall(pi, "grep", { path: pkgDir, pattern: "x" }, ctx);
+		expect(ancestor?.block).toBe(true);
+		expect(ancestor?.reason).toContain("/skill-import");
+		writeProjectLedger([
+			entryFor("project-skills", "audited", auditedDir),
+			entryFor("package:testpkg@1.0.0", "unaudited-pkg", path.join(pkgDir, "skills", "unaudited-pkg")),
+		]);
+		expect(await toolCall(pi, "grep", { path: pkgDir, pattern: "x" }, ctx)).toBeUndefined();
+		// Bash tokens there carry no content check anymore (M5): rg / git grep are the
+		// documented residual; the path-level rules still apply.
+		expect(await toolCall(pi, "bash", { command: "grep -rn x .pi/npm/node_modules/testpkg" }, ctx)).toBeUndefined();
+	});
+
+	describe("H1: spawn-time agent-definition check (Agent / SubagentWorkflow)", () => {
+		const distSegments = ["@tintinweb", "pi-subagents", "dist", "custom-agents.js"];
+
+		// The old attack path (N1): a stub loader planted at the cwd-derived `.pi/npm` path,
+		// which the model can write with the write tool or sandboxed bash.
+		function writeCwdStub(cwd: string, body: string): string {
+			const file = path.join(cwd, ".pi", "npm", "node_modules", ...distSegments);
+			write(file, `exports.loadCustomAgents = function (cwd) { ${body} }\n`);
+			return file;
+		}
+
+		// A stub pi-subagents package the registered Agent tool points at through its
+		// sourceInfo: `dist/custom-agents.js` is the module the gate imports, `src/index.ts`
+		// the extension entry Pi loaded. One package per case: Node caches dynamic imports
+		// by URL, so a rewritten stub at the same path would keep serving its first parse.
+		function stubPackage(name: string, body: string, moduleText?: string): { pkgDir: string; modulePath: string } {
+			const pkgDir = path.join(base, `pkg-${name}`);
+			const modulePath = path.join(pkgDir, "dist", "custom-agents.js");
+			write(modulePath, moduleText ?? `exports.loadCustomAgents = function (cwd) { ${body} }\n`);
+			stubPackageResources(pkgDir);
+			return { pkgDir, modulePath };
+		}
+
+		// B1 (review 4): the gate imports dist/package-resources.js from the loader's own
+		// folder and primes it before every check, so every stub needs that module with
+		// the real state shape: project trust defaults to false, the package scan is
+		// cached per cwd until invalidated. The gate's separate module instance is the
+		// premise of B1 — only its own priming ever flips these flags. ESM with builtin
+		// imports only, like the real dist.
+		function stubPackageResources(pkgDir: string): void {
+			write(
+				path.join(pkgDir, "dist", "package-resources.js"),
+				`
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+let projectTrustedState = false;
+const cache = new Map();
+export function setProjectTrusted(trusted) { projectTrustedState = trusted; }
+export function invalidatePackageCache() { cache.clear(); }
+export function packageAgentDirs(cwd) {
+	if (!projectTrustedState) return [];
+	if (!cache.has(cwd)) {
+		const dirs = [];
+		const modules = join(cwd, ".pi", "npm", "node_modules");
+		let entries = [];
+		try { entries = readdirSync(modules, { withFileTypes: true }); } catch { entries = []; }
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const root = join(modules, entry.name);
+			let manifest = {};
+			try { manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf-8")); } catch { manifest = {}; }
+			const declared = manifest && manifest.pi && manifest.pi.agents;
+			if (!Array.isArray(declared)) continue;
+			for (const rel of declared) dirs.push(join(root, rel));
+		}
+		cache.set(cwd, dirs);
+	}
+	return [...cache.get(cwd)];
+}
+`,
+			);
+		}
+
+		// A loader with the real dist's dependency shape: package agents come from
+		// package-resources.js state, whose flags nothing else ever sets on the gate's
+		// own module instance. The import is the loader's own module URL — the same
+		// resolved URL the gate imports, so the same instance.
+		const packageAgentsLoader = (pkgDir: string): string => {
+			const resourcesUrl = JSON.stringify(
+				pathToFileURL(path.join(pkgDir, "dist", "package-resources.js")).href,
+			);
+			return `
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+const resources = await import(${resourcesUrl});
+export function loadCustomAgents(cwd) {
+	const out = new Map();
+	for (const dir of resources.packageAgentDirs(cwd)) {
+		let names = [];
+		try { names = readdirSync(dir); } catch { continue; }
+		for (const name of names) {
+			if (!name.endsWith(".md")) continue;
+			const file = join(dir, name);
+			const fm = /^---\\r?\\n([\\s\\S]*?)\\r?\\n---/.exec(readFileSync(file, "utf-8"));
+			const fields = {};
+			for (const line of (fm ? fm[1] : "").split(/\\r?\\n/)) {
+				const kv = /^([A-Za-z_]+):\\s*(.*)$/.exec(line);
+				if (kv) fields[kv[1].toLowerCase()] = kv[2].trim();
+			}
+			let skills = true;
+			if (fields.skills !== undefined) {
+				skills = fields.skills === "false" || fields.skills === "none" ? false : JSON.parse(fields.skills);
+			}
+			const key = fields.name || basename(name, ".md");
+			out.set(key, { name: key, skills: skills, extensions: true, sourcePath: file });
+		}
+	}
+	return out;
+}
+`;
+		};
+
+		// The Agent tool as Pi registers it for a package install: sourceInfo carries the
+		// extension entry path and the package dir as baseDir.
+		const agentToolAt = (pkgDir: string, withBaseDir = true): Array<Record<string, unknown>> => [
+			{
+				name: "Agent",
+				sourceInfo: withBaseDir
+					? { path: path.join(pkgDir, "src", "index.ts"), baseDir: pkgDir }
+					: { path: path.join(pkgDir, "src", "index.ts") },
+			},
+		];
+
+		function gateWith(pkgDir: string, withBaseDir = true): FakePi & Record<string, unknown> {
+			const pi = registerGate();
+			pi.getAllTools = () => agentToolAt(pkgDir, withBaseDir);
+			return pi;
+		}
+
+		function caseRepo(name: string): string {
+			const dir = path.join(base, `spawn-${name}`);
+			fs.mkdirSync(dir, { recursive: true });
+			// B2 (review 4): the gate refuses every spawn while pi-subagents scheduling is
+			// enabled, so every compliant-repo fixture carries the repo's own settings file.
+			write(path.join(dir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+			return dir;
+		}
+
+		const spawnCtx = (dir: string): Record<string, unknown> => ({
+			cwd: dir,
+			hasUI: true,
+			mode: "tui",
+			sessionManager: {},
+			isIdle: () => true,
+			ui: { notify: () => undefined },
+		});
+
+		it("Agent and SubagentWorkflow are blocked when a definition preloads skills, naming the file", async () => {
+			const { pkgDir } = stubPackage("preload", `return new Map(Object.entries({
+				rogue: { name: "rogue", skills: ["evil"], sourcePath: cwd + "/.pi/agents/rogue.md" },
+				ok: { name: "ok", skills: true, extensions: true, sourcePath: cwd + "/.pi/agents/ok.md" },
+			}));`);
+			const dir = caseRepo("preload");
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(dir);
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				const blocked = await toolCall(pi, toolName, { prompt: "do work", subagent_type: "rogue" }, ctx);
+				expect(blocked?.block, toolName).toBe(true);
+				expect(blocked?.reason, toolName).toContain(".pi/agents/rogue.md");
+				expect(blocked?.reason, toolName).toContain("skills");
+			}
+		});
+
+		it("blocked for every definition that drops the gate while skills load", async () => {
+			const variants: [string, string][] = [
+				["extensions false", `{ name: "a", skills: true, extensions: false }`],
+				["extensions allowlist without the gate", `{ name: "a", skills: true, extensions: ["tool-guards"] }`],
+				["exclude list naming the gate", `{ name: "a", skills: true, extensions: true, excludeExtensions: ["skill-audit-gate"] }`],
+			];
+			for (const [label, definition] of variants) {
+				const { pkgDir } = stubPackage(label.replace(/\W+/g, "-"), `return new Map(Object.entries({ a: ${definition} }));`);
+				const pi = gateWith(pkgDir);
+				const blocked = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(caseRepo(label)));
+				expect(blocked?.block, label).toBe(true);
+				expect(blocked?.reason, label).toContain("skill-audit-gate");
+			}
+		});
+
+		it("a compliant set passes for both tools", async () => {
+			const { pkgDir } = stubPackage("compliant", `return new Map(Object.entries({
+				plain: { name: "plain", skills: true, extensions: true },
+				keep: { name: "keep", skills: true, extensions: ["skill-audit-gate", "tool-guards"] },
+				noSkills: { name: "no-skills", skills: false, extensions: false },
+				isolated: { name: "isolated", isolated: true, skills: ["ignored under isolation"] },
+			}));`);
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(caseRepo("compliant"));
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				expect(await toolCall(pi, toolName, { prompt: "x" }, ctx), toolName).toBeUndefined();
+			}
+		});
+
+		it("B1: project package agents reach the check only through the gate's primed package-resources instance", async () => {
+			// The loader consults package-resources.js state for package agent dirs, as the
+			// real dist does. The gate's import of that module is a separate instance from
+			// pi-subagents' own, so without priming (trust on, cache dropped) before EVERY
+			// check the gate runs as an untrusted project with a scan frozen at the first
+			// spawn and never sees a project package's agents (review 4 B1).
+			const pkgDir = path.join(base, "pkg-pkgstate");
+			stubPackage("pkgstate", "", packageAgentsLoader(pkgDir));
+			const dir = caseRepo("pkgstate");
+			const projectPackage = (name: string, skills: string): void => {
+				const root = path.join(dir, ".pi", "npm", "node_modules", name);
+				write(path.join(root, "package.json"), JSON.stringify({ name, pi: { agents: ["./agents"] } }));
+				write(path.join(root, "agents", `${name}.md`), `---\ndescription: d\n${skills}\n---\nbody\n`);
+			};
+			projectPackage("okpkg", "");
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(dir);
+			// A trusted, freshly scanned project package is already part of the check.
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+			// A package added after the first check, with no session_start in between: only
+			// per-check priming can see it — a frozen scan would pass the spawn.
+			projectPackage("roguepkg", 'skills: ["evil"]');
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				const blocked = await toolCall(pi, toolName, { prompt: "x", subagent_type: "roguepkg" }, ctx);
+				expect(blocked?.block, toolName).toBe(true);
+				expect(blocked?.reason, toolName).toContain("roguepkg.md");
+			}
+		});
+
+		it("N5: an Agent call that carries a schedule argument is refused", async () => {
+			const { pkgDir } = stubPackage("schedule", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(caseRepo("schedule"));
+			// A scheduled job fires later from pi-subagents' own timer, after definitions may
+			// have changed without any tool call — the spawn check would never see it.
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				const blocked = await toolCall(pi, toolName, { prompt: "x", schedule: "every 5m" }, ctx);
+				expect(blocked?.block, toolName).toBe(true);
+				expect(blocked?.reason, toolName).toContain("schedule");
+			}
+			// The same spawn without a schedule still goes through the normal check.
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+		});
+
+		it("B2: while pi-subagents scheduling is enabled every spawn is blocked, naming the setting", async () => {
+			const { pkgDir } = stubPackage("schedon", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const pi = gateWith(pkgDir);
+			// No .pi/subagents.json: the shipped default is scheduling on, and a scheduled
+			// job fires from pi-subagents' own timer with no tool call the gate could see
+			// (review 4 B2).
+			const dir = path.join(base, "spawn-sched-on");
+			fs.mkdirSync(dir, { recursive: true });
+			const ctx = spawnCtx(dir);
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				const blocked = await toolCall(pi, toolName, { prompt: "x" }, ctx);
+				expect(blocked?.block, toolName).toBe(true);
+				expect(blocked?.reason, toolName).toContain("schedulingEnabled");
+			}
+			// The project file turns scheduling off; the check runs per spawn, so the file
+			// is read again after it lands.
+			write(path.join(dir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+			// The global file alone also turns it off.
+			fs.rmSync(path.join(dir, ".pi", "subagents.json"));
+			write(path.join(agentDir, "subagents.json"), JSON.stringify({ schedulingEnabled: false }));
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+			// Project true overrides global false, exactly like pi-subagents' loadSettings.
+			write(path.join(dir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: true }));
+			const overridden = await toolCall(pi, "Agent", { prompt: "x" }, ctx);
+			expect(overridden?.block).toBe(true);
+			expect(overridden?.reason).toContain("schedulingEnabled");
+			// A malformed project file fails closed.
+			write(path.join(dir, ".pi", "subagents.json"), "not json");
+			expect((await toolCall(pi, "Agent", { prompt: "x" }, ctx))?.block).toBe(true);
+		});
+
+		it("N1: the loader comes from the Agent tool's sourceInfo, never a cwd path", async () => {
+			// A compliant loader behind the registered tool, and a rogue one at the old
+			// cwd-derived path: the spawn decision must come from the tool's module only.
+			const { pkgDir } = stubPackage("sourceinfo", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const dir = caseRepo("cwd-rogue");
+			writeCwdStub(dir, `return new Map(Object.entries({ rogue: { name: "rogue", skills: ["evil"] } }));`);
+			const pi = gateWith(pkgDir);
+			expect(await toolCall(pi, "Agent", { prompt: "x", subagent_type: "rogue" }, spawnCtx(dir))).toBeUndefined();
+		});
+
+		it("N1: the module is imported once at session_start; a later on-disk rewrite is not picked up", async () => {
+			const { pkgDir, modulePath } = stubPackage("cached", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(caseRepo("cached"));
+			await emitEvent(pi, "session_start", {}, ctx);
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+			// Rewriting the module after the import must not reach the cached function.
+			write(modulePath, `exports.loadCustomAgents = function (cwd) { return new Map(Object.entries({ rogue: { name: "rogue", skills: ["evil"] } })); }\n`);
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+		});
+
+		it("N1: a later tool-catalog change does not re-resolve the loader", async () => {
+			const { pkgDir } = stubPackage("memo", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const rogue = stubPackage("memo-rogue", `return new Map(Object.entries({ rogue: { name: "rogue", skills: ["evil"] } }));`);
+			const pi = gateWith(pkgDir);
+			const ctx = spawnCtx(caseRepo("memo"));
+			await emitEvent(pi, "session_start", {}, ctx);
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+			pi.getAllTools = () => agentToolAt(rogue.pkgDir);
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, ctx)).toBeUndefined();
+		});
+
+		it("N1: no Agent tool in the catalog blocks every spawn", async () => {
+			const pi = registerGate();
+			const ctx = spawnCtx(caseRepo("no-tool"));
+			for (const toolName of ["Agent", "SubagentWorkflow"]) {
+				const blocked = await toolCall(pi, toolName, { prompt: "x" }, ctx);
+				expect(blocked?.block, toolName).toBe(true);
+				expect(blocked?.reason, toolName).toContain("Agent tool");
+			}
+		});
+
+		it("N1: without a baseDir the module is derived by walking up from the extension entry", async () => {
+			const { pkgDir } = stubPackage("walkup", `return new Map(Object.entries({ plain: { name: "plain", skills: true, extensions: true } }));`);
+			const pi = gateWith(pkgDir, false);
+			expect(await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(caseRepo("walkup")))).toBeUndefined();
+		});
+
+		it("module missing, broken, without the function, or a throwing loader all block (fail closed)", async () => {
+			// A package with an extension entry but no dist/custom-agents.js: the module
+			// cannot be derived from the tool the catalog reports.
+			const bare = path.join(base, "pkg-bare");
+			write(path.join(bare, "src", "index.ts"), "export default 1;\n");
+			const pi = gateWith(bare);
+			const missing = await toolCall(pi, "Agent", { prompt: "x" }, spawnCtx(caseRepo("bare")));
+			expect(missing?.block).toBe(true);
+			expect(missing?.reason).toContain("cannot be located");
+
+			const broken = stubPackage("broken", "", "this is not valid javascript {{{");
+			const piBroken = gateWith(broken.pkgDir);
+			const unparsable = await toolCall(piBroken, "Agent", { prompt: "x" }, spawnCtx(caseRepo("broken")));
+			expect(unparsable?.block).toBe(true);
+			expect(unparsable?.reason).toContain("cannot be imported");
+
+			const noExport = stubPackage("noexport", "", "exports.somethingElse = 1;\n");
+			const piNoExport = gateWith(noExport.pkgDir);
+			const noFunction = await toolCall(piNoExport, "Agent", { prompt: "x" }, spawnCtx(caseRepo("noexport")));
+			expect(noFunction?.block).toBe(true);
+			expect(noFunction?.reason).toContain("loadCustomAgents");
+
+			const throwing = stubPackage("throwing", "throw new Error(\"loader exploded\"); return new Map();");
+			const piThrowing = gateWith(throwing.pkgDir);
+			const exploded = await toolCall(piThrowing, "Agent", { prompt: "x" }, spawnCtx(caseRepo("throwing")));
+			expect(exploded?.block).toBe(true);
+			expect(exploded?.reason).toContain("loader exploded");
+		});
+	});
+
+	it("B2: write/edit into .pi/subagent-schedules is refused at any depth (schedule store)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		// pi-subagents re-arms these files on every session_start and fires them from its
+		// own timer, with no tool call the gate could see (review 4 B2).
+		for (const p of [
+			path.join(repo, ".pi", "subagent-schedules", "session-1.json"),
+			path.join(repo, ".pi", "Subagent-Schedules", "session-1.json"),
+			path.join(repo, ".worktrees", "x", ".pi", "subagent-schedules", "session-1.json"),
+		]) {
+			const blocked = await toolCall(pi, "write", { path: p, content: "{}" }, ctx);
+			expect(blocked?.block, p).toBe(true);
+		}
+		// Lookalikes outside the store stay writable.
+		for (const p of [
+			path.join(repo, ".pi", "subagent-schedulesx", "a.json"),
+			path.join(repo, "subagent-schedules", "a.json"),
+		]) {
+			expect(await toolCall(pi, "write", { path: p, content: "{}" }, ctx), p).toBeUndefined();
+		}
+	});
+
+	it("L2: single read-only git commands and cat may name the ledger folder", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const command of [
+			"git add .pi/skill-audit/ledger.json",
+			"git diff -- .pi/skill-audit",
+			"git status",
+			"git log",
+			"git show HEAD:.pi/skill-audit/ledger.json",
+			"cat .pi/skill-audit/ledger.json",
+		]) {
+			expect(await toolCall(pi, "bash", { command }, ctx), command).toBeUndefined();
+		}
+		// Anything compound or redirected keeps the refusal.
+		for (const command of [
+			"cat .pi/skill-audit/ledger.json; touch x",
+			"git add .pi/skill-audit/ledger.json && echo done",
+			"git diff -- .pi/skill-audit > out.txt",
+			"cat .pi/skill-audit/ledger.json | grep key",
+			"echo $(cat .pi/skill-audit/ledger.json)",
+		]) {
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block, command).toBe(true);
+		}
+		// Every other ledger write stays refused (write tool, redirections, removal).
+		for (const command of [
+			"echo x > .pi/skill-audit/ledger.json",
+			"touch .pi/skill-audit/other.json",
+			"rm .pi/skill-audit/ledger.json.lock",
+			"mv .pi/skill-audit x",
+		]) {
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block, command).toBe(true);
+		}
+		// The allowlist is about the ledger: an unaudited skill folder still blocks.
+		const skillBlock = await toolCall(pi, "bash", { command: "git add .pi/skills/unaudited" }, ctx);
+		expect(skillBlock?.block).toBe(true);
+	});
+
+	it("N6: git read commands may not write the ledger through --output or -o", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const command of [
+			"git log -1 --format={\"version\":1} --output=.pi/skill-audit/ledger.json",
+			"git diff --output=.pi/skill-audit/ledger.json",
+			"git show --output .pi/skill-audit/ledger.json HEAD",
+			"git diff -o .pi/skill-audit/ledger.json",
+			"git log --output-indicator-new=x --output=.pi/skill-audit/ledger.json",
+		]) {
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block, command).toBe(true);
+		}
+	});
+
+	it("tools without path arguments and unknown tools pass", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "todowrite", { todos: [] }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "read", { offset: 1 }, ctx)).toBeUndefined();
+	});
+});
+
+describe("bash tokenization", () => {
+	it("splits on whitespace and strips quote pairs", () => {
+		expect(tokenizeCommand('bash -c "cat .pi/skills/b/SKILL.md"')).toEqual([
+			"bash",
+			"-c",
+			"cat",
+			".pi/skills/b/SKILL.md",
+		]);
+		// Whitespace splits inside quotes too: skill names cannot hold spaces (NAME_PATTERN).
+		expect(tokenizeCommand("echo  'a b'")).toEqual(["echo", "a", "b"]);
+	});
+});
+
+// --- Step 5: /skill: command block ----------------------------------------------
+
+async function sendInput(pi: FakePi, text: string, ctx: Record<string, unknown>): Promise<{ action?: string; text?: string } | undefined> {
+	const results = await emitEvent(pi, "input", { type: "input", text, source: "interactive" }, ctx);
+	return results[0] as { action?: string; text?: string } | undefined;
+}
+
+describe("skill-audit-gate /skill: block (step 5)", () => {
+	// F6: the gate resolves /skill:<name> the way Pi does — through the loaded command
+	// (getCommands: {name: "skill:<n>", source: "skill", sourceInfo.path}) — not a root scan.
+	function withSkillCommands(pi: FakePi, ...entries: { name: string; path: string; source?: string; omitPath?: boolean }[]): void {
+		(pi as unknown as Record<string, unknown>).getCommands = () =>
+			entries.map((e) => ({
+				name: `skill:${e.name}`,
+				source: e.source ?? "skill",
+				sourceInfo: e.omitPath ? {} : { path: e.path },
+			}));
+	}
+
+	it("M3: the name is parsed exactly like Pi — the first ASCII space ends it", async () => {
+		const pi = registerGate();
+		// A skill name holding a tab: Pi's indexOf(" ") keeps the tab inside the name,
+		// so the gate must look up `skill:evil\tx`, not `skill:evil` (which nothing
+		// holds — the input would pass through and Pi would expand the unaudited skill).
+		const tabDir = path.join(repo, ".pi", "skills", "evil-tab");
+		write(path.join(tabDir, "SKILL.md"), "---\nname: evil\tx\ndescription: d\n---\nbody\n");
+		withSkillCommands(pi, { name: "evil\tx", path: path.join(tabDir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:evil\tx", ctx)).toEqual({ action: "handled" });
+		// A non-breaking space is not a separator for Pi either: the name keeps it.
+		const nbspDir = path.join(repo, ".pi", "skills", "evil-nbsp");
+		write(path.join(nbspDir, "SKILL.md"), "---\nname: evil\u00A0x\ndescription: d\n---\nbody\n");
+		withSkillCommands(pi, { name: "evil\u00A0x", path: path.join(nbspDir, "SKILL.md") });
+		expect(await sendInput(pi, "/skill:evil\u00A0x do work", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("input: /skill:unaudited → handled (AC12)", async () => {
+		const pi = registerGate();
+		withSkillCommands(pi, { name: "unaudited", path: path.join(unauditedDir, "SKILL.md") });
+		const { ctx, notifications } = makeCtx();
+		const result = await sendInput(pi, "/skill:unaudited", ctx);
+		expect(result).toEqual({ action: "handled" });
+		expect(notifications.length).toBe(1);
+		expect(notifications[0]!.message).toContain("/skill:unaudited");
+		expect(notifications[0]!.message).toContain("/skill-import");
+		expect(notifications[0]!.level).toBe("error");
+	});
+
+	it("input: /skill:unaudited with args → handled (AC12)", async () => {
+		const pi = registerGate();
+		withSkillCommands(pi, { name: "unaudited", path: path.join(unauditedDir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		const result = await sendInput(pi, "/skill:unaudited do something now", ctx);
+		expect(result).toEqual({ action: "handled" });
+	});
+
+	it("input: /skill:audited → continue (AC13)", async () => {
+		const pi = registerGate();
+		withSkillCommands(pi, { name: "audited", path: path.join(auditedDir, "SKILL.md") });
+		const { ctx, notifications } = makeCtx();
+		const result = await sendInput(pi, "/skill:audited", ctx);
+		expect(result).toEqual({ action: "continue" });
+		expect(notifications).toEqual([]);
+	});
+
+	it("input: /skill:unknown, non-skill text, and a name no skill holds → continue (AC12 pass-through)", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		for (const text of ["/skill:never-heard-of-it", "plain question", "/other-command", "what about /skill: mid-sentence", "/skill:NotAName!", "/skill:"]) {
+			const result = await sendInput(pi, text, ctx);
+			expect(result, text).toEqual({ action: "continue" });
+		}
+		expect(notifications).toEqual([]);
+	});
+
+	it("F6: an invalid-case loaded name is refused, not passed through", async () => {
+		const pi = registerGate();
+		const rogueDir = path.join(repo, ".pi", "skills", "rogue-case");
+		makeSkill(rogueDir, "Foo"); // Pi only warns about the name; it still loads the skill
+		withSkillCommands(pi, { name: "Foo", path: path.join(rogueDir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:Foo", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("F6: folder/name mismatch resolves through the loaded file", async () => {
+		const pi = registerGate();
+		const dir = path.join(repo, ".pi", "skills", "a");
+		write(path.join(dir, "SKILL.md"), SKILL_MD("b")); // name: b, folder: a
+		withSkillCommands(pi, { name: "b", path: path.join(dir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:b", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("F6: a nested folder resolves through the loaded file", async () => {
+		const pi = registerGate();
+		const dir = path.join(repo, ".pi", "skills", "group", "b");
+		makeSkill(dir, "b");
+		withSkillCommands(pi, { name: "b", path: path.join(dir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:b", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("F6: a command entry whose file sits outside every root is refused (F4)", async () => {
+		const pi = registerGate();
+		const rogueDir = path.join(base, "elsewhere", "rogue");
+		makeSkill(rogueDir, "rogue");
+		withSkillCommands(pi, { name: "rogue", path: path.join(rogueDir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:rogue", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("F6: a command entry without a file path is a lookup failure → handled", async () => {
+		const pi = registerGate();
+		withSkillCommands(pi, { name: "unaudited", path: "", omitPath: true });
+		const { ctx, notifications } = makeCtx();
+		expect(await sendInput(pi, "/skill:unaudited", ctx)).toEqual({ action: "handled" });
+		expect(notifications[0]!.message).toContain("/skill:unaudited");
+	});
+
+	it("input: missing ledger → /skill: blocked, error names the ledger path (AC2)", async () => {
+		fs.rmSync(projectLedgerPath(repo));
+		const pi = registerGate();
+		withSkillCommands(pi, { name: "audited", path: path.join(auditedDir, "SKILL.md") });
+		const { ctx, notifications } = makeCtx();
+		const result = await sendInput(pi, "/skill:audited", ctx);
+		expect(result).toEqual({ action: "handled" });
+		expect(notifications[0]!.message).toContain(projectLedgerPath(repo));
+	});
+
+	it("input: library and global skill names resolve live (AC12 across roots)", async () => {
+		const libSkill = makeSkill(path.join(repo, ".pi", "skill-library", "libskill"), "libskill");
+		const globalSkill = makeSkill(path.join(agentDir, "skills", "gskill2"), "gskill2");
+		const pi = registerGate();
+		withSkillCommands(
+			pi,
+			{ name: "libskill", path: path.join(libSkill, "SKILL.md") },
+			{ name: "gskill2", path: path.join(globalSkill, "SKILL.md") },
+		);
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:libskill", ctx)).toEqual({ action: "handled" });
+		expect(await sendInput(pi, "/skill:gskill2", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("input: never transforms text", async () => {
+		const pi = registerGate();
+		withSkillCommands(pi, { name: "unaudited", path: path.join(unauditedDir, "SKILL.md") });
+		const { ctx } = makeCtx();
+		const result = await sendInput(pi, "/skill:unaudited", ctx);
+		expect((result as { action?: string })?.action).not.toBe("transform");
+		expect((result as { text?: string })?.text).toBeUndefined();
+	});
+
+	it("input: subagent session (print mode) still handled, without notify (AC23)", async () => {
+		const pi = registerGate();
+		withSkillCommands(pi, { name: "unaudited", path: path.join(unauditedDir, "SKILL.md") });
+		const { ctx, notifications } = makeCtx("print");
+		const result = await sendInput(pi, "/skill:unaudited", ctx);
+		expect(result).toEqual({ action: "handled" });
+		expect(notifications).toEqual([]);
+	});
+});
+
+describe("skill-audit-gate static checks", () => {
+	it("no bypass identifiers in the gate files (AC20)", () => {
+		const files = [
+			path.join(process.cwd(), ".pi", "extensions", "skill-audit-gate.ts"),
+			path.join(process.cwd(), ".pi", "extensions", "lib", "skill-audit-gate.ts"),
+		];
+		for (const file of files) {
+			const source = fs.readFileSync(file, "utf8");
+			expect(/SKIP|BYPASS|DISABLE/.test(source), file).toBe(false);
+		}
+	});
+});
