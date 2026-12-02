@@ -1,8 +1,8 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import securityGuardExtension from "../.pi/extensions/security-guard.ts";
 import { isScanBlocked, scanText } from "../.pi/security/guard-core.ts";
 import { policy } from "../.pi/security/policy.ts";
@@ -29,8 +29,57 @@ function toClaudeInput(testCase: ToolCase): Record<string, unknown> {
 	return { ...rest, file_path: filePath };
 }
 
+// A pi session started before this change still exports PI_SECURITY_GUARD=1, but the hook must
+// judge a bridged call itself whenever no per-call record exists, so the marker never reaches a
+// hook child.
+function hookEnv(): NodeJS.ProcessEnv {
+	const { PI_SECURITY_GUARD: _superseded, ...env } = process.env;
+	return env;
+}
+
 function runCli(payload: unknown, cli = CLI) {
-	return spawnSync(process.execPath, [cli], { input: JSON.stringify(payload), encoding: "utf8", timeout: 20_000 });
+	return spawnSync(process.execPath, [cli], {
+		input: JSON.stringify(payload),
+		env: hookEnv(),
+		encoding: "utf8",
+		timeout: 20_000,
+	});
+}
+
+// Per-call guard records: pi's guard writes one record per bridged call it judged, and the
+// Claude Code hook consumes that record instead of re-denying the same call.
+function recordDir(): string {
+	const agentDir = process.env.PI_CODING_AGENT_DIR;
+	if (!agentDir) throw new Error("PI_CODING_AGENT_DIR is not set (the vitest setup isolates it per file).");
+	return path.join(agentDir, "state", "guard-judged");
+}
+
+function recordPath(id: string): string {
+	return path.join(recordDir(), id);
+}
+
+function writeRecord(id: string, tool: string): void {
+	fs.mkdirSync(recordDir(), { recursive: true });
+	fs.writeFileSync(recordPath(id), JSON.stringify({ tool }), "utf8");
+}
+
+function readRecord(id: string): unknown {
+	return JSON.parse(fs.readFileSync(recordPath(id), "utf8"));
+}
+
+// "Nothing was written anywhere" needs every file under <agentDir>/state, not only the record dir.
+function listStateFiles(): string[] {
+	const files: string[] = [];
+	const walk = (dir: string): void => {
+		if (!fs.existsSync(dir)) return;
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory()) walk(full);
+			else files.push(full);
+		}
+	};
+	walk(path.dirname(recordDir()));
+	return files;
 }
 
 let repos: Record<"main" | "feature", string>;
@@ -93,6 +142,139 @@ describe("Claude hook CLI checks bridged tool names like the tools they serve", 
 		const cliDecision = cli.status === 2 ? "deny" : cli.status === 0 ? "allow" : `exit ${cli.status}`;
 		expect(cliDecision).toBe(testCase.expect);
 		if (cliDecision === "deny") expect(cli.stderr.trim()).toBeTruthy();
+	});
+});
+
+describe("Claude hook CLI defers pi's tools to pi's guard", () => {
+	// A record left by one case would satisfy another, so every case starts from a clean record dir.
+	afterEach(() => {
+		fs.rmSync(recordDir(), { recursive: true, force: true });
+	});
+
+	const hookPayload = (toolName: string, toolUseId: string) => ({
+		hook_event_name: "PreToolUse",
+		tool_name: toolName,
+		tool_input: { command: "git config core.hooksPath /tmp/x" },
+		cwd: repos.feature,
+		tool_use_id: toolUseId,
+	});
+
+	it("allows a bridged call whose record names the tool and consumes the record", () => {
+		writeRecord("toolu_test_1", "bash");
+		const cli = runCli(hookPayload("mcp__custom-tools__bash", "toolu_test_1"));
+		expect(cli.status).toBe(0);
+		// The record is single-use: one judged call earns exactly one skip.
+		expect(fs.existsSync(recordPath("toolu_test_1"))).toBe(false);
+	});
+
+	it("checks a bridged call itself when no record appears", () => {
+		const cli = runCli(hookPayload("mcp__custom-tools__bash", "toolu_test_2"));
+		expect(cli.status).toBe(2);
+		expect(cli.stderr.trim()).toBeTruthy();
+	});
+
+	it("checks a bridged call when the record names a different tool", () => {
+		writeRecord("toolu_test_3", "read");
+		const cli = runCli(hookPayload("mcp__custom-tools__bash", "toolu_test_3"));
+		expect(cli.status).toBe(2);
+	});
+
+	it("checks a tool that is not served through the bridge", () => {
+		writeRecord("toolu_test_4", "bash");
+		const cli = runCli(hookPayload("Bash", "toolu_test_4"));
+		expect(cli.status).toBe(2);
+	});
+
+	it("checks a bridged name from a server other than the bridge", () => {
+		writeRecord("toolu_test_5", "bash");
+		const cli = runCli(hookPayload("mcp__other__bash", "toolu_test_5"));
+		expect(cli.status).toBe(2);
+	});
+
+	it("checks a call whose id cannot name a record file", () => {
+		// "../x" would escape the record dir if it were ever used as a path, so no record exists
+		// for it at all and the hook must decide on its own.
+		const cli = runCli(hookPayload("mcp__custom-tools__bash", "../x"));
+		expect(cli.status).toBe(2);
+	});
+
+	it("still skips when the record lands while the hook is already waiting", async () => {
+		// The hook input and pi's guard record are produced in parallel; the hook must poll
+		// briefly for the record instead of deciding on what exists at spawn time.
+		const child = spawn(process.execPath, [CLI], { env: hookEnv() });
+		child.stdin?.on("error", () => undefined);
+		child.stdin?.end(JSON.stringify(hookPayload("mcp__custom-tools__bash", "toolu_test_7")));
+		const exitCode = new Promise<number | null>((resolve) => {
+			child.on("exit", (code) => resolve(code));
+			child.on("error", () => resolve(null));
+		});
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		writeRecord("toolu_test_7", "bash");
+		expect(await exitCode).toBe(0);
+		expect(fs.existsSync(recordPath("toolu_test_7"))).toBe(false);
+	});
+});
+
+describe("pi's guard records the bridged calls it judged", () => {
+	afterEach(() => {
+		fs.rmSync(recordDir(), { recursive: true, force: true });
+	});
+
+	function loadToolCallHandler() {
+		const pi = createFakePi();
+		securityGuardExtension(asExtensionAPI(pi));
+		const [handler] = pi.handlers.get("tool_call") ?? [];
+		if (!handler) throw new Error("security guard did not register a tool_call handler.");
+		return handler;
+	}
+
+	it("records an allowed bridged call", async () => {
+		const result = await loadToolCallHandler()(
+			{ toolName: "read", input: { path: "README.md" }, toolCallId: "toolu_ext_allow" },
+			{ hasUI: false, cwd: repos.feature, model: { provider: "claude-bridge" } },
+		);
+		expect(result).toBeUndefined();
+		expect(readRecord("toolu_ext_allow")).toEqual({ tool: "read" });
+	});
+
+	it("records a denied bridged call", async () => {
+		const result = await loadToolCallHandler()(
+			{ toolName: "bash", input: { command: "git config core.hooksPath /tmp/x" }, toolCallId: "toolu_ext_deny" },
+			{ hasUI: false, cwd: repos.feature, model: { provider: "claude-bridge" } },
+		);
+		expect(result).toMatchObject({ block: true });
+		expect(readRecord("toolu_ext_deny")).toEqual({ tool: "bash" });
+	});
+
+	it("writes no record for a provider other than claude-bridge", async () => {
+		const result = await loadToolCallHandler()(
+			{ toolName: "bash", input: { command: "git config core.hooksPath /tmp/x" }, toolCallId: "toolu_ext_zai" },
+			{ hasUI: false, cwd: repos.feature, model: { provider: "zai" } },
+		);
+		expect(result).toMatchObject({ block: true });
+		expect(fs.existsSync(recordPath("toolu_ext_zai"))).toBe(false);
+	});
+
+	it("writes nothing for an id that cannot name a record file", async () => {
+		await loadToolCallHandler()(
+			{ toolName: "bash", input: { command: "git config core.hooksPath /tmp/x" }, toolCallId: "toolu_parent/1" },
+			{ hasUI: false, cwd: repos.feature, model: { provider: "claude-bridge" } },
+		);
+		// A nested codemode id must not turn into a nested path under state/.
+		expect(fs.existsSync(recordPath("toolu_parent/1"))).toBe(false);
+		expect(listStateFiles()).toEqual([]);
+	});
+
+	it("no longer marks pi's env for the hook (per-call records replaced the env marker)", () => {
+		const saved = process.env.PI_SECURITY_GUARD;
+		delete process.env.PI_SECURITY_GUARD;
+		try {
+			loadToolCallHandler();
+			expect(process.env.PI_SECURITY_GUARD).toBeUndefined();
+		} finally {
+			if (saved === undefined) delete process.env.PI_SECURITY_GUARD;
+			else process.env.PI_SECURITY_GUARD = saved;
+		}
 	});
 });
 

@@ -5,15 +5,30 @@
 // stderr. Installed as: /usr/bin/perl -e 'alarm shift; exec @ARGV' 25 node "$HOME/.pi/agent/security/guard-cli.ts" || exit 2
 // (the alarm turns a check that outlasts Claude's hook timeout into a block).
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import type * as GuardCore from "./guard-core.ts";
 import type * as PolicyModule from "./policy.ts";
 
 const BLOCK = 2;
+// claude-bridge serves pi's tools to its Claude Code child under this prefix, so a
+// bridged call arrives at this hook as <prefix><pi tool name>.
+const PI_BRIDGE_TOOL_PREFIX = "mcp__custom-tools__";
 // Bounds memory before JSON.parse; the core caps every text it runs a regex on.
 const MAX_STDIN_BYTES = 8 * 1024 * 1024;
 const MAX_STAGED_BYTES = 5 * 1024 * 1024;
 const LOCKFILES = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "npm-shrinkwrap.json", "bun.lock", "bun.lockb"];
+// Pi's guard and this hook can race on the same bridged call: pi's judgment lands
+// while the hook is already running, so the hook waits briefly instead of deciding
+// immediately. The budget stays far under the 25 s alarm wrapper above.
+const JUDGE_RECORD_POLL_MS = 50;
+const JUDGE_RECORD_TIMEOUT_MS = 1500;
+// Tool call ids become file names in the record dir. This shape allows only safe
+// filename characters at a bounded length, and excludes pi's nested codemode ids
+// (<parent>/<n>): those are not ids this hook ever sees, so they must never match
+// a record and earn a skip of the check below.
+const SAFE_TOOL_CALL_ID = /^[A-Za-z0-9_-]{1,200}$/;
 
 type Core = typeof GuardCore;
 type Policy = PolicyModule.Policy;
@@ -29,6 +44,52 @@ function fail(message: string): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// The same agent-dir override pi's own config honors, so this hook and pi's
+// security-guard extension (the record writer) always resolve the same state dir,
+// in production and in the isolated dirs the tests use.
+function agentDir(): string {
+	const dir = process.env.PI_CODING_AGENT_DIR;
+	if (!dir) return path.join(os.homedir(), ".pi", "agent");
+	// pi expands a leading ~ itself; a raw "~/x" would resolve inside the cwd.
+	return path.resolve(dir === "~" || dir.startsWith("~/") ? path.join(os.homedir(), dir.slice(1)) : dir);
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Pi's security-guard extension records every bridged tool call it judged — allow
+// or deny — as <agent dir>/state/guard-judged/<tool call id> with content
+// {"tool":"<pi tool name>"}. A matching record means pi already applied the same
+// rules to this exact call, so this hook may skip its own check: pi's deny
+// reaches the model as a tool error it can react to, while a deny here makes the
+// bridge end the whole turn. Every failure mode returns false, which sends the
+// caller back to its own check — the safe fallback. The record is consumed on a
+// match so it can never skip a later call.
+async function piJudged(id: string, toolName: string): Promise<boolean> {
+	const recordPath = path.join(agentDir(), "state", "guard-judged", id);
+	const deadline = Date.now() + JUDGE_RECORD_TIMEOUT_MS;
+	for (;;) {
+		if (fs.existsSync(recordPath)) {
+			try {
+				const record: unknown = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+				if (!isRecord(record) || record.tool !== toolName.slice(PI_BRIDGE_TOOL_PREFIX.length)) return false;
+			} catch {
+				// Unreadable or unparsable record: treat it as absent and check here.
+				return false;
+			}
+			try {
+				fs.unlinkSync(recordPath);
+			} catch {
+				// The writer's stale-record sweep removes it; the skip stands.
+			}
+			return true;
+		}
+		if (Date.now() >= deadline) return false;
+		await sleep(JUDGE_RECORD_POLL_MS);
+	}
 }
 
 async function readStdin(): Promise<string> {
@@ -55,10 +116,22 @@ function currentBranch(cwd: string): string | undefined {
 	}
 }
 
-function claudeHook(payload: Record<string, unknown>, core: Core, policy: Policy): number {
+async function claudeHook(payload: Record<string, unknown>, core: Core, policy: Policy): Promise<number> {
 	const event = payload.hook_event_name;
 	if (event === "PreToolUse") {
 		if (typeof payload.tool_name !== "string") return fail("Security guard: hook input has no tool_name.");
+		// Pi's guard judges the same call with the same rules and its verdict is the
+		// one the model should see, so skip the duplicate check when pi left a record
+		// for exactly this call. No record (timeout, tool mismatch, unreadable): check
+		// here ourselves, as before.
+		if (
+			payload.tool_name.startsWith(PI_BRIDGE_TOOL_PREFIX) &&
+			typeof payload.tool_use_id === "string" &&
+			SAFE_TOOL_CALL_ID.test(payload.tool_use_id) &&
+			(await piJudged(payload.tool_use_id, payload.tool_name))
+		) {
+			return 0;
+		}
 		const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
 		const result = core.evaluateToolCall(
 			{
@@ -170,7 +243,7 @@ async function main(): Promise<number> {
 		return fail(`Security guard: unreadable hook input (${errorMessage(error)}).`);
 	}
 	if (!isRecord(payload)) return fail("Security guard: hook input is not a JSON object.");
-	return claudeHook(payload, core, policy);
+	return await claudeHook(payload, core, policy);
 }
 
 main().then(

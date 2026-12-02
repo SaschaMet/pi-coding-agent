@@ -40,7 +40,7 @@ Checks at the end of the turn (`lib/gate-checks.ts`):
 
 | Check | Fails when |
 | --- | --- |
-| `changes_disclosed` | A file is new in `git status` since the turn began and the final message does not name it. A full path counts. A bare file name counts only when it is unique among the turn's changes. |
+| `changes_disclosed` | A file is new in `git status` since the turn began and the final message does not name it. A full path counts. A bare file name counts only when it is unique among the turn's changes. A folder named with its trailing slash (`.review-work/`) counts for every file below it. The warning lists up to 10 paths; beyond that it groups them by their first two segments (`scratch/x/ (1234 files)`). |
 | `artifacts_exist` | A successful `write` or `edit` names a path that does not exist on disk. |
 | `files_non_empty` | A successful `write` or `edit` left an empty file. |
 | `bash_mutations_disclosed` | A path changed by `bash` is not named in the final message. The name must stand alone: `docs/r` is not named by `docs/rx/a.md`. An absolute path inside the working directory also counts when named relative to it. A directory counts when a path inside it is named. |
@@ -160,7 +160,7 @@ One policy for PI, Claude Code, and git on this machine. History, decisions, and
 
 - `.pi/security/policy.ts` holds the rules as data. `guard-core.ts` evaluates them. It is pure and runs under plain `node`.
 - Adapters: the PI extension `security-guard.ts`, the Claude hook `guard-cli.ts`, and the git pre-commit hook (`guard-cli.ts pre-commit`, reached through `git-hooks/dispatch`).
-- Tool names: an MCP tool `mcp__<server>__<tool>` is checked as `<tool>`, in both adapters. Through claude-bridge Pi's guard checks the call as `bash` first; the Claude hook now checks `mcp__custom-tools__bash` too. A shell call without a string `command` is denied. Known limit: `mcp__custom-tools__codemode` runs JavaScript that can call tools; the hook sees only the `codemode` call, not the calls inside it.
+- Tool names: an MCP tool `mcp__<server>__<tool>` is checked as `<tool>`, in both adapters. Through claude-bridge pi's guard checks the call first and, for `claude-bridge` models, writes a one-use record `<agent dir>/state/guard-judged/<tool call id>` (allow or deny). For `mcp__custom-tools__*` the Claude hook skips its own check only when the record for that exact `tool_use_id` names the same tool; it waits up to 1.5 s for that record and deletes it on a match. Otherwise it checks the call too. Why: a hook deny ends the whole bridge turn, while pi's deny is a tool error the model can react to. A shell call without a string `command` is denied. Known limit: `mcp__custom-tools__codemode` runs JavaScript that can call tools; the hook sees only the `codemode` call, not the calls inside it.
 - Install: sync ships the files to `~/.pi/agent/security/`. The human runs the one-time git and Claude commands in `scripts/sync-pi-config.md`. Sync never writes global git config or `~/.claude/settings.json`.
 
 What it blocks:
