@@ -213,6 +213,7 @@ describe("sshHosts: other SSH git hosts", () => {
 			{ "git.example.com": "alice/some-repo" },
 			{ "git.example.com": [1] },
 			{ "git.example.com": ["alice/*"] },
+			{ "Git.example.com": ["alice/a"], "git.example.com": ["alice/b"] },
 		];
 		for (const sshHosts of bad) {
 			const list = fileWith(sshHosts, ["alice/github-repo"])();

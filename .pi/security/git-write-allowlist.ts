@@ -81,6 +81,7 @@ function parseSshHosts(raw: unknown): Map<string, ReadonlySet<string>> | string 
 		const key = host.trim().toLowerCase();
 		if (!HOSTNAME.test(key)) return `${SHOWN} sshHosts has an invalid hostname: ${host}`;
 		if (GITHUB_HOSTS.has(key)) return `${SHOWN} sshHosts must not list ${key} (GitHub uses "write")`;
+		if (map.has(key)) return `${SHOWN} sshHosts lists ${key} twice`;
 		if (!Array.isArray(list) || !list.every((e) => typeof e === "string")) return `${SHOWN} sshHosts.${host} must be a list of "owner/repo"`;
 		const repos = new Set<string>();
 		for (const entry of list as string[]) {
