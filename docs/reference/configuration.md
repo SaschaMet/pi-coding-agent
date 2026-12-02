@@ -245,11 +245,11 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 
 - **What breaks**: an invalid file **blocks bash** (in the read-reach path its entries just stop counting). Keep it grants-only and minimal.
 
-### `~/.config/nono/pi-git-write.json` — GitHub write allowlist
+### `~/.config/nono/pi-git-write.json` — git write allowlist
 
 - **Path**: `~/.config/nono/pi-git-write.json` (per-machine; the session's bash and file tools cannot read or change it — the guards read it inside their own command sandboxes).
 - **Who writes it**: you, by hand.
-- **Schema**: `{"write": ["owner/repo", ...], "ghConfig": {"owner": "/absolute/path/.gh"}}`. Repos are lowercase `owner/repo`. Each `ghConfig` folder must be named `.gh` and hold that owner's gh config (its token).
+- **Schema**: `{"write": ["owner/repo", ...], "ghConfig": {"owner": "/absolute/path/.gh"}, "sshHosts": {"hostname": ["owner/repo", ...]}}`. Repos are lowercase `owner/repo`. `write` is GitHub. Each `ghConfig` folder must be named `.gh` and hold that owner's gh config (its token). `sshHosts` (optional) lists other SSH git hosts by their `ssh -G` hostname, never `github.com` or `ssh.github.com`; a listed host allows fetch from any repo and push to the listed repos (setup step 10.2.1).
 - **Purpose**: the only repos agents may push to or write issues/PRs to; `gh-guard`/`ssh-guard` read it on every call. **Missing or invalid means no writes anywhere** (fail closed).
 
 ### `.pi/security/` — machine-wide security rules

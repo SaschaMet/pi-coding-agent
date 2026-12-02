@@ -147,6 +147,81 @@ describe("checkGitSsh", () => {
 	});
 });
 
+describe("sshHosts: other SSH git hosts", () => {
+	const fileWith = (sshHosts: unknown, write: string[] = []) => () => parseAllowlist(JSON.stringify({ write, sshHosts }));
+	const forgejo = fileWith({ "Git.Example.COM": ["Alice/Some-Repo"] });
+	const call = (service: "upload-pack" | "receive-pack", repo = "alice/some-repo") => {
+		const parsed = parseGitSshArgs(["-o", "SendEnv=GIT_PROTOCOL", "forgejo", `git-${service} '${repo}.git'`]);
+		if ("error" in parsed) throw new Error(parsed.error);
+		return parsed;
+	};
+
+	it("parses hosts and repos in lower case; a file without sshHosts lists none", () => {
+		const list = forgejo();
+		expect(list.ok && list.sshHosts).toEqual(new Map([["git.example.com", new Set(["alice/some-repo"])]]));
+		const plain = listed();
+		expect(plain.ok && plain.sshHosts).toEqual(new Map());
+	});
+
+	it("allows fetch from any repo on a listed host, with git's argv unchanged", () => {
+		const d = checkGitSsh(call("upload-pack", "alice/other"), "git.example.com", forgejo);
+		expect(d).toEqual({ allow: true, argv: ["-o", "SendEnv=GIT_PROTOCOL", "forgejo", "git-upload-pack 'alice/other.git'"] });
+	});
+
+	it("allows push only to a repo listed for that host", () => {
+		expect(checkGitSsh(call("receive-pack"), "git.example.com", forgejo).allow).toBe(true);
+		const d = checkGitSsh(call("receive-pack", "alice/other"), "git.example.com", forgejo);
+		expect(d).toEqual({ allow: false, reason: "push to git.example.com/alice/other is not in sshHosts (~/.config/nono/pi-git-write.json)" });
+	});
+
+	it("refuses a host that is neither github.com nor listed, fetch included", () => {
+		for (const hostname of ["other.example.com", "ssh.github.com", undefined]) {
+			for (const service of ["upload-pack", "receive-pack"] as const) {
+				const d = checkGitSsh(call(service), hostname, forgejo);
+				expect(d.allow, `${hostname} ${service}`).toBe(false);
+				if (!d.allow) expect(d.reason).toMatch(/not github\.com or a host in sshHosts/);
+			}
+		}
+	});
+
+	it("refuses every other host when the file is missing or broken, naming the problem", () => {
+		const missing = checkGitSsh(call("upload-pack"), "git.example.com", () => parseAllowlist(undefined));
+		expect(missing.allow).toBe(false);
+		if (!missing.allow) expect(missing.reason).toMatch(/pi-git-write\.json is missing/);
+		const broken = checkGitSsh(call("upload-pack"), "git.example.com", () => parseAllowlist("{nope"));
+		expect(broken.allow).toBe(false);
+		if (!broken.allow) expect(broken.reason).toMatch(/pi-git-write\.json is not valid JSON/);
+	});
+
+	it("keeps GitHub and sshHosts repos apart", () => {
+		const githubOnly = fileWith({ "git.example.com": [] }, ["alice/some-repo"]);
+		expect(checkGitSsh(call("upload-pack"), "git.example.com", githubOnly).allow).toBe(true);
+		expect(checkGitSsh(call("receive-pack"), "git.example.com", githubOnly).allow).toBe(false);
+		expect(checkGitSsh(call("receive-pack"), "github.com", forgejo).allow).toBe(false);
+	});
+
+	it("refuses the whole file for a bad sshHosts entry", () => {
+		const bad: unknown[] = [
+			"git.example.com",
+			["git.example.com"],
+			{ "bad host": [] },
+			{ "-bad.example.com": [] },
+			{ "": [] },
+			{ "github.com": [] },
+			{ "GitHub.com": [] },
+			{ "ssh.github.com": [] },
+			{ "git.example.com": "alice/some-repo" },
+			{ "git.example.com": [1] },
+			{ "git.example.com": ["alice/*"] },
+		];
+		for (const sshHosts of bad) {
+			const list = fileWith(sshHosts, ["alice/github-repo"])();
+			expect(list.ok, JSON.stringify(sshHosts)).toBe(false);
+			if (!list.ok) expect(list.reason, JSON.stringify(sshHosts)).toMatch(/sshHosts/);
+		}
+	});
+});
+
 describe("ssh-guard-cli.ts and the launcher", () => {
 	function cli(args: string[], cwd = "/") {
 		return spawnSync(process.execPath, [cliPath, "--", ...args], {

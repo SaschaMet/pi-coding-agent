@@ -17,7 +17,7 @@ Anonymized templates for the per-machine files behind [docs/setup.md](../../docs
 | `pi-agent/themes/my-dark.json` | `~/.pi/agent/themes/my-dark.json` | nothing | no | 6.10 |
 | `hindsight/coding-agent.json` | `~/.hindsight/coding-agent.json` | `apiToken` | yes (token) | 6.7 |
 | `nono/pi-local.json` | `~/.config/nono/pi-local.json` | the example read grant | no | 6.5 |
-| `nono/pi-git-write.json` | `~/.config/nono/pi-git-write.json` | repos, `.gh` path | no (tokens live in `.gh`) | 10 |
+| `nono/pi-git-write.json` | `~/.config/nono/pi-git-write.json` | repos, `.gh` path, `sshHosts` | no (tokens live in `.gh`) | 10 |
 | `ssh/config.snippet` | append to `~/.ssh/config` | key file names | no | 10 |
 | `repo/piSettings.json` | `<repo>/piSettings.json` | nothing | no | 10 |
 | `repo/.cmux/cmux.json` | `<repo>/.cmux/cmux.json` | nothing (optional) | no | — |
@@ -64,7 +64,7 @@ The ssh snippet is not a file copy — append its block to `~/.ssh/config` and e
 
 **`nono/pi-local.json`** — Grants only: any other key, a `deny`, or invalid JSON blocks every bash call. The example grants read of one extra code folder outside `~/Projects`; remove the entry if you have none. A grant for a folder that does not exist is harmless — it matches nothing and bash keeps running. You own this file; agents never write it.
 
-**`nono/pi-git-write.json`** — The repos agents may write to, lowercase `owner/repo`. Missing or invalid: no writes anywhere; reads and fetch keep working. Create it before you start Pi, or restart Pi afterwards — nono drops a missing path from the grant. `ghConfig` gives a GitHub owner its own gh login: the folder must be named `.gh` (anything else makes the file invalid) and sit at that owner's project root, like `~/Projects/your-org/.gh`. Log that account in once, in a normal terminal:
+**`nono/pi-git-write.json`** — The repos agents may write to, lowercase `owner/repo`. Missing or invalid: no writes anywhere; GitHub reads and fetch keep working. `sshHosts` lists a self-hosted git server (Forgejo, Gitea) by its `ssh -G` hostname with the repos agents may push to there; remove it if you have none (setup step 10.2.1). Create it before you start Pi, or restart Pi afterwards — nono drops a missing path from the grant. `ghConfig` gives a GitHub owner its own gh login: the folder must be named `.gh` (anything else makes the file invalid) and sit at that owner's project root, like `~/Projects/your-org/.gh`. Log that account in once, in a normal terminal:
 
 ```bash
 GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --web --insecure-storage
@@ -72,7 +72,7 @@ GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com 
 
 `--insecure-storage` is required: the gh sandbox cannot reach the macOS Keychain, so the token must land in the folder's `hosts.yml`. A mapped folder that does not exist grants nothing; Pi warns. Run this login with every Pi session closed, or restart them afterwards: Pi hides a `.gh` folder from session bash only at session start, and `~/Projects` is readable to bash.
 
-**`ssh/config.snippet`** — One GitHub account per key. `Host github.com` is the default account; `github-business` is an alias for the same host with its own key. ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com`; the `IdentityFile` the config picks decides the GitHub account. Private key files are unreadable everywhere in Pi's sandbox — the SSH agent signs: `ssh-add` each key and keep its `.pub` as a regular file directly in `~/.ssh` (no subfolder, no symlink), or the per-host key is never offered.
+**`ssh/config.snippet`** — One GitHub account per key. `Host github.com` is the default account; `github-business` is an alias for the same host with its own key. ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com` or a host listed under `sshHosts`; the `IdentityFile` the config picks decides the GitHub account. Private key files are unreadable everywhere in Pi's sandbox — the SSH agent signs: `ssh-add` each key and keep its `.pub` as a regular file directly in `~/.ssh` (no subfolder, no symlink), or the per-host key is never offered.
 
 **`repo/piSettings.json`** — Per-repo memory opt-in; only the exact boolean `true` turns memory on. A repo you clone can carry this file and switch memory on for itself — check `piSettings.json` in repos you clone.
 

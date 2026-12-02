@@ -137,6 +137,13 @@ describe("gh writes", () => {
 		refused(["api", "-X", "POST", "repos/SaschaMet/other/issues", "-f", "title=x"], /not in the write allowlist/);
 	});
 
+	it("does not grant writes to a repo listed only under sshHosts", () => {
+		const list = () => parseAllowlist(JSON.stringify({ write: [], sshHosts: { "git.example.com": ["alice/some-repo"] } }));
+		const d = checkGhArgs(["pr", "create", "-R", "alice/some-repo", "--title", "t", "--body-file", "-"], list);
+		expect(d.allow).toBe(false);
+		if (!d.allow) expect(d.reason).toMatch(/write to alice\/some-repo is not in the write allowlist/);
+	});
+
 	it("refuses writes when the allowlist is missing", () => {
 		const d = checkGhArgs(["issue", "comment", "1", "-R", LISTED, "-b", "x"], () => parseAllowlist(undefined));
 		expect(d.allow).toBe(false);

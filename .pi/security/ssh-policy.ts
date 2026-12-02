@@ -1,6 +1,7 @@
-// What ssh-guard lets through: only the calls git makes for fetch and push to GitHub. The SSH agent can
-// sign for every server the owner's keys open, so anything else (a shell, port forwarding, extra options,
-// other hosts) is refused. Pushes additionally need the repo in the write allowlist. Pure functions only.
+// What ssh-guard lets through: only the calls git makes for fetch and push, to GitHub or to a host the
+// human listed under sshHosts. The SSH agent can sign for every server the owner's keys open, so anything
+// else (a shell, port forwarding, extra options, unlisted hosts) is refused. Pushes additionally need the
+// repo in the write allowlist for that host. Pure functions only.
 import { normalizeRepo, type WriteAllowlist } from "./git-write-allowlist.ts";
 
 export type GitService = "upload-pack" | "receive-pack";
@@ -21,7 +22,7 @@ export type SshDecision = { allow: true; argv: string[] } | { allow: false; reas
 const HOST = /^[A-Za-z0-9_.-]+(@[A-Za-z0-9_.-]+)?$/;
 // git quotes the path with single quotes and escapes none inside a plain owner/repo.
 const COMMAND = /^git-(upload-pack|receive-pack) '([^']*)'$/;
-const ALLOWED_HOSTNAME = "github.com";
+const GITHUB_HOSTNAME = "github.com";
 
 /** Splits the argv git gives ssh; returns an error for every other shape. */
 export function parseGitSshArgs(argv: readonly string[]): GitSshCall | { error: string } {
@@ -62,16 +63,26 @@ export function hostnameFromSshG(output: string): string | undefined {
 
 /**
  * Decides one parsed call. `resolvedHostname` comes from `ssh -G`, so host aliases count by where they lead.
- * The allowlist is read only for a push: fetch keeps working when the file is missing or broken.
+ * On github.com the allowlist is read only for a push: fetch keeps working when the file is missing or broken.
  */
 export function checkGitSsh(call: GitSshCall, resolvedHostname: string | undefined, allowlist: () => WriteAllowlist): SshDecision {
-	if (resolvedHostname !== ALLOWED_HOSTNAME) {
-		return { allow: false, reason: `host ${call.host} resolves to ${resolvedHostname ?? "an unknown host"}, not github.com` };
-	}
 	const argv = [...call.options, call.host, call.command];
+	if (resolvedHostname !== GITHUB_HOSTNAME) return checkListedHost(call, resolvedHostname, argv, allowlist);
 	if (call.service === "upload-pack") return { allow: true, argv };
 	const list = allowlist();
 	if (!list.ok) return { allow: false, reason: `push refused: ${list.reason}` };
 	if (!list.repos.has(call.repo)) return { allow: false, reason: `push to ${call.repo} is not in the write allowlist (~/.config/nono/pi-git-write.json)` };
 	return { allow: true, argv };
+}
+
+// Any other host needs the human's sshHosts entry, so a missing or broken file refuses its fetch too.
+function checkListedHost(call: GitSshCall, hostname: string | undefined, argv: string[], allowlist: () => WriteAllowlist): SshDecision {
+	const where = `host ${call.host} resolves to ${hostname ?? "an unknown host"}`;
+	if (hostname === undefined) return { allow: false, reason: `${where}, not github.com or a host in sshHosts` };
+	const list = allowlist();
+	if (!list.ok) return { allow: false, reason: `${where}, not github.com; sshHosts unusable: ${list.reason}` };
+	const repos = list.sshHosts.get(hostname);
+	if (!repos) return { allow: false, reason: `${where}, not github.com or a host in sshHosts` };
+	if (call.service === "upload-pack" || repos.has(call.repo)) return { allow: true, argv };
+	return { allow: false, reason: `push to ${hostname}/${call.repo} is not in sshHosts (~/.config/nono/pi-git-write.json)` };
 }

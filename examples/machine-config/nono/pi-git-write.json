@@ -5,5 +5,8 @@
   ],
   "ghConfig": {
     "your-org": "/Users/<you>/Projects/your-org/.gh"
+  },
+  "sshHosts": {
+    "git.example.com": ["alice/some-repo"]
   }
 }
