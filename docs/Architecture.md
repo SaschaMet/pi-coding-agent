@@ -18,20 +18,26 @@ Structural overview of the system. Read before any change to understand componen
 | Application Entry | `src/main.ts` | PI runtime bootstrap: session creation, service wiring, extension binding, interactive mode launch |
 | Session Events | `src/session-established-event.ts` | Type augmentation for `session_established` events (new/resume) emitted by the extension runner |
 | PI Configuration | `.pi/` | Project-local PI settings, skills, agents, extensions, and documentation |
-| Subagent Roles | `.pi/agents/` | Role definitions for `@tintinweb/pi-subagents` (generic-readonly, generic-worker, copywriter, etc.) |
-| Skills | `.pi/skills/` | Project-local agent skills (`create-spec`, `code-review`, `create-plan`, `graphify`, `init-project`, `add-coding-standard`, …) |
-| Quality-Gate Extensions | `.pi/extensions/` | Tool-layer guardrail extensions: `gates` (workflow gates), `read/write-boundary-guard` (path boundaries), `subagent-delegation-policy`, `rtk` (token-saving bash rewrite), `tools`, `debug`; shared helpers in `lib/` |
+| Subagent Roles | `.pi/agents/` | Role definitions for `@tintinweb/pi-subagents` (generic-readonly, generic-worker, copywriter) |
+| Skills | `.pi/skills/` | Project-local agent skills, auto-listed each session (`create-spec`, `code-review`, `create-plan`, `graphify`, `tdd`, `sandboxed-bash`, …) |
+| Skill Library | `.pi/skill-library/` | On-demand skills, not auto-discovered; loaded by name via the `use-skill-library` skill (`init-project`, `add-coding-standard`, `archify`, …) |
+| Skill Audit Ledger | `.pi/skill-audit/ledger.json` | Per-skill whole-folder hash and verdict; the audit gate blocks every skill without a matching entry |
+| Model Roles | `.pi/model-roles.json` | Which model and thinking level each agent role uses, with ordered fallbacks; resolved by `.pi/bin/model-role` |
+| Quality-Gate Extensions | `.pi/extensions/` | 27 extension files: `gates` (post-run quality warnings), `read/write-boundary-guard` (path boundaries), `security-guard`, `sandbox-bash` (+ `sandbox-failsafe`) wrapping bash in the nono sandbox, `tool-guards`, `degenerate-output`, `graphify-first-guard`, `model-roles-guard`, `skill-audit-gate` + `skill-import`, `subagent-delegation-policy`, `subagent-rules-injection`, `hindsight-repo` / `hindsight-personal`, `cmux-status`, `debug`, `wt-deps`, `package-patches`, UX footers (`usage-bar`, `zai-usage`, `cache-clock`), …; shared helpers in `lib/`. Per-file contracts: `.pi/extensions/AGENTS.md` |
+| Security Policy | `.pi/security/` | Security rules as data (`policy.ts`, `guard-core.ts`), the Claude/git hook CLI, and the docker/gh/ssh command allow-list checkers (`docker-policy.ts`, `gh-policy.ts`, `ssh-policy.ts` + their CLI files); consumed by `security-guard` and the `.pi/bin/*-guard` shims |
+| Pi Packages | `.pi/settings.json` `packages` | 12 entries: `@tintinweb/pi-subagents`, `pi-claude-bridge`, `@raquezha/noheadroom`, `pi-lens`, `pi-spark`, `@juicesharp/rpiv-ask-user-question`, `@juicesharp/rpiv-todo`, `pi-cache-optimizer`, `pi-insomnia`, `pi-compact-tools`, `pi-zentui`, and the local `./local-packages/pii-redaction.ts` |
 | Config Sync | `scripts/sync-pi-config.ts` | Bidirectional sync of `.pi/` ↔ `~/.pi/agent/` with exclusions, managed-extension pruning, and `SYSTEM.md → CLAUDE.md` copy |
-| Headroom | `headroom-compose.yml`, `scripts/headroom-up.sh` | Docker-based token-optimization service started before agent runs |
-| PII redaction | `.pi/local-packages/pii-redaction.ts`, `presidio-compose.yml`, `scripts/presidio-up.sh` | Reversible PII tags on every model request via a local Presidio analyzer (en + de); see `docs/reference/pii-redaction.md` |
-| Hindsight | `hindsight-compose.yml`, `scripts/hindsight-up.sh`, `.pi/extensions/hindsight-repo.ts`, `.pi/extensions/hindsight-personal.ts` | Memory server in Docker (`127.0.0.1:8888`, API token); per-repo banks via the official package, personal bank via `hindsight-personal.ts`; see `docs/reference/hindsight.md` |
+| Headroom | `headroom-compose.yml`, `scripts/headroom-up.sh` | Docker-based token-optimization service started before agent runs (port 8788) |
+| PII redaction | `.pi/local-packages/pii-redaction.ts`, `presidio-compose.yml`, `scripts/presidio-up.sh` | Reversible PII tags on every model request via a local Presidio analyzer on port 5002 (en + de); see `docs/reference/pii-redaction.md` |
+| Hindsight | `hindsight-compose.yml`, `scripts/hindsight-up.sh`, `.pi/extensions/hindsight-repo.ts`, `.pi/extensions/hindsight-personal.ts` | Memory server in Docker (API `127.0.0.1:8888`, web UI `:9999`); per-repo banks opt in via `piSettings.json`, personal bank via `hindsight-personal.ts`; see `docs/reference/hindsight.md` |
+| MCP Gateways | `.pi/mcp.json`, `scripts/mcp-gateway-run.sh`, `scripts/mcp-gateways-install.sh` | Shared Docker MCP gateways on localhost: context7 (8812), fetch_web_search (8813); see `docs/reference/mcp-gateways.md` |
 | Smoke Check | `scripts/smoke.ts` | Extension/resource discovery smoke check (`npm run smoke`) |
 | Tests | `test/` | Unit and integration tests covering guards, sync, delegation, and quality gates; `helpers/fake-pi.ts` fake runtime |
-| Documentation | `docs/` | Architecture overview and reference docs (implementation workflow, startup perf) |
+| Documentation | `docs/` | Architecture overview and reference docs |
 
 ## Dependency Direction
 
-```
+```text
 src/main.ts
 ├── @earendil-works/pi-coding-agent (SessionManager, createAgentSession*, InteractiveMode, getAgentDir)
 └── src/session-established-event.ts (type-only import)
@@ -59,39 +65,119 @@ Key: `src/` depends only on the PI packages. Extensions depend on the PI package
 - **Local-first runtime**: `npm run agent` and `npm run dev` run against the current project filesystem for direct repository inspection and file edits — no remote service dependency
 - **Session continuity**: `SessionManager.continueRecent()` resumes sessions based on working directory, enabling persistent context across invocations
 - **Extension-based architecture**: Plugins for skills, subagents, tools, and diagnostics loaded dynamically via `resourceLoader.getExtensions()`
-- **Bidirectional config sync**: `npm run pi:pull-global` (preferred) imports global `~/.pi/agent` into repo `.pi/`; `npm run pi:sync-global` (legacy) pushes repo config to global — personal data excluded
+- **Repo is the config source of truth**: `npm run pi:sync-global` (push) mirrors repo `.pi/` onto `~/.pi/agent` and is the primary direction — edit in the repo, then push. `npm run pi:pull-global` (pull) is the exception for hand edits made directly in the global runtime. Per-machine files (credentials, sessions, caches) are excluded in both directions
+- **Sandboxed bash, fail closed**: every bash call runs inside the nono sandbox (`.pi/nono/pi-bash.json`); docker/gh/ssh go through the `.pi/bin/*-guard` shims; a missing or broken sandbox blocks bash rather than falling back to the built-in
+- **Skill audit gate, fail closed**: only skills with a matching `.pi/skill-audit/ledger.json` entry (name + whole-folder hash, verdict PASS or REVIEW) reach the model; `/skill-import` is the only entry path
 - **Symlink skill distribution**: Skills in `~/.pi/agent/skills/` are symlinked into Claude Code, Codex, and Copilot skill directories for cross-agent parity via `pisync`
-- **Token-efficiency layering**: the `rtk` extension rewrites bash commands at the tool layer (rewrite logic lives in the `rtk` Rust registry, not in this repo); the Docker headroom service optimizes tokens further at runtime
+- **Token-efficiency layering**: the noheadroom extension sends tool-result text to the local Docker Headroom proxy for compression before each model call; no other output rewriting happens in this repo
 - **Strict TypeScript**: `strict: true`, `skipLibCheck: true`, ES2022 target, NodeNext module resolution
 
 ## Data Flow
 
 Typical session lifecycle:
 
-1. `main.ts` starts → `SessionManager.continueRecent(cwd)` resolves the session file (new or resume)
-2. `createAgentSessionRuntime()` bootstraps → `createAgentSessionServices()` wires providers, models, tools
-3. `createAgentSessionFromServices()` creates the session → binds extensions
-4. On first UI context: `session_established` event emitted via `extensionRunner.emit()`
-5. `InteractiveMode` takes over → processes user input → routes to tools/subagents
-6. Session state persisted to disk → available for resume via `continueRecent()`
+1. `preagent`/`predev` start the Headroom and Hindsight containers (`--quiet`, non-blocking)
+2. `main.ts` starts → `SessionManager.continueRecent(cwd)` resolves the session file (new or resume)
+3. `createAgentSessionRuntime()` bootstraps → `createAgentSessionServices()` wires providers, models, tools
+4. `createAgentSessionFromServices()` creates the session → binds extensions
+5. On first UI context: `session_established` event emitted via `extensionRunner.emit()`
+6. `InteractiveMode` takes over → processes user input → routes to tools/subagents
+7. Session state persisted to disk → available for resume via `continueRecent()`
 
-## Architecture Diagram
+## Architecture Diagrams
 
-```text
-        npm run agent / npm run dev
-                      │
-                      ▼
-            ┌──────────────────┐
-            │    src/main.ts   │  bootstrap: session, services,
-            └────────┬─────────┘  interactive mode
-                     │ discovers + binds via resourceLoader
-        ┌────────────┼──────────────────────────┐
-        ▼            ▼                          ▼
-  .pi/extensions  .pi/skills                .pi/agents
-  (gates, guards, (agent skills)            (subagent roles)
-   whitelist, rtk)
-        │
-        │ npm run pi:pull-global / pi:sync-global
-        ▼
-  ~/.pi/agent (global PI runtime; personal data excluded from sync)
+### Runtime
+
+How one session is assembled and where its calls end up. The extension list shows the guard set; the full 27-file contract lives in `.pi/extensions/AGENTS.md`.
+
+```mermaid
+flowchart TD
+    entry["npm run agent / npm run dev"]
+    main["src/main.ts — session bootstrap"]
+    core["Pi core — SessionManager,<br/>agent services, InteractiveMode"]
+
+    subgraph exts[".pi/extensions — guards (fail closed)"]
+        sandbox["sandbox-bash (nono sandbox) + sandbox-failsafe<br/>docker/gh/ssh via .pi/bin guards"]
+        boundary["read-boundary-guard, write-boundary-guard"]
+        security["security-guard (.pi/security/policy.ts)"]
+        quality["gates, tool-guards, degenerate-output"]
+        graphfirst["graphify-first-guard, model-roles-guard"]
+        skillgate["skill-audit-gate, skill-import"]
+        subagents["subagent-rules-injection,<br/>subagent-delegation-policy"]
+        memory["hindsight-repo, hindsight-personal"]
+        runtime["cmux-status, package-patches, wt-deps, debug,<br/>notify, usage-bar, zai-usage, cache-clock, …"]
+    end
+
+    subgraph pkgs["Pi packages (npm + local)"]
+        pisub["@tintinweb/pi-subagents — Agent tool, roles"]
+        bridge["pi-claude-bridge — Claude models via Claude Code"]
+        noheadroom["@raquezha/noheadroom — compression"]
+        pilens["pi-lens — LSP/AST tools"]
+        others["pi-spark, rpiv-ask-user-question, rpiv-todo,<br/>pi-cache-optimizer, pi-insomnia, pi-compact-tools, pi-zentui"]
+        pii[".pi/local-packages/pii-redaction.ts"]
+    end
+
+    subgraph providers["Model providers"]
+        iq["iqRouter (default: grunt)"]
+        zai["z.ai (GLM)"]
+        claudemodels["claude-bridge (Claude)"]
+    end
+
+    subgraph sidecars["Local sidecars (Docker, localhost only)"]
+        headroom["Headroom proxy<br/>127.0.0.1:8788"]
+        presidio["Presidio analyzer<br/>127.0.0.1:5002"]
+        hindsight["Hindsight server<br/>127.0.0.1:8888 (API), :9999 (web UI)"]
+        mcpgw["MCP gateways<br/>127.0.0.1:8812 (context7), :8813 (fetch_web_search)"]
+    end
+
+    entry --> main
+    main --> core
+    entry -.->|"predev/preagent start<br/>Headroom + Hindsight containers"| sidecars
+    core -->|"resourceLoader discovers and binds"| exts
+    core -->|"packages list in .pi/settings.json"| pkgs
+    core -->|"model calls"| providers
+    noheadroom -->|"compress tool results"| headroom
+    pii -->|"analyze and tag PII (--private)"| presidio
+    memory -->|"store and recall (opt-in per repo)"| hindsight
+    core -->|"MCP (codemode)"| mcpgw
+```
+
+### Config flow
+
+Repo `.pi/` is the source of truth. Per-machine state never syncs.
+
+```mermaid
+flowchart LR
+    subgraph repo["repo — .pi/ (source of truth)"]
+        tracked["settings.json, extensions/, skills/, skill-library/,<br/>agents/, security/, nono/, bin/, patches/,<br/>model-roles.json, headroom/settings.json"]
+    end
+
+    subgraph machine["machine — ~/.pi/agent (global PI runtime)"]
+        synced["synced mirror of the tracked tree"]
+        per["per-machine state — never synced:<br/>auth.json, sessions/, npm/, models.json,<br/>skill-import.json, subagents.json, zentui.json + themes/,<br/>mcp-*, sandbox-run/, claude-bridge state"]
+    end
+
+    tracked -->|"push (primary): npm run pi:sync-global<br/>mirror + prune; --dry-run first, --allow-delete for deletes"| synced
+    synced -->|"pull (exception): npm run pi:pull-global<br/>after hand edits in the global dir"| tracked
+    synced -.->|"sync never touches these"| per
+```
+
+### Skill path
+
+Only ledgered skills reach the model; `/skill-import` is the single entry path.
+
+```mermaid
+flowchart TD
+    roots["skill roots<br/>.pi/skills/ (project, auto-listed)<br/>.pi/skill-library/ (on-demand, via use-skill-library)<br/>package skills (pi-subagents, noheadroom, pi-lens)"]
+    ledger[".pi/skill-audit/ledger.json<br/>name + whole-folder tree hash + verdict (PASS/REVIEW)"]
+    gate["skill-audit-gate"]
+    model["the model sees the skill<br/>(skills prompt list, /skill:name, tool reads)"]
+    blocked["skill blocked<br/>(no entry, hash mismatch, or missing ledger)"]
+    import["/skill-import<br/>stage + skill-audit + human dialog"]
+
+    roots --> gate
+    ledger --> gate
+    gate -->|"matching entry"| model
+    gate -.->|"no match"| blocked
+    import -->|"writes the ledger entry<br/>after a yes in the dialog"| ledger
 ```

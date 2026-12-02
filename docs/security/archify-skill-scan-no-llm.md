@@ -1,5 +1,10 @@
 # SkillSpector Security Report
 
+> **Superseded verdict.** This raw scan's "DO NOT INSTALL" recommendation below was
+> overturned: it is one input to [archify-skill-security-review.md](archify-skill-security-review.md)
+> (same folder), whose final verdict is **Safe to install — conditions applied** — every HIGH
+> finding was confirmed a false positive there. Read the review, not this file, for the decision.
+
 **Skill:** archify  
 **Source:** `/private/tmp/archify-review/src/archify`  
 **Scanned:** 2026-09-14 06:49:30 UTC  

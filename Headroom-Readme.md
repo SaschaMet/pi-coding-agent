@@ -22,6 +22,8 @@ Why this is the chosen approach (over swapping each provider's `baseUrl` to a pr
 
 ## Security review (v0.2.5)
 
+The review below covers package **v0.2.5**. The installed version is **0.3.6** (`.pi/npm/node_modules/@raquezha/noheadroom`); the delta between the reviewed and the installed version is unreviewed. Re-audit before trusting a newer install: `/skill-import --reaudit` or a fresh skillspector scan.
+
 The package was scanned before adoption (source + published `dist/`). Summary:
 
 | Check | Result |

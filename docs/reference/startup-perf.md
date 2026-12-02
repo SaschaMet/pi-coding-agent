@@ -1,5 +1,7 @@
 # `pi` / terminal startup performance — investigation notes (2026-07-22)
 
+> **Dated snapshot (2026-07-22).** The numbers below were measured on that date. They are notes, not current measurements — the stack has grown since (e.g. the extension count in the table below). Re-measure with `PI_TIMING=1` before acting on any figure here.
+
 Findings and changes from a session investigating slow terminal and `pi` startup.
 Kept here (rather than upstream) at the user's request, even though the two
 biggest costs live outside this repo — see "Where the costs actually are" below.
@@ -41,8 +43,7 @@ dynamic `import()`.
 
 **Update (2026-07-28):** this repo's own dependency was bumped from the
 deprecated `@mariozechner/pi-coding-agent@^0.65.0` lineage to
-`@earendil-works/pi-coding-agent@^0.82.1` (see
-`docs/specs/spec-pi-earendil-works-migration.md`), so it's no longer behind
+`@earendil-works/pi-coding-agent@^0.82.1`, so it's no longer behind
 the globally-installed CLI — the 16-version gap described below is closed.
 The `--version`/`--help` fast-path issue itself is still unresolved upstream
 as of that version; it wasn't in scope for the dependency migration.
@@ -83,7 +84,7 @@ Measured breakdown for this project, one real invocation:
 | `pi-spark` | 59ms | global |
 | `@raquezha/noheadroom` | 13ms | global + project |
 | `pi-cache-optimizer` | 4ms | global |
-| this project's 4 local `.pi/extensions/*.ts` | ~17ms combined | project |
+| this project's local `.pi/extensions/*.ts` (4 files then; **27 now**) | ~17ms combined | project |
 | **Total** | **~795ms** | |
 
 This dwarfs everything else above and is paid on *every* real `pi` session,
@@ -93,8 +94,8 @@ which is why it wasn't caught by the earlier CPU-profile-based investigation.
 ## Recommended next step (not applied — needs a judgment call)
 
 Review `~/.pi/agent/settings.json`'s `packages` array against what's actually
-used day to day (e.g. `@tintinweb/pi-subagents` is likely load-bearing for
-the `spawn-pi-agent` skill; others may not be). Disable unused ones via
+used day to day (e.g. `@tintinweb/pi-subagents` is load-bearing for
+the `Agent` tool and subagent delegation; others may not be). Disable unused ones via
 `pi config -l` or by trimming the array directly. This isn't something to
 apply blindly — each entry provides real functionality and only the user can
 judge which are worth ~60-160ms of startup cost per session.

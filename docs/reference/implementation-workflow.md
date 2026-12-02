@@ -7,7 +7,4 @@
   - keep shortcuts/keybindings behavior unchanged unless explicitly requested,
   - keep cursor/focus/selection flows predictable,
   - keep status/help text and error surfaces clear.
-- Use correct tool names in skill docs and tasks for this harness:
-  - `apply_patch` maps to runtime file-edit tools (`edit` for targeted replacements, `write` for full-file writes),
-  - `shell_command` maps to runtime command execution (`bash`),
-  - `update_plan` has no direct runtime tool here; include plan notes in responses unless/until that tool exists.
+- Use this harness's real tool names in skill docs and tasks: `read`, `edit`, `write`, `bash` (plus `grep`/`find`/`ls` for search). Foreign tool names (`apply_patch`, `shell_command`, `update_plan`) do not exist here — rewrite the text around the real names instead of translating them.

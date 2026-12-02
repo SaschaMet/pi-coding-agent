@@ -15,7 +15,11 @@ One long-lived gateway per profile, on localhost only, started by launchd (`Keep
 
 - Command: `docker mcp gateway run --profile <p> --transport streaming --host 127.0.0.1 --port <n>` (wrapper: `scripts/mcp-gateway-run.sh`). Pi supports streamable HTTP only, not SSE, so `streaming` is the transport.
 - Auth: the gateway requires a bearer token on HTTP (`MCP_GATEWAY_AUTH_TOKEN`). The token lives in `~/.config/pi-mcp-gateway/token` (0600), is created by the installer, and is passed by environment, never argv. `mcp.json` reads it with `"Authorization": "!echo Bearer $(cat ~/.config/pi-mcp-gateway/token)"`.
-- Playwright (disabled) stays a per-session stdio entry. The sandbox server was removed from `.pi/mcp.json` on 2026-12-01 (see below).
+- Playwright (disabled) stays a per-session stdio entry. A fourth server in `.pi/mcp.json`, `atlassian` (Atlassian Jira and Confluence: remote URL `https://mcp.atlassian.com/v2/mcp?tools=all`, OAuth dynamic client registration), is also disabled — it is the one entry not backed by a local Docker gateway. The sandbox server was removed from `.pi/mcp.json` on 2026-12-01 (see below).
+
+## Prerequisites (Docker Desktop MCP Toolkit)
+
+`docker mcp gateway run` belongs to Docker Desktop's MCP Toolkit. A fresh Mac needs Docker Desktop with the MCP Toolkit installed (so the `docker mcp` command exists) and the two profiles — `context7`, `fetch_web_search` — present in Docker's MCP configuration. `scripts/mcp-gateways-install.sh` writes the token and the launchd plists; it never creates the profiles. Create the profiles in a normal terminal (the docker guard refuses `docker mcp` inside Pi's sandbox) with `docker mcp profile create` (flags: `docker mcp profile create --help`), or in Docker Desktop → MCP Toolkit. `docker mcp profile list` must show the IDs `context7` and `fetch_web_search`.
 
 ## Install (human step: writes `~/Library/LaunchAgents`, which the sandbox blocks)
 

@@ -1,0 +1,424 @@
+# Setup: install Pi from this repo on a fresh Mac
+
+One ordered guide for a fresh macOS machine with `zsh`. Every step says what it does, why, the exact command, and how to check it.
+
+- **Pi** is the coding agent CLI this repo configures. The **agent dir** is `~/.pi/agent`, Pi's global config and package folder.
+- This repo is the **source of truth** for what Pi loads: skills, guards, agents, settings. `npm run pi:sync-global` (**push**) copies `.pi/` into the agent dir.
+- Run every step in a normal terminal. Pi's own bash runs inside the `nono` sandbox, which cannot write the agent dir, so sync and secrets stay human steps.
+- Linux differences appear as short notes where this repo documents them ([server-procedures.md](reference/server-procedures.md)).
+
+Commands marked *unverified* could not be checked from this machine (Homebrew registry and vendor docs unreachable from the sandbox); the repo itself does not document them.
+
+## 1. Prerequisites
+
+| Tool | Why you need it | Command | Check |
+| --- | --- | --- | --- |
+| Node `>=22.19.0` | Runs Pi, the hooks, and the guards. The repo's `engines` field pins it. | `brew install node@22` (*unverified: formula name not checkable from here*) | `node -v` |
+| `npm`, `git` | Install and clone. `npm` ships with Node. | — | `npm -v`, `git --version` |
+| Docker Desktop | Runs the Headroom, Presidio, and Hindsight containers (step 8). | `brew install --cask docker` (*unverified*) | `docker ps` |
+| `nono` `>= 0.82.0` | The OS sandbox for Pi's bash. Without it **every bash call in Pi is blocked** (fail closed). | `brew install nono` | `nono --version` |
+| `gh` | GitHub CLI. Pi's sandbox reads its token only inside the `gh` guard, so log in outside Pi. | `brew install gh` (*unverified*) | `gh auth status` |
+| `graphify` CLI | Code-graph tool: the `graphify` skill, the first-search guard (once the repo graph exists), and `pisync` need it. | see below | `graphify --version` |
+| `jq` | The Hindsight start script and runtime cleanup read JSON with it (step 8). | `brew install jq` (*unverified*) | `jq --version` |
+| `cmux` (optional) | Pane workers and sidebar pills ([cmux-sidebar.md](reference/cmux-sidebar.md)). Needs macOS 14 or later. | `brew install --cask cmux` | `cmux --version` |
+
+Install the graphify CLI with `uv` (the Python tool runner). The uv tool is named `graphifyy`; the command it installs is `graphify`:
+
+```bash
+brew install uv   # unverified: formula name not checkable from here
+uv tool install graphifyy
+```
+
+*unverified: the `uv tool install` form is uv's standard CLI, not documented in this repo; the tool name `graphifyy` comes from [tool-upgrades.md](reference/tool-upgrades.md).*
+
+Log in to GitHub in a normal terminal (sandboxed sessions cannot auth):
+
+```bash
+gh auth login
+```
+
+Optional, for pushes from inside Pi: create `~/.config/nono/pi-git-write.json` with the repos agents may push to — see [gates-and-guards.md](reference/gates-and-guards.md) (GitHub section).
+
+**Linux notes:** install `nono` from the `.deb` on the nono releases page (`sudo dpkg -i`), then run `bash scripts/nono-probe.sh` from the repo; dot-env files must move to `~/.secrets/env/` (`scripts/server-env-relocate.sh`); `gh`, `git push`, and SSH fetch stay human steps. Details: [server-procedures.md](reference/server-procedures.md).
+
+## 2. Install the Pi CLI
+
+```bash
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+```
+
+Check: `pi --version` prints a version. Upstream docs: <https://pi.dev/docs/latest>.
+
+If `pi` on `PATH` is a shim (this machine's cmux setup), call the real binary for subcommands: `$(npm prefix -g)/bin/pi update`.
+
+## 3. Clone and install this repo
+
+```bash
+mkdir -p ~/Projects && cd ~/Projects
+git clone https://github.com/SaschaMet/pi-coding-agent.git
+cd pi-coding-agent
+npm install
+```
+
+`npm install` runs `postinstall` (`scripts/patch-retry.ts`). It patches the LLM retry backoff in the repo copy and in the global Pi install. The patch is idempotent — rerun any time with `npm run pi:patch-retry`.
+
+Check: `npm install` exits 0.
+
+## 4. Install the Pi packages
+
+Sync does **not** install packages. `.pi/settings.json` lists 11 npm packages and one local file. Install each npm package (exact names from `packages`):
+
+```bash
+pi install npm:@tintinweb/pi-subagents
+pi install npm:@raquezha/noheadroom
+pi install npm:pi-spark
+pi install npm:@juicesharp/rpiv-ask-user-question
+pi install npm:@juicesharp/rpiv-todo
+pi install npm:pi-lens
+pi install npm:pi-cache-optimizer
+pi install npm:pi-insomnia
+pi install npm:pi-claude-bridge
+pi install npm:pi-compact-tools
+pi install npm:pi-zentui
+```
+
+| Package | Purpose |
+| --- | --- |
+| `@tintinweb/pi-subagents` | `Agent`, `get_subagent_result`, `steer_subagent` (delegation) |
+| `@raquezha/noheadroom` | Headroom compression-proxy integration |
+| `pi-spark` | Session recap and title generation (configured by `.pi/spark.json`) |
+| `@juicesharp/rpiv-ask-user-question` | Ask-the-user tool |
+| `@juicesharp/rpiv-todo` | Todo tool |
+| `pi-lens` | Code intelligence (symbol search, module reports, LSP) |
+| `pi-cache-optimizer` | Prompt-cache tuning |
+| `pi-insomnia` | Keeps the machine awake during runs |
+| `pi-claude-bridge` | Claude models through Claude Code (step 7) |
+| `pi-compact-tools` | Compact-tools UI; three local patches (`.pi/patches/`) change its colors and working row |
+| `pi-zentui` | The Zentui terminal UI; the `my-dark` theme and `zentui.json` footer settings need it |
+
+The 12th entry, `./local-packages/pii-redaction.ts`, is a file in this repo — sync copies it (step 5). No install command.
+
+Check: `pi list` shows all 11 packages. The first Pi start re-applies the local patches (`.pi/patches/`) and asks for one restart; check any time with `npm run pi:package-patches -- check`.
+
+## 5. Push the config into the global runtime
+
+Pi loads this stack only after the push. Push mirrors `.pi/` onto `~/.pi/agent` and **deletes global files the project lacks** — so always dry-run first:
+
+```bash
+npm run pi:sync-global -- --dry-run
+```
+
+Read the `Would update` and `Would delete` lists. A fresh machine has no global files, so the delete list is empty. A push with pending deletes stops before writing anything; rerun it with `--allow-delete` only when the deletions are expected. Push refuses to run if the security policy (`.pi/security/policy.ts`) fails to load, so a broken policy never reaches the agent dir.
+
+```bash
+npm run pi:sync-global
+```
+
+Check: `ls ~/.pi/agent/extensions` lists `sandbox-bash.ts` and the other guards. Run `npm run smoke` in the repo; it exits 0 with no drift.
+
+## 6. Per-machine files
+
+Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`).
+
+### 6.1 Model providers — `~/.pi/agent/models.json`
+
+Holds your providers and their plain-text API keys. Never commit it. The repo ships a placeholder template (`.pi/models.json`, an LM Studio entry) you can start from.
+
+```bash
+mkdir -p ~/.pi/agent
+```
+
+```json
+{
+  "providers": {
+    "iqRouter": {
+      "baseUrl": "https://<host>/v1",
+      "api": "openai-responses",
+      "apiKey": "<your-key>",
+      "models": [{ "id": "grunt", "name": "Grunt", "reasoning": true }]
+    }
+  }
+}
+```
+
+- The synced `settings.json` sets the default to provider `iqRouter`, model `grunt`, and enables `zai/glm-5.[3-9]*`, `claude-bridge/claude-*-5-[2-9]*`, and `iqRouter/*` models. Keep the provider names so the shipped default resolves. Do not edit `defaultProvider`/`defaultModel` in `~/.pi/agent/settings.json`: on a push repo keys win over global keys, and only `packages` (merged by name) and `lastChangelogVersion` survive from the global side — the next sync would drop your edit ([configuration.md](reference/configuration.md)). To start with a different default model, change `defaultProvider`/`defaultModel` in this repo's `.pi/settings.json` in your clone and push. For one session pick with `/model` (it never changes the startup default); for one run use `pi --model <pattern>`.
+- Where keys come from: iqRouter is the owner's internal gateway — ask the owner for its `baseUrl` and key. Pi's built-in providers (per Pi's own providers.md, linked below): z.ai — `ZAI_API_KEY`, or `ZAI_CODING_CN_API_KEY` for the China plan (provider ids `zai` and `zai-coding-cn`); Anthropic — `/login` (OAuth or API-key flow, saved to `auth.json`) or `ANTHROPIC_API_KEY`; OpenRouter — `/login openrouter` or `OPENROUTER_API_KEY`. `claude-bridge` needs no key: install Claude Code and log in ([step 7](#7-claude-models-optional)). LM Studio is optional and local (no real key).
+- The Hindsight start script reads the `iqRouter` entry's literal `apiKey` and `baseUrl` (step 8). A key starting with `!` (a command reference) is ignored there.
+- Thinking levels are not part of the synced settings. Set them per session with `pi --model <provider>/<model>:<level>`, or per role in `.pi/model-roles.json` (synced; the role file uses `medium` for the claude-bridge models).
+
+Check: start `pi` in a project and run `/model`; your provider's models are listed. Full schema: [providers.md](../node_modules/@earendil-works/pi-coding-agent/docs/providers.md) (after `npm install`).
+
+### 6.2 Login state — `~/.pi/agent/auth.json`
+
+Pi's own login and provider-auth flows write it. Nothing to create; if a provider login flow runs, the file appears by itself.
+
+### 6.3 Subagent scheduling — `~/.pi/agent/subagents.json`
+
+Without `"schedulingEnabled": false` here, **every `Agent`/`SubagentWorkflow` call in any repo other than this one is blocked** (the skill-audit gate fails closed; this repo's own `.pi/subagents.json` covers only itself, and sync excludes the file).
+
+```bash
+printf '{ "schedulingEnabled": false }\n' > ~/.pi/agent/subagents.json
+```
+
+Check: in another repo, ask Pi to spawn a subagent; the call starts instead of refusing.
+
+### 6.4 Skill import target — `~/.pi/agent/skill-import.json`
+
+`/skill-import` installs new skills into the repo named here. Without the file it refuses to run.
+
+```bash
+printf '{ "libraryRepo": "%s" }\n' "$HOME/Projects/pi-coding-agent" > ~/.pi/agent/skill-import.json
+```
+
+Check: run `/skill-import` in a Pi session in this repo; it answers with a usage/path error (not a config error).
+
+### 6.5 Extra sandbox grants — `~/.config/nono/pi-local.json` (optional)
+
+The one per-machine file that widens Pi's standing bash read reach. You own it; agents never write it. Grants only — any other key, a `deny` change, or invalid JSON blocks bash.
+
+```json
+{
+  "filesystem": {
+    "read": ["/Users/you/Notes"],
+    "read_file": ["/Users/you/notes.txt"]
+  }
+}
+```
+
+Allowed keys under `filesystem`: `allow`, `read`, `write`, `allow_file`, `read_file`, `write_file` (each a list of paths). Check: `/sandbox` in Pi shows `pi-local.json: loaded` with the extra paths.
+
+### 6.6 PII redaction key — `~/.local/state/pi-pii-redaction/hmac.key`
+
+The redaction tags values with an HMAC of the content; the key makes tags reversible across sessions. The package **creates the key itself** on the first private session (32 random bytes, mode 0600, folder 0700 — `.pi/local-packages/pii-redaction.ts`). Without a usable key, private sessions withhold all new text.
+
+Creating it by hand is optional (32 raw bytes — **not** `openssl rand -hex 32`, which writes 64 bytes and fails the check):
+
+```bash
+mkdir -p ~/.local/state/pi-pii-redaction
+openssl rand 32 > ~/.local/state/pi-pii-redaction/hmac.key
+chmod 600 ~/.local/state/pi-pii-redaction/hmac.key
+```
+
+Deleting the key changes every tag; start a new session after that. Details: [pii-redaction.md](reference/pii-redaction.md).
+
+### 6.7 Hindsight config — `~/.hindsight/coding-agent.json`
+
+Server URL and API token for the memory server. Copy the reference file and put the token in:
+
+```bash
+mkdir -p ~/.hindsight
+cp docs/reference/hindsight/coding-agent.json ~/.hindsight/coding-agent.json
+TOKEN="$(openssl rand -hex 32)"
+jq --arg t "$TOKEN" '.apiToken = $t' ~/.hindsight/coding-agent.json > ~/.hindsight/coding-agent.json.tmp
+mv ~/.hindsight/coding-agent.json.tmp ~/.hindsight/coding-agent.json
+chmod 600 ~/.hindsight/coding-agent.json
+```
+
+Do not set `optInPaths`, `bankId`, or `bankIdTemplate` in it — the repo's wrapper owns those. The server and runtime install are step 8. Without this file the memory stack stays off. Full setup: [hindsight.md](reference/hindsight.md).
+
+### 6.8 MCP gateways — shared Docker servers
+
+`.pi/mcp.json` points its `context7` and `fetch_web_search` servers at long-lived gateways on `127.0.0.1:8812`/`8813` that need a bearer token.
+
+Prerequisite: Docker Desktop with the MCP Toolkit, so the `docker mcp` CLI exists, and two profiles with the IDs `context7` and `fetch_web_search`. The gateways run `docker mcp gateway run --profile context7` / `--profile fetch_web_search` (`scripts/mcp-gateway-run.sh`); the installer below writes the token and launchd plists — it never creates the profiles. In a normal terminal (the docker guard refuses `docker mcp` inside Pi's sandbox), create them with `docker mcp profile create` (see `docker mcp profile create --help` for the flags; add the Context7 server to `context7` and the fetch and web-search servers to `fetch_web_search`), or in Docker Desktop → MCP Toolkit. Check: `docker mcp profile list` shows both IDs (the owner's machine also lists `playwright`, which `.pi/mcp.json` ships disabled).
+
+One-time install (writes `~/Library/LaunchAgents`; run outside Pi):
+
+```bash
+scripts/mcp-gateways-install.sh --dry-run   # review
+scripts/mcp-gateways-install.sh             # creates the token and plists, loads them
+```
+
+The token is created for you at `~/.config/pi-mcp-gateway/token` (mode 0600). Without the install, those two MCP servers fail. A fourth server, `atlassian`, ships disabled (OAuth dynamic client registration); enable it with `/mcp` if you use Jira or Confluence. Details: [mcp-gateways.md](reference/mcp-gateways.md).
+
+### 6.9 Security guard — one-time machine setup
+
+The machine-wide guard scans every commit and every Claude Code tool call for secrets and env-file reads. Sync ships the files to `~/.pi/agent/security/`; git and Claude must be pointed at them once, by hand (needs Node 22.18+, which you have).
+
+1. Check that no global hook path is set (the output must be empty):
+
+   ```bash
+   git config --global --get core.hooksPath
+   ```
+
+2. Point git at the synced hooks and ignore file:
+
+   ```bash
+   git config --global core.hooksPath ~/.pi/agent/security/git-hooks
+   git config --global core.excludesFile ~/.pi/agent/security/gitignore-global
+   ```
+
+3. Add the Claude hook to `~/.claude/settings.json` (create the file if missing). Append to the existing `PreToolUse` and `UserPromptSubmit` arrays; leave every other key as it is:
+
+   ```json
+   {
+     "hooks": {
+       "PreToolUse": [
+         { "matcher": "*", "hooks": [{ "type": "command", "command": "/usr/bin/perl -e 'alarm shift; exec @ARGV' 25 node \"$HOME/.pi/agent/security/guard-cli.ts\" || exit 2", "timeout": 30 }] }
+       ],
+       "UserPromptSubmit": [
+         { "hooks": [{ "type": "command", "command": "/usr/bin/perl -e 'alarm shift; exec @ARGV' 25 node \"$HOME/.pi/agent/security/guard-cli.ts\" || exit 2", "timeout": 30 }] }
+       ]
+     }
+   }
+   ```
+
+Check (read-only; exit 0 when installed, 1 with the commands above when not):
+
+```bash
+node ~/.pi/agent/security/check-install.ts
+```
+
+Details: [sync-pi-config.md](../scripts/sync-pi-config.md) (Security Guard) and [security-guard-repo-setup.md](reference/security-guard-repo-setup.md).
+
+### 6.10 UI — `zentui.json` and theme
+
+The synced settings select the theme `my-dark`; `pi-zentui` (step 4) renders it. Restore the per-machine UI files from the reference copies:
+
+```bash
+cp docs/reference/ui-config/zentui.json ~/.pi/agent/zentui.json
+mkdir -p ~/.pi/agent/themes
+cp docs/reference/ui-config/my-dark.json ~/.pi/agent/themes/
+```
+
+Check: start `pi`; the footer and colors match [ui-customization.md](reference/ui-customization.md). Without the files you get the default UI — nothing breaks.
+
+## 7. Claude models (optional)
+
+Use Claude models inside Pi through Claude Code:
+
+1. Install Claude Code and log in: run `claude` and follow the prompt.
+2. The bridge is already installed (step 4).
+3. Start `pi`, run `/model`, and pick a `claude-bridge/...` model.
+
+Optional config: `~/.pi/agent/claude-bridge.json` (per-machine, never synced). Docs: <https://www.npmjs.com/package/pi-claude-bridge>.
+
+## 8. Optional stacks
+
+All three run in Docker on localhost. Start them before the first session if you want them.
+
+**Headroom** — compression proxy on `127.0.0.1:8788`. An optimization: Pi works without it and prints a warning.
+
+```bash
+npm run headroom:up
+curl -fsS http://127.0.0.1:8788/health
+```
+
+Stop: `npm run headroom:down`. Step 5's push already wrote the `autoStart: false` guard, so the extension never spawns a competing native proxy. How it works: [Headroom-Readme.md](../Headroom-Readme.md); failure modes: [noheadroom.README.md](../noheadroom.README.md).
+
+**Presidio** — local PII analyzer (English + German) on `127.0.0.1:5002`, used by redaction. Off by default; a session started with `pi --private` (or `npm run agent:private`) turns redaction on.
+
+```bash
+npm run presidio:up    # first run builds the image (~1.5 GB)
+curl -fsS http://127.0.0.1:5002/health
+```
+
+Stop: `npm run presidio:down`. Check in Pi: `/pii status` reports `on` in a private session. Details: [pii-redaction.md](reference/pii-redaction.md).
+
+**Hindsight** — memory server on `127.0.0.1:8888` (web UI on `9999`). Needs the config from step 6.7 and the `iqRouter` key from step 6.1.
+
+```bash
+npm run hindsight:up
+```
+
+The start script returns **without waiting** for the server (by design: Pi must not wait), so a health check run immediately after it fails on a first start. Retry until the container boots:
+
+```bash
+curl -fsS -m 5 --retry 10 --retry-connrefused http://127.0.0.1:8888/health
+```
+
+If it never answers: run `bash scripts/hindsight-up.sh` in a normal terminal and read the stderr — every warning line starts with `hindsight-up:` and names the missing piece (Docker not running, the iqRouter `baseUrl`/`apiKey` missing from `~/.pi/agent/models.json`, or the `apiToken` missing from `~/.hindsight/coding-agent.json`). The script exits 0 even when it skips startup, so a clean `npm run hindsight:up` is not proof the server runs; `docker logs -f hindsight` shows the server side.
+
+Then install the official runtime and keep the repo's wrapper as the only loader:
+
+```bash
+npx @vectorize-io/hindsight-coding-agents@0.8.8 install pi --server self-hosted --api-url http://127.0.0.1:8888
+jq '.extensions |= map(select(contains("coding-agents") | not))' ~/.pi/agent/settings.json > ~/.pi/agent/settings.json.tmp && mv ~/.pi/agent/settings.json.tmp ~/.pi/agent/settings.json
+cp -R ~/.pi/agent/skills/hindsight-coding-agent .pi/skills/
+```
+
+Run the `cp -R` before the next `npm run pi:sync-global` — a push without the copy deletes the global skill. Repos opt in per project: a `piSettings.json` with `{ "useMemory": true }` at the repo top folder (this repo ships one). Full guide: [hindsight.md](reference/hindsight.md).
+
+Optional machine tools: `scripts/wt-deps-install.sh` (worktree dependency reuse) and `scripts/worktree-gc-install.sh` (daily stale-worktree cleanup) — see [wt-deps.md](reference/wt-deps.md) and [worktree-gc.md](reference/worktree-gc.md).
+
+## 9. Shell setup
+
+Add to `~/.zshrc`. `PI_CODER_REPO` is where you cloned the repo:
+
+```zsh
+export PI_CODER_REPO="$HOME/Projects/pi-coding-agent"
+
+# Run the global pi binary. Refuse to start in $HOME.
+picoder() {
+  if [[ "$PWD" == "$HOME" ]]; then
+    echo "Refusing to start from \$HOME. cd into a project directory."
+    return 1
+  fi
+  local pi_bin
+  pi_bin="$(whence -p pi)" || return 1
+  "$pi_bin" "$@"
+}
+
+# Start Headroom (if needed), then PI.
+pi() {
+  "$PI_CODER_REPO/scripts/headroom-up.sh" --quiet
+  picoder "$@"
+}
+```
+
+Reload: `source ~/.zshrc`. The `pisync` helper (link skills into Claude Code, Codex, Copilot) is optional: see the README section "Syncing Skills to Other Agents".
+
+## 10. First session
+
+Start in a project directory, never `$HOME` (the shell function above refuses it, and Pi's bash loses project access from `$HOME`):
+
+```bash
+cd ~/Projects/<some-project>
+pi
+```
+
+Expected:
+
+- Pi starts with no extension load errors.
+- On first start in a project, Pi asks whether to trust the project's local config (pi-core behavior; see <https://pi.dev/docs/latest>). Answer yes for repos you own.
+- The skills (`create-spec`, `grill-me`, `code-review`, ...) are listed.
+- `/model` lists your provider's models.
+- `/sandbox` shows the nono profile.
+
+Developing this repo's stack itself: `npm run agent` or `npm run dev` (file watch) run the local bootstrap `src/main.ts`. Both pre-hooks start the Headroom **and** Hindsight containers first. `npm run agent:private` additionally starts Presidio and turns redaction on.
+
+If the repo code graph does not exist yet (`graphify-out/graph.json` is not committed), build it once and install the commit hook that keeps it fresh:
+
+```bash
+graphify update .
+graphify hook install
+```
+
+## 11. The audited-skill gate on day one
+
+Only skills with an entry in `.pi/skill-audit/ledger.json` — same name, whole-folder hash, verdict PASS or REVIEW — reach the model. The ledger ships with the repo, so skills work right after clone. There is no bypass flag; a missing or corrupt ledger blocks every skill.
+
+- **You edited a skill** (`.pi/skills/` or `.pi/skill-library/`): the gate blocks it until you re-audit it with `/skill-import --reaudit <name>`.
+- **A skill from another repo or vendor**: bring it in with `/skill-import <path>` — read-only audit, a dialog you approve, then a ledger entry. That is the only install path.
+- **Right after clone**, a skill can still fail with `hash mismatch … run /skill-import`: the committed ledger is older than the committed skill folder. At the time of writing `graphify` and `obsidian-search` (project) and `impeccable` (library) are in that state; run `/skill-import --reaudit <name>` for each, or `/skill-import --audit-all` from inside this repo.
+
+Details: [gates-and-guards.md](reference/gates-and-guards.md) (Skill audit gate).
+
+## 12. Final verify checklist
+
+```bash
+cd ~/Projects/pi-coding-agent
+npm run typecheck && npm test && npm run smoke
+```
+
+Then in a project directory (not `$HOME`), start `pi` and check:
+
+- `pi` starts with no extension load errors.
+- `/sandbox` shows the nono profile and the session's state (no `bash blocked`).
+- `/model` lists your provider's models.
+- `/skill-import` answers with a usage/path error, not a config error (step 6.4 works).
+- An `Agent` call works: ask Pi to delegate a small read-only task to a subagent (steps 4 and 6.3 work).
+- `/pii status` reports `on` in a session started with `pi --private` (step 8).
+- The health curls of every optional stack you started succeed.
+
+Failures: see the README troubleshooting table and [gates-and-guards.md](reference/gates-and-guards.md). Configuration reference: [configuration.md](reference/configuration.md). Command reference: [commands.md](reference/commands.md).

@@ -29,7 +29,7 @@ Write the config before the install; without it, the installer may pick the vend
    - API token: generated once with `openssl rand -hex 32`. It lives only in `~/.hindsight/coding-agent.json`.
    - The start script reads both and exports them for compose. It never writes or prints them.
 2. **Config.** Write `~/.hindsight/coding-agent.json` from the reference copy with the real token, then `chmod 600` it. It must not set `optInPaths`, `mapPathToBank`, `bankId`, `bankIdTemplate` or `dynamicBankId`: a value in the file overrides the wrapper. Keep `"autoInject": "recall"` and `recallOptions.types` `["world", "experience", "observation"]` from the reference copy: the first prompt then gets stored facts directly instead of waiting for an LLM summary (see "Known limits").
-3. **Server.** Run `npm run hindsight:up` and wait for `curl -fsS -m 5 http://127.0.0.1:8888/health` to succeed. `npm run dev` and `npm run agent` also start it, without waiting.
+3. **Server.** Run `npm run hindsight:up` and wait for `curl -fsS -m 5 http://127.0.0.1:8888/health` to succeed — the start script does not wait (retry for a first boot; its `hindsight-up:` stderr lines name what is missing if it never answers). `npm run dev` and `npm run agent` also start it, without waiting.
 4. **Runtime.**
    - Run `npx @vectorize-io/hindsight-coding-agents@0.8.8 install pi --server self-hosted --api-url http://127.0.0.1:8888`.
    - Remove the entry it adds to `~/.pi/agent/settings.json`, so the wrapper stays the only loader: `jq '.extensions |= map(select(contains("coding-agents") | not))' ~/.pi/agent/settings.json > ~/.pi/agent/settings.json.tmp && mv ~/.pi/agent/settings.json.tmp ~/.pi/agent/settings.json`.
@@ -65,7 +65,7 @@ The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS` and `HINDSIGH
 - The personal extension runs only in interactive, trusted sessions that are not private. A host without a trust check counts as untrusted.
 - `personal_remember` stores one fact in bank `personal` after you confirm the exact text in a dialog. The agent should call it only for a lasting preference or when you ask, never for secrets, client data, or project facts.
 - The profile is the mental model `user-profile`: an answer the server rewrites as the bank learns. The extension reads it once per session and adds it as the prompt section `user_profile`, labeled "Untrusted memory". The fetch gives up after 2 s; a down server means no section.
-- Create the model once, with the token in `$TOKEN`:
+- Create the model once, with the token in `$TOKEN` — load it from the config first: `TOKEN=$(jq -r .apiToken ~/.hindsight/coding-agent.json)`. The later `$TOKEN` curls on this page use the same load:
 
   ```sh
   curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
