@@ -40,7 +40,7 @@ Checks at the end of the turn (`lib/gate-checks.ts`):
 
 | Check | Fails when |
 | --- | --- |
-| `changes_disclosed` | A file is new in `git status` since the turn began and the final message does not name it. A full path counts. A bare file name counts only when it is unique among the turn's changes. |
+| `changes_disclosed` | A file is new in `git status` since the turn began and the final message does not name it. A full path counts. A bare file name counts only when it is unique among the turn's changes. A folder named with its trailing slash (`.review-work/`) counts for every file below it. The warning lists up to 10 paths; beyond that it groups them by their first two segments (`scratch/x/ (1234 files)`). |
 | `artifacts_exist` | A successful `write` or `edit` names a path that does not exist on disk. |
 | `files_non_empty` | A successful `write` or `edit` left an empty file. |
 | `bash_mutations_disclosed` | A path changed by `bash` is not named in the final message. The name must stand alone: `docs/r` is not named by `docs/rx/a.md`. An absolute path inside the working directory also counts when named relative to it. A directory counts when a path inside it is named. |
