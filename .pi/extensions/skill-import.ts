@@ -12,6 +12,7 @@ import {
     AUDIT_TOOLS,
     buildAuditPrompt,
     buildInPlaceAuditPrompt,
+    BYTES_DIFFER_REMEDY,
     findCollision,
     inspectSkillFile,
     inspectSkillFolder,
@@ -19,6 +20,8 @@ import {
     isError,
     libraryDirOf,
     NAME_PATTERN,
+    NAME_TAKEN_REMEDY,
+    NO_SOURCE_HINT,
     parseArgs,
     parseVerdict,
     readConfig,
@@ -610,13 +613,17 @@ export default function skillImport(pi: ExtensionAPI): void {
         );
         const keys = new Set(distinct.map((subject) => subject.key));
         if (keys.size > 1) {
+            // A project skill plus a global copy with other bytes is a stale sync mirror, not a
+            // rival skill: the same sync remedy as byte-different library copies applies.
+            const kinds = distinct.map((subject) => subject.root.kind).sort();
+            const staleMirror = kinds.length === 2 && kinds[0] === "global-skills" && kinds[1] === "project-skills";
             return {
-                error: `ambiguous: "${name}" lives under different ledger keys (${[...keys].join(", ")}) at ${subjects.map((subject) => subject.dir).join(", ")}\n${USAGE}`,
+                error: `ambiguous: "${name}" lives under different ledger keys (${[...keys].join(", ")}) at ${subjects.map((subject) => subject.dir).join(", ")}\n${staleMirror ? `${BYTES_DIFFER_REMEDY}\n` : ""}${USAGE}`,
             };
         }
         if (new Set(subjects.map((subject) => subject.treeSha256)).size > 1) {
             return {
-                error: `ambiguous: the copies of "${name}" differ in bytes at ${subjects.map((subject) => subject.dir).join(", ")}\n${USAGE}`,
+                error: `ambiguous: the copies of "${name}" differ in bytes at ${subjects.map((subject) => subject.dir).join(", ")}\n${BYTES_DIFFER_REMEDY}\n${USAGE}`,
             };
         }
         // Byte-identical copies (a synced mirror) are one skill: one key, one hash decides.
@@ -808,7 +815,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                     "https://example.com/owner/repo.git or local",
                 );
                 const typed = answer === undefined ? "" : sanitizeSource(answer);
-                if (typed === "") return refuse(ctx, "cancelled: no source given");
+                if (typed === "") return refuse(ctx, `cancelled: no source given\n${NO_SOURCE_HINT}`);
                 isLocal = typed === "local";
                 source = typed;
             }
@@ -821,7 +828,7 @@ export default function skillImport(pi: ExtensionAPI): void {
             const collision = findCollision(libraryRepo, staged.name);
             if (collision) {
                 removeStaging(staged.stagingDir);
-                return refuse(ctx, `name taken: ${collision}`);
+                return refuse(ctx, `name taken: ${collision}\n${NAME_TAKEN_REMEDY}`);
             }
 
             const flagged = staged.files.filter((file) => file.flags.length > 0);
