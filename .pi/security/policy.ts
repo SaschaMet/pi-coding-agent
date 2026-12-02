@@ -36,8 +36,8 @@ export const policy: Policy = {
 	envAllowedSuffixes: ["example", "sample", "template", "dist", "defaults", "vault"],
 	// .secrets holds the server's relocated .env files; credentialDirNames matches only `secrets`.
 	// .config/gh holds the gh token, pi-git-write.json the human's write allowlist: only the gh and ssh
-	// command sandboxes may read them.
-	credentialHomeDirs: [".ssh", ".aws", ".gnupg", ".kube", ".secrets", ".config/gh"],
+	// command sandboxes may read them. .config/glab-cli holds the GitLab token: only the glab command sandbox.
+	credentialHomeDirs: [".ssh", ".aws", ".gnupg", ".kube", ".secrets", ".config/gh", ".config/glab-cli"],
 	credentialHomeFiles: [".npmrc", ".pi/agent/auth.json", ".pi/agent/models.json", ".claude/.credentials.json", ".config/nono/pi-git-write.json"],
 	credentialExtensions: [".pem", ".key"],
 	// .gh: a per-repo gh config (direnv GH_CONFIG_DIR=<repo>/.gh) holds a token inside a project folder.

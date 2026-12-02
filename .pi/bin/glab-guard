@@ -1,0 +1,49 @@
+#!/bin/bash
+# nono's exec intercept runs this inside the glab command sandbox with glab's arguments.
+# That sandbox has no coreutils on PATH, so only bash builtins and absolute paths are used here.
+# The checker sits next to this folder: <agentDir>/bin/glab-guard -> <agentDir>/security/.
+self=${BASH_SOURCE[0]}
+case $self in
+*/*) agent_dir=${self%/*}/.. ;;
+*) agent_dir=$HOME/.pi/agent ;;
+esac
+cli=$agent_dir/security/glab-guard-cli.ts
+# On Linux nono runs this script through a file descriptor, so BASH_SOURCE[0] is /dev/fd/N and has no
+# sibling security/ folder. Fall back to the global agent dir; the self-relative path stays first.
+# The CLI path must survive the `cd /` below.
+case $cli in /*) ;; *) cli=$PWD/$cli ;; esac
+[ -r "$cli" ] || cli=$HOME/.pi/agent/security/glab-guard-cli.ts
+[ -r "$cli" ] || { echo "glab refused: checker not found at $cli" >&2; exit 126; }
+
+# Newest nvm node first (glob order puts the highest version last), then system installs.
+node=
+for c in "$HOME"/.nvm/versions/node/*/bin/node; do [ -x "$c" ] && node=$c; done
+if [ -z "$node" ]; then
+	for c in /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
+		[ -x "$c" ] && { node=$c; break; }
+	done
+fi
+[ -n "$node" ] || { echo "glab refused: node not found (nvm, /opt/homebrew/bin, /usr/local/bin, /usr/bin)" >&2; exit 126; }
+# node reads --env-file (and --env-file-if-exists) from anywhere in argv, even after the script; it would
+# load a file into the checker or exit 9. `--` makes everything after it plain arguments.
+# node dies on uv_cwd (EPERM) where this sandbox cannot read the caller's folder, so it starts in /.
+# glab runs in / too: -R names the project, so it needs no repo folder.
+export PI_GUARD_CWD="$PWD"
+cd / || exit 126
+# A caller may close stdin, stdout or stderr (`glab ... <&-`); moving a closed fd fails and node never starts.
+{ true 7<&0; } 2>/dev/null || exec 0</dev/null
+{ true 7>&1; } 2>/dev/null || exec 1>/dev/null
+true 7>&2 || exec 2>/dev/null
+# node fstat()s fd 0-2 at start-up and aborts (exit 134, no message) on any error but EBADF, and this
+# sandbox cannot stat a file the caller redirected output to. So node gets /dev/null there and the
+# caller's stdio on fd 3-5, which the CLI hands to the real glab.
+exec 3<&0 4>&1 5>&2
+export PI_GUARD_STDIO_MOVED=1
+# With its stderr on /dev/null a node crash says nothing, and its exit code (1, 134, ...) looks like one of
+# glab's own. Exit codes cannot tell them apart, so the checker writes "decided" to fd 6 once it refuses or
+# starts glab; no such line means node died first, and the launcher refuses for it.
+verdict=$("$node" "$cli" -- "$@" 6>&1 </dev/null >/dev/null 2>/dev/null)
+rc=$?
+[ "$verdict" = decided ] && exit "$rc"
+echo "glab refused: checker crashed (exit $rc)" >&2
+exit 126
