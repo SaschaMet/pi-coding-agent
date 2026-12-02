@@ -19,7 +19,7 @@ One long-lived gateway per profile, on localhost only, started by launchd (`Keep
 
 ## Prerequisites (Docker Desktop MCP Toolkit)
 
-`docker mcp gateway run` belongs to Docker Desktop's MCP Toolkit. A fresh Mac needs Docker Desktop with the MCP Toolkit installed (so the `docker mcp` command exists) and the two profiles — `context7`, `fetch_web_search` — present in Docker's MCP configuration. `scripts/mcp-gateways-install.sh` writes the token and the launchd plists; it never creates the profiles. *unverified: this repo's docker guard refuses every `docker mcp` subcommand in sandboxed sessions, so the Toolkit install and profile-creation commands could not be checked from here — run `docker mcp --help` and `docker mcp profile --help` in a normal terminal.*
+`docker mcp gateway run` belongs to Docker Desktop's MCP Toolkit. A fresh Mac needs Docker Desktop with the MCP Toolkit installed (so the `docker mcp` command exists) and the two profiles — `context7`, `fetch_web_search` — present in Docker's MCP configuration. `scripts/mcp-gateways-install.sh` writes the token and the launchd plists; it never creates the profiles. Create the profiles in a normal terminal (the docker guard refuses `docker mcp` inside Pi's sandbox) with `docker mcp profile create` (flags: `docker mcp profile create --help`), or in Docker Desktop → MCP Toolkit. `docker mcp profile list` must show the IDs `context7` and `fetch_web_search`.
 
 ## Install (human step: writes `~/Library/LaunchAgents`, which the sandbox blocks)
 

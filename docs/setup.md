@@ -20,7 +20,7 @@ Commands marked *unverified* could not be checked from this machine (Homebrew re
 | `gh` | GitHub CLI. Pi's sandbox reads its token only inside the `gh` guard, so log in outside Pi. | `brew install gh` (*unverified*) | `gh auth status` |
 | `graphify` CLI | Code-graph tool: the `graphify` skill, the first-search guard (once the repo graph exists), and `pisync` need it. | see below | `graphify --version` |
 | `jq` | The Hindsight start script and runtime cleanup read JSON with it (step 8). | `brew install jq` (*unverified*) | `jq --version` |
-| `cmux` (optional) | Pane workers and sidebar pills. Official source: the `manaflow-ai/cmux` GitHub repo (the schema URL in [cmux-sidebar.md](reference/cmux-sidebar.md) points there). *unverified: no install command could be checked — Homebrew is unreachable from the sandbox.* | see the repo's releases | `cmux --version` |
+| `cmux` (optional) | Pane workers and sidebar pills ([cmux-sidebar.md](reference/cmux-sidebar.md)). Needs macOS 14 or later. | `brew install --cask cmux` | `cmux --version` |
 
 Install the graphify CLI with `uv` (the Python tool runner). The uv tool is named `graphifyy`; the command it installs is `graphify`:
 
@@ -220,7 +220,7 @@ Do not set `optInPaths`, `bankId`, or `bankIdTemplate` in it — the repo's wrap
 
 `.pi/mcp.json` points its `context7` and `fetch_web_search` servers at long-lived gateways on `127.0.0.1:8812`/`8813` that need a bearer token.
 
-Prerequisite: Docker Desktop with the MCP Toolkit, so the `docker mcp` CLI exists, and the two profiles created in Docker's MCP configuration. The gateways run `docker mcp gateway run --profile context7` / `--profile fetch_web_search` (`scripts/mcp-gateway-run.sh`); the installer below writes the token and launchd plists — it never creates the profiles. *unverified: the docker guard refuses every `docker mcp` subcommand in sandboxed sessions, so how a fresh Mac gets the Toolkit and the profiles could not be checked here — run `docker mcp --help` and `docker mcp profile --help` in a normal terminal and create profiles `context7` and `fetch_web_search`.*
+Prerequisite: Docker Desktop with the MCP Toolkit, so the `docker mcp` CLI exists, and two profiles with the IDs `context7` and `fetch_web_search`. The gateways run `docker mcp gateway run --profile context7` / `--profile fetch_web_search` (`scripts/mcp-gateway-run.sh`); the installer below writes the token and launchd plists — it never creates the profiles. In a normal terminal (the docker guard refuses `docker mcp` inside Pi's sandbox), create them with `docker mcp profile create` (see `docker mcp profile create --help` for the flags; add the Context7 server to `context7` and the fetch and web-search servers to `fetch_web_search`), or in Docker Desktop → MCP Toolkit. Check: `docker mcp profile list` shows both IDs (the owner's machine also lists `playwright`, which `.pi/mcp.json` ships disabled).
 
 One-time install (writes `~/Library/LaunchAgents`; run outside Pi):
 
