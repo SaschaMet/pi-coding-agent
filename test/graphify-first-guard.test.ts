@@ -17,12 +17,18 @@ const BLOCK_REASON =
 
 let tmpDir: string;
 
+const originalTmpdir = process.env.TMPDIR;
+
 beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-graphify-first-"));
+    // `$TMPDIR` operands must expand deterministically on every platform.
+    process.env.TMPDIR = os.tmpdir();
 });
 
 afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (originalTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = originalTmpdir;
 });
 
 /** The fixture the guard exists for: a built graphify graph in the working directory. */
@@ -140,6 +146,20 @@ describe("graphify-first-guard: wiring (cases a-k)", () => {
         expect((await bash("grep -rn x src/"))?.block).toBe(true);
     });
 
+    it("lets the lead session's real commands run while the graph exists, still blocking real searches", async () => {
+        withGraph();
+        const { bash } = setup();
+        const plumbing = [
+            "cat ~/.pi/agent/x.json; cmux close-surface --surface s:1 2>&1 | grep -v Sentry | head -2",
+            'for i in $(seq 1 90); do grep -qE \'DONE|FAILED\' "$TMPDIR/pi-reports/x.md" 2>/dev/null && break; sleep 2; done; tail -c 1500 "$TMPDIR/pi-reports/x.md"',
+            "cd /repo/.worktrees/pr4; git log --oneline a..HEAD; git status --short | grep -v '^?? .pi/npm$' | head",
+        ];
+        for (const command of plumbing) {
+            expect(await bash(command)).toBeUndefined();
+        }
+        expect((await bash("grep -rn x src/"))?.block).toBe(true);
+    });
+
     it("(k) blocks git grep and rg like a plain grep", async () => {
         withGraph();
         const { bash } = setup();
@@ -193,7 +213,7 @@ describe("lib/graphify-first: unit (AC12)", () => {
         ["ag pattern", true],
         ["ack pattern", true],
         ["find . -name '*.ts'", true],
-        ["git log | grep fix", true],
+        ["git log | grep fix", false],
         ["ls", false],
         ["npm test", false],
         ["cat file.md", false],
@@ -202,7 +222,7 @@ describe("lib/graphify-first: unit (AC12)", () => {
     ];
 
     it.each(searchCases)("isTextSearchCommand(%j)", (command, expected) => {
-        expect(isTextSearchCommand(command)).toBe(expected);
+        expect(isTextSearchCommand(command, tmpDir)).toBe(expected);
     });
 
     const graphifyCases: Array<[string, boolean]> = [
@@ -237,5 +257,135 @@ describe("lib/graphify-first: unit (AC12)", () => {
         expect(graphExists(tmpDir)).toBe(false);
         withGraph();
         expect(graphExists(tmpDir)).toBe(true);
+    });
+});
+
+describe("lib/graphify-first: commands from a real lead session", () => {
+    it("passes pipe filters, outside-cwd greps, and command substitutions that are not searches", () => {
+        const plumbing = [
+            "cat ~/.pi/agent/x.json; cmux close-surface --surface s:1 2>&1 | grep -v Sentry | head -2",
+            'for i in $(seq 1 90); do grep -qE \'DONE|FAILED\' "$TMPDIR/pi-reports/x.md" 2>/dev/null && break; sleep 2; done; tail -c 1500 "$TMPDIR/pi-reports/x.md"',
+            "cd /repo/.worktrees/pr4; git log --oneline a..HEAD; git status --short | grep -v '^?? .pi/npm$' | head",
+        ];
+        for (const command of plumbing) {
+            expect(isTextSearchCommand(command, tmpDir)).toBe(false);
+        }
+    });
+
+    it("passes the raw matcher's false positives", () => {
+        const plumbing = [
+            "git diff --find-renames",
+            "cmux find-window",
+            'echo "find it"',
+            'git commit -m "grep fix"',
+            "git log --grep=fix",
+            "git log --oneline --grep fix",
+        ];
+        for (const command of plumbing) {
+            expect(isTextSearchCommand(command, tmpDir)).toBe(false);
+        }
+    });
+
+    it("skips heredoc bodies that are not shell code", () => {
+        const plumbing = [
+            "cat > script.sh <<'EOF'\ngrep -rn x src/\nfind . -name y\nEOF",
+            "cat notes.txt <<-DELIM\nbody with grep and find words\nDELIM",
+        ];
+        for (const command of plumbing) {
+            expect(isTextSearchCommand(command, tmpDir)).toBe(false);
+        }
+    });
+
+    it("still blocks real searches, wrappers, and unparseable commands", () => {
+        const searches = [
+            "rg foo",
+            "grep -rn foo .",
+            "grep -rn foo src/",
+            "git grep foo",
+            "find . -name x",
+            "cat a | rg foo src/",
+            "echo $(grep -r x .)",
+            "echo `grep -r x .`",
+            "sudo grep -rn x src/",
+            "FOO=1 grep x src/",
+            "grep -rn x 'src/",
+        ];
+        for (const command of searches) {
+            expect(isTextSearchCommand(command, tmpDir)).toBe(true);
+        }
+    });
+});
+
+describe("lib/graphify-first: review findings", () => {
+    const ancestorCases: Array<[string, string]> = [
+        ["grep -r x ..", os.tmpdir()],
+        ["grep -r x ~", path.join(os.homedir(), "Projects", "repo")],
+        ["find / -name foo", os.tmpdir()],
+        ["rg foo ~/Projects", path.join(os.homedir(), "Projects", "repo")],
+    ];
+
+    it.each(ancestorCases)("blocks a path operand that contains the cwd: %j", (command, cwd) => {
+        expect(isTextSearchCommand(command, cwd)).toBe(true);
+    });
+
+    it.each([
+        ['bash -c "grep -r x ."'],
+        ["sh -c 'rg x'"],
+        ["zsh -c 'grep -rn foo src/'"],
+        ['eval "rg x ."'],
+    ] as Array<[string]>)("blocks searches inside shell -c strings and eval: %j", command => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(true);
+    });
+
+    it("allows a shell -c string without search words", () => {
+        expect(isTextSearchCommand("bash -c 'echo done'", tmpDir)).toBe(false);
+    });
+
+    it.each([
+        ["bash <<EOF\ngrep -r x .\nEOF"],
+        ["bash <<EOF\necho hi\ngrep foo .\nEOF\n"],
+        ["sh <<'EOF'\nrg foo\nEOF"],
+    ] as Array<[string]>)("blocks shell code arriving through a heredoc: %j", command => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(true);
+    });
+
+    it.each([
+        ["git ls-files | xargs grep foo"],
+        ["git log | git grep foo"],
+        ["echo | fd foo"],
+    ] as Array<[string]>)("blocks wrappers that search files instead of filtering stdin: %j", command => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(true);
+    });
+
+    it.each([
+        ["/usr/bin/grep -r x ."],
+        ["/opt/homebrew/bin/rg x"],
+    ] as Array<[string]>)("blocks absolute program paths: %j", command => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(true);
+    });
+
+    it.each([
+        ["diff <(rg x)"],
+        ["done < <(grep -r x .)"],
+        ['grep -rn foo "$(pwd)/src"'],
+        ["grep -rn foo $(pwd)/src"],
+    ] as Array<[string]>)("blocks searches hidden in substitutions: %j", command => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(true);
+    });
+
+    it.each([
+        ["cat x | grep -e foo src/"],
+        ["cat x | grep -f pat src/"],
+        ["cat x | grep --regexp foo src/"],
+        ["cat x | grep --regexp=foo src/"],
+    ] as Array<[string]>)("counts every positional as a path once a flag binds the pattern: %j", command => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(true);
+    });
+
+    it.each([
+        ["cat x | grep -e foo /outside"],
+        ["cat x | grep -e foo"],
+    ] as Array<[string]>)("still allows outside paths and pure filters with a bound pattern: %j", command => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(false);
     });
 });

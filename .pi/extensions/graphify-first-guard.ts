@@ -41,7 +41,7 @@ export default function graphifyFirstGuard(pi: ExtensionAPI): void {
                 return undefined;
             }
             if (hasBypassMarker(command)) return undefined;
-            if (!isTextSearchCommand(command)) return undefined;
+            if (!isTextSearchCommand(command, ctx.cwd)) return undefined;
         } else if (event.toolName !== "grep" && event.toolName !== "find") {
             return undefined;
         }
