@@ -191,16 +191,36 @@ describe("Claude hook CLI defers pi's tools to pi's guard", () => {
 		expect(cli.status).toBe(2);
 	});
 
-	it("checks a call whose id cannot name a record file", () => {
-		// "../x" would escape the record dir if it were ever used as a path, so no record exists
-		// for it at all and the hook must decide on its own.
-		const cli = runCli(hookPayload("mcp__custom-tools__bash", "../x"));
+	it("checks a same-length near-miss of the bridge prefix", () => {
+		// A shorter non-bridge name is rejected by the record's tool comparison anyway
+		// (slicing the prefix off a shorter name cannot yield the recorded tool), so
+		// this name is the prefix's own length: only the exact prefix match itself can
+		// reject it.
+		writeRecord("toolu_test_6", "bash");
+		const cli = runCli(hookPayload("mcp__custom-toolz__bash", "toolu_test_6"));
 		expect(cli.status).toBe(2);
 	});
 
-	it("still skips when the record lands while the hook is already waiting", async () => {
+	it("checks a call whose id cannot name a record file", () => {
+		// "../x" would resolve outside the record dir, to <agentDir>/state/x, if it were
+		// ever used as a path. A record planted there names "bash" and would match, so
+		// only the id-shape check keeps the hook from skipping on it.
+		const escaped = path.join(recordDir(), "..", "x");
+		fs.mkdirSync(path.dirname(escaped), { recursive: true });
+		fs.writeFileSync(escaped, JSON.stringify({ tool: "bash" }), "utf8");
+		try {
+			const cli = runCli(hookPayload("mcp__custom-tools__bash", "../x"));
+			expect(cli.status).toBe(2);
+		} finally {
+			fs.rmSync(escaped, { force: true });
+		}
+	});
+
+	it("still skips when the record lands while the hook is already waiting", { timeout: 10_000 }, async () => {
 		// The hook input and pi's guard record are produced in parallel; the hook must poll
-		// briefly for the record instead of deciding on what exists at spawn time.
+		// briefly for the record instead of deciding on what exists at spawn time. 800 ms
+		// is past node's own startup, so the record lands after the hook's first look and
+		// only the polling loop can still find it.
 		const child = spawn(process.execPath, [CLI], { env: hookEnv() });
 		child.stdin?.on("error", () => undefined);
 		child.stdin?.end(JSON.stringify(hookPayload("mcp__custom-tools__bash", "toolu_test_7")));
@@ -208,7 +228,7 @@ describe("Claude hook CLI defers pi's tools to pi's guard", () => {
 			child.on("exit", (code) => resolve(code));
 			child.on("error", () => resolve(null));
 		});
-		await new Promise((resolve) => setTimeout(resolve, 300));
+		await new Promise((resolve) => setTimeout(resolve, 800));
 		writeRecord("toolu_test_7", "bash");
 		expect(await exitCode).toBe(0);
 		expect(fs.existsSync(recordPath("toolu_test_7"))).toBe(false);
@@ -256,12 +276,15 @@ describe("pi's guard records the bridged calls it judged", () => {
 	});
 
 	it("writes nothing for an id that cannot name a record file", async () => {
+		// The parent dir exists, so the id-shape check is the only thing stopping the
+		// write: without it the record would land at state/guard-judged/toolu_parent/1.
+		fs.mkdirSync(path.join(recordDir(), "toolu_parent"), { recursive: true });
 		await loadToolCallHandler()(
 			{ toolName: "bash", input: { command: "git config core.hooksPath /tmp/x" }, toolCallId: "toolu_parent/1" },
 			{ hasUI: false, cwd: repos.feature, model: { provider: "claude-bridge" } },
 		);
 		// A nested codemode id must not turn into a nested path under state/.
-		expect(fs.existsSync(recordPath("toolu_parent/1"))).toBe(false);
+		expect(fs.existsSync(path.join(recordDir(), "toolu_parent", "1"))).toBe(false);
 		expect(listStateFiles()).toEqual([]);
 	});
 
