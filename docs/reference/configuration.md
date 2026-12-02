@@ -31,7 +31,7 @@ Files that never sync either direction (`EXCLUDED_TOP_LEVEL_PATHS` in `scripts/s
 
 Two files merge instead of overwrite:
 
-- **`settings.json`**: repo keys win over global keys, the `packages` array is merged by npm package name (the global entry's version spec wins for a name it already has), and machine-local keys (`lastChangelogVersion`) stay. You can edit either side without losing the other.
+- **`settings.json`**: repo keys win over global keys, the `packages` array is merged by npm package name (the global entry's version spec wins for a name it already has), and machine-local keys (`lastChangelogVersion`) stay. Any other key you edit in the global file is overwritten by the next push, so make durable changes in the repo's `.pi/settings.json` and push; pick a model per session with `/model` (it never changes the startup default) or per run with `pi --model <pattern>`.
 - **`mcp.json`**: servers merge by name; on a conflict the global entry wins.
 
 ## Repo-tracked config files
@@ -89,7 +89,7 @@ The `notices` object needs Pi's newer settings schema (verified against the inst
 - **Purpose**: which model and thinking level each agent role uses, with ordered fallbacks. `model-roles-guard.ts` blocks `Agent` calls whose model is not in this file, so it is the allowlist for delegated models.
 - **Keys**: `roles` → one entry per role: `model` (string), `thinking` (`minimal|low|medium|high|xhigh|max`), optional `fallback` (array of `{model, thinking}` in order). Required roles: `lead`, `review`, `implementation`, `research`, `copywriter`; `orchestrator` is optional. `copywriter` may be a bare array instead of an object — then it is read as its own fallback chain (first entry is the primary).
 - **Example**: this repo's file maps `implementation` to `zai/glm-5.3` medium with fallbacks `claude-bridge/claude-sonnet-5-5`, then `iqRouter/grunt`.
-- **What breaks**: a broken JSON or an unknown role name fails closed — `model-role` exits 1, and the guard blocks non-listed models.
+- **What breaks**: a broken JSON file or a bad option fails closed — `model-role` exits 1; an unknown role name also fails closed with exit 2. Either way the guard blocks non-listed models.
 
 **The `model-role` CLI** (`~/.pi/agent/bin/model-role`, synced from `.pi/bin/`):
 
@@ -278,8 +278,8 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 
 ### PII HMAC key — `~/.local/state/pi-pii-redaction/hmac.key`
 
-- **Path**: `~/.local/state/pi-pii-redaction/hmac.key`, per-machine. Create it once, by hand, with 32 random bytes: `mkdir -p ~/.local/state/pi-pii-redaction && head -c 32 /dev/urandom > ~/.local/state/pi-pii-redaction/hmac.key`. This is the secret that makes PII tags reversible.
-- **Who writes it**: you, once, by hand.
+- **Path**: `~/.local/state/pi-pii-redaction/hmac.key`, per-machine. This is the secret that makes PII tags reversible.
+- **Who writes it**: the `pii-redaction` package itself, on the first private session that redacts text — 32 random bytes, mode 0600, folder 0700 (`.pi/local-packages/pii-redaction.ts`). Creating it by hand is optional, to pre-create it: `mkdir -p ~/.local/state/pi-pii-redaction && head -c 32 /dev/urandom > ~/.local/state/pi-pii-redaction/hmac.key` — 32 raw bytes, **not** `openssl rand -hex 32`, which writes 64 bytes and fails the 32-byte check.
 - **Purpose**: `pii-redaction` HMACs each redacted value into a `<pii:TYPE:tag>` so local file tools can restore the real value; MCP and subagents keep tags.
 - **What breaks**: without a usable key the package withholds content (fail closed) until the key exists. Behavior and failure modes: [pii-redaction.md](pii-redaction.md).
 

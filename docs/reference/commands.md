@@ -110,7 +110,7 @@ The bootstrap forwards only `--private` as an extension flag. The flags below be
 | Flag | Effect |
 | --- | --- |
 | `--private` | Extension flag (pii-redaction): redaction on, sticky for the session |
-| `--no-sandbox` | Extension flag (sandbox-bash): bash runs unsandboxed for this session |
+| `--no-sandbox` | Extension flag (sandbox-bash): turns off the bash sandbox for this session; use only for human steps such as sync |
 | `--sandbox-grant` | Registered but ignored (grant presets were removed): add paths to `~/.config/nono/pi-local.json` instead |
 | `--no-session` | In-memory session, not persisted |
 | `--model <pattern>` / `--provider <name>` | Select the startup model (exact or fuzzy, `provider/id` and `:thinking` suffix); `--provider` requires `--model` |

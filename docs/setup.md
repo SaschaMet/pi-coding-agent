@@ -20,7 +20,7 @@ Commands marked *unverified* could not be checked from this machine (Homebrew re
 | `gh` | GitHub CLI. Pi's sandbox reads its token only inside the `gh` guard, so log in outside Pi. | `brew install gh` (*unverified*) | `gh auth status` |
 | `graphify` CLI | Code-graph tool: the `graphify` skill, the first-search guard (once the repo graph exists), and `pisync` need it. | see below | `graphify --version` |
 | `jq` | The Hindsight start script and runtime cleanup read JSON with it (step 8). | `brew install jq` (*unverified*) | `jq --version` |
-| `cmux` (optional) | Pane workers and sidebar pills. No install source is documented in this repo (*unverified*). | — | `cmux --version` |
+| `cmux` (optional) | Pane workers and sidebar pills. Official source: the `manaflow-ai/cmux` GitHub repo (the schema URL in [cmux-sidebar.md](reference/cmux-sidebar.md) points there). *unverified: no install command could be checked — Homebrew is unreachable from the sandbox.* | see the repo's releases | `cmux --version` |
 
 Install the graphify CLI with `uv` (the Python tool runner). The uv tool is named `graphifyy`; the command it installs is `graphify`:
 
@@ -141,8 +141,8 @@ mkdir -p ~/.pi/agent
 }
 ```
 
-- The synced `settings.json` sets the default to provider `iqRouter`, model `grunt`, and enables `zai/glm-5.[3-9]*`, `claude-bridge/claude-*-5-[2-9]*`, and `iqRouter/*` models. Keep the provider names, or change `defaultProvider` and `defaultModel` in `~/.pi/agent/settings.json`.
-- Where keys come from: iqRouter and z.ai keys come from those providers' own consoles; `claude-bridge` needs no key (log in to Claude Code, step 7); LM Studio is optional and local (no real key). *unverified: this repo documents no signup URLs — ask the owner for the internal provider details.*
+- The synced `settings.json` sets the default to provider `iqRouter`, model `grunt`, and enables `zai/glm-5.[3-9]*`, `claude-bridge/claude-*-5-[2-9]*`, and `iqRouter/*` models. Keep the provider names so the shipped default resolves. Do not edit `defaultProvider`/`defaultModel` in `~/.pi/agent/settings.json`: on a push repo keys win over global keys, and only `packages` (merged by name) and `lastChangelogVersion` survive from the global side — the next sync would drop your edit ([configuration.md](reference/configuration.md)). To start with a different default model, change `defaultProvider`/`defaultModel` in this repo's `.pi/settings.json` in your clone and push. For one session pick with `/model` (it never changes the startup default); for one run use `pi --model <pattern>`.
+- Where keys come from: iqRouter is the owner's internal gateway — ask the owner for its `baseUrl` and key. Pi's built-in providers (per Pi's own providers.md, linked below): z.ai — `ZAI_API_KEY`, or `ZAI_CODING_CN_API_KEY` for the China plan (provider ids `zai` and `zai-coding-cn`); Anthropic — `/login` (OAuth or API-key flow, saved to `auth.json`) or `ANTHROPIC_API_KEY`; OpenRouter — `/login openrouter` or `OPENROUTER_API_KEY`. `claude-bridge` needs no key: install Claude Code and log in ([step 7](#7-claude-models-optional)). LM Studio is optional and local (no real key).
 - The Hindsight start script reads the `iqRouter` entry's literal `apiKey` and `baseUrl` (step 8). A key starting with `!` (a command reference) is ignored there.
 - Thinking levels are not part of the synced settings. Set them per session with `pi --model <provider>/<model>:<level>`, or per role in `.pi/model-roles.json` (synced; the role file uses `medium` for the claude-bridge models).
 
@@ -191,7 +191,7 @@ Allowed keys under `filesystem`: `allow`, `read`, `write`, `allow_file`, `read_f
 
 The redaction tags values with an HMAC of the content; the key makes tags reversible across sessions. The package **creates the key itself** on the first private session (32 random bytes, mode 0600, folder 0700 — `.pi/local-packages/pii-redaction.ts`). Without a usable key, private sessions withhold all new text.
 
-To create it by hand instead (32 raw bytes — **not** `openssl rand -hex 32`, which writes 64 bytes and fails the check):
+Creating it by hand is optional (32 raw bytes — **not** `openssl rand -hex 32`, which writes 64 bytes and fails the check):
 
 ```bash
 mkdir -p ~/.local/state/pi-pii-redaction
@@ -218,7 +218,11 @@ Do not set `optInPaths`, `bankId`, or `bankIdTemplate` in it — the repo's wrap
 
 ### 6.8 MCP gateways — shared Docker servers
 
-`.pi/mcp.json` points its `context7` and `fetch_web_search` servers at long-lived gateways on `127.0.0.1:8812`/`8813` that need a bearer token. One-time install (writes `~/Library/LaunchAgents`; run outside Pi):
+`.pi/mcp.json` points its `context7` and `fetch_web_search` servers at long-lived gateways on `127.0.0.1:8812`/`8813` that need a bearer token.
+
+Prerequisite: Docker Desktop with the MCP Toolkit, so the `docker mcp` CLI exists, and the two profiles created in Docker's MCP configuration. The gateways run `docker mcp gateway run --profile context7` / `--profile fetch_web_search` (`scripts/mcp-gateway-run.sh`); the installer below writes the token and launchd plists — it never creates the profiles. *unverified: the docker guard refuses every `docker mcp` subcommand in sandboxed sessions, so how a fresh Mac gets the Toolkit and the profiles could not be checked here — run `docker mcp --help` and `docker mcp profile --help` in a normal terminal and create profiles `context7` and `fetch_web_search`.*
+
+One-time install (writes `~/Library/LaunchAgents`; run outside Pi):
 
 ```bash
 scripts/mcp-gateways-install.sh --dry-run   # review
@@ -315,8 +319,15 @@ Stop: `npm run presidio:down`. Check in Pi: `/pii status` reports `on` in a priv
 
 ```bash
 npm run hindsight:up
-curl -fsS -m 5 http://127.0.0.1:8888/health
 ```
+
+The start script returns **without waiting** for the server (by design: Pi must not wait), so a health check run immediately after it fails on a first start. Retry until the container boots:
+
+```bash
+curl -fsS -m 5 --retry 10 --retry-connrefused http://127.0.0.1:8888/health
+```
+
+If it never answers: run `bash scripts/hindsight-up.sh` in a normal terminal and read the stderr — every warning line starts with `hindsight-up:` and names the missing piece (Docker not running, the iqRouter `baseUrl`/`apiKey` missing from `~/.pi/agent/models.json`, or the `apiToken` missing from `~/.hindsight/coding-agent.json`). The script exits 0 even when it skips startup, so a clean `npm run hindsight:up` is not proof the server runs; `docker logs -f hindsight` shows the server side.
 
 Then install the official runtime and keep the repo's wrapper as the only loader:
 

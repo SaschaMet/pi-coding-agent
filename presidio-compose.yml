@@ -3,8 +3,10 @@
 #   npm run presidio:up     # build if needed, start, wait for /health
 #   npm run presidio:down
 #
-# Started by `npm run agent` / `npm run dev` (scripts/presidio-up.sh) and by
-# Docker itself after a restart (restart: unless-stopped).
+# Started by `npm run presidio:up` and by `npm run agent:private`
+# (scripts/presidio-up.sh), and by Docker itself after a restart
+# (restart: unless-stopped). `npm run agent` / `npm run dev` start only
+# Headroom and Hindsight, not this analyzer.
 #
 # Bound to 127.0.0.1 only: the analyzer sees full conversation text. The
 # image's gunicorn binds 0.0.0.0 inside the container; only the host publish
