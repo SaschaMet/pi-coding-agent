@@ -152,6 +152,7 @@ describe("config write guard extension", () => {
 		expect(result?.reason).toMatch(/^config-write-guard: /);
 		expect(result?.reason).toContain("declined write");
 		expect(result?.reason).toContain(".pi/extensions/a.ts");
+		expect(result?.reason).not.toContain("NEEDS_HUMAN");
 		expect(ui.select).toHaveBeenCalledTimes(1);
 		const [prompt, options, opts] = selectCalls(ui)[0] as [string, string[], { timeout?: number }];
 		expect(prompt).toContain("Allow write on protected config?");
@@ -160,7 +161,7 @@ describe("config write guard extension", () => {
 		expect(opts).toEqual({ timeout: 120_000 });
 	});
 
-	it("blocks with the declined reason when the dialog closes without an answer", async () => {
+	it("blocks with NEEDS_HUMAN when the dialog closes without an answer", async () => {
 		const pi = guard();
 		const ui = answeringUi(undefined);
 
@@ -172,7 +173,10 @@ describe("config write guard extension", () => {
 		);
 
 		expect(result?.block).toBe(true);
-		expect(result?.reason).toContain("declined edit");
+		expect(result?.reason).toContain("no answer to the protected-config dialog");
+		expect(result?.reason).toContain("(timeout or no human to ask)");
+		expect(result?.reason).toContain("NEEDS_HUMAN");
+		expect(result?.reason).not.toContain("declined");
 	});
 
 	it("asks before writing the agent dir's protected config", async () => {

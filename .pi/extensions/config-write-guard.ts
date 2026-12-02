@@ -200,9 +200,9 @@ function coveredBySessionAllow(
 }
 
 /**
- * The human decision for a call with hits: ask, and honour the answer. "No", a timeout,
- * or any unexpected value blocks; a session-level answer arms the caller's allow, which
- * later calls consult before reaching this dialog.
+ * The human decision for a call with hits: ask, and honour the answer. An explicit "No"
+ * (or any unexpected value) blocks as declined; no answer blocks as NEEDS_HUMAN; a
+ * session-level answer arms the caller's allow, which later calls consult first.
  */
 async function dialogResult(
 	toolName: string,
@@ -215,9 +215,17 @@ async function dialogResult(
 			.map((hit) => hit.path)
 			.join("\n")}`,
 		["Allow once", "Allow config edits for this session", "No"],
-		// Pi's native dialog timeout: an unanswered prompt closes as "No".
+		// An unanswered prompt closes without a choice, and a session with a dialog surface
+		// but no human behind it (an in-process subagent) resolves undefined at once. That is
+		// not a refusal, so it is reported as NEEDS_HUMAN, never as "declined".
 		{ timeout: 120_000 },
 	);
+	if (choice === undefined) {
+		return {
+			block: true,
+			reason: `config-write-guard: no answer to the protected-config dialog for ${toolName} on ${hits[0].path} (timeout or no human to ask); NEEDS_HUMAN`,
+		};
+	}
 	if (
 		choice === "Allow once" ||
 		choice === "Allow config edits for this session"
