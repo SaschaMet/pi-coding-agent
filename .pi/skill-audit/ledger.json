@@ -896,9 +896,9 @@
       "key": "project-skills:sandboxed-bash",
       "name": "sandboxed-bash",
       "locationKind": "project-skills",
-      "treeSha256": "5342ff3fad44f8ef20f9cbc6a3f0fc033ff12ed99214db938d83252b4584a0ef",
+      "treeSha256": "4401250458a5de435a9e613517b4130e47453c160b84ce73856d5839afa9602e",
       "verdict": "PASS",
-      "auditedAt": "2026-12-02T14:44:20.107Z",
+      "auditedAt": "2026-12-02T20:36:33.661Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
