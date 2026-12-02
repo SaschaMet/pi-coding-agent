@@ -143,3 +143,11 @@ Listed with reasons in [gates-and-guards.md](gates-and-guards.md#not-covered-her
 - `docs/specs/global-security-parity/`: `spec-global-security-parity.md` (+ `.html`), `research-global-security-parity.md`, `grill-summary-4.md`, `reports/manual-checklist.md`, `reports/legacy-hook-diff.md`.
 - `docs/specs/guard-repo-setup/`: `spec-guard-repo-setup.md` (+ `.html`), `research-guard-repo-setup.md`, `grill-summary-1.md`.
 - `docs/plans/env-guard-hardening/`: `plan-env-guard-hardening.md` (+ `.html`), `grill-summary-1.md`, `reports/` (grill rounds).
+
+## 2026-12-02: one verdict for bridged tools
+
+- What: pi's guard records every bridged tool call it judged — allow or deny — as `<agent dir>/state/guard-judged/<tool call id>` with content `{"tool":"<pi tool name>"}`. The Claude Code hook polls for that record for up to 1.5 s, unlinks it on a match, and skips its own check only then. Records older than 10 minutes are pruned when the guard loads. The global sync excludes `state`, so a push cannot delete or block on live records.
+- Why: a forbidden bridged call was blocked twice. Pi's deny is a tool error the model can react to, but the hook's exit 2 ended the whole bridge turn, so the human had to type "continue".
+- Rejected first design: a process-wide `PI_SECURITY_GUARD=1` env marker. It leaked to `isolated: true` subagents, which load no extensions, so they earned a skip without pi's guard.
+- Verified: hook and extension cases in `test/security-parity.test.ts` (record present, missing, mismatched, late, unsafe id, both verdicts), `test/sync-pi-config.test.ts` (push keeps a target-only record), and a live check after `npm run pi:sync-global`.
+- Accepted risks: an unsandboxed isolated subagent could forge a record by reading the `tool_use_id` from Claude Code's transcript, but the same process can already overwrite the hook itself; isolated bridged subagents wait 1.5 s per tool call.
