@@ -412,9 +412,9 @@
       "key": "library:impeccable",
       "name": "impeccable",
       "locationKind": "library",
-      "treeSha256": "a4a8c6a42fff3535e61b678f204e39f7d80f16097a770de858b22914e0411e8b",
+      "treeSha256": "d4bcc630dafca174d1c812b202ed5cde667b593ee9fb4b7907a3ad952afc3550",
       "verdict": "REVIEW",
-      "auditedAt": "2026-12-01T22:09:04.852Z",
+      "auditedAt": "2026-12-02T08:03:17.109Z",
       "source": "global",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -764,9 +764,9 @@
       "key": "project-skills:graphify",
       "name": "graphify",
       "locationKind": "project-skills",
-      "treeSha256": "2d9420b06ad3a86b679e73048dafc2c6f14ee29d99037e882240be1e9f2284f4",
+      "treeSha256": "0cb6cdd0bc17a66ed6a8788c2f2829eec78b7efc56207354a6924793a1e42c4b",
       "verdict": "REVIEW",
-      "auditedAt": "2026-12-01T22:08:36.410Z",
+      "auditedAt": "2026-12-02T08:03:17.099Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -915,6 +915,17 @@
       "approvedBy": "human-dialog"
     },
     {
+      "key": "project-skills:software-factory",
+      "name": "software-factory",
+      "locationKind": "project-skills",
+      "treeSha256": "892fbde47ce73edab86250ecf76ac835200ae45c73f930e07b1915ed61adc3b1",
+      "verdict": "PASS",
+      "auditedAt": "2026-12-02T08:03:17.099Z",
+      "source": "local",
+      "commit": null,
+      "approvedBy": "human-dialog"
+    },
+    {
       "key": "project-skills:step-back",
       "name": "step-back",
       "locationKind": "project-skills",
@@ -976,6 +987,17 @@
       "treeSha256": "ff2cb648bfecd97ff90f01b8995666b49e50ea386d22f2d813b22c27d52a8dbd",
       "verdict": "PASS",
       "auditedAt": "2026-12-01T22:08:47.896Z",
+      "source": "local",
+      "commit": null,
+      "approvedBy": "human-dialog"
+    },
+    {
+      "key": "project-skills:work-dashboard",
+      "name": "work-dashboard",
+      "locationKind": "project-skills",
+      "treeSha256": "bbf011e1e0a0e82930f205b750977878100d9ff0c888327da050cc068d5e5419",
+      "verdict": "PASS",
+      "auditedAt": "2026-12-02T08:03:17.099Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
