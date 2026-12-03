@@ -192,7 +192,7 @@ Run from the repo root unless noted. Sync and container scripts are also reachab
 | File | What it does |
 | --- | --- |
 | `model-role` | Bash launcher for the role-to-model resolver; picks the synced `~/.pi/agent/bin/model-role.ts` over any checkout copy, finds node (nvm first), and execs it. Flags and exit codes: [configuration.md](configuration.md#pimodel-rolesjson--role-to-model-map) |
-| `model-role.ts` | The resolver itself: `model-role -- <role> [--fallback [n]] [--chain] [--thinking <level>] [--json] [--file <path>]` |
+| `model-role.ts` | The resolver itself: `model-role -- <role> [--fallback [n]] [--chain] [--thinking <level>] [--json] [--file <path>]`; `model-role -- [<role>] --describe [--json]` prints every role with description, levels and numbered alternatives. `--fallback <n>` selects alternative n; `--thinking` must be a level the chosen option allows |
 | `docker-guard` | nono exec-intercept for `docker` — calls `security/docker-guard-cli.ts`, which allows only the project compose lifecycle, `ps`, `logs`; every other docker subcommand is refused |
 | `gh-guard` | nono exec-intercept for `gh` — calls `security/gh-guard-cli.ts`; reads the write allowlist (`~/.config/nono/pi-git-write.json`), sets `GH_CONFIG_DIR` from its `ghConfig` map |
 | `ssh-guard` | nono exec-intercept for `ssh` (as git passes it) — calls `security/ssh-guard-cli.ts`; same allowlist |

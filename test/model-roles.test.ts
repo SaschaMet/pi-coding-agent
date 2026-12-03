@@ -3,22 +3,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-	REQUIRED_ROLE_NAMES,
-	ROLE_NAME_PATTERN,
-	allowedModels,
-	defaultLocalRolesPath,
-	defaultModelRolesPath,
-	roleChain,
-	roleNames,
-	loadModelRoles,
-	roleRef,
-	validateModelRoles,
-} from "../.pi/extensions/lib/model-roles.ts";
+import * as lib from "../.pi/extensions/lib/model-roles.ts";
 
 const PROJECT = path.resolve(import.meta.dirname, "../.pi/model-roles.json");
 const BIN = path.resolve(import.meta.dirname, "../.pi/bin/model-role");
 const REQUIRED_ROLES = ["implementation", "lead", "research", "review"];
+
+// The committed descriptions reach every session's system prompt, so a silent edit
+// to the file must fail a test rather than drift by unnoticed.
+const LEAD_DESCRIPTION =
+	"Owns one delegated brief end to end: writes the spec or plan, dispatches implementation, research and review workers, verifies their output, runs the gate and reports. It never implements or reviews itself. Use high for cross-module or security work; pick an alternative for routine work or when the default is unavailable.";
+const ORCHESTRATOR_DESCRIPTION =
+	"Plans the goal, writes delegated briefs, boots lead agents, tracks their done signals, verifies each report against its evidence, and escalates decisions to the human. It never implements, researches or reviews itself.";
 
 let tmpDirs: string[] = [];
 
@@ -56,17 +52,40 @@ function tmpDir(): string {
 }
 
 /**
- * The four required roles as plain objects, matching `.pi/model-roles.json`.
+ * The four required roles as plain objects in the current shape of `.pi/model-roles.json`.
  * Every validator fixture starts from a deep copy of this and breaks one thing.
  */
-type Ref = { model: string; thinking: string };
-type RoleShape = { model: string; thinking: string; fallback?: Ref | Ref[] } | Ref[];
+type Alt = { model: string; thinking?: string };
+type RoleShape =
+	| { description: string; model: string; thinking: string | string[]; alternatives?: Alt[]; fallback?: Alt | Alt[] }
+	| Alt[];
+
 function validRoles(): Record<string, RoleShape> {
 	return {
-		lead: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
-		review: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
-		implementation: { model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" } },
-		research: { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low", fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
+		lead: {
+			description: "Owns the brief.",
+			model: "claude-bridge/claude-opus-5-5",
+			thinking: ["medium", "high"],
+			alternatives: [{ model: "iqRouter/grunt", thinking: "high" }],
+		},
+		review: {
+			description: "Reviews the diff.",
+			model: "claude-bridge/claude-opus-5-5",
+			thinking: ["medium", "high"],
+			alternatives: [{ model: "iqRouter/grunt", thinking: "high" }],
+		},
+		implementation: {
+			description: "Writes the code.",
+			model: "openrouter/z-ai/glm-5.3",
+			thinking: "medium",
+			alternatives: [{ model: "claude-bridge/claude-sonnet-5-5" }],
+		},
+		research: {
+			description: "Reads and reports.",
+			model: "zai/glm-5.3-flash",
+			thinking: ["low", "medium"],
+			alternatives: [{ model: "claude-bridge/claude-haiku-5-5" }],
+		},
 	};
 }
 
@@ -75,180 +94,377 @@ function baseFile(): { roles: Record<string, any> } {
 	return JSON.parse(JSON.stringify({ roles: validRoles() }));
 }
 
-/** A full shape: array fallbacks, an extra array role, one legacy object fallback (lead). */
+/** A full shape: array alternatives on most roles, and one legacy object `fallback` alias on lead. */
 function arrayFile(): { roles: Record<string, any> } {
 	return {
 		roles: {
-			lead: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
-			review: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: [{ model: "zai/z-ai/glm-5.3", thinking: "high" }, { model: "iqRouter/grunt", thinking: "high" }] },
+			// the old key, still read as exactly one alternative
+			lead: {
+				description: "Owns the brief.",
+				model: "claude-bridge/claude-opus-5-5",
+				thinking: ["medium", "high"],
+				fallback: { model: "iqRouter/grunt", thinking: "high" },
+			},
+			review: {
+				description: "Reviews the diff.",
+				model: "claude-bridge/claude-opus-5-5",
+				thinking: ["medium", "high"],
+				alternatives: [
+					{ model: "zai/glm-5.3", thinking: "high" },
+					{ model: "iqRouter/grunt", thinking: "high" },
+				],
+			},
 			implementation: {
+				description: "Writes the code.",
 				model: "openrouter/z-ai/glm-5.3",
 				thinking: "medium",
-				fallback: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }, { model: "iqRouter/grunt", thinking: "low" }],
+				alternatives: [
+					{ model: "claude-bridge/claude-sonnet-5-5" },
+					{ model: "iqRouter/grunt", thinking: "low" },
+				],
 			},
-			research: { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low", fallback: [{ model: "claude-bridge/claude-haiku-5-5", thinking: "low" }] },
-			writer: [
-				{ model: "openrouter/z-ai/glm-5.3", thinking: "medium" },
-				{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" },
-				{ model: "iqRouter/grunt", thinking: "medium" },
-			],
+			research: {
+				description: "Reads and reports.",
+				model: "zai/glm-5.3-flash",
+				thinking: ["low", "medium"],
+				alternatives: [{ model: "claude-bridge/claude-haiku-5-5" }],
+			},
 		},
 	};
 }
 
 describe("model-roles", () => {
-	it("loadModelRoles(PROJECT) returns the four required roles (orchestrator optional) and nothing personal", () => {
-		const roles = loadModelRoles(PROJECT);
-		const names = Object.keys(roles.roles).filter((n) => n !== "orchestrator").sort();
-		expect(names).toEqual(REQUIRED_ROLES);
-		expect([...REQUIRED_ROLE_NAMES].sort()).toEqual(REQUIRED_ROLES);
+	it("the committed file defines the five shared roles, each with a description, and nothing personal", () => {
+		const roles = lib.loadModelRoles(PROJECT);
+		expect(lib.roleNames(roles)).toEqual(["orchestrator", "lead", "review", "implementation", "research"]);
+		expect(roles.roles.copywriter).toBeUndefined();
+		for (const role of lib.roleNames(roles)) {
+			expect(roles.roles[role].description, role).toBeTruthy();
+		}
 	});
 
 	it("the real .pi/model-roles.json loads, every role resolves, and every chain holds a claude-bridge id", () => {
-		const roles = loadModelRoles(PROJECT);
-		for (const role of roleNames(roles)) {
-			const chain = roleChain(roles, role);
+		const roles = lib.loadModelRoles(PROJECT);
+		for (const role of lib.roleNames(roles)) {
+			const chain = lib.roleChain(roles, role);
 			expect(chain.length).toBeGreaterThan(0);
-			expect(roleRef(roles, role)).toBe(chain[0]);
+			expect(lib.roleRef(roles, role)).toBe(chain[0]);
 			expect(chain.some((ref) => ref.startsWith("claude-bridge/"))).toBe(true);
 		}
-		expect(allowedModels(roles).length).toBeGreaterThan(0);
+		expect(lib.allowedModels(roles).length).toBeGreaterThan(0);
 	});
 
-	it("roleRef resolves model, numbered fallbacks and thinking overrides", () => {
-		const roles = validateModelRoles(arrayFile(), "f.json");
-		expect(roleRef(roles, "implementation")).toBe("openrouter/z-ai/glm-5.3:medium");
-		expect(roleRef(roles, "implementation", { fallback: true })).toBe("claude-bridge/claude-sonnet-5-5:medium");
-		expect(roleRef(roles, "implementation", { fallback: 1 })).toBe("claude-bridge/claude-sonnet-5-5:medium");
-		expect(roleRef(roles, "implementation", { fallback: 2 })).toBe("iqRouter/grunt:low");
-		expect(roleRef(roles, "implementation", { fallback: 2, thinking: "max" })).toBe("iqRouter/grunt:max");
-		expect(roleRef(roles, "research", { thinking: "medium" })).toBe("openrouter/z-ai/glm-5.3-flash:medium");
-		expect(() => roleRef(roles, "implementation", { fallback: 3 })).toThrow("implementation: no fallback 3");
-		expect(() => roleRef(roles, "implementation", { fallback: 0 })).toThrow(/no fallback/);
-		// the legacy single-object form is still one fallback
-		expect(roleRef(roles, "lead", { fallback: true })).toBe("iqRouter/grunt:high");
-		expect(() => roleRef(roles, "lead", { fallback: 2 })).toThrow("lead: no fallback 2");
+	it("a fixed role carries one level and no alternatives; a level list makes the first the default", () => {
+		const raw = baseFile();
+		raw.roles.orchestrator = { description: "Plans the work.", model: "claude-bridge/claude-fable-5-2", thinking: "medium" };
+		const roles = lib.validateModelRoles(raw, "f.json");
+		expect(roles.roles.orchestrator.thinking).toBe("medium");
+		expect(roles.roles.orchestrator.levels).toEqual(["medium"]);
+		expect(roles.roles.orchestrator.alternatives).toEqual([]);
+		expect(lib.roleChain(roles, "orchestrator")).toEqual(["claude-bridge/claude-fable-5-2:medium"]);
+		expect(roles.roles.lead.thinking).toBe("medium");
+		expect(roles.roles.lead.levels).toEqual(["medium", "high"]);
 	});
 
-	it("an array role is primary plus fallbacks, and an array fallback keeps its order", () => {
-		const roles = validateModelRoles(arrayFile(), "f.json");
-		expect(roleChain(roles, "writer")).toEqual([
-			"openrouter/z-ai/glm-5.3:medium",
-			"claude-bridge/claude-sonnet-5-5:medium",
-			"iqRouter/grunt:medium",
-		]);
-		expect(roles.roles.writer.model).toBe("openrouter/z-ai/glm-5.3");
-		expect(roles.roles.writer.fallbacks.map((r) => r.model)).toEqual(["claude-bridge/claude-sonnet-5-5", "iqRouter/grunt"]);
-		expect(roleChain(roles, "implementation")).toEqual([
-			"openrouter/z-ai/glm-5.3:medium",
-			"claude-bridge/claude-sonnet-5-5:medium",
-			"iqRouter/grunt:low",
-		]);
-		expect(roleChain(roles, "lead")).toEqual(["claude-bridge/claude-opus-5-5:medium", "iqRouter/grunt:high"]);
-		expect(roles.roles.lead.fallbacks).toHaveLength(1);
-		expect(roleChain(roles, "research")).toHaveLength(2);
-		expect(roles.roles.research.fallbacks).toHaveLength(1);
-		expect(() => roleRef(roles, "writer", { fallback: 3 })).toThrow("writer: no fallback 3");
-	});
-
-	it("allowedModels lists every chain id once, in role order", () => {
-		expect(allowedModels(validateModelRoles(arrayFile(), "f.json"))).toEqual([
-			"claude-bridge/claude-opus-5-5",
-			"iqRouter/grunt",
-			"zai/z-ai/glm-5.3",
-			"openrouter/z-ai/glm-5.3",
-			"claude-bridge/claude-sonnet-5-5",
-			"openrouter/z-ai/glm-5.3-flash",
-			"claude-bridge/claude-haiku-5-5",
-		]);
-	});
-
-	it("validator names the key and index for each broken array shape", () => {
-		const file = "model-roles.json";
+	it("rejects an empty, duplicated or unknown thinking list, naming the role and key", () => {
 		const msg = (raw: unknown): string => {
 			try {
-				validateModelRoles(raw, file);
+				lib.validateModelRoles(raw, "f.json");
 			} catch (e) {
 				return (e as Error).message;
 			}
 			return "";
 		};
-		const ok = arrayFile();
-		expect(msg(ok)).toBe("");
+		const empty = baseFile();
+		empty.roles.lead.thinking = [];
+		expect(msg(empty)).toMatch(/lead.*thinking/i);
+		const dup = baseFile();
+		dup.roles.lead.thinking = ["high", "high"];
+		expect(msg(dup)).toMatch(/lead.*thinking/i);
+		const unknown = baseFile();
+		unknown.roles.lead.thinking = ["medium", "sideways"];
+		expect(msg(unknown)).toMatch(/lead.*thinking/i);
+	});
 
-		const emptyFb = arrayFile();
-		emptyFb.roles.lead.fallback = [];
-		expect(msg(emptyFb)).toMatch(/roles\.lead.*fallback.*non-empty/);
+	it("an alternative without thinking inherits the role's levels; a pinned one carries exactly its own", () => {
+		const roles = lib.validateModelRoles(baseFile(), "f.json");
+		const implAlt = roles.roles.implementation.alternatives[0];
+		expect(implAlt.model).toBe("claude-bridge/claude-sonnet-5-5");
+		expect(implAlt.thinking).toBe("medium");
+		expect(implAlt.levels).toEqual(["medium"]);
+		const researchAlt = roles.roles.research.alternatives[0];
+		expect(researchAlt.model).toBe("claude-bridge/claude-haiku-5-5");
+		expect(researchAlt.thinking).toBe("low");
+		expect(researchAlt.levels).toEqual(["low", "medium"]);
+		const pinned = baseFile();
+		pinned.roles.lead.alternatives = [{ model: "iqRouter/grunt", thinking: "high" }];
+		const pinnedAlt = lib.validateModelRoles(pinned, "f.json").roles.lead.alternatives[0];
+		expect(pinnedAlt.thinking).toBe("high");
+		expect(pinnedAlt.levels).toEqual(["high"]);
+	});
 
-		const emptyRole = arrayFile();
-		emptyRole.roles.writer = [];
-		expect(msg(emptyRole)).toMatch(/roles\.writer.*non-empty/);
+	it("an alternative thinking must be a single known level", () => {
+		const listAlt = baseFile();
+		listAlt.roles.lead.alternatives = [{ model: "iqRouter/grunt", thinking: ["high"] }];
+		expect(() => lib.validateModelRoles(listAlt, "f.json")).toThrow(/lead.*thinking/i);
+		const unknownAlt = baseFile();
+		unknownAlt.roles.lead.alternatives = [{ model: "iqRouter/grunt", thinking: "sideways" }];
+		expect(() => lib.validateModelRoles(unknownAlt, "f.json")).toThrow(/lead.*thinking/i);
+	});
 
-		const badModel = arrayFile();
-		badModel.roles.implementation.fallback[1].model = "no-slash";
-		expect(msg(badModel)).toMatch(/roles\.implementation.*fallback.*\[1\].*model/);
+	it("the old fallback key reads exactly like alternatives, in object and array form", () => {
+		const alias = baseFile();
+		alias.roles.lead.fallback = { model: "iqRouter/grunt", thinking: "high" };
+		delete alias.roles.lead.alternatives;
+		const withAlias = lib.validateModelRoles(alias, "f.json");
+		const withNew = lib.validateModelRoles(baseFile(), "f.json");
+		expect(withAlias.roles.lead.alternatives).toEqual(withNew.roles.lead.alternatives);
+		expect(withAlias.roles.lead).toEqual(withNew.roles.lead);
 
-		const badLevel = arrayFile();
-		badLevel.roles.implementation.fallback[0].thinking = "ultra";
-		expect(msg(badLevel)).toMatch(/roles\.implementation.*fallback.*\[0\].*thinking/);
+		const aliasArray = baseFile();
+		aliasArray.roles.review.fallback = [{ model: "zai/glm-5.3", thinking: "high" }];
+		delete aliasArray.roles.review.alternatives;
+		const newArray = baseFile();
+		newArray.roles.review.alternatives = [{ model: "zai/glm-5.3", thinking: "high" }];
+		expect(lib.validateModelRoles(aliasArray, "f.json").roles.review).toEqual(
+			lib.validateModelRoles(newArray, "f.json").roles.review,
+		);
+	});
 
-		const notObject = arrayFile();
-		notObject.roles.review.fallback[1] = "iqRouter/grunt";
-		expect(msg(notObject)).toMatch(/roles\.review.*fallback.*\[1\].*object/);
+	it("fallback and alternatives together are a broken file", () => {
+		const both = baseFile();
+		both.roles.lead.fallback = { model: "iqRouter/grunt", thinking: "high" };
+		expect(() => lib.validateModelRoles(both, "f.json")).toThrow(/fallback/);
+		expect(() => lib.validateModelRoles(both, "f.json")).toThrow(/alternatives/);
+	});
 
-		const unknownKey = arrayFile();
-		unknownKey.roles.review.fallback[0].extra = 1;
-		expect(msg(unknownKey)).toMatch(/roles\.review.*\[0\].*extra/);
+	it("a present alternatives key must be a non-empty array, while fallback keeps its object and array forms", () => {
+		const msg = (mutate: (raw: any) => void): string => {
+			const raw = baseFile();
+			mutate(raw);
+			try {
+				lib.validateModelRoles(raw, "f.json");
+			} catch (e) {
+				return (e as Error).message;
+			}
+			return "";
+		};
+		// null and a lone object must not read as "no alternatives" or one alternative
+		expect(msg((raw) => (raw.roles.lead.alternatives = null))).toMatch(/lead.*alternatives/i);
+		expect(msg((raw) => (raw.roles.lead.alternatives = { model: "iqRouter/grunt", thinking: "high" }))).toMatch(/lead.*alternatives/i);
+		expect(msg((raw) => (raw.roles.lead.alternatives = []))).toMatch(/lead.*alternatives/i);
+		// the old key keeps both spellings it always accepted
+		expect(msg((raw) => {
+			raw.roles.lead.fallback = { model: "iqRouter/grunt", thinking: "high" };
+			delete raw.roles.lead.alternatives;
+		})).toBe("");
+		expect(msg((raw) => {
+			raw.roles.lead.fallback = [{ model: "iqRouter/grunt", thinking: "high" }];
+			delete raw.roles.lead.alternatives;
+		})).toBe("");
+	});
 
-		const roleUnknownKey = arrayFile();
-		roleUnknownKey.roles.writer[2].fallback = [];
-		expect(msg(roleUnknownKey)).toMatch(/roles\.writer.*\[2\].*fallback/);
+	it("a shared role needs a trimmed, single-line description of at most 500 characters", () => {
+		const msg = (mutate: (raw: any) => void): string => {
+			const raw = baseFile();
+			mutate(raw);
+			try {
+				lib.validateModelRoles(raw, "f.json");
+			} catch (e) {
+				return (e as Error).message;
+			}
+			return "";
+		};
+		expect(msg((raw) => delete raw.roles.lead.description)).toMatch(/lead.*description/i);
+		expect(msg((raw) => (raw.roles.lead.description = ""))).toMatch(/lead.*description/i);
+		expect(msg((raw) => (raw.roles.lead.description = "   "))).toMatch(/lead.*description/i);
+		expect(msg((raw) => (raw.roles.lead.description = "two\nlines"))).toMatch(/lead.*description/i);
+		expect(msg((raw) => (raw.roles.lead.description = "bad\u0007char"))).toMatch(/lead.*description/i);
+		expect(msg((raw) => (raw.roles.lead.description = "x".repeat(501)))).toMatch(/lead.*description/i);
+		// the boundary itself is fine
+		expect(msg((raw) => (raw.roles.lead.description = "y".repeat(500)))).toBe("");
+	});
 
-		const sameProvider = arrayFile();
-		sameProvider.roles.implementation.fallback[1] = { model: "openrouter/other", thinking: "low" };
-		expect(msg(sameProvider)).toMatch(/roles\.implementation.*\[1\].*provider/);
+	it("a description also rejects C1 controls, Unicode separators, bidi overrides and padded ends", () => {
+		const msg = (mutate: (raw: any) => void): string => {
+			const raw = baseFile();
+			mutate(raw);
+			try {
+				lib.validateModelRoles(raw, "f.json");
+			} catch (e) {
+				return (e as Error).message;
+			}
+			return "";
+		};
+		// these render as line breaks, controls or reordered text in the prompt, and an
+		// ASCII-only code-point check lets every one of them through
+		for (const bad of ["\u0085", "\u009b", "\u2028", "\u2029", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"]) {
+			expect(msg((raw) => (raw.roles.lead.description = `x${bad}y`)), JSON.stringify(bad)).toMatch(/lead.*description/i);
+		}
+		expect(msg((raw) => (raw.roles.lead.description = " padded"))).toMatch(/lead.*description/i);
+		expect(msg((raw) => (raw.roles.lead.description = "padded "))).toMatch(/lead.*description/i);
+	});
 
-		const duplicate = arrayFile();
-		duplicate.roles.lead.fallback = [
+	it("a description also rejects invisible Unicode format characters", () => {
+		const msg = (mutate: (raw: any) => void): string => {
+			const raw = baseFile();
+			mutate(raw);
+			try {
+				lib.validateModelRoles(raw, "f.json");
+			} catch (e) {
+				return (e as Error).message;
+			}
+			return "";
+		};
+		// zero-width marks and bidi controls are invisible in every review surface but
+		// still reach the system prompt verbatim, so the format class joins the rejected
+		// set; an ASCII-only code-point check lets every one of them through
+		for (const bad of ["\u200b", "\u200c", "\u200d", "\u200e", "\u200f", "\u2060", "\ufeff", "\u061c"]) {
+			expect(msg((raw) => (raw.roles.lead.description = `x${bad}y`)), JSON.stringify(bad)).toMatch(/lead.*description/i);
+		}
+		// the boundary itself is fine
+		expect(msg((raw) => (raw.roles.lead.description = "clean words"))).toBe("");
+	});
+
+	it("unknown keys in a role or an alternative are rejected", () => {
+		const roleKey = baseFile();
+		roleKey.roles.lead.extra = 1;
+		expect(() => lib.validateModelRoles(roleKey, "f.json")).toThrow(/extra/);
+		const altKey = baseFile();
+		altKey.roles.lead.alternatives = [{ model: "iqRouter/grunt", thinking: "high", levels: ["high"] }];
+		expect(() => lib.validateModelRoles(altKey, "f.json")).toThrow(/levels/);
+	});
+
+	it("alternatives obey the provider, duplicate-id and claude-bridge rules", () => {
+		const sameProvider = baseFile();
+		sameProvider.roles.implementation.alternatives = [{ model: "openrouter/other", thinking: "low" }];
+		expect(() => lib.validateModelRoles(sameProvider, "f.json")).toThrow(/provider/i);
+		const duplicate = baseFile();
+		duplicate.roles.review.alternatives = [
 			{ model: "iqRouter/grunt", thinking: "high" },
 			{ model: "iqRouter/grunt", thinking: "low" },
 		];
-		expect(msg(duplicate)).toMatch(/roles\.lead.*\[1\].*(twice|duplicate)/);
-
-		const noBridge = arrayFile();
-		noBridge.roles.review = { model: "openrouter/x", thinking: "low", fallback: [{ model: "iqRouter/a", thinking: "low" }, { model: "zai/b", thinking: "low" }] };
-		expect(msg(noBridge)).toMatch(/claude-bridge/);
-
-		// a bridge id at any position satisfies the rule; no role name is exempt from it
-		const lateBridge = arrayFile();
-		lateBridge.roles.review = { model: "openrouter/x", thinking: "low", fallback: [{ model: "iqRouter/a", thinking: "low" }, { model: "claude-bridge/c", thinking: "low" }] };
-		expect(msg(lateBridge)).toBe("");
-		const extraNoBridge = arrayFile();
-		extraNoBridge.roles.writer = [{ model: "zai/a", thinking: "low" }, { model: "iqRouter/b", thinking: "low" }];
-		expect(msg(extraNoBridge)).toMatch(/roles\.writer.*claude-bridge/);
+		expect(() => lib.validateModelRoles(duplicate, "f.json")).toThrow(/twice|duplicate/i);
+		const noBridge = baseFile();
+		noBridge.roles.implementation = {
+			description: "Writes the code.",
+			model: "openrouter/z-ai/glm-5.3",
+			thinking: "medium",
+			alternatives: [{ model: "iqRouter/grunt", thinking: "low" }],
+		};
+		expect(() => lib.validateModelRoles(noBridge, "f.json")).toThrow(/claude-bridge/);
+		// a bridge id at any position satisfies the rule
+		expect(() => lib.validateModelRoles(baseFile(), "f.json")).not.toThrow();
 	});
 
-	it("the legacy object role and object fallback stay valid", () => {
-		const roles = validateModelRoles(baseFile(), "f.json");
-		expect(roleChain(roles, "lead")).toEqual(["claude-bridge/claude-opus-5-5:medium", "iqRouter/grunt:high"]);
+	it("roleRef resolves the default, alternative n, and thinking overrides within the allowed levels", () => {
+		const roles = lib.validateModelRoles(arrayFile(), "f.json");
+		expect(lib.roleRef(roles, "implementation")).toBe("openrouter/z-ai/glm-5.3:medium");
+		expect(lib.roleRef(roles, "implementation", { fallback: true })).toBe("claude-bridge/claude-sonnet-5-5:medium");
+		expect(lib.roleRef(roles, "implementation", { fallback: 1 })).toBe("claude-bridge/claude-sonnet-5-5:medium");
+		expect(lib.roleRef(roles, "implementation", { fallback: 2 })).toBe("iqRouter/grunt:low");
+		expect(lib.roleRef(roles, "lead", { thinking: "high" })).toBe("claude-bridge/claude-opus-5-5:high");
+		expect(lib.roleRef(roles, "research", { thinking: "medium" })).toBe("zai/glm-5.3-flash:medium");
+		expect(() => lib.roleRef(roles, "implementation", { fallback: 3 })).toThrow("implementation: no fallback 3");
+		expect(() => lib.roleRef(roles, "implementation", { fallback: 0 })).toThrow(/no fallback/);
+		// the legacy single-object alias is still one alternative
+		expect(lib.roleRef(roles, "lead", { fallback: true })).toBe("iqRouter/grunt:high");
+		expect(() => lib.roleRef(roles, "lead", { fallback: 2 })).toThrow("lead: no fallback 2");
+		// a level outside the selected option's list is refused with the allowed ones
+		expect(() => lib.roleRef(roles, "implementation", { fallback: 2, thinking: "max" })).toThrow(
+			"implementation: thinking max is not allowed for iqRouter/grunt; allowed: low",
+		);
+		expect(() => lib.roleRef(roles, "lead", { thinking: "low" })).toThrow(
+			"lead: thinking low is not allowed for claude-bridge/claude-opus-5-5; allowed: medium, high",
+		);
+		expect(() => lib.roleRef(roles, "implementation", { thinking: "high" })).toThrow(
+			"implementation: thinking high is not allowed for openrouter/z-ai/glm-5.3; allowed: medium",
+		);
+	});
+
+	it("roleRef refuses a role that is only an inherited property name", () => {
+		const roles = lib.validateModelRoles(baseFile(), "f.json");
+		// "constructor" passes the role-name pattern; a prototype lookup must not resolve it
+		expect(() => lib.roleRef(roles, "constructor")).toThrow(/constructor/);
+	});
+
+	it("roleChain lists each option at its default level and allowedModels every id once", () => {
+		const roles = lib.validateModelRoles(arrayFile(), "f.json");
+		expect(lib.roleChain(roles, "implementation")).toEqual([
+			"openrouter/z-ai/glm-5.3:medium",
+			"claude-bridge/claude-sonnet-5-5:medium",
+			"iqRouter/grunt:low",
+		]);
+		expect(lib.roleChain(roles, "lead")).toEqual(["claude-bridge/claude-opus-5-5:medium", "iqRouter/grunt:high"]);
+		expect(lib.roleChain(roles, "review")).toEqual([
+			"claude-bridge/claude-opus-5-5:medium",
+			"zai/glm-5.3:high",
+			"iqRouter/grunt:high",
+		]);
+		expect(lib.allowedModels(roles)).toEqual([
+			"claude-bridge/claude-opus-5-5",
+			"iqRouter/grunt",
+			"zai/glm-5.3",
+			"openrouter/z-ai/glm-5.3",
+			"claude-bridge/claude-sonnet-5-5",
+			"zai/glm-5.3-flash",
+			"claude-bridge/claude-haiku-5-5",
+		]);
+	});
+
+	it("validator names the key and index for each broken shape", () => {
+		const file = "model-roles.json";
+		const msg = (raw: unknown): string => {
+			try {
+				lib.validateModelRoles(raw, file);
+			} catch (e) {
+				return (e as Error).message;
+			}
+			return "";
+		};
+		expect(msg(arrayFile())).toBe("");
+
+		const emptyAlias = arrayFile();
+		emptyAlias.roles.lead.fallback = [];
+		expect(msg(emptyAlias)).toMatch(/roles\.lead.*fallback.*non-empty/);
+
+		const badAltModel = arrayFile();
+		badAltModel.roles.implementation.alternatives[1].model = "no-slash";
+		expect(msg(badAltModel)).toMatch(/roles\.implementation.*alternatives.*\[1\].*model/);
+
+		const badAltLevel = arrayFile();
+		badAltLevel.roles.implementation.alternatives[0].thinking = "ultra";
+		expect(msg(badAltLevel)).toMatch(/roles\.implementation.*alternatives.*\[0\].*thinking/);
+
+		const notObject = arrayFile();
+		notObject.roles.review.alternatives[1] = "iqRouter/grunt";
+		expect(msg(notObject)).toMatch(/roles\.review.*alternatives.*\[1\].*object/);
+
+		const altUnknownKey = arrayFile();
+		altUnknownKey.roles.review.alternatives[0].extra = 1;
+		expect(msg(altUnknownKey)).toMatch(/roles\.review.*alternatives.*\[0\].*extra/);
+	});
+
+	it("a role without alternatives loads with an empty list", () => {
 		const single = baseFile();
-		single.roles.review = { model: "claude-bridge/claude-opus-5-5", thinking: "medium" };
-		const singleRoles = validateModelRoles(single, "f.json");
-		expect(singleRoles.roles.review.fallbacks).toEqual([]);
-		expect(() => roleRef(singleRoles, "review", { fallback: true })).toThrow("review: no fallback");
+		single.roles.review = { description: "Reviews the diff.", model: "claude-bridge/claude-opus-5-5", thinking: "medium" };
+		const singleRoles = lib.validateModelRoles(single, "f.json");
+		expect(singleRoles.roles.review.alternatives).toEqual([]);
+		expect(singleRoles.roles.review.levels).toEqual(["medium"]);
+		expect(() => lib.roleRef(singleRoles, "review", { fallback: true })).toThrow("review: no fallback");
 	});
 
 	it("validateModelRoles rejects each broken shape and accepts the same shape with one field fixed", () => {
 		const file = "model-roles.json";
 		const rejects = (raw: unknown) => {
-			expect(() => validateModelRoles(raw, file)).toThrow(/^model-roles\.json:/);
+			expect(() => lib.validateModelRoles(raw, file)).toThrow(/^model-roles\.json:/);
 		};
 		const accepts = (raw: unknown) => {
-			expect(() => validateModelRoles(raw, file)).not.toThrow();
+			expect(() => lib.validateModelRoles(raw, file)).not.toThrow();
 		};
 
 		// unknown top-level key — fixed by removing it
-		let raw: Record<string, unknown> = { ...baseFile(), extra: 1 };
+		const raw: Record<string, unknown> = { ...baseFile(), extra: 1 };
 		rejects(raw);
 		delete raw.extra;
 		accepts(raw);
@@ -275,57 +491,57 @@ describe("model-roles", () => {
 		fixedThinking.roles.implementation.thinking = "high";
 		accepts(fixedThinking);
 
-		// fallback on the role's own provider — fixed by a claude-bridge/ fallback from another provider
+		// an alternative on the role's own provider dies with the provider, not after it
 		const sameProvider = baseFile();
-		sameProvider.roles.implementation.fallback = { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low" };
+		sameProvider.roles.implementation.alternatives = [{ model: "openrouter/z-ai/glm-5.3-flash", thinking: "low" }];
 		rejects(sameProvider);
 		const otherProvider = baseFile();
-		otherProvider.roles.implementation.fallback = { model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" };
+		otherProvider.roles.implementation.alternatives = [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }];
 		accepts(otherProvider);
 
 		// iqRouter is the universal retry, not a Claude Code model: without a
-		// claude-bridge/ model or fallback the rule fires, and the error names it
+		// claude-bridge/ model or alternative the rule fires, and the error names it
 		const fallbackOnly = baseFile();
-		fallbackOnly.roles.implementation.fallback = { model: "iqRouter/grunt", thinking: "high" };
+		fallbackOnly.roles.implementation.alternatives = [{ model: "iqRouter/grunt", thinking: "high" }];
 		rejects(fallbackOnly);
-		expect(() => validateModelRoles(fallbackOnly, file)).toThrow(/claude-bridge/);
+		expect(() => lib.validateModelRoles(fallbackOnly, file)).toThrow(/claude-bridge/);
 
-		// a role without any claude-bridge/ id — fixed by a claude-bridge fallback
+		// a role without any claude-bridge/ id — fixed by a claude-bridge alternative
 		const noBridge = baseFile();
-		noBridge.roles.review = { model: "openrouter/x", thinking: "low", fallback: { model: "openrouter/y", thinking: "low" } };
+		noBridge.roles.review = { description: "Reviews the diff.", model: "openrouter/x", thinking: "low", alternatives: [{ model: "openrouter/y", thinking: "low" }] };
 		rejects(noBridge);
 		const withBridge = baseFile();
-		withBridge.roles.review = { model: "openrouter/x", thinking: "low", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" } };
+		withBridge.roles.review = { description: "Reviews the diff.", model: "openrouter/x", thinking: "low", alternatives: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }] };
 		accepts(withBridge);
 
 		// an extra role name is data: valid when the file defines it and it holds a bridge id
 		const extra = baseFile();
-		extra.roles.writer = { model: "claude-bridge/claude-sonnet-5-5", thinking: "low" };
+		extra.roles.writer = { description: "Writes prose.", model: "claude-bridge/claude-sonnet-5-5", thinking: "low" };
 		accepts(extra);
 	});
 
 	it("accepts any role name of the documented form and refuses every other name", () => {
 		const withRole = (name: string) => {
 			const raw = baseFile();
-			raw.roles[name] = { model: "claude-bridge/claude-sonnet-5-5", thinking: "low" };
+			raw.roles[name] = { description: "Writes prose.", model: "claude-bridge/claude-sonnet-5-5", thinking: "low" };
 			return raw;
 		};
 		for (const good of ["writer", "a", "x-1", "copy-edit", `a${"b".repeat(31)}`]) {
-			expect(ROLE_NAME_PATTERN.test(good), good).toBe(true);
-			expect(() => validateModelRoles(withRole(good), "f.json"), good).not.toThrow();
+			expect(lib.ROLE_NAME_PATTERN.test(good), good).toBe(true);
+			expect(() => lib.validateModelRoles(withRole(good), "f.json"), good).not.toThrow();
 		}
 		for (const bad of ["Writer", "a b", "-x", "1a", "a;b", "$(id)", "a_b", "", `a${"b".repeat(32)}`]) {
-			expect(ROLE_NAME_PATTERN.test(bad), bad).toBe(false);
-			expect(() => validateModelRoles(withRole(bad), "f.json"), bad).toThrow(/^f\.json: .*role/);
+			expect(lib.ROLE_NAME_PATTERN.test(bad), bad).toBe(false);
+			expect(() => lib.validateModelRoles(withRole(bad), "f.json"), bad).toThrow(/^f\.json: .*role/);
 		}
 	});
 
 	it("roleNames lists the core roles in canonical order, then extra roles sorted", () => {
 		const raw = baseFile();
-		raw.roles.zeta = { model: "claude-bridge/claude-sonnet-5-5", thinking: "low" };
-		raw.roles.alpha = { model: "claude-bridge/claude-sonnet-5-5", thinking: "low" };
-		raw.roles.orchestrator = { model: "claude-bridge/claude-opus-5-5", thinking: "high" };
-		expect(roleNames(validateModelRoles(raw, "f.json"))).toEqual([
+		raw.roles.zeta = { description: "Z.", model: "claude-bridge/claude-sonnet-5-5", thinking: "low" };
+		raw.roles.alpha = { description: "A.", model: "claude-bridge/claude-sonnet-5-5", thinking: "low" };
+		raw.roles.orchestrator = { description: "Plans.", model: "claude-bridge/claude-opus-5-5", thinking: "high" };
+		expect(lib.roleNames(lib.validateModelRoles(raw, "f.json"))).toEqual([
 			"orchestrator",
 			"lead",
 			"review",
@@ -340,13 +556,13 @@ describe("model-roles", () => {
 		const dir = tmpDir();
 
 		const missing = path.join(dir, "missing.json");
-		expect(() => loadModelRoles(missing)).toThrow(/not found or unreadable/);
+		expect(() => lib.loadModelRoles(missing)).toThrow(/not found or unreadable/);
 
 		const broken = path.join(dir, "broken.json");
 		fs.writeFileSync(broken, "{ not json");
 		let caught: unknown;
 		try {
-			loadModelRoles(broken);
+			lib.loadModelRoles(broken);
 		} catch (err) {
 			caught = err;
 		}
@@ -361,14 +577,58 @@ describe("model-roles", () => {
 		const previous = process.env.PI_CODING_AGENT_DIR;
 		try {
 			process.env.PI_CODING_AGENT_DIR = envDir;
-			expect(defaultModelRolesPath()).toBe(path.join(envDir, "model-roles.json"));
-			expect(defaultModelRolesPath(explicitDir)).toBe(path.join(explicitDir, "model-roles.json"));
+			expect(lib.defaultModelRolesPath()).toBe(path.join(envDir, "model-roles.json"));
+			expect(lib.defaultModelRolesPath(explicitDir)).toBe(path.join(explicitDir, "model-roles.json"));
 		} finally {
 			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = previous;
 		}
 	});
 
+	it("allowedLevels returns the union of levels any role allows for a model id, in canonical order", () => {
+		const roles = lib.loadModelRoles(PROJECT);
+		expect(lib.allowedLevels(roles, "zai/glm-5.3")).toEqual(["medium", "high"]);
+		expect(lib.allowedLevels(roles, "zai/glm-5.4")).toEqual(["medium", "high"]);
+		expect(lib.allowedLevels(roles, "claude-bridge/claude-opus-5-5")).toEqual(["medium", "high"]);
+		expect(lib.allowedLevels(roles, "claude-bridge/claude-sonnet-5-5")).toEqual(["medium"]);
+		expect(lib.allowedLevels(roles, "nope/nope")).toEqual([]);
+	});
+
+	it("allowedLevels unions across roles in canonical level order, not file order", () => {
+		const raw = baseFile();
+		raw.roles.lead.alternatives = [{ model: "zai/glm-5.3-flash", thinking: "max" }];
+		const roles = lib.validateModelRoles(raw, "f.json");
+		// research allows low|medium on the same id, lead's alternative pins max
+		expect(lib.allowedLevels(roles, "zai/glm-5.3-flash")).toEqual(["low", "medium", "max"]);
+	});
+
+	it("describeRoles lists every role in roleNames order with description, default, levels and alternatives", () => {
+		const described = lib.describeRoles(lib.loadModelRoles(PROJECT));
+		expect(described.map((d) => d.role)).toEqual([
+			"orchestrator",
+			"lead",
+			"review",
+			"implementation",
+			"research",
+		]);
+		const lead = described.find((d) => d.role === "lead")!;
+		expect(lead.description).toBe(LEAD_DESCRIPTION);
+		expect(lead.model).toBe("claude-bridge/claude-opus-5-5");
+		expect(lead.thinking).toBe("medium");
+		expect(lead.levels).toEqual(["medium", "high"]);
+		expect(lead.alternatives.map((a) => [a.model, a.thinking, a.levels])).toEqual([
+			["zai/glm-5.4", "medium", ["medium", "high"]],
+			["zai/glm-5.3", "high", ["high"]],
+			["iqRouter/grunt", "high", ["high"]],
+		]);
+		const orchestrator = described.find((d) => d.role === "orchestrator")!;
+		expect(orchestrator.description).toBe(ORCHESTRATOR_DESCRIPTION);
+		expect(orchestrator.levels).toEqual(["medium"]);
+		expect(orchestrator.alternatives).toEqual([]);
+	});
+});
+
+describe("model-role command", () => {
 	it("model-role --fallback, --fallback <n>, --chain and flag order", () => {
 		const env = cliEnv();
 		const file = path.join(tmpDir(), "roles.json");
@@ -388,28 +648,35 @@ describe("model-roles", () => {
 		// optional numeric value: a following flag or role is not its value
 		const jsonAfter = run("research", "--fallback", "--json");
 		expect(jsonAfter.status).toBe(0);
-		expect(JSON.parse(jsonAfter.stdout)).toEqual({ model: "claude-bridge/claude-haiku-5-5", thinking: "low" });
+		expect(JSON.parse(jsonAfter.stdout)).toEqual({ model: "claude-bridge/claude-haiku-5-5", thinking: "low", levels: ["low", "medium"] });
 		const roleAfter = run("--fallback", "research");
 		expect(roleAfter.status).toBe(0);
 		expect(roleAfter.stdout).toBe("claude-bridge/claude-haiku-5-5:low\n");
-		const overridden = run("implementation", "--fallback", "2", "--thinking", "high");
-		expect(overridden.stdout).toBe("iqRouter/grunt:high\n");
+		const overridden = run("lead", "--thinking", "high");
+		expect(overridden.status).toBe(0);
+		expect(overridden.stdout).toBe("claude-bridge/claude-opus-5-5:high\n");
+		const refused = run("lead", "--thinking", "low");
+		expect(refused.status).toBe(1);
+		expect(refused.stderr).toMatch(/lead: thinking low is not allowed for claude-bridge\/claude-opus-5-5; allowed: medium, high/);
 
 		const chain = run("implementation", "--chain");
 		expect(chain.status).toBe(0);
 		expect(chain.stdout).toBe("openrouter/z-ai/glm-5.3:medium\nclaude-bridge/claude-sonnet-5-5:medium\niqRouter/grunt:low\n");
-		const chainJson = run("writer", "--chain", "--json");
+		const chainJson = run("review", "--chain", "--json");
 		expect(JSON.parse(chainJson.stdout)).toEqual([
-			{ model: "openrouter/z-ai/glm-5.3", thinking: "medium" },
-			{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" },
-			{ model: "iqRouter/grunt", thinking: "medium" },
+			{ model: "claude-bridge/claude-opus-5-5", thinking: "medium", levels: ["medium", "high"] },
+			{ model: "zai/glm-5.3", thinking: "high", levels: ["high"] },
+			{ model: "iqRouter/grunt", thinking: "high", levels: ["high"] },
 		]);
-		expect(run("implementation", "--chain", "--thinking", "max").stdout.split("\n")[0]).toBe("openrouter/z-ai/glm-5.3:max");
+		expect(run("lead", "--chain", "--thinking", "high").stdout).toBe("claude-bridge/claude-opus-5-5:high\niqRouter/grunt:high\n");
+		const chainRefused = run("lead", "--chain", "--thinking", "low");
+		expect(chainRefused.status).toBe(1);
+		expect(chainRefused.stderr).toMatch(/thinking low is not allowed for/);
 		expect(run("nope", "--chain").status).toBe(2);
 		expect(run("research", "--fallback", "--chain").status).toBe(1);
 	});
 
-	it("model-role command prints one line per role and fails closed on bad input", () => {
+	it("model-role prints the resolved line and fails closed on bad input", () => {
 		// The --file path is the only input: the command must not read any global config.
 		const env = cliEnv();
 		const run = (...args: string[]) =>
@@ -417,16 +684,15 @@ describe("model-roles", () => {
 
 		const plain = run("--file", PROJECT, "implementation");
 		expect(plain.status).toBe(0);
-		const impl = loadModelRoles(PROJECT).roles.implementation;
-		expect(plain.stdout).toBe(`${impl.model}:${impl.thinking}\n`);
+		expect(plain.stdout).toBe("zai/glm-5.3:medium\n");
 
 		const json = run("--file", PROJECT, "implementation", "--json");
 		expect(json.status).toBe(0);
-		expect(JSON.parse(json.stdout)).toEqual({ model: impl.model, thinking: impl.thinking });
+		expect(JSON.parse(json.stdout)).toEqual({ model: "zai/glm-5.3", thinking: "medium", levels: ["medium"] });
 
 		const override = run("--file", PROJECT, "research", "--thinking", "medium");
 		expect(override.status).toBe(0);
-		expect(override.stdout).toBe(`${loadModelRoles(PROJECT).roles.research.model}:medium\n`);
+		expect(override.stdout).toBe("zai/glm-5.3-flash:medium\n");
 
 		const unknown = run("--file", PROJECT, "nope");
 		expect(unknown.status).toBe(2);
@@ -446,7 +712,7 @@ describe("model-roles", () => {
 		const r = spawnSync("bash", [BIN, "--", "orchestrator", "--file", file], { encoding: "utf8", env });
 		expect(r.status).toBe(2);
 		const listed = r.stderr.match(/available: (.*)/)?.[1]?.split(", ").map((n) => n.trim()).sort();
-		expect(listed).toEqual([...REQUIRED_ROLES, "writer"].sort());
+		expect(listed).toEqual([...REQUIRED_ROLES].sort());
 	});
 
 	it("model-role accepts a leading -- before the role, as every pointer calls it", () => {
@@ -457,18 +723,122 @@ describe("model-roles", () => {
 
 		const dashed = run("--", "implementation", "--file", PROJECT);
 		expect(dashed.status).toBe(0);
-		const impl = loadModelRoles(PROJECT).roles.implementation;
-		expect(dashed.stdout).toBe(`${impl.model}:${impl.thinking}\n`);
+		expect(dashed.stdout).toBe("zai/glm-5.3:medium\n");
 
 		const dashedOverride = run("--", "research", "--thinking", "medium", "--file", PROJECT);
 		expect(dashedOverride.status).toBe(0);
-		expect(dashedOverride.stdout).toBe(`${loadModelRoles(PROJECT).roles.research.model}:medium\n`);
+		expect(dashedOverride.stdout).toBe("zai/glm-5.3-flash:medium\n");
+	});
+});
+
+describe("model-role against the committed roles file", () => {
+	// A fresh HOME per invocation keeps the synced global copy out of every run.
+	const run = (...args: string[]) =>
+		spawnSync("bash", [BIN, ...args, "--file", PROJECT], { encoding: "utf8", env: cliEnv() });
+
+	it("--fallback <n> selects alternative n, and --thinking stays within the selected option's levels", () => {
+		expect(run("--", "lead", "--fallback", "1").stdout).toBe("zai/glm-5.4:medium\n");
+		expect(run("--", "lead", "--fallback", "1", "--thinking", "high").stdout).toBe("zai/glm-5.4:high\n");
+		expect(run("--", "lead", "--fallback", "2").stdout).toBe("zai/glm-5.3:high\n");
+		expect(run("--", "lead", "--fallback", "3").stdout).toBe("iqRouter/grunt:high\n");
+		expect(run("--", "lead").stdout).toBe("claude-bridge/claude-opus-5-5:medium\n");
+	});
+
+	it("refuses a --thinking the chosen option does not allow, naming the allowed levels", () => {
+		const pinned = run("--", "review", "--fallback", "1", "--thinking", "medium");
+		expect(pinned.status).toBe(1);
+		expect(pinned.stderr).toMatch(/review: thinking medium is not allowed for zai\/glm-5\.3; allowed: high/);
+		const outside = run("--", "lead", "--thinking", "low");
+		expect(outside.status).toBe(1);
+		expect(outside.stderr).toMatch(/lead: thinking low is not allowed for claude-bridge\/claude-opus-5-5; allowed: medium, high/);
+		const chain = run("--", "lead", "--chain", "--thinking", "low");
+		expect(chain.status).toBe(1);
+		expect(chain.stderr).toMatch(/thinking low is not allowed for/);
+	});
+
+	it("refuses a --thinking outside a fixed role's single level", () => {
+		const fixed = run("--", "orchestrator", "--thinking", "high");
+		expect(fixed.status).toBe(1);
+		expect(fixed.stderr).toMatch(/orchestrator: thinking high is not allowed for claude-bridge\/claude-fable-5-2; allowed: medium/);
+	});
+
+	it("--json prints model, thinking and levels; --chain --json one object per option", () => {
+		const single = run("--", "lead", "--json");
+		expect(single.status).toBe(0);
+		expect(JSON.parse(single.stdout)).toEqual({ model: "claude-bridge/claude-opus-5-5", thinking: "medium", levels: ["medium", "high"] });
+		const chain = run("--", "lead", "--chain", "--json");
+		expect(chain.status).toBe(0);
+		expect(JSON.parse(chain.stdout)).toEqual([
+			{ model: "claude-bridge/claude-opus-5-5", thinking: "medium", levels: ["medium", "high"] },
+			{ model: "zai/glm-5.4", thinking: "medium", levels: ["medium", "high"] },
+			{ model: "zai/glm-5.3", thinking: "high", levels: ["high"] },
+			{ model: "iqRouter/grunt", thinking: "high", levels: ["high"] },
+		]);
+	});
+
+	it("--describe prints every role with its description, default and numbered alternatives", () => {
+		const text = run("--", "--describe");
+		expect(text.status).toBe(0);
+		expect(text.stdout).toContain(
+			[
+				`lead: ${LEAD_DESCRIPTION}`,
+				"  default  claude-bridge/claude-opus-5-5  medium|high",
+				"  alt 1    zai/glm-5.4  medium|high",
+				"  alt 2    zai/glm-5.3  high",
+				"  alt 3    iqRouter/grunt  high",
+			].join("\n"),
+		);
+		expect(text.stdout).toContain(
+			[
+				`orchestrator: ${ORCHESTRATOR_DESCRIPTION}`,
+				"  default  claude-bridge/claude-fable-5-2  medium",
+			].join("\n"),
+		);
+		// a role with no alternatives has no alt lines
+		expect(text.stdout).not.toMatch(/claude-fable-5-2  medium\n  alt/);
+		expect(text.stdout).toContain("  default  zai/glm-5.3  medium");
+		expect(text.stdout).toContain("  default  zai/glm-5.3-flash  low|medium");
+		expect(text.stdout).toContain("  alt 1    claude-bridge/claude-haiku-5-5  low|medium");
+		// roles appear in the canonical order
+	  const at = ["orchestrator", "lead", "review", "implementation", "research"].map((role) => text.stdout.indexOf(`${role}:`));
+		for (const pos of at) expect(pos).toBeGreaterThanOrEqual(0);
+		expect(at).toEqual([...at].sort((a, b) => a - b));
+	});
+
+	it("--describe --json prints the describeRoles array", () => {
+		const json = run("--", "--describe", "--json");
+		expect(json.status).toBe(0);
+		const described = JSON.parse(json.stdout);
+		expect(Array.isArray(described)).toBe(true);
+		expect(described.map((d: any) => d.role)).toEqual(["orchestrator", "lead", "review", "implementation", "research"]);
+		const lead = described.find((d: any) => d.role === "lead");
+		expect(lead.description).toBe(LEAD_DESCRIPTION);
+		expect(lead.levels).toEqual(["medium", "high"]);
+		expect(lead.alternatives.map((a: any) => a.model)).toEqual(["zai/glm-5.4", "zai/glm-5.3", "iqRouter/grunt"]);
+	});
+
+	it("a role named before --describe prints only that role", () => {
+		const text = run("--", "lead", "--describe");
+		expect(text.status).toBe(0);
+		expect(text.stdout).toContain(`lead: ${LEAD_DESCRIPTION}`);
+		expect(text.stdout).not.toContain("orchestrator:");
+		expect(text.stdout).not.toContain("research:");
+	});
+
+	it("--describe refuses --fallback, --chain and --thinking", () => {
+		for (const args of [["--fallback"], ["--fallback", "1"], ["--chain"], ["--thinking", "high"]]) {
+			const r = run("--", "--describe", ...args);
+			expect(r.status, args.join(" ")).toBe(1);
+		}
+		const withRole = run("--", "lead", "--describe", "--chain");
+		expect(withRole.status).toBe(1);
 	});
 });
 
 describe("drift", () => {
-	it("the roster boots both workers on the implementation role", () => {
-		const roles = loadModelRoles(PROJECT);
+	it("the roster boots both workers on exactly the implementation model:level", () => {
+		const roles = lib.loadModelRoles(PROJECT);
+		const expected = `npm run agent -- --new-session --model ${lib.roleRef(roles, "implementation")}`;
 		const rosterPath = path.resolve(import.meta.dirname, "../.cmux/cmux.json");
 		const roster = (JSON.parse(fs.readFileSync(rosterPath, "utf-8")) as {
 			commands: { workspace: { layout: { children: { pane: { surfaces: { command?: unknown }[] } }[] } } }[];
@@ -480,7 +850,8 @@ describe("drift", () => {
 		);
 		expect(commands).toHaveLength(2);
 		for (const command of commands) {
-			expect(command).toBe(`npm run agent -- --new-session --model ${roleRef(roles, "implementation")}`);
+			// strict: the roster must carry the role's own resolution, not any level the union allows
+			expect(command).toBe(expected);
 		}
 	});
 });
@@ -498,59 +869,101 @@ describe("local roles file", () => {
 		fs.chmodSync(file, mode);
 	}
 
-	/** A personal role as a user might run it: no bridge id, which only a local-only role may do. */
+	/** A personal role as a user might run it: no description, no bridge id, a level list and one alternative. */
+	const localProse = { model: "zai/glm-5.3", thinking: ["low", "medium"], alternatives: [{ model: "iqRouter/grunt", thinking: "medium" }] };
 	const localWriter = [
 		{ model: "zai/glm-5.3", thinking: "medium" },
 		{ model: "iqRouter/grunt", thinking: "medium" },
 	];
-	const localImplementation = { model: "zai/glm-5.3", thinking: "high", fallback: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "high" }] };
+	const localImplementation = { model: "zai/glm-5.3", thinking: "high", alternatives: [{ model: "claude-bridge/claude-sonnet-5-5" }] };
 
 	it("defaultLocalRolesPath honours PI_MODEL_ROLES_LOCAL and treats a blank value as unset", () => {
 		process.env.PI_MODEL_ROLES_LOCAL = "/some/where/roles.json";
-		expect(defaultLocalRolesPath()).toBe("/some/where/roles.json");
+		expect(lib.defaultLocalRolesPath()).toBe("/some/where/roles.json");
 		process.env.PI_MODEL_ROLES_LOCAL = "  ";
-		expect(defaultLocalRolesPath()).toBe(path.join(os.homedir(), ".config", "pi", "model-roles.local.json"));
+		expect(lib.defaultLocalRolesPath()).toBe(path.join(os.homedir(), ".config", "pi", "model-roles.local.json"));
 		delete process.env.PI_MODEL_ROLES_LOCAL;
-		expect(defaultLocalRolesPath()).toBe(path.join(os.homedir(), ".config", "pi", "model-roles.local.json"));
+		expect(lib.defaultLocalRolesPath()).toBe(path.join(os.homedir(), ".config", "pi", "model-roles.local.json"));
 	});
 
 	it("without a local file the result equals the shared file and the required roles resolve", () => {
 		const { shared, local } = layout();
-		const merged = loadModelRoles(shared, local);
-		expect(merged).toEqual(validateModelRoles(baseFile(), shared));
-		for (const role of REQUIRED_ROLES) expect(roleRef(merged, role)).toBe(roleChain(merged, role)[0]);
+		const merged = lib.loadModelRoles(shared, local);
+		expect(merged).toEqual(lib.validateModelRoles(baseFile(), shared));
+		for (const role of REQUIRED_ROLES) expect(lib.roleRef(merged, role)).toBe(lib.roleChain(merged, role)[0]);
 		// the default local path is the env override, which points at nothing here
-		expect(loadModelRoles(shared)).toEqual(merged);
+		expect(lib.loadModelRoles(shared)).toEqual(merged);
 	});
 
-	it("merges per role, local wins, and a local-only role needs no bridge id", () => {
+	it("merges per role, local wins, and a local-only role needs no description or bridge id", () => {
 		const { shared, local } = layout();
-		writeLocal(local, { roles: { prose: localWriter, implementation: localImplementation } });
-		const merged = loadModelRoles(shared, local);
-		expect(roleChain(merged, "prose")).toEqual(["zai/glm-5.3:medium", "iqRouter/grunt:medium"]);
-		expect(roleChain(merged, "implementation")).toEqual(["zai/glm-5.3:high", "claude-bridge/claude-sonnet-5-5:high"]);
+		writeLocal(local, { roles: { prose: localProse, implementation: localImplementation } });
+		const merged = lib.loadModelRoles(shared, local);
+		expect(lib.roleChain(merged, "prose")).toEqual(["zai/glm-5.3:low", "iqRouter/grunt:medium"]);
+		expect(lib.roleChain(merged, "implementation")).toEqual(["zai/glm-5.3:high", "claude-bridge/claude-sonnet-5-5:high"]);
 		// untouched roles keep the shared value
-		expect(merged.roles.lead).toEqual(validateModelRoles(baseFile(), shared).roles.lead);
-		expect(roleNames(merged)).toEqual(["lead", "review", "implementation", "research", "prose"]);
-		expect(allowedModels(merged)).toEqual(expect.arrayContaining(["zai/glm-5.3", "iqRouter/grunt"]));
+		expect(merged.roles.lead).toEqual(lib.validateModelRoles(baseFile(), shared).roles.lead);
+		expect(lib.roleNames(merged)).toEqual(["lead", "review", "implementation", "research", "prose"]);
+		expect(lib.allowedModels(merged)).toEqual(expect.arrayContaining(["zai/glm-5.3", "iqRouter/grunt"]));
 		// the shared implementation primary is replaced, not kept beside the local one
-		expect(allowedModels(merged)).not.toContain("openrouter/z-ai/glm-5.3");
+		expect(lib.allowedModels(merged)).not.toContain("openrouter/z-ai/glm-5.3");
+		// the level list governs overrides on the local role too
+		expect(() => lib.roleRef(merged, "prose", { thinking: "high" })).toThrow(
+			/prose: thinking high is not allowed for zai\/glm-5\.3; allowed: low, medium/,
+		);
+	});
+
+	it("a bare-array local role is primary plus alternatives, each entry at a fixed level", () => {
+		const { shared, local } = layout();
+		writeLocal(local, {
+			roles: {
+				writer: [
+					{ model: "zai/glm-5.3", thinking: "medium" },
+					{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" },
+					{ model: "iqRouter/grunt", thinking: "medium" },
+				],
+			},
+		});
+		const merged = lib.loadModelRoles(shared, local);
+		expect(lib.roleChain(merged, "writer")).toEqual([
+			"zai/glm-5.3:medium",
+			"claude-bridge/claude-sonnet-5-5:medium",
+			"iqRouter/grunt:medium",
+		]);
+		expect(merged.roles.writer.thinking).toBe("medium");
+		expect(merged.roles.writer.levels).toEqual(["medium"]);
+		expect(merged.roles.writer.alternatives.map((a) => a.model)).toEqual(["claude-bridge/claude-sonnet-5-5", "iqRouter/grunt"]);
+		expect(() => lib.roleRef(merged, "writer", { fallback: 3 })).toThrow("writer: no fallback 3");
+		// every entry is fixed: no other level may be requested
+		expect(() => lib.roleRef(merged, "writer", { thinking: "high" })).toThrow(/not allowed/);
+
+		// an unknown key inside an array entry is named with its index
+		const { shared: shared2, local: local2 } = layout();
+		writeLocal(local2, {
+			roles: {
+				writer: [
+					{ model: "zai/glm-5.3", thinking: "medium" },
+					{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium", fallback: [] as Alt[] },
+				],
+			},
+		});
+		expect(() => lib.loadModelRoles(shared2, local2)).toThrow(/writer.*\[1\].*fallback/);
 	});
 
 	it("keeps the bridge rule on a shared role the local file replaces", () => {
 		const { shared, local } = layout();
-		writeLocal(local, { roles: { review: { model: "zai/glm-5.3", thinking: "high", fallback: { model: "iqRouter/grunt", thinking: "high" } } } });
-		expect(() => loadModelRoles(shared, local)).toThrow(/review.*claude-bridge/);
+		writeLocal(local, { roles: { review: { model: "zai/glm-5.3", thinking: "high", alternatives: [{ model: "iqRouter/grunt", thinking: "high" }] } } });
+		expect(() => lib.loadModelRoles(shared, local)).toThrow(/review.*claude-bridge/);
 		// the same chain under a name the shared file lacks is the user's business
-		writeLocal(local, { roles: { reviewer: { model: "zai/glm-5.3", thinking: "high", fallback: { model: "iqRouter/grunt", thinking: "high" } } } });
-		expect(() => loadModelRoles(shared, local)).not.toThrow();
+		writeLocal(local, { roles: { reviewer: { model: "zai/glm-5.3", thinking: "high", alternatives: [{ model: "iqRouter/grunt", thinking: "high" }] } } });
+		expect(() => lib.loadModelRoles(shared, local)).not.toThrow();
 	});
 
 	it("checks the shared file's own extra roles for a bridge id too", () => {
 		const raw = baseFile();
 		raw.roles.writer = localWriter;
 		const { shared, local } = layout(raw);
-		expect(() => loadModelRoles(shared, local)).toThrow(/writer.*claude-bridge/);
+		expect(() => lib.loadModelRoles(shared, local)).toThrow(/writer.*claude-bridge/);
 	});
 
 	it("fails closed on each broken shape of the local file, naming the file and the reason", () => {
@@ -574,7 +987,7 @@ describe("local roles file", () => {
 			make(local);
 			let message = "";
 			try {
-				loadModelRoles(shared, local);
+				lib.loadModelRoles(shared, local);
 			} catch (error) {
 				message = (error as Error).message;
 			}
@@ -595,7 +1008,7 @@ describe("local roles file", () => {
 			String(p) === local ? targetStat : (realLstat as (...args: unknown[]) => fs.Stats)(p, ...rest)) as typeof fs.lstatSync);
 		let message = "";
 		try {
-			loadModelRoles(shared, local);
+			lib.loadModelRoles(shared, local);
 		} catch (error) {
 			message = (error as Error).message;
 		}
@@ -608,18 +1021,18 @@ describe("local roles file", () => {
 		writeLocal(local, { roles: { prose: localWriter } });
 		const realUid = process.getuid?.() ?? 0;
 		vi.spyOn(process, "getuid").mockReturnValue(realUid + 1);
-		expect(() => loadModelRoles(shared, local)).toThrow(new RegExp(`${local.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}.*(uid|owned)`));
+		expect(() => lib.loadModelRoles(shared, local)).toThrow(new RegExp(`${local.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}.*(uid|owned)`));
 	});
 
 	it("model-role resolves local roles through PI_MODEL_ROLES_LOCAL and fails closed on a broken local file", () => {
 		const { shared, local } = layout();
-		writeLocal(local, { roles: { prose: localWriter, implementation: localImplementation } });
+		writeLocal(local, { roles: { prose: localProse, implementation: localImplementation } });
 		const env = { ...cliEnv(), PI_MODEL_ROLES_LOCAL: local };
 		const run = (...args: string[]) => spawnSync("bash", [BIN, "--", ...args, "--file", shared], { encoding: "utf8", env });
 
-		const writer = run("prose");
-		expect(writer.status).toBe(0);
-		expect(writer.stdout).toBe("zai/glm-5.3:medium\n");
+		const prose = run("prose");
+		expect(prose.status).toBe(0);
+		expect(prose.stdout).toBe("zai/glm-5.3:low\n");
 		const impl = run("implementation");
 		expect(impl.status).toBe(0);
 		expect(impl.stdout).toBe("zai/glm-5.3:high\n");
@@ -628,6 +1041,15 @@ describe("local roles file", () => {
 		const broken = run("implementation");
 		expect(broken.status).toBe(1);
 		expect(broken.stderr).toContain(local);
+	});
+
+	it("model-role --describe prints a local role without a description as a bare name", () => {
+		const { shared, local } = layout();
+		writeLocal(local, { roles: { prose: localProse } });
+		const env = { ...cliEnv(), PI_MODEL_ROLES_LOCAL: local };
+		const r = spawnSync("bash", [BIN, "--", "--describe", "--file", shared], { encoding: "utf8", env });
+		expect(r.status).toBe(0);
+		expect(r.stdout).toMatch(/^prose:$/m);
 	});
 
 	it("model-role refuses a role no file defines with its name and the known roles", () => {

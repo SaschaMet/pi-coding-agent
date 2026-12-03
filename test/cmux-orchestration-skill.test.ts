@@ -240,6 +240,7 @@ describe("cmux-orchestration skill", () => {
         expect(text).toContain("`CMUX_PI_HOOKS_DISABLED=1 CMUX_PI_LEAD=1 pi --no-session --model $WORKER_MODEL`");
         expect(text).toContain("`lead: true`");
         expect(text).toMatch(/modelRole/);
+        expect(text).toMatch(/alternative: n/);
     });
 
     it("keeps the confirm-dispatch rule and the worker signal contract", () => {
@@ -276,9 +277,9 @@ describe("cmux-orchestration skill", () => {
         const { text } = readSkill();
         expect(text).toContain("**Model roles**");
         expect(text).toContain('modelRole: "implementation"');
-        expect(text).toContain("respawn that worker on the role's fallbacks in order");
-        expect(text).toContain("--fallback 2");
-        expect(text).not.toContain("once on the role's fallback");
+        expect(text).toContain("respawn that worker on the role's alternatives in order");
+        expect(text).toContain("alternative: 2");
+        expect(text).not.toContain("once on the role's alternative");
         const fallback = text.split("\n").find((l) => l.startsWith("**Fallback:**")) ?? "";
         expect(fallback).toContain("stop and report");
         expect(fallback).not.toContain("report and ask");

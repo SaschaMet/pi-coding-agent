@@ -26,6 +26,7 @@ import {
 } from "./lib/cmux-orchestrate.ts";
 import { parseProcessTable, type SurfaceKind } from "./lib/cmux-escape.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { allowedLevels, allowedModels, defaultModelRolesPath, loadModelRoles, type ModelRoles, type ThinkingLevel } from "./lib/model-roles.ts";
 
 // One trusted route to the cmux app. Sandboxed bash cannot reach the cmux control
 // socket (the nono session profile denies it), and every verb here runs through
@@ -127,17 +128,57 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         }
     }
 
+    /** The role file loaded in-process, or why it could not be: every model boundary here reads it. */
+    function loadedRoles(): { roles: ModelRoles } | { problem: string } {
+        try {
+            return { roles: loadModelRoles(defaultModelRolesPath()) };
+        } catch (error) {
+            return { problem: `the role file could not be read (${errorMessage(error)})` };
+        }
+    }
+
+    /**
+     * Why a literal model cannot boot, or undefined when it can: the role file is the
+     * boundary of what a pane may run, and it lists a claude pane's bare id under
+     * claude-bridge/. Checked in-process, so a broken file refuses every boot.
+     */
+    function literalModelProblem(params: VerbParams): string | undefined {
+        const asked = `${params.agent === "claude" ? "claude-bridge/" : ""}${params.model}`;
+        const loaded = loadedRoles();
+        if ("problem" in loaded) return `${loaded.problem}; fix it or pass modelRole instead`;
+        const allowed = allowedModels(loaded.roles);
+        if (!allowed.includes(asked)) return `model ${asked} is not in the role file; use one of ${allowed.join(", ")}`;
+        const thinking = params.thinking as string | undefined;
+        if (thinking === undefined) {
+            // a pi pane without a level runs at pi's default, which the file never checks;
+            // claude, codex and gemini carry no thinking field
+            if (params.agent === "pi") return `pass thinking: one of ${allowedLevels(loaded.roles, asked).join(", ")}`;
+            return undefined;
+        }
+        const levels = allowedLevels(loaded.roles, asked);
+        if (!levels.includes(thinking as ThinkingLevel)) {
+            return `thinking ${thinking} is not allowed for ${asked}; allowed: ${levels.join(", ")}`;
+        }
+        return undefined;
+    }
+
     /** Resolves the model (and thinking) for a boot line: caller fields, or modelRole through the human-owned script. Fail closed. */
     async function resolveModel(params: VerbParams): Promise<{ model: string; thinking?: string } | { problem: string }> {
         if (params.model !== undefined) {
+            const problem = literalModelProblem(params);
+            if (problem !== undefined) return { problem };
             return params.thinking !== undefined
                 ? { model: params.model as string, thinking: params.thinking as string }
                 : { model: params.model as string };
         }
         const bin = path.join(getAgentDir(), "bin", "model-role");
+        const args = ["--", params.modelRole as string];
+        if (params.alternative !== undefined) args.push("--fallback", String(params.alternative));
+        if (params.thinking !== undefined) args.push("--thinking", params.thinking as string);
+        args.push("--json");
         let result: ExecResult;
         try {
-            result = await exec(bin, ["--", params.modelRole as string, "--json"], ROLE_TIMEOUT_MS);
+            result = await exec(bin, args, ROLE_TIMEOUT_MS);
         } catch (error) {
             return { problem: `model-role could not run (${errorMessage(error)}); pass model instead` };
         }
@@ -154,7 +195,24 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         if (parsed.thinking !== undefined && !isThinkingLevel(parsed.thinking)) {
             return { problem: `model-role printed a thinking level outside minimal, low, medium, high, xhigh, max` };
         }
-        return parsed.thinking === undefined ? { model: parsed.model } : { model: parsed.model, thinking: parsed.thinking };
+        // the synced script can be stale; the role file in this process is the boundary
+        const loaded = loadedRoles();
+        if ("problem" in loaded) return { problem: `${loaded.problem}; pass model instead` };
+        const allowed = allowedModels(loaded.roles);
+        if (!allowed.includes(parsed.model)) {
+            return { problem: `model-role resolved ${parsed.model}, which is not in the role file; use one of ${allowed.join(", ")}` };
+        }
+        const levels = allowedLevels(loaded.roles, parsed.model);
+        if (parsed.thinking === undefined) {
+            // a pi pane without a level runs at pi's default, which the role file never
+            // checks; claude, codex and gemini boot lines carry no thinking flag
+            if (params.agent === "pi") return { problem: `model-role printed no thinking level; ${parsed.model} runs at ${levels.join(", ")}` };
+            return { model: parsed.model };
+        }
+        if (!levels.includes(parsed.thinking as ThinkingLevel)) {
+            return { problem: `model-role resolved ${parsed.model}:${String(parsed.thinking)}, which the role file does not allow; ${parsed.model} runs at ${levels.join(", ")}` };
+        }
+        return { model: parsed.model, thinking: parsed.thinking };
     }
 
     async function splitVerb(params: VerbParams): Promise<CliToolResult> {

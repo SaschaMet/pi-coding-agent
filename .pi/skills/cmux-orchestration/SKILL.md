@@ -30,7 +30,7 @@ Every call is `cmux_orchestrate` with a `verb` and that verb's fields. A field t
 | `tree` | none | Every workspace, pane and surface with refs (ground truth of what runs) |
 | `read-screen` | `surface`, `lines` (1 to 2000), `scrollback` | Returns the pane's text |
 | `split` | `direction` (`right` or `down`), `anchor` (a surface ref) | New bare-shell surface in your workspace; returns its ref |
-| `boot` | `surface`, `agent` (`pi`, `claude`, `codex`, `gemini`), `model` or `modelRole`, `thinking`, `private`, `lead`, `cwd` | Types the validated boot line into a split surface and presses Enter |
+| `boot` | `surface`, `agent` (`pi`, `claude`, `codex`, `gemini`), `model` or `modelRole`, `alternative`, `thinking`, `private`, `lead`, `cwd` | Types the validated boot line into a split surface and presses Enter |
 | `send` | `surface`, `text` | Types prose into an agent pane (does not press Enter) |
 | `send-key` | `surface`, `key` (`enter`, `escape`, `ctrl+c`) | Presses one key |
 | `close` | `surface`, `force` | Closes one surface you spawned |
@@ -51,7 +51,7 @@ cmux_orchestrate {verb: "close", surface: "surface:3"}                        # 
 
 `send` takes one line of prose: never put a newline in it, because a newline acts as Enter. Interrupt a running agent with `send-key` `ctrl+c`. Use `close` only as **Fail-Safe Teardown** allows. `close` with `force: true` ends a pane whose agent still runs (a lead with no follow-up task).
 
-**What the tool refuses.** `send` goes only to a pane that runs an agent (`node`, `pi`, `claude`, `codex`, `gemini`, `opencode`): a plain shell pane is refused, and the reason names the `boot` verb. A line that starts with `!` or with a `/` command other than `/clear`, `/compact`, `/model` or `/skill:`, a control character, and a `\x` or octal byte escape are refused too, because an agent would run them. A failed pane check refuses the send (fail closed). `boot` refuses a surface that already runs an agent, and a model value with shell syntax. A worker session (marker `CMUX_PI_HOOKS_DISABLED=1`) may only `signal` and `ping`; a human dialog is never offered to a worker.
+**What the tool refuses.** `send` goes only to a pane that runs an agent (`node`, `pi`, `claude`, `codex`, `gemini`, `opencode`): a plain shell pane is refused, and the reason names the `boot` verb. A line that starts with `!` or with a `/` command other than `/clear`, `/compact` or `/skill:`, a control character, and a `\x` or octal byte escape are refused too, because an agent would run them. Every `/model` line is refused: pi ignores a `:level` suffix and opens a fuzzy picker for a near match, so no checked model switch exists — close the pane and `boot` again with `modelRole`, `alternative` and `thinking`. A failed pane check refuses the send (fail closed). `boot` refuses a surface that already runs an agent, a model value with shell syntax, a literal model outside the role file, a thinking level the role file does not allow, a `pi` `modelRole` boot whose resolution prints no thinking level, and a literal `pi` boot without `thinking`. A worker session (marker `CMUX_PI_HOOKS_DISABLED=1`) may only `signal` and `ping`; a human dialog is never offered to a worker.
 
 ### Boot verification (run once per worker)
 
@@ -70,7 +70,7 @@ After a worker reports ready, read its model line once (`read-screen`, `lines: 6
 
 **Worker boot: `boot` with `agent: "pi"`.** It works in any repo. The tool types `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL` and presses Enter (`$WORKER_MODEL` stands for the model id the tool validated or resolved; you never type it). `CMUX_PI_HOOKS_DISABLED=1` turns off cmux's own pi hook for the worker: otherwise a worker whose last message ends in `?` shows "Needs input" in the shared workspace while the orchestrator still runs. The worker's `cmux-status` pill still shows working / needs input / agents (N) / done / failed / idle. `--no-session` keeps the worker's session unsaved, so it cannot resume the orchestrator's session. `npm run agent` and `--new-session` exist only in the pi-coding-agent repo: elsewhere npm fails with `ENOENT` and `pi` rejects `--new-session`.
 
-**Model default: each worker boots on its role model from **Model roles** in `SYSTEM.md`, unless the user or the repo's `AGENTS.md` names another model.** Pass `modelRole` and the tool resolves it with `model-role` itself, including the role's thinking level:
+**Model default: each worker boots on its role model from **Model roles** in `SYSTEM.md`, unless the user or the repo's `AGENTS.md` names another model.** Pass `modelRole` and the tool resolves it with `model-role` itself, including the role's thinking level; `alternative: n` boots alternative n, `thinking` picks an allowed level:
 
 ```text
 cmux_orchestrate {verb: "boot", surface: "surface:41", agent: "pi", modelRole: "implementation"}
@@ -78,9 +78,9 @@ cmux_orchestrate {verb: "boot", surface: "surface:42", agent: "pi", modelRole: "
 cmux_orchestrate {verb: "boot", surface: "surface:43", agent: "pi", modelRole: "research"}
 ```
 
-Roles: `orchestrator`, `lead`, `review`, `implementation`, `research`, plus any extra role your local roles file defines (an unknown role is refused with the list of known ones). Instead of a role, pass a literal `model` (letters, digits, `. _ / : -` only), optionally with `thinking` (`minimal` to `max`); not both, and not `thinking` with `modelRole`. For lookup research that feeds a document, boot with `model` plus `thinking: "medium"`.
+Roles: `orchestrator`, `lead`, `review`, `implementation`, `research`, plus any extra role your local roles file defines (an unknown role is refused with the list of known ones). With `modelRole`, pass optional `alternative: n` (alternative n of the role, 1-based) and `thinking` (a level that option allows). Instead of a role, pass a literal `model` (letters, digits, `. _ / : -` only) — it must be an id the role file lists — with `thinking` (required for `pi`: one of the levels the file allows for that id); not both `model` and `modelRole`. For lookup research that feeds a document, boot with `modelRole: "research"` plus `thinking: "medium"`.
 
-**Fallback:** only when the worker fails to boot or its model backend errors (e.g. 503 busy, unknown model), respawn that worker on the role's fallbacks in order (`~/.pi/agent/bin/model-role -- <role> --fallback 1` in bash prints the model id, then `--fallback 2`, and so on; pass it as `model`), one respawn per fallback, and report each respawn to the user. When the list is used up (the command exits 1 with `no fallback <n>`), stop and report. The rule itself is in **Model roles** in `SYSTEM.md`.
+**Fallback:** only when the worker fails to boot or its model backend errors (e.g. 503 busy, unknown model), respawn that worker on the role's alternatives in order (`boot` again with `modelRole` plus `alternative: 1`, then `alternative: 2`, and so on), one respawn per alternative, and report each respawn to the user. When the list is used up (the boot is refused), stop and report. The rule itself is in **Model roles** in `SYSTEM.md`.
 
 **Private sessions:** when this session runs with `--private` (or the user says the work is private), pass `private: true` to every pi boot; the line becomes `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL --private`. Workers are separate processes and start with redaction off. Start the analyzer first with `npm run presidio:up`. In the pi-coding-agent repo, `CMUX_PI_HOOKS_DISABLED=1 npm run agent:private -- --new-session` is the equivalent.
 

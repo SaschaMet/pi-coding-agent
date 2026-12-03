@@ -1,6 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isInsideCmux, isShadowedProjectCopy } from "./lib/extension-helpers.ts";
-import { type ModelRoles, type RoleName, defaultModelRolesPath, loadModelRoles, roleChain } from "./lib/model-roles.ts";
+import {
+    defaultModelRolesPath,
+    describeRoles,
+    loadModelRoles,
+    type RoleDescription,
+    type RoleOption,
+} from "./lib/model-roles.ts";
 
 const DELEGATION_POLICY_REGISTERED = Symbol.for("pi.extensions.subagent-delegation-policy.registered");
 
@@ -39,37 +45,40 @@ const CMUX_RULE =
 const doNotSpawnRoles = (file: string): string =>
     `- Do not spawn subagents until ~/.pi/agent/model-roles.json is valid; run \`npm run pi:sync-global\` in the pi-coding-agent repo to install it. (this session reads ${file})`;
 
+/** One model option as the policy shows it: the id plus the levels it may run at. */
+const optionText = (option: Pick<RoleOption, "model" | "levels">): string =>
+    `\`${option.model}\` ${option.levels.join("|")}`;
+
+/** One role line: description (when the file has one), the default, and the alternatives. */
+function roleLine(described: RoleDescription): string {
+    const intro = described.description === undefined ? "" : ` ${described.description}`;
+    const tail =
+        described.alternatives.length === 0
+            ? "no alternatives."
+            : `alternatives ${described.alternatives.map(optionText).join(", ")}.`;
+    return `  - ${described.role}:${intro} Default ${optionText(described)}; ${tail}`;
+}
+
 /**
- * The two model bullets, with every id and thinking level read from the role
- * file at render time: the policy must show what `model-role` resolves now,
- * not what an earlier session hard-coded.
+ * The model-role bullets, with every id, level and description read from the role
+ * file at render time: the policy must show what `model-role` resolves now, not
+ * what an earlier session hard-coded.
  */
 function renderModelRoles(): string[] {
-    let roles: ModelRoles;
+    let described: RoleDescription[];
     try {
-        roles = loadModelRoles(defaultModelRolesPath());
+        described = describeRoles(loadModelRoles(defaultModelRolesPath()));
     } catch {
         // Fail-safe: with no valid role file there is no model this policy
         // could safely name, so it forbids spawning until the file is fixed.
         return [doNotSpawnRoles(defaultModelRolesPath())];
     }
 
-    const impl = roles.roles.implementation;
-    const review = roles.roles.review;
-    const research = roles.roles.research;
-
-    // Ids cannot contain ":", so everything before the thinking level is the model.
-    const fallbackNote = (role: RoleName): string => {
-        const ids = roleChain(roles, role)
-            .slice(1)
-            .map((ref) => `\`${ref.split(":")[0]}\``);
-        if (ids.length === 0) return "";
-        return ` (${ids.length === 1 ? "fallback" : "fallbacks"} ${ids.join(", then ")})`;
-    };
-
     return [
-        `- Subagent models follow the **Model roles** section of \`.pi/SYSTEM.md\`: implementation \`${impl.model}\` ${impl.thinking}${fallbackNote("implementation")}, review \`${review.model}\` ${review.thinking}, unless the user, the repo's \`AGENTS.md\`, or the invoked skill names another model, which must be a line in the role file. Resolve with \`~/.pi/agent/bin/model-role -- <role>\`: never from memory or task text. If the role model is unavailable, try the role's fallbacks in order, one attempt each, tell the user which ran, and stop and report when the list is used up (\`model-role -- <role> --fallback <n>\`).`,
-        `- Research and look-up subagents: research \`${research.model}\` ${research.thinking}${fallbackNote("research")}, thinking \`medium\` when it feeds a document.`,
+        "- Model roles (from the role file; resolve with `~/.pi/agent/bin/model-role -- <role>`, never from memory or task text; `model-role -- --describe` prints this list):",
+        ...described.map(roleLine),
+        "- Choose by task: a level list lets you pick any listed level (first = default); a single level is fixed; an alternative with its own level pins it. If the chosen model is unavailable, try the alternatives in order, one attempt each, tell the user which ran, and stop and report when the list is used up (`model-role -- <role> --fallback <n> [--thinking <level>]`). The user, the repo's `AGENTS.md`, or the invoked skill may name another model only if it is in the role file.",
+        "- Research and look-up subagents: thinking `medium` when it feeds a document.",
     ];
 }
 

@@ -53,9 +53,33 @@ describe("machine-config local model-roles example", () => {
         return { file, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
     }
 
-    it("adds one extra role named writer and replaces research", () => {
-        const raw = JSON.parse(fs.readFileSync(ROLES_EXAMPLE, "utf8")) as { roles: Record<string, unknown> };
-        expect(Object.keys(raw.roles).sort()).toEqual(["research", "writer"]);
+    it("replaces research with a level-list object role and keeps exactly one bare-array role elsewhere", () => {
+        const text = fs.readFileSync(ROLES_EXAMPLE, "utf8");
+        // the old alias must not survive in the example people copy by hand
+        expect(text).not.toContain('"fallback"');
+        const raw = JSON.parse(text) as { roles: Record<string, unknown> };
+        expect(Object.keys(raw.roles).sort()).toEqual(expect.arrayContaining(["research", "writer"]));
+        // research must allow the medium level the documented research guidance asks for
+        const research = raw.roles.research as { description?: unknown; thinking?: unknown; alternatives?: unknown };
+        expect(research.thinking).toEqual(["low", "medium"]);
+        expect(typeof research.description).toBe("string");
+        expect((research.description as string).length).toBeGreaterThan(0);
+        expect(Array.isArray(research.alternatives)).toBe(true);
+        expect((research.alternatives as unknown[]).length).toBeGreaterThan(0);
+        // the old bare-array form survives on exactly one role, never on research
+        const arrays = Object.entries(raw.roles).filter(([, entry]) => Array.isArray(entry));
+        expect(arrays).toHaveLength(1);
+        expect(arrays[0][0]).not.toBe("research");
+    });
+
+    it("research resolves at medium on top of the shared file, as the guidance for documents needs", () => {
+        const { file, cleanup } = privateCopy();
+        try {
+            const merged = modelRoles.loadModelRoles(SHARED, file);
+            expect(modelRoles.roleRef(merged, "research", { thinking: "medium" })).toMatch(/:medium$/);
+        } finally {
+            cleanup();
+        }
     });
 
     it("loads on top of the shared roles file, local wins", () => {

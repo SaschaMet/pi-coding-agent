@@ -1,24 +1,17 @@
 {
     "roles": {
         "research": {
+            "description": "Reads code, docs and the web and returns a cited summary; never edits files. Low for lookups, medium when the result feeds a document.",
             "model": "zai/glm-5.3",
-            "thinking": "low",
-            "fallback": [
-                {
-                    "model": "claude-bridge/claude-haiku-5-5",
-                    "thinking": "low"
-                }
+            "thinking": ["low", "medium"],
+            "alternatives": [
+                { "model": "claude-bridge/claude-haiku-5-5" },
+                { "model": "iqRouter/grunt" }
             ]
         },
         "writer": [
-            {
-                "model": "zai/glm-5.3",
-                "thinking": "medium"
-            },
-            {
-                "model": "iqRouter/grunt",
-                "thinking": "medium"
-            }
+            { "model": "zai/glm-5.3", "thinking": "low" },
+            { "model": "claude-bridge/claude-haiku-5-5", "thinking": "low" }
         ]
     }
 }

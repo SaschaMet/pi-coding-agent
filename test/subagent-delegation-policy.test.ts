@@ -16,10 +16,10 @@ let agentDir: string;
 const MODEL_ROLES_FIXTURE = `${JSON.stringify(
     {
         roles: {
-            lead: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
-            review: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
-            implementation: { model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }, { model: "iqRouter/grunt", thinking: "medium" }] },
-            research: { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low", fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
+            lead: { description: "Owns one brief end to end.", model: "claude-bridge/claude-opus-5-5", thinking: ["medium", "high"], alternatives: [{ model: "zai/glm-5.4" }, { model: "iqRouter/grunt", thinking: "high" }] },
+            review: { description: "Reviews with fresh eyes.", model: "claude-bridge/claude-opus-5-5", thinking: "medium", alternatives: [{ model: "zai/glm-5.3", thinking: "high" }] },
+            implementation: { description: "Writes the code.", model: "openrouter/z-ai/glm-5.3", thinking: "medium", alternatives: [{ model: "claude-bridge/claude-sonnet-5-5" }, { model: "iqRouter/grunt", thinking: "medium" }] },
+            research: { description: "Reads and reports.", model: "openrouter/z-ai/glm-5.3-flash", thinking: ["low", "medium"], alternatives: [{ model: "claude-bridge/claude-haiku-5-5", thinking: "low" }] },
         },
     },
     null,
@@ -86,15 +86,28 @@ describe("subagent delegation policy extension", () => {
         expect(policy).toContain("Skill execution requests stay in the current session");
         expect(policy).toContain("must call `Agent`");
         expect(policy).toContain("Retrieve background results with `get_subagent_result`");
-        expect(policy).toContain("Subagent models follow the **Model roles** section of `.pi/SYSTEM.md`");
-        expect(policy).toContain(".pi/SYSTEM.md");
-        expect(policy).toContain("implementation `openrouter/z-ai/glm-5.3` medium");
-        expect(policy).toContain("review `claude-bridge/claude-opus-5-5` medium");
-        expect(policy).toContain("(fallbacks `claude-bridge/claude-sonnet-5-5`, then `iqRouter/grunt`)");
+        // every role, one line each, in the role file's order
+        expect(policy).toContain(
+            "- Model roles (from the role file; resolve with `~/.pi/agent/bin/model-role -- <role>`, never from memory or task text; `model-role -- --describe` prints this list):",
+        );
+        expect(policy).toContain(
+            "  - lead: Owns one brief end to end. Default `claude-bridge/claude-opus-5-5` medium|high; alternatives `zai/glm-5.4` medium|high, `iqRouter/grunt` high.",
+        );
+        expect(policy).toContain(
+            "  - review: Reviews with fresh eyes. Default `claude-bridge/claude-opus-5-5` medium; alternatives `zai/glm-5.3` high.",
+        );
+        expect(policy).toContain(
+            "  - implementation: Writes the code. Default `openrouter/z-ai/glm-5.3` medium; alternatives `claude-bridge/claude-sonnet-5-5` medium, `iqRouter/grunt` medium.",
+        );
+        expect(policy).toContain(
+            "  - research: Reads and reports. Default `openrouter/z-ai/glm-5.3-flash` low|medium; alternatives `claude-bridge/claude-haiku-5-5` low.",
+        );
+        expect(policy).toContain(
+            "- Choose by task: a level list lets you pick any listed level (first = default); a single level is fixed; an alternative with its own level pins it. If the chosen model is unavailable, try the alternatives in order, one attempt each, tell the user which ran, and stop and report when the list is used up (`model-role -- <role> --fallback <n> [--thinking <level>]`). The user, the repo's `AGENTS.md`, or the invoked skill may name another model only if it is in the role file.",
+        );
+        expect(policy).toContain("- Research and look-up subagents: thinking `medium` when it feeds a document.");
         expect(policy).not.toContain("fall back once");
-        expect(policy).toContain("in order");
-        expect(policy).toContain("research `openrouter/z-ai/glm-5.3-flash` low");
-        expect(policy).toContain("fallback `claude-bridge/claude-haiku-5-5`");
+        expect(policy).not.toContain("Subagent models follow");
         expect(policy).toContain("never from memory or task text");
         expect(policy).toContain("Repository reconnaissance that feeds a research artifact");
         expect(policy).toContain("Do not delegate implementation or edits by default");
@@ -166,6 +179,8 @@ describe("subagent delegation policy extension", () => {
         const policy = await policyText({ hasUI: false });
         expect(policy).toContain(DO_NOT_SPAWN_LINE);
         expect(policy).toContain(path.join(agentDir, "model-roles.json"));
+        expect(policy).not.toContain("Model roles (from the role file");
+        expect(policy).not.toContain("Choose by task");
         expect(policy).not.toContain("openrouter/z-ai");
         expect(policy).not.toContain("claude-bridge/claude-haiku");
     });
@@ -182,11 +197,26 @@ describe("subagent delegation policy extension", () => {
     it("renders the local file's replacement for a shared role", async () => {
         fs.writeFileSync(
             localRolesPath(),
-            JSON.stringify({ roles: { implementation: { model: "zai/glm-5.4", thinking: "high", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "high" } } } }),
+            JSON.stringify({ roles: { implementation: { description: "Writes the code, locally.", model: "zai/glm-5.4", thinking: "high", alternatives: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "high" }] } } }),
         );
         fs.chmodSync(localRolesPath(), 0o600);
         const policy = await policyText({ hasUI: false });
-        expect(policy).toContain("implementation `zai/glm-5.4` high");
+        expect(policy).toContain(
+            "  - implementation: Writes the code, locally. Default `zai/glm-5.4` high; alternatives `claude-bridge/claude-sonnet-5-5` high.",
+        );
+        expect(policy).not.toContain("Default `openrouter/z-ai/glm-5.3`");
+    });
+
+    it("renders a local-only role after the core roles, bare when it has no description, and without alternatives when it has none", async () => {
+        fs.writeFileSync(
+            localRolesPath(),
+            JSON.stringify({ roles: { prose: { model: "zai/glm-5.3", thinking: ["low", "medium"] } } }),
+        );
+        fs.chmodSync(localRolesPath(), 0o600);
+        const policy = await policyText({ hasUI: false });
+        expect(policy).toContain("  - prose: Default `zai/glm-5.3` low|medium; no alternatives.");
+        // extra roles come after the core roles, in name order
+        expect(policy.indexOf("  - research:")).toBeLessThan(policy.indexOf("  - prose:"));
     });
 
     it("renders the do-not-spawn line when the local role file is unsafe", async () => {

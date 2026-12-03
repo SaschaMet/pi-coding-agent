@@ -38,9 +38,25 @@ export interface ModelRef {
 	thinking: ThinkingLevel;
 }
 
-/** A role in its one internal shape: the primary plus its ordered fallbacks (empty = none). */
-export interface RoleEntry extends ModelRef {
-	fallbacks: ModelRef[];
+/** One model a role may run, with the levels it may run at; `thinking` is the default, `levels[0]`. */
+export interface RoleOption extends ModelRef {
+	levels: ThinkingLevel[];
+}
+
+/** A role in its one internal shape: the default option plus its ordered alternatives (empty = none). */
+export interface RoleEntry extends RoleOption {
+	description?: string;
+	alternatives: RoleOption[];
+}
+
+/** Everything a choosing agent needs to pick for a role, in roleNames order. */
+export interface RoleDescription {
+	role: string;
+	description?: string;
+	model: string;
+	thinking: ThinkingLevel;
+	levels: ThinkingLevel[];
+	alternatives: RoleOption[];
 }
 
 export interface ModelRoles {
@@ -116,46 +132,135 @@ function checkRefList(raw: unknown, where: string): ModelRef[] {
 	return raw.map((item, i) => checkRef(item, `${where}[${i}]`));
 }
 
-function checkEntry(raw: unknown, where: string, needsBridge: boolean): RoleEntry {
-	let primary: ModelRef;
-	let fallbacks: ModelRef[];
-	let fallbackWhere = `${where}: "fallback"`;
-	if (Array.isArray(raw)) {
-		// Array role: first entry is the primary, the rest are its fallbacks.
-		const refs = checkRefList(raw, where);
-		primary = refs[0];
-		fallbacks = refs.slice(1);
-		fallbackWhere = where;
-	} else if (isPlainObject(raw)) {
-		for (const key of Object.keys(raw)) {
-			if (key !== "model" && key !== "thinking" && key !== "fallback") {
-				throw new Error(`${where}: "${key}" is not allowed; only model, thinking, fallback`);
-			}
+/**
+ * The role's description reaches the system prompt, so it must be a trimmed,
+ * single-line, length-capped string. A local file may omit it; the shared file
+ * may not (see checkSharedRoles).
+ */
+function checkDescription(value: unknown, where: string): string | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string") throw new Error(`${where}: "description" must be a string`);
+	if (value.trim() === "") throw new Error(`${where}: "description" must be a non-empty string`);
+	// padded ends would drift into every rendered prompt line
+	if (value.trim() !== value) throw new Error(`${where}: "description" must not have leading or trailing whitespace`);
+	if (value.length > 500) throw new Error(`${where}: "description" must be at most 500 characters`);
+	// One line: C0 and C1 controls, the Unicode line and paragraph separators, and the
+	// format characters (bidi overrides, zero-width and other invisible marks) would
+	// break, reorder or hide prompt text (an ASCII-only code-point check lets the
+	// two-byte ones through).
+	if (/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(value)) {
+		throw new Error(`${where}: "description" must not contain control characters`);
+	}
+	return value;
+}
+
+/**
+ * A role's `thinking`: a string is one fixed level, a non-empty list of distinct
+ * known levels makes the first the default and any of them a legal choice.
+ */
+function checkRoleThinking(value: unknown, where: string): ThinkingLevel[] {
+	if (typeof value === "string") return [checkThinking(value, where)];
+	if (Array.isArray(value)) {
+		if (value.length === 0) throw new Error(`${where}: "thinking" must be a level or a non-empty list of levels`);
+		const levels: ThinkingLevel[] = [];
+		for (const item of value) {
+			const level = checkThinking(item, where);
+			if (levels.includes(level)) throw new Error(`${where}: "thinking" lists "${level}" twice`);
+			levels.push(level);
 		}
-		primary = { model: checkModelId(raw.model, where), thinking: checkThinking(raw.thinking, where) };
-		if (raw.fallback === undefined) fallbacks = [];
-		else if (Array.isArray(raw.fallback)) fallbacks = checkRefList(raw.fallback, fallbackWhere);
-		else fallbacks = [checkRef(raw.fallback, fallbackWhere)];
+		return levels;
+	}
+	throw new Error(`${where}: "thinking" must be one of ${THINKING_LEVELS.join(", ")} or a list of them`);
+}
+
+/**
+ * An alternative a role may run instead of its default: `model` plus optionally a
+ * single pinned level. Without its own level it may run at any of the role's
+ * levels, the default first.
+ */
+function checkAlternative(raw: unknown, where: string, roleLevels: ThinkingLevel[]): RoleOption {
+	if (!isPlainObject(raw)) throw new Error(`${where} must be an object`);
+	for (const key of Object.keys(raw)) {
+		if (key !== "model" && key !== "thinking") {
+			throw new Error(`${where}: "${key}" is not allowed; only model, thinking`);
+		}
+	}
+	const model = checkModelId(raw.model, where);
+	if (raw.thinking === undefined) return { model, thinking: roleLevels[0], levels: [...roleLevels] };
+	const thinking = checkThinking(raw.thinking, where);
+	return { model, thinking, levels: [thinking] };
+}
+
+function checkAlternativeList(raw: unknown, where: string, roleLevels: ThinkingLevel[]): RoleOption[] {
+	if (!Array.isArray(raw) || raw.length === 0) throw new Error(`${where} must be a non-empty array`);
+	return raw.map((item, i) => checkAlternative(item, `${where}[${i}]`, roleLevels));
+}
+
+/**
+ * The object form of a role: description, a fixed level or a level list, and its
+ * alternatives under either spelling ("fallback" is the old one).
+ */
+function checkObjectRole(
+	raw: Record<string, unknown>,
+	where: string,
+): { description: string | undefined; primary: RoleOption; alternatives: RoleOption[]; alternativesWhere: string } {
+	for (const key of Object.keys(raw)) {
+		if (key !== "description" && key !== "model" && key !== "thinking" && key !== "alternatives" && key !== "fallback") {
+			throw new Error(`${where}: "${key}" is not allowed; only description, model, thinking, alternatives, fallback`);
+		}
+	}
+	if (raw.alternatives !== undefined && raw.fallback !== undefined) {
+		throw new Error(`${where}: "fallback" and "alternatives" cannot be combined; "fallback" is the old spelling of "alternatives"`);
+	}
+	const description = checkDescription(raw.description, where);
+	const levels = checkRoleThinking(raw.thinking, where);
+	const primary: RoleOption = { model: checkModelId(raw.model, where), thinking: levels[0], levels };
+	const alternativesWhere = `${where}: "${raw.alternatives === undefined ? "fallback" : "alternatives"}"`;
+	// "alternatives" is the current spelling and takes a list only; "fallback" is the
+	// old spelling and keeps both its forms (a lone object or an array).
+	const altsRaw = raw.alternatives !== undefined ? raw.alternatives : raw.fallback;
+	let alternatives: RoleOption[];
+	if (altsRaw === undefined) alternatives = [];
+	else if (Array.isArray(altsRaw)) alternatives = checkAlternativeList(altsRaw, alternativesWhere, levels);
+	else if (raw.alternatives !== undefined) {
+		throw new Error(`${alternativesWhere} must be a non-empty array; a lone object is the old "fallback" form`);
+	} else alternatives = [checkAlternative(altsRaw, alternativesWhere, levels)];
+	return { description, primary, alternatives, alternativesWhere };
+}
+
+function checkEntry(raw: unknown, where: string, needsBridge: boolean): RoleEntry {
+	let description: string | undefined;
+	let primary: RoleOption;
+	let alternatives: RoleOption[];
+	let alternativesWhere: string;
+	if (Array.isArray(raw)) {
+		// Array role: first entry is the primary, the rest are its alternatives, each at a fixed level.
+		const refs = checkRefList(raw, where);
+		primary = { ...refs[0], levels: [refs[0].thinking] };
+		alternatives = refs.slice(1).map((ref) => ({ ...ref, levels: [ref.thinking] }));
+		alternativesWhere = where;
+	} else if (isPlainObject(raw)) {
+		({ description, primary, alternatives, alternativesWhere } = checkObjectRole(raw, where));
 	} else {
 		throw new Error(`${where} must be an object or an array`);
 	}
 
 	const seen = new Set<string>([primary.model]);
 	const provider = primary.model.split("/")[0];
-	fallbacks.forEach((ref, i) => {
-		const at = Array.isArray(raw) ? `${where}[${i + 1}]` : `${fallbackWhere}[${i}]`;
-		// A fallback on the role's own provider dies with the provider, not after it.
-		if (ref.model.split("/")[0] === provider) {
+	alternatives.forEach((alternative, i) => {
+		const at = Array.isArray(raw) ? `${where}[${i + 1}]` : `${alternativesWhere}[${i}]`;
+		// An alternative on the role's own provider dies with the provider, not after it.
+		if (alternative.model.split("/")[0] === provider) {
 			throw new Error(`${at}: "model" must use a different provider than ${primary.model}`);
 		}
-		if (seen.has(ref.model)) throw new Error(`${at}: "model" ${ref.model} appears twice in one chain`);
-		seen.add(ref.model);
+		if (seen.has(alternative.model)) throw new Error(`${at}: "model" ${alternative.model} appears twice in one chain`);
+		seen.add(alternative.model);
 	});
 
-	if (needsBridge && ![primary, ...fallbacks].some((r) => isClaudeCodeId(r.model))) {
-		throw new Error(`${where}: needs a ${CLAUDE_CODE_PROVIDER}/ model or fallback so a Claude Code session can run it`);
+	if (needsBridge && ![primary, ...alternatives].some((r) => isClaudeCodeId(r.model))) {
+		throw new Error(`${where}: needs a ${CLAUDE_CODE_PROVIDER}/ model or alternative so a Claude Code session can run it`);
 	}
-	return { ...primary, fallbacks };
+	return { ...primary, description, alternatives };
 }
 
 /**
@@ -167,7 +272,7 @@ export function validateModelRoles(raw: unknown, file: string): ModelRoles {
 	return checkSharedRoles(checkRolesShape(raw, file), file);
 }
 
-/** Every shared role must run in Claude Code, and the required ones must exist. */
+/** Every shared role must run in Claude Code, the required ones must exist, and each must describe itself. */
 function checkSharedRoles(rawRoles: Record<string, unknown>, file: string): ModelRoles {
 	const roles = {} as ModelRoles["roles"];
 	for (const [role, entry] of Object.entries(rawRoles)) {
@@ -175,6 +280,13 @@ function checkSharedRoles(rawRoles: Record<string, unknown>, file: string): Mode
 	}
 	for (const role of REQUIRED_ROLE_NAMES) {
 		if (roles[role] === undefined) throw new Error(`${file}: missing role "${role}"`);
+	}
+	// Every shared role reaches every session's prompt, so it must say what it is for; a
+	// local-only role is the user's business.
+	for (const role of Object.keys(roles)) {
+		if (roles[role].description === undefined) {
+			throw new Error(`${file}: roles.${role}: "description" is required in the shared roles file`);
+		}
 	}
 	return { roles };
 }
@@ -284,15 +396,16 @@ export function roleNames(roles: ModelRoles): string[] {
 }
 
 function entryOf(roles: ModelRoles, role: RoleName): RoleEntry {
-	const entry = roles.roles[role];
-	if (entry === undefined) throw new Error(`${role}: role not defined in the roles file`);
-	return entry;
+	// Inherited Object.prototype names ("constructor", "toString") pass the role-name
+	// pattern; only own properties are roles.
+	if (!Object.hasOwn(roles.roles, role)) throw new Error(`${role}: role not defined in the roles file`);
+	return roles.roles[role];
 }
 
 /**
  * The string a caller passes as a --model: `provider/id:level`. `fallback` selects
- * a fallback: `true` is the first, a number is 1-based; `thinking` overrides the
- * level for this call only.
+ * an alternative: `true` is the first, a number is 1-based; `thinking` overrides
+ * the level for this call only and must be one the chosen option allows.
  */
 export function roleRef(
 	roles: ModelRoles,
@@ -300,30 +413,34 @@ export function roleRef(
 	opts?: { fallback?: boolean | number; thinking?: ThinkingLevel },
 ): string {
 	const entry = entryOf(roles, role);
-	let ref: ModelRef = entry;
+	let option: RoleOption = entry;
 	const want = opts?.fallback;
 	if (want !== undefined && want !== false) {
 		const n = want === true ? 1 : want;
-		const found = Number.isInteger(n) && n >= 1 ? entry.fallbacks[n - 1] : undefined;
+		const found = Number.isInteger(n) && n >= 1 ? entry.alternatives[n - 1] : undefined;
 		if (found === undefined) throw new Error(`${role}: no fallback${want === true ? "" : ` ${n}`}`);
-		ref = found;
+		option = found;
 	}
-	return `${ref.model}:${opts?.thinking ?? ref.thinking}`;
+	const thinking = opts?.thinking;
+	if (thinking !== undefined && !option.levels.includes(thinking)) {
+		throw new Error(`${role}: thinking ${thinking} is not allowed for ${option.model}; allowed: ${option.levels.join(", ")}`);
+	}
+	return `${option.model}:${thinking ?? option.thinking}`;
 }
 
-/** Every ref of the role in order: primary first, then each fallback. */
+/** Every option of the role in order at its default level: the default first, then each alternative. */
 export function roleChain(roles: ModelRoles, role: RoleName): string[] {
 	const entry = entryOf(roles, role);
-	return [entry, ...entry.fallbacks].map((ref) => `${ref.model}:${ref.thinking}`);
+	return [entry, ...entry.alternatives].map((option) => `${option.model}:${option.thinking}`);
 }
 
-/** Every model a spawn may legally use: each id of every role's chain, once each. */
+/** Every model a spawn may legally use: each id of every role's options, once each. */
 export function allowedModels(roles: ModelRoles): string[] {
 	const seen = new Set<string>();
 	const models: string[] = [];
 	for (const role of roleNames(roles)) {
 		const entry = roles.roles[role];
-		for (const { model } of [entry, ...entry.fallbacks]) {
+		for (const { model } of [entry, ...entry.alternatives]) {
 			if (!seen.has(model)) {
 				seen.add(model);
 				models.push(model);
@@ -331,4 +448,26 @@ export function allowedModels(roles: ModelRoles): string[] {
 		}
 	}
 	return models;
+}
+
+/** Every level any role allows for this exact model id, in THINKING_LEVELS order; empty when the id is unknown. */
+export function allowedLevels(roles: ModelRoles, model: string): ThinkingLevel[] {
+	const found = new Set<ThinkingLevel>();
+	for (const role of roleNames(roles)) {
+		const entry = roles.roles[role];
+		for (const option of [entry, ...entry.alternatives]) {
+			if (option.model === model) {
+				for (const level of option.levels) found.add(level);
+			}
+		}
+	}
+	return THINKING_LEVELS.filter((level) => found.has(level));
+}
+
+/** Everything a choosing agent needs, per role, in roleNames order. */
+export function describeRoles(roles: ModelRoles): RoleDescription[] {
+	return roleNames(roles).map((role) => {
+		const { model, thinking, levels, alternatives, description } = roles.roles[role];
+		return { role, description, model, thinking, levels, alternatives };
+	});
 }

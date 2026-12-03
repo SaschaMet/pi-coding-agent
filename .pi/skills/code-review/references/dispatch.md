@@ -54,7 +54,7 @@ Default: models from **Model roles** in `SYSTEM.md`, unless the repo assigns oth
 | Security verification | same as the reviewer (`~/.pi/agent/bin/model-role -- review --json`). Never a cheaper model. |
 | Graphify digest | `~/.pi/agent/bin/model-role -- research --json` — pure summarization of build output. |
 
-Fail-safe: if a spawn is rejected for an unknown model, try the role's fallbacks in order, one attempt each (`~/.pi/agent/bin/model-role -- <role> --fallback <n> --json`, n = 1, 2, …; rule in **Model roles**),
+Fail-safe: if a spawn is rejected for an unknown model or a disallowed thinking level, try the role's alternatives in order, one attempt each (`~/.pi/agent/bin/model-role -- <role> --fallback <n> --json`, n = 1, 2, …; rule in **Model roles**),
 tell the user which ran, and add a scope note naming the model the pass ran on. Never skip a pass because a model was unavailable.
 
 ## Finding caps
