@@ -444,8 +444,13 @@ ssh-guard refuses every host but GitHub unless `~/.config/nono/pi-git-write.json
 ```
 
 - A listed host allows fetch from any repo there and push only to the repos in its list (`[]`: fetch only). Entries are exact `owner/repo`; there are no wildcards.
+- The cost of listing a host: an agent can read every repo your key can read there, private ones included. List only hosts where that is acceptable.
+- Paths have exactly two parts. GitLab subgroups (`group/sub/repo`) and one-part names do not work, and listing one makes the whole file invalid, which also stops GitHub pushes.
+- The login must be the user `git`: `git@<host>` in the remote URL or `User git` in the ssh config. Any other user (`root@<host>`, your own account) is refused, because your key may open a shell account on the same machine.
+- A port in the remote URL must equal the `Port` of the host's ssh config block; set the port there and leave it out of the URL.
+- The remote URL names the repo in lower case as `owner/repo` or `owner/repo.git`. `Alice/Repo` or a trailing slash is refused, so the path the server gets is the path the guard checked.
 - `github.com` and `ssh.github.com` are not allowed as keys: GitHub runs through `write` only. Do not list GitHub IP addresses or GitHub Enterprise hosts either.
-- `sshHosts` is for forges (Forgejo, Gitea) that treat `Alice/Repo`, `alice/repo.git` and `/alice/repo` as one repo: the guard compares repo names that way. Do not list a plain OpenSSH server with `git-shell`, where those are different directories.
+- `sshHosts` is for forges (Forgejo, Gitea) that treat `alice/repo`, `alice/repo.git` and `/alice/repo` as one repo: the guard accepts those three spellings. Do not list a plain OpenSSH server with `git-shell`, where those are different directories.
 - Each hostname may appear once; a second key that differs only in case makes the file invalid.
 - Give the host its own `Host` block in `~/.ssh/config` (`HostName`, `User git`, `Port`, `IdentityFile`), then run `ssh -T <alias>` once in a normal terminal so `~/.ssh/known_hosts` holds its key; the sandbox only reads that file.
 - Missing or invalid file: every host but GitHub is refused, fetch included. A bad `sshHosts` entry makes the whole file invalid: no pushes anywhere.

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { normalizeRepo, parseAllowlist, readAllowlist } from "../.pi/security/git-write-allowlist.ts";
-import { checkGitSsh, hostnameFromSshG, parseGitSshArgs } from "../.pi/security/ssh-policy.ts";
+import { checkGitSsh, hostnameFromSshG, parseGitSshArgs, portFromSshG, userFromSshG } from "../.pi/security/ssh-policy.ts";
 import { CRASHING_CLIS, DECIDED_EXIT_1, runLauncherWithCli } from "./helpers/guard-launcher.ts";
 import { canSandboxExec, runWithUnstattableOutput } from "./helpers/unstattable-output.ts";
 
@@ -69,6 +69,7 @@ describe("parseGitSshArgs", () => {
 			host: "git@github.com",
 			service: "upload-pack",
 			repo: "saschamet/pi-coding-agent",
+			path: "SaschaMet/pi-coding-agent.git",
 			command: "git-upload-pack 'SaschaMet/pi-coding-agent.git'",
 		});
 		const push = parseGitSshArgs(["-p", "22", "-4", "github-business", "git-receive-pack '/Org/App.git'"]);
@@ -150,11 +151,15 @@ describe("checkGitSsh", () => {
 describe("sshHosts: other SSH git hosts", () => {
 	const fileWith = (sshHosts: unknown, write: string[] = []) => () => parseAllowlist(JSON.stringify({ write, sshHosts }));
 	const forgejo = fileWith({ "Git.Example.COM": ["Alice/Some-Repo"] });
-	const call = (service: "upload-pack" | "receive-pack", repo = "alice/some-repo") => {
-		const parsed = parseGitSshArgs(["-o", "SendEnv=GIT_PROTOCOL", "forgejo", `git-${service} '${repo}.git'`]);
+	// What `ssh -G` reports for a forge reached the usual way.
+	const GIT = { user: "git", port: "22" };
+	const parse = (argv: string[]) => {
+		const parsed = parseGitSshArgs(argv);
 		if ("error" in parsed) throw new Error(parsed.error);
 		return parsed;
 	};
+	const call = (service: "upload-pack" | "receive-pack", repo = "alice/some-repo") =>
+		parse(["-o", "SendEnv=GIT_PROTOCOL", "forgejo", `git-${service} '${repo}.git'`]);
 
 	it("parses hosts and repos in lower case; a file without sshHosts lists none", () => {
 		const list = forgejo();
@@ -164,20 +169,73 @@ describe("sshHosts: other SSH git hosts", () => {
 	});
 
 	it("allows fetch from any repo on a listed host, with git's argv unchanged", () => {
-		const d = checkGitSsh(call("upload-pack", "alice/other"), "git.example.com", forgejo);
+		const d = checkGitSsh(call("upload-pack", "alice/other"), "git.example.com", forgejo, GIT);
 		expect(d).toEqual({ allow: true, argv: ["-o", "SendEnv=GIT_PROTOCOL", "forgejo", "git-upload-pack 'alice/other.git'"] });
 	});
 
 	it("allows push only to a repo listed for that host", () => {
-		expect(checkGitSsh(call("receive-pack"), "git.example.com", forgejo).allow).toBe(true);
-		const d = checkGitSsh(call("receive-pack", "alice/other"), "git.example.com", forgejo);
+		expect(checkGitSsh(call("receive-pack"), "git.example.com", forgejo, GIT).allow).toBe(true);
+		const d = checkGitSsh(call("receive-pack", "alice/other"), "git.example.com", forgejo, GIT);
 		expect(d).toEqual({ allow: false, reason: "push to git.example.com/alice/other is not in sshHosts (~/.config/nono/pi-git-write.json)" });
+	});
+
+	// The owner's key may open other accounts on the same machine; only the forge's git user is the forge.
+	it("refuses a listed host unless ssh would log in as git", () => {
+		for (const user of ["root", "alice", "Git", "", undefined]) {
+			for (const service of ["upload-pack", "receive-pack"] as const) {
+				const d = checkGitSsh(call(service), "git.example.com", forgejo, { user, port: "22" });
+				expect(d.allow, `${user} ${service}`).toBe(false);
+				if (!d.allow) expect(d.reason).toMatch(/only the user git is allowed on a host in sshHosts/);
+			}
+		}
+		// Without the resolved login the call can never pass.
+		expect(checkGitSsh(call("upload-pack"), "git.example.com", forgejo).allow).toBe(false);
+	});
+
+	// Another port on the same name is another server (often the machine's own sshd).
+	it("refuses a -p that differs from the port the ssh config resolves", () => {
+		const withPort = (port: string) => parse(["-p", port, "forgejo", "git-upload-pack 'alice/some-repo.git'"]);
+		expect(checkGitSsh(withPort("2222"), "git.example.com", forgejo, { user: "git", port: "2222" }).allow).toBe(true);
+		for (const port of ["22", undefined]) {
+			const d = checkGitSsh(withPort("2222"), "git.example.com", forgejo, { user: "git", port });
+			expect(d.allow, String(port)).toBe(false);
+			if (!d.allow) expect(d.reason).toMatch(/port 2222 is not the port the ssh config gives/);
+		}
+	});
+
+	// The path that runs must be the path that was checked: no case, slash or suffix variant.
+	it("refuses a repo path that is not in the checked spelling", () => {
+		const raw = (repoPath: string, service: "upload-pack" | "receive-pack") => parse(["forgejo", `git-${service} '${repoPath}'`]);
+		for (const repoPath of ["alice/some-repo", "alice/some-repo.git", "/alice/some-repo.git"]) {
+			expect(checkGitSsh(raw(repoPath, "receive-pack"), "git.example.com", forgejo, GIT).allow, repoPath).toBe(true);
+		}
+		for (const repoPath of ["Alice/Some-Repo.git", "alice/some-repo/", " alice/some-repo", "alice/some-repo.GIT", "/alice/some-repo.git/"]) {
+			for (const service of ["upload-pack", "receive-pack"] as const) {
+				const d = checkGitSsh(raw(repoPath, service), "git.example.com", forgejo, GIT);
+				expect(d.allow, `${repoPath} ${service}`).toBe(false);
+				if (!d.allow) expect(d.reason).toMatch(/must be written as owner\/repo in lower case/);
+			}
+		}
+	});
+
+	it("leaves GitHub calls as they were: any user, port and path spelling git sends", () => {
+		const d = checkGitSsh(parse(["-p", "443", "git@ssh.github.com", "git-upload-pack '/Alice/Some-Repo.git'"]), "github.com", forgejo);
+		expect(d.allow).toBe(true);
+	});
+
+	it("reads user and port from ssh -G output", () => {
+		const output = "host forgejo\nuser git\nhostname Git.Example.com\nport 2222\n";
+		expect(userFromSshG(output)).toBe("git");
+		expect(portFromSshG(output)).toBe("2222");
+		expect(hostnameFromSshG(output)).toBe("git.example.com");
+		expect(userFromSshG("hostname x\n")).toBeUndefined();
+		expect(portFromSshG("hostname x\n")).toBeUndefined();
 	});
 
 	it("refuses a host that is neither github.com nor listed, fetch included", () => {
 		for (const hostname of ["other.example.com", "ssh.github.com", undefined]) {
 			for (const service of ["upload-pack", "receive-pack"] as const) {
-				const d = checkGitSsh(call(service), hostname, forgejo);
+				const d = checkGitSsh(call(service), hostname, forgejo, GIT);
 				expect(d.allow, `${hostname} ${service}`).toBe(false);
 				if (!d.allow) expect(d.reason).toMatch(/not github\.com or a host in sshHosts/);
 			}
@@ -185,18 +243,18 @@ describe("sshHosts: other SSH git hosts", () => {
 	});
 
 	it("refuses every other host when the file is missing or broken, naming the problem", () => {
-		const missing = checkGitSsh(call("upload-pack"), "git.example.com", () => parseAllowlist(undefined));
+		const missing = checkGitSsh(call("upload-pack"), "git.example.com", () => parseAllowlist(undefined), GIT);
 		expect(missing.allow).toBe(false);
 		if (!missing.allow) expect(missing.reason).toMatch(/pi-git-write\.json is missing/);
-		const broken = checkGitSsh(call("upload-pack"), "git.example.com", () => parseAllowlist("{nope"));
+		const broken = checkGitSsh(call("upload-pack"), "git.example.com", () => parseAllowlist("{nope"), GIT);
 		expect(broken.allow).toBe(false);
 		if (!broken.allow) expect(broken.reason).toMatch(/pi-git-write\.json is not valid JSON/);
 	});
 
 	it("keeps GitHub and sshHosts repos apart", () => {
 		const githubOnly = fileWith({ "git.example.com": [] }, ["alice/some-repo"]);
-		expect(checkGitSsh(call("upload-pack"), "git.example.com", githubOnly).allow).toBe(true);
-		expect(checkGitSsh(call("receive-pack"), "git.example.com", githubOnly).allow).toBe(false);
+		expect(checkGitSsh(call("upload-pack"), "git.example.com", githubOnly, GIT).allow).toBe(true);
+		expect(checkGitSsh(call("receive-pack"), "git.example.com", githubOnly, GIT).allow).toBe(false);
 		expect(checkGitSsh(call("receive-pack"), "github.com", forgejo).allow).toBe(false);
 	});
 

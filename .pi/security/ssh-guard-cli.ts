@@ -68,7 +68,8 @@ function main(policy: typeof Policy, allowlist: typeof Allowlist): number {
 	const env = childEnv(process.env);
 	const probe = spawnSync(REAL_SSH, ["-G", "--", call.host], { env, encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] });
 	if (probe.error || probe.status !== 0) return refuse(`cannot resolve host ${call.host} (ssh -G failed)`);
-	const decision = policy.checkGitSsh(call, policy.hostnameFromSshG(probe.stdout), () => allowlist.readAllowlist(allowlistHome()));
+	const login = { user: policy.userFromSshG(probe.stdout), port: policy.portFromSshG(probe.stdout) };
+	const decision = policy.checkGitSsh(call, policy.hostnameFromSshG(probe.stdout), () => allowlist.readAllowlist(allowlistHome()), login);
 	if (!decision.allow) return refuse(decision.reason);
 
 	markDecided();
