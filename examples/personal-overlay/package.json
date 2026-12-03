@@ -1,0 +1,13 @@
+{
+  "name": "pi-personal",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Personal overlay for pi: skills and agents that only your machine links",
+  "pi": {
+    "skills": ["./.pi/skills"],
+    "subagents": ["./.pi/agents"]
+  },
+  "scripts": {
+    "test": "vitest run"
+  }
+}

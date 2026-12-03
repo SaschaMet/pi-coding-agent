@@ -216,19 +216,19 @@ describe("gh account per owner", () => {
 	};
 
 	it("names the repo each allowed call targets, or none", () => {
-		expect(repoOf(["pr", "list", "-R", "GrueneErde/Shopware"])).toBe("grueneerde/shopware");
-		expect(repoOf(["repo", "view", "grueneerde/shopware"])).toBe("grueneerde/shopware");
-		expect(repoOf(["api", "repos/grueneerde/shopware/pulls/1"])).toBe("grueneerde/shopware");
-		expect(repoOf(["api", "/repos/grueneerde/shopware"])).toBe("grueneerde/shopware");
-		expect(repoOf(["api", "https://api.github.com/repos/grueneerde/shopware/pulls"])).toBe("grueneerde/shopware");
+		expect(repoOf(["pr", "list", "-R", "Acme/Shop"])).toBe("acme/shop");
+		expect(repoOf(["repo", "view", "acme/shop"])).toBe("acme/shop");
+		expect(repoOf(["api", "repos/acme/shop/pulls/1"])).toBe("acme/shop");
+		expect(repoOf(["api", "/repos/acme/shop"])).toBe("acme/shop");
+		expect(repoOf(["api", "https://api.github.com/repos/acme/shop/pulls"])).toBe("acme/shop");
 		expect(repoOf(["api", "graphql", "-f", "query=query { viewer { login } }"])).toBeUndefined();
 		expect(repoOf(["api", "user"])).toBeUndefined();
 		expect(repoOf(["search", "prs", "x"])).toBeUndefined();
 	});
 
 	it("reads the owner -> gh config folder map, and rejects a bad one", () => {
-		const ok = parseAllowlist(JSON.stringify({ write: ["a/b"], ghConfig: { GrueneErde: "/x/shopware/.gh" } }));
-		expect(ok.ok && ok.ghConfig.get("grueneerde")).toBe("/x/shopware/.gh");
+		const ok = parseAllowlist(JSON.stringify({ write: ["a/b"], ghConfig: { Acme: "/x/shop/.gh" } }));
+		expect(ok.ok && ok.ghConfig.get("acme")).toBe("/x/shop/.gh");
 		const plain = parseAllowlist(JSON.stringify({ write: [] }));
 		expect(plain.ok && plain.ghConfig.size).toBe(0);
 		// Only a folder named .gh: Pi's file tools refuse every .gh path, so the token stays out of their reach.
@@ -254,11 +254,11 @@ describe("gh account per owner", () => {
 
 	it("sets GH_CONFIG_DIR only for a mapped owner", async () => {
 		const { ghConfigEnv } = await import("../.pi/security/gh-guard-cli.ts");
-		const list = parseAllowlist(JSON.stringify({ write: [], ghConfig: { grueneerde: "/x/.gh" } }));
-		expect(ghConfigEnv("grueneerde/shopware", list)).toEqual({ GH_CONFIG_DIR: "/x/.gh" });
+		const list = parseAllowlist(JSON.stringify({ write: [], ghConfig: { acme: "/x/.gh" } }));
+		expect(ghConfigEnv("acme/shop", list)).toEqual({ GH_CONFIG_DIR: "/x/.gh" });
 		expect(ghConfigEnv("saschamet/pi-coding-agent", list)).toEqual({});
 		expect(ghConfigEnv(undefined, list)).toEqual({});
-		expect(ghConfigEnv("grueneerde/shopware", { ok: false, reason: "broken" })).toEqual({});
+		expect(ghConfigEnv("acme/shop", { ok: false, reason: "broken" })).toEqual({});
 	});
 });
 

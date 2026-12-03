@@ -28,15 +28,6 @@
       },
       "exposure": "codemode",
       "description": "Fetch web pages and run web searches"
-    },
-    "atlassian": {
-      "url": "https://mcp.atlassian.com/v2/mcp?tools=all",
-      "exposure": "codemode",
-      "enabled": false,
-      "description": "Atlassian Jira and Confluence: read issues, run JQL, read pages",
-      "oauth": {
-        "clientRegistration": "dcr"
-      }
     }
   }
 }

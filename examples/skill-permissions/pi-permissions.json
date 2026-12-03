@@ -2,11 +2,11 @@
   "version": 1,
   "note": "example: two script subcommands and one read-only JIRA helper",
   "outside": [
-    { "prefix": "node --use-env-proxy {skillDir}/scripts/moco.ts sum" },
-    { "prefix": "node --use-env-proxy {skillDir}/scripts/moco.ts list" },
+    { "prefix": "node --use-env-proxy {skillDir}/scripts/tracker.ts sum" },
+    { "prefix": "node --use-env-proxy {skillDir}/scripts/tracker.ts list" },
     {
       "prefix": "pi -p --no-session --no-extensions -e builtin:mcp --no-skills --model claude-bridge/claude-haiku-5-5:medium --tools mcp__atlassian__getJiraIssue",
-      "cwdRoots": ["~/Projects/UQ/GrüneErde/shopware"]
+      "cwdRoots": ["~/work/acme/shop"]
     }
   ]
 }

@@ -450,13 +450,13 @@ describe("buildSessionProfile", () => {
 				for (const p of [
 					`${cwd}/.pi/skills`,
 					`${cwd}/.pi/skills/a/SKILL.md`,
-					`${cwd}/.pi/skill-library/moco-timesheet/scripts/moco.ts`,
+					`${cwd}/.pi/skill-library/time-tracker/scripts/tracker.ts`,
 					`${cwd}/.PI/Skill-Library/x`,
 					`${cwd}/.worktrees/x/.pi/skill-library/y/z.ts`,
 					`${cwd}/.agents/skills/a/SKILL.md`,
 					`${cwd}/sub/.agents/skills`,
 					`${agentDir}/skills/a/SKILL.md`,
-					`${agentDir}/skill-library/moco-timesheet/scripts/moco.ts`,
+					`${agentDir}/skill-library/time-tracker/scripts/tracker.ts`,
 				]) expect(denied(op, p), `${op} ${p}`).toBe(true);
 			}
 			// The .agents entry itself (rename or replace with a link), like the .pi entry.
@@ -608,14 +608,14 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 	// A per-owner gh config sits where session bash could read it (a project's .gh): only gh may.
 	it("lets only the gh command sandbox read each mapped gh config folder", () => {
 		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
-		const input = { access: "readwrite" as const, cmuxDeny: [], extraAllow: [], gitRules: [], ghConfigDirs: ["/p/shopware/.gh"] };
+		const input = { access: "readwrite" as const, cmuxDeny: [], extraAllow: [], gitRules: [], ghConfigDirs: ["/p/shop/.gh"] };
 		const mac = buildSessionProfile(base, { ...input, platform: "darwin" }) as any;
 		const commands = mac.platform_overrides.macos.command_policies.commands;
-		expect(commands.gh.from.session.sandbox.fs_read).toContain("/p/shopware/.gh");
-		expect(commands.ssh.from.session.sandbox.fs_read).not.toContain("/p/shopware/.gh");
-		expect(mac.filesystem.deny).toContain("/p/shopware/.gh");
+		expect(commands.gh.from.session.sandbox.fs_read).toContain("/p/shop/.gh");
+		expect(commands.ssh.from.session.sandbox.fs_read).not.toContain("/p/shop/.gh");
+		expect(mac.filesystem.deny).toContain("/p/shop/.gh");
 		const linux = buildSessionProfile(base, { ...input, platform: "linux" }) as any;
-		expect(JSON.stringify(linux)).not.toContain("/p/shopware/.gh");
+		expect(JSON.stringify(linux)).not.toContain("/p/shop/.gh");
 	});
 
 	it("maps a write allowlist to the real paths of its existing gh config folders", () => {
@@ -633,9 +633,9 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 
 	// The deny covers the folder itself (reads and renames); a writable folder above it could still be renamed.
 	it("names mapped gh config folders that a rename above them could move out of the deny", () => {
-		const roots = ["/work/shopware", "/tmp"];
-		expect(ghConfigRenameRisks(["/work/shopware/.gh", "/work/shopware/sub/.gh", "/elsewhere/.gh", "/tmp/a/.gh"], roots)).toEqual([
-			"/work/shopware/sub/.gh",
+		const roots = ["/work/shop", "/tmp"];
+		expect(ghConfigRenameRisks(["/work/shop/.gh", "/work/shop/sub/.gh", "/elsewhere/.gh", "/tmp/a/.gh"], roots)).toEqual([
+			"/work/shop/sub/.gh",
 			"/tmp/a/.gh",
 		]);
 	});
@@ -1677,11 +1677,11 @@ describe("lead grant rules", () => {
 	it("refuses a protected path, anything inside it, and any folder that contains one", () => {
 		for (const rel of [".ssh", ".config/gh", "Documents", "Library/Keychains", ".pi/agent/sessions"]) mk(rel);
 		mk(".ssh", "sub");
-		mk("Documents", "Documents");
+		mk("Documents", "Notes");
 		mk(".config");
 		mk(".pi", "agent");
 		fs.writeFileSync(path.join(home, ".npmrc"), "t");
-		for (const p of [".ssh", ".ssh/sub", ".config/gh", ".config", "Documents", "Documents/Documents", "Library/Keychains", "Library", ".pi/agent", ".pi/agent/sessions", ".npmrc"]) {
+		for (const p of [".ssh", ".ssh/sub", ".config/gh", ".config", "Documents", "Documents/Notes", "Library/Keychains", "Library", ".pi/agent", ".pi/agent/sessions", ".npmrc"]) {
 			expect(refusedBy(path.join(home, p)), p).toMatch(/protected/);
 		}
 	});
