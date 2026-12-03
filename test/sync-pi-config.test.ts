@@ -126,6 +126,30 @@ describe("sync-pi-config", () => {
 		expect(globalAfterPush.packages).toContain("npm:pi-mcp-adapter@1.0.0");
 	});
 
+	it("a push keeps one entry when repo and global name the same source, the global one winning", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-package-same-source-");
+		const globalFile = path.join(globalAgentDir, "settings.json");
+		const odd = { skills: ["no-source"] };
+
+		writeJson(path.join(localPiDir, "settings.json"), {
+			packages: ["npm:first@1.0.0", { source: "/shared/pkg", skills: ["repo"] }, "npm:last@1.0.0"],
+		});
+		writeJson(globalFile, {
+			packages: [{ source: "/shared/pkg", skills: ["mine"] }, odd, 42],
+		});
+
+		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+
+		const merged = JSON.parse(fs.readFileSync(globalFile, "utf-8")) as { packages: unknown[] };
+		expect(merged.packages).toEqual([
+			"npm:first@1.0.0",
+			{ source: "/shared/pkg", skills: ["mine"] },
+			"npm:last@1.0.0",
+			odd,
+			42,
+		]);
+	});
+
 	it("keeps target version when npm package spec conflicts", () => {
 		const { localPiDir, globalAgentDir } = setupRoots(
 			"pi-sync-packages-conflict-",
@@ -148,17 +172,25 @@ describe("sync-pi-config", () => {
 		expect(localSettings.packages).toEqual(["npm:pi-mcp-adapter@1.0.0"]);
 	});
 
-	it("still mirrors non-package settings from source", () => {
+	it("a push keeps the user's own defaults and still mirrors every other key from source", () => {
 		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-non-packages-");
 
 		writeJson(path.join(localPiDir, "settings.json"), {
 			defaultProvider: "local-provider",
+			defaultModel: "local-model",
 			theme: "light",
+			hideThinkingBlock: true,
+			collapseChangelog: true,
+			notices: { a: 1 },
 			packages: ["npm:pi-mcp-adapter@1.0.0"],
 		});
 		writeJson(path.join(globalAgentDir, "settings.json"), {
 			defaultProvider: "global-provider",
+			defaultModel: "global-model",
 			theme: "dark",
+			hideThinkingBlock: false,
+			collapseChangelog: false,
+			notices: { b: 2 },
 			packages: ["npm:pi-task-runner@1.0.0"],
 		});
 
@@ -166,18 +198,115 @@ describe("sync-pi-config", () => {
 
 		const globalSettings = JSON.parse(
 			fs.readFileSync(path.join(globalAgentDir, "settings.json"), "utf-8"),
-		) as {
-			defaultProvider: string;
-			theme: string;
-			packages: string[];
-		};
+		) as Record<string, unknown>;
 
-		expect(globalSettings.defaultProvider).toBe("local-provider");
-		expect(globalSettings.theme).toBe("light");
+		expect(globalSettings.defaultProvider).toBe("global-provider");
+		expect(globalSettings.defaultModel).toBe("global-model");
+		expect(globalSettings.theme).toBe("dark");
+		expect(globalSettings.hideThinkingBlock).toBe(true);
+		expect(globalSettings.collapseChangelog).toBe(true);
+		expect(globalSettings.notices).toEqual({ a: 1 });
 		expect(globalSettings.packages).toEqual([
 			"npm:pi-mcp-adapter@1.0.0",
 			"npm:pi-task-runner@1.0.0",
 		]);
+	});
+
+	it("a push writes the repo default for a key the global settings lack", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-defaults-fresh-");
+		const globalFile = path.join(globalAgentDir, "settings.json");
+		const read = () => JSON.parse(fs.readFileSync(globalFile, "utf-8")) as Record<string, unknown>;
+
+		writeJson(path.join(localPiDir, "settings.json"), {
+			defaultProvider: "local-provider",
+			defaultModel: "local-model",
+			enabledModels: ["a/one", "a/two"],
+			theme: "light",
+		});
+		writeJson(globalFile, { defaultProvider: "global-provider", extensions: ["-builtin:mcp"] });
+
+		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+
+		expect(read()).toMatchObject({
+			defaultProvider: "global-provider",
+			defaultModel: "local-model",
+			enabledModels: ["a/one", "a/two"],
+			theme: "light",
+			extensions: ["-builtin:mcp"],
+		});
+	});
+
+	it("a push keeps the global enabledModels list whole instead of merging it", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-enabled-models-");
+		const globalFile = path.join(globalAgentDir, "settings.json");
+
+		writeJson(path.join(localPiDir, "settings.json"), { enabledModels: ["repo/one", "repo/two"] });
+		writeJson(globalFile, { enabledModels: ["mine/only"] });
+
+		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+
+		const merged = JSON.parse(fs.readFileSync(globalFile, "utf-8")) as { enabledModels: string[] };
+		expect(merged.enabledModels).toEqual(["mine/only"]);
+	});
+
+	it("a pull still lets the global value win for the default keys and keeps local-only keys", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-defaults-pull-");
+		const localFile = path.join(localPiDir, "settings.json");
+
+		writeJson(localFile, {
+			defaultProvider: "local-provider",
+			defaultModel: "local-model",
+			enabledModels: ["local/one"],
+			theme: "light",
+			localOnly: true,
+		});
+		writeJson(path.join(globalAgentDir, "settings.json"), {
+			defaultProvider: "global-provider",
+			enabledModels: ["global/one", "global/two"],
+			theme: "dark",
+		});
+
+		syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+
+		expect(JSON.parse(fs.readFileSync(localFile, "utf-8"))).toEqual({
+			defaultProvider: "global-provider",
+			defaultModel: "local-model",
+			enabledModels: ["global/one", "global/two"],
+			theme: "dark",
+			localOnly: true,
+			packages: [],
+		});
+	});
+
+	it("a push keeps a local package that only the global settings name", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-local-package-");
+		const globalFile = path.join(globalAgentDir, "settings.json");
+		const overlay = path.join(path.dirname(globalAgentDir), "overlay");
+
+		writeJson(path.join(localPiDir, "settings.json"), { packages: ["npm:pi-mcp-adapter@1.0.0"] });
+		writeJson(globalFile, { packages: [overlay, "npm:pi-task-runner@1.0.0"] });
+
+		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+
+		const merged = JSON.parse(fs.readFileSync(globalFile, "utf-8")) as { packages: string[] };
+		expect(merged.packages).toEqual(
+			expect.arrayContaining([overlay, "npm:pi-mcp-adapter@1.0.0", "npm:pi-task-runner@1.0.0"]),
+		);
+	});
+
+	it("a push keeps a global-only local package written in object form", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-local-package-object-");
+		const globalFile = path.join(globalAgentDir, "settings.json");
+		const overlay = path.join(path.dirname(globalAgentDir), "overlay");
+		const entry = { source: overlay, skills: ["skills"] };
+
+		writeJson(path.join(localPiDir, "settings.json"), { packages: ["npm:pi-mcp-adapter@1.0.0"] });
+		writeJson(globalFile, { packages: [entry] });
+
+		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+
+		const merged = JSON.parse(fs.readFileSync(globalFile, "utf-8")) as { packages: unknown[] };
+		expect(merged.packages).toEqual(expect.arrayContaining([entry, "npm:pi-mcp-adapter@1.0.0"]));
 	});
 
 	it("keeps target-only settings keys on pull and push", () => {
@@ -196,7 +325,7 @@ describe("sync-pi-config", () => {
 		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
 
 		const globalAfterPush = read(globalFile);
-		expect(globalAfterPush.defaultProvider).toBe("local-provider");
+		expect(globalAfterPush.defaultProvider).toBe("global-provider");
 		expect(globalAfterPush.extensions).toEqual(["-builtin:mcp"]);
 
 		writeJson(localFile, { defaultProvider: "local", localOnly: true });
@@ -221,7 +350,7 @@ describe("sync-pi-config", () => {
 		writeJson(globalFile, { lastChangelogVersion: "1.0.4", theme: "dark" });
 		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
 		expect(read(globalFile).lastChangelogVersion).toBe("1.0.4");
-		expect(read(globalFile).theme).toBe("light");
+		expect(read(globalFile).theme).toBe("dark");
 
 		writeJson(globalFile, { theme: "dark" });
 		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
@@ -1829,6 +1958,24 @@ describe("sync-pi-config", () => {
 			const allowed = runSyncScript(cwd, home, agentDir, ["push", "--allow-delete"]);
 			expect(allowed.status).toBe(0);
 			expect(fs.existsSync(orcaFile)).toBe(false);
+		});
+
+		it("push --dry-run names no path inside a local package that only the global settings name", () => {
+			const { cwd, home, agentDir } = setupCliFixture("pi-sync-local-package-dry-");
+			const overlay = path.join(path.dirname(cwd), "overlay-pkg");
+			fs.mkdirSync(path.join(overlay, ".pi", "skills", "private-skill"), { recursive: true });
+			fs.writeFileSync(path.join(overlay, "package.json"), "{}\n");
+			fs.writeFileSync(path.join(overlay, ".pi", "skills", "private-skill", "SKILL.md"), "x\n");
+			writeJson(path.join(cwd, ".pi", "settings.json"), { packages: ["npm:pi-mcp-adapter@1.0.0"] });
+			writeJson(path.join(agentDir, "settings.json"), { packages: [overlay] });
+			const beforeAgent = treeSnapshot(agentDir);
+
+			const result = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+
+			expect(result.status).toBe(0);
+			expect(result.stdout).not.toContain("overlay-pkg");
+			expect(result.stdout).not.toContain("private-skill");
+			expect(treeSnapshot(agentDir)).toEqual(beforeAgent);
 		});
 
 		it("rejects unknown flags and --allow-delete on pull with the usage text", () => {
