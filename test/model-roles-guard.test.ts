@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import modelRolesGuardExtension from "../.pi/extensions/model-roles-guard.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
-// The fixture the guard reads: the same five roles as .pi/model-roles.json, so the allowed
+// The fixture the guard reads: the same four roles as .pi/model-roles.json, so the allowed
 // set matches a synced global agent dir without ever touching the real ~/.pi/agent.
 const ROLES_FIXTURE = JSON.stringify({
 	roles: {
@@ -13,7 +13,6 @@ const ROLES_FIXTURE = JSON.stringify({
 		review: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
 		implementation: { model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" } },
 		research: { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low", fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
-		copywriter: { model: "openrouter/z-ai/glm-5.3", thinking: "medium" },
 	},
 });
 
@@ -26,24 +25,40 @@ type ToolCallHandler = (
 
 // The guard resolves its file through defaultModelRolesPath(), which honours
 // PI_CODING_AGENT_DIR — pointing it at a tmp dir also makes isShadowedProjectCopy
-// find no global twin, so this project copy registers.
+// find no global twin, so this project copy registers. The local roles file is pointed
+// at a tmp path too, so the real ~/.config/pi/model-roles.local.json never leaks in.
 let savedAgentDir: string | undefined;
+let savedLocal: string | undefined;
 let agentDir: string;
+let localDir: string;
 let rolesFile: string;
+let localFile: string;
 
 beforeEach(() => {
 	savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	savedLocal = process.env.PI_MODEL_ROLES_LOCAL;
 	agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-model-roles-guard-"));
+	localDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-model-roles-local-"));
 	rolesFile = path.join(agentDir, "model-roles.json");
+	localFile = path.join(localDir, "model-roles.local.json");
 	process.env.PI_CODING_AGENT_DIR = agentDir;
+	process.env.PI_MODEL_ROLES_LOCAL = localFile;
 	fs.writeFileSync(rolesFile, ROLES_FIXTURE);
 });
 
 afterEach(() => {
 	if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+	if (savedLocal === undefined) delete process.env.PI_MODEL_ROLES_LOCAL;
+	else process.env.PI_MODEL_ROLES_LOCAL = savedLocal;
 	fs.rmSync(agentDir, { recursive: true, force: true });
+	fs.rmSync(localDir, { recursive: true, force: true });
 });
+
+function writeLocal(raw: unknown, mode = 0o600): void {
+	fs.writeFileSync(localFile, JSON.stringify(raw));
+	fs.chmodSync(localFile, mode);
+}
 
 function registeredHandler(): ToolCallHandler {
 	const pi = createFakePi();
@@ -149,6 +164,32 @@ describe("model roles guard", () => {
 		modelRolesGuardExtension(pi as any);
 
 		expect(pi.handlers.get("tool_call") ?? []).toHaveLength(1);
+	});
+
+	it("allows the models of a local role and of a shared role the local file replaces", async () => {
+		writeLocal({
+			roles: {
+				prose: [{ model: "zai/glm-5.3", thinking: "medium" }, { model: "iqRouter/grunt", thinking: "medium" }],
+				implementation: { model: "zai/glm-5.4", thinking: "high", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "high" } },
+			},
+		});
+		const handler = registeredHandler();
+
+		expect((await callAgent(handler, { model: "zai/glm-5.3" }))?.block).not.toBe(true);
+		expect((await callAgent(handler, { model: "zai/glm-5.4" }))?.block).not.toBe(true);
+		// the replaced shared primary is no longer a role model
+		const replaced = await callAgent(handler, { model: "openrouter/z-ai/glm-5.3" });
+		expect(replaced?.block).toBe(true);
+	});
+
+	it("blocks every model when the local roles file is unsafe, naming that file", async () => {
+		writeLocal({ roles: { prose: [{ model: "zai/glm-5.3", thinking: "medium" }] } }, 0o666);
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { model: "claude-bridge/claude-haiku-5-5" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain(localFile);
 	});
 
 	it("blocks an Agent model when the roles file is missing", async () => {

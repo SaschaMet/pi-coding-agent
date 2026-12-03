@@ -9,6 +9,7 @@ import {
 	resolvePathWithRealAncestor,
 	toPosix,
 } from "./extension-helpers.ts";
+import { agentWritableRoots } from "./delegations.ts";
 import {
 	DS_STORE_FILE,
 	isError,
@@ -71,6 +72,9 @@ export type SkillRoot = {
 	scanned: boolean;
 	/** The ledger file that verifies skills under this root. */
 	ledgerPath: string;
+	/** True for a linked package's root: the package folder can sit inside another
+	 * session's write reach, so its hashes never go through the session cache (F2). */
+	linked?: boolean;
 };
 
 export type PathClass =
@@ -97,6 +101,8 @@ export type GateState = {
 	cache: GateCache;
 	/** Root snapshot, built once per event so package versions cannot shift mid-event. */
 	roots?: SkillRoot[];
+	/** Folders the session can write; a linked package inside one adds no root. Unset means the real list. */
+	writableRoots?: readonly string[];
 };
 
 export function createGateCache(): GateCache {
@@ -109,6 +115,18 @@ export function projectLedgerPath(repoRoot: string): string {
 
 export function globalLedgerPath(agentDir: string): string {
 	return path.join(agentDir, "skill-audit", LEDGER_FILE);
+}
+
+/**
+ * A linked local package's trust record: `<agentDir>/skill-audit/linked/<sha256 of the
+ * package's real path>.json`. Sandbox write-denies and the protected-path rules cover
+ * the whole agent-dir `skill-audit` folder, and a package folder swapped in from outside
+ * can bring its own skills and its own in-package ledger — never this file — so this is
+ * the one approval record a swap cannot forge.
+ */
+export function linkedLedgerPath(agentDir: string, realPkg: string): string {
+	const id = crypto.createHash("sha256").update(realPkg.normalize("NFC")).digest("hex");
+	return path.join(agentDir, "skill-audit", "linked", `${id}.json`);
 }
 
 /**
@@ -195,7 +213,8 @@ export function realPathOrNull(p: string): string | undefined {
 		return undefined;
 	}
 }
-function ancestorsOf(start: string): string[] {
+/** The path itself and every ancestor up to the root, each resolved. */
+export function ancestorsOf(start: string): string[] {
 	const out: string[] = [];
 	let cursor = path.resolve(start);
 	for (;;) {
@@ -398,9 +417,9 @@ function withLedgerLock<T>(dir: string, write: () => T): T {
 }
 
 /** The raw atomic write: temp file plus rename, entries sorted. Caller holds the lock. */
-function writeLedgerFile(dir: string, entries: LedgerEntry[]): void {
-	const file = path.join(dir, LEDGER_FILE);
-	const temp = path.join(dir, `.${LEDGER_FILE}.tmp-${crypto.randomBytes(6).toString("hex")}`);
+function writeLedgerFile(dir: string, entries: LedgerEntry[], fileName = LEDGER_FILE): void {
+	const file = path.join(dir, fileName);
+	const temp = path.join(dir, `.${fileName}.tmp-${crypto.randomBytes(6).toString("hex")}`);
 	try {
 		fs.writeFileSync(temp, `${JSON.stringify({ schema: LEDGER_SCHEMA, entries }, null, 2)}\n`);
 		fs.renameSync(temp, file);
@@ -431,15 +450,12 @@ export function writeLedgerAtomic(repoRoot: string, entries: LedgerEntry[]): voi
 }
 
 /**
- * The import's ledger write: merges entries into the repo's ledger, replacing by key,
- * with the lock held across the whole read-modify-write so two Pi processes cannot
- * lose an update (review F10). A missing ledger starts empty (day-one bootstrap); an
- * unreadable one refuses the write rather than replacing evidence of corruption.
+ * The read-modify-write every ledger upsert shares: load under the exclusive lock,
+ * merge by key, write atomically, so two Pi processes cannot lose an update (review
+ * F10). A missing ledger starts empty (day-one bootstrap); an unreadable one refuses
+ * the write rather than replacing evidence of corruption.
  */
-export function upsertLedgerEntries(repoRoot: string, entries: LedgerEntry[]): void {
-	const file = projectLedgerPath(repoRoot);
-	const dir = path.dirname(file);
-	fs.mkdirSync(dir, { recursive: true });
+function mergeLedgerFile(file: string, dir: string, entries: LedgerEntry[]): void {
 	withLedgerLock(dir, () => {
 		const loaded: LedgerState = fs.existsSync(file)
 			? loadLedger(file, "project")
@@ -447,8 +463,31 @@ export function upsertLedgerEntries(repoRoot: string, entries: LedgerEntry[]): v
 		if ("error" in loaded) throw new Error(loaded.error);
 		const merged = new Map(loaded.entries);
 		for (const entry of entries) merged.set(entry.key, entry);
-		writeLedgerFile(dir, [...merged.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)));
+		writeLedgerFile(dir, [...merged.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)), path.basename(file));
 	});
+}
+
+/**
+ * The import's ledger write: merges entries into the repo's ledger, replacing by key,
+ * with the lock held across the whole read-modify-write.
+ */
+export function upsertLedgerEntries(repoRoot: string, entries: LedgerEntry[]): void {
+	const file = projectLedgerPath(repoRoot);
+	const dir = path.dirname(file);
+	fs.mkdirSync(dir, { recursive: true });
+	mergeLedgerFile(file, dir, entries);
+}
+
+/**
+ * The same write for a linked local package's agent-dir ledger. A ledger file inside
+ * the package is neither written nor read: it would travel with a folder swapped in
+ * from outside, which is exactly the record that must not be forgeable.
+ */
+export function upsertLinkedLedgerEntries(agentDir: string, realPkg: string, entries: LedgerEntry[]): void {
+	const file = linkedLedgerPath(agentDir, realPkg);
+	const dir = path.dirname(file);
+	fs.mkdirSync(dir, { recursive: true });
+	mergeLedgerFile(file, dir, entries);
 }
 
 // --- Skill roots and classification ------------------------------------------
@@ -530,6 +569,37 @@ function packageSkillRootDirs(pkgDir: string): string[] {
 	return roots;
 }
 
+/**
+ * The one skill root a linked local package may have: `<realPkg>/.pi/skills`, only when
+ * the manifest's `pi.skills` names it and the folder is no symlink. The sandbox write
+ * denies cover a package's `.pi/skills` and `.pi/skill-audit` and nothing else in it, so
+ * any other folder (a second manifest entry, the conventional `skills/`, a `.pi/skills`
+ * that points elsewhere) would be a trust root the model can rewrite.
+ */
+export function linkedPackageSkillRoot(realPkg: string): string | undefined {
+	let manifest: unknown;
+	try {
+		manifest = JSON.parse(fs.readFileSync(path.join(realPkg, "package.json"), "utf8"));
+	} catch {
+		return undefined;
+	}
+	if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) return undefined;
+	const piField = (manifest as { pi?: unknown }).pi;
+	if (piField === null || typeof piField !== "object" || Array.isArray(piField)) return undefined;
+	const declared = (piField as Record<string, unknown>).skills;
+	if (!Array.isArray(declared) || !declared.every((entry) => typeof entry === "string")) return undefined;
+	const expected = path.join(realPkg, ".pi", "skills");
+	const named = declared.some((entry) => entry.trim() !== "" && path.resolve(realPkg, entry) === expected);
+	if (!named) return undefined;
+	try {
+		const stat = fs.lstatSync(expected);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined;
+	} catch {
+		return undefined;
+	}
+	return realPathOrNull(expected) === expected ? expected : undefined;
+}
+
 function packageSkillRoots(npmModulesDir: string, ledgerPath: string): SkillRoot[] {
 	const roots: SkillRoot[] = [];
 	let names: string[];
@@ -556,18 +626,99 @@ function packageSkillRoots(npmModulesDir: string, ledgerPath: string): SkillRoot
 	return roots;
 }
 
-export function skillRoots(repoRoot: string, agentDir: string, home = os.homedir()): SkillRoot[] {
+/**
+ * A source in `<agentDir>/settings.json` `packages` that names a local path: absolute,
+ * `~`-relative or starting with `./` or `../`. Pi also takes bare names and `file:` URLs as
+ * local; the gate does not, because a trust root it cannot read off the spelling is not
+ * one it should grow. Relative paths resolve from the settings file's folder, like Pi's.
+ */
+function localPackagePath(entry: unknown, agentDir: string, home: string): string | undefined {
+	if (entry === null || Array.isArray(entry)) return undefined;
+	const source = typeof entry === "string" ? entry : (entry as { source?: unknown }).source;
+	if (typeof source !== "string") return undefined;
+	const trimmed = source.trim();
+	if (trimmed === "~" || trimmed.startsWith("~/")) return path.join(home, trimmed.slice(1));
+	if (path.isAbsolute(trimmed)) return trimmed;
+	if (trimmed.startsWith("./") || trimmed.startsWith("../")) return path.resolve(agentDir, trimmed);
+	return undefined;
+}
+
+/**
+ * Real paths of the local package folders the human linked in `<agentDir>/settings.json`
+ * (`pi install <folder>` writes them there). Only that file counts: a project settings
+ * file, an env var or a flag never adds one. A folder inside a path the session can write
+ * (temp folders, the sandbox home) is refused, because its ledger would be forgeable from
+ * sandboxed bash. Any read or parse problem, a non-local source, a file, or a missing
+ * folder contributes nothing; nothing here throws.
+ */
+export function linkedLocalPackages(
+	agentDir: string,
+	home = os.homedir(),
+	writableRoots: readonly string[] = agentWritableRoots(),
+): string[] {
+	let packages: unknown;
+	try {
+		packages = (JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8")) as { packages?: unknown } | null)?.packages;
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(packages)) return [];
+	const writable = writableRoots.map((root) => resolvePathWithRealAncestor(root));
+	const linked: string[] = [];
+	for (const entry of packages) {
+		const candidate = localPackagePath(entry, agentDir, home);
+		if (candidate === undefined) continue;
+		const real = realPathOrNull(candidate);
+		if (real === undefined || !isDirectory(real)) continue;
+		if (writable.some((root) => isWithinRoot(real, root))) continue;
+		if (!linked.includes(real)) linked.push(real);
+	}
+	return linked;
+}
+
+export function skillRoots(
+	repoRoot: string,
+	agentDir: string,
+	home = os.homedir(),
+	writableRoots?: readonly string[],
+): SkillRoot[] {
 	const projectLedger = projectLedgerFor(repoRoot, agentDir);
 	const globalLedger = globalLedgerPath(agentDir);
 	const roots: SkillRoot[] = [];
 	roots.push(...packageSkillRoots(path.join(repoRoot, ".pi", "npm", "node_modules"), projectLedger));
 	roots.push(...packageSkillRoots(path.join(agentDir, "npm", "node_modules"), globalLedger));
-	roots.push({
-		root: resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skills")),
-		kind: "project-skills",
-		scanned: true,
-		ledgerPath: projectLedger,
-	});
+	// A linked package's skills are audited from a session inside it, which records the
+	// package's own `project-skills` entries in its agent-dir ledger, so the root keeps
+	// that kind and verifies against that file from any cwd. It goes ahead of the cwd
+	// root: a session inside the package would otherwise fall back to the global ledger,
+	// which holds none of these entries.
+	// A package strictly below the cwd is dropped: from there bash can rename the whole
+	// package folder away and move a forged one (own ledger, own skills) into its place,
+	// which the `.pi` write denies do not cover. cwd == package stays supported.
+	const realCwd = resolvePathWithRealAncestor(repoRoot);
+	const linkedRoots = new Set<string>();
+	for (const pkgDir of linkedLocalPackages(agentDir, home, writableRoots)) {
+		if (pkgDir !== realCwd && isWithinRoot(pkgDir, realCwd)) continue;
+		const dir = linkedPackageSkillRoot(pkgDir);
+		if (dir === undefined || linkedRoots.has(dir) || roots.some((existing) => existing.root === dir)) continue;
+		linkedRoots.add(dir);
+		roots.push({
+			root: dir,
+			kind: "project-skills",
+			scanned: true,
+			ledgerPath: linkedLedgerPath(agentDir, pkgDir),
+			linked: true,
+		});
+	}
+	const cwdSkills = resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skills"));
+	if (!linkedRoots.has(cwdSkills)) {
+		roots.push({
+			root: cwdSkills,
+			kind: "project-skills",
+			scanned: true,
+			ledgerPath: projectLedger,
+		});
+	}
 	roots.push({
 		root: resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skill-library")),
 		kind: "library",
@@ -605,7 +756,7 @@ export function skillRoots(repoRoot: string, agentDir: string, home = os.homedir
 
 function rootsOf(state: GateState): SkillRoot[] {
 	if (state.roots === undefined) {
-		state.roots = skillRoots(state.repoRoot, state.agentDir, state.home);
+		state.roots = skillRoots(state.repoRoot, state.agentDir, state.home, state.writableRoots);
 	}
 	return state.roots;
 }
@@ -615,8 +766,9 @@ export function loadGateState(
 	agentDir: string,
 	home = os.homedir(),
 	cache = createGateCache(),
+	writableRoots?: readonly string[],
 ): GateState {
-	return { repoRoot: path.resolve(repoRoot), agentDir: path.resolve(agentDir), home: path.resolve(home), cache };
+	return { repoRoot: path.resolve(repoRoot), agentDir: path.resolve(agentDir), home: path.resolve(home), cache, writableRoots };
 }
 
 function isDirectory(p: string): boolean {
@@ -677,7 +829,10 @@ function classifyInState(state: GateState, resolved: string): PathClass {
 
 // --- Hashing ------------------------------------------------------------------
 
-type StatFile = { relPath: string; mtimeMs: number; size: number };
+// One file's identity for the cache stamp. mtimeMs and size catch an edit; dev, ino and
+// ctimeMs catch a replaced file: `touch -r` copies atime/mtime but never ctime, and a
+// renamed-in file keeps its own new inode, so a swapped-in folder re-hashes.
+type StatFile = { relPath: string; mtimeMs: number; size: number; ino: number; dev: number; ctimeMs: number };
 
 /**
  * Stat-only walk mirroring `walkTree`'s traversal rules exactly (same skips, same
@@ -720,7 +875,7 @@ function statWalk(root: string, skipGit: boolean): { files: StatFile[] } | { err
 			if (files.length + 1 > MAX_FILES) return `Refused: more than ${MAX_FILES} files`;
 			total += stat.size;
 			if (total > MAX_TOTAL_BYTES) return `Refused: more than ${MAX_TOTAL_BYTES} bytes in total`;
-			files.push({ relPath, mtimeMs: stat.mtimeMs, size: stat.size });
+			files.push({ relPath, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, dev: stat.dev, ctimeMs: stat.ctimeMs });
 		}
 		return undefined;
 	};
@@ -750,11 +905,14 @@ export function hashSkillFile(file: string): { treeSha256: string } | { error: s
 	}
 }
 
-/** treeHash through the mtime+size cache: an edit changes the stamp and forces a re-hash (AC3). */
+/**
+ * treeHash through the stat-stamp cache: an edit — or a whole folder swapped in with
+ * equal sizes and copied mtimes — changes the stamp and forces a re-hash (AC3).
+ */
 function treeSha256Cached(state: GateState, dir: string): { treeSha256: string } | { error: string } {
 	const walked = statWalk(dir, true);
 	if ("error" in walked) return { error: walked.error };
-	const stamp = walked.files.map((f) => `${f.relPath}\0${f.mtimeMs}\0${f.size}`).join("\n");
+	const stamp = walked.files.map((f) => `${f.relPath}\0${f.mtimeMs}\0${f.size}\0${f.ino}\0${f.dev}\0${f.ctimeMs}`).join("\n");
 	const cached = state.cache.hashes.get(dir);
 	if (cached !== undefined && cached.stamp === stamp) return { treeSha256: cached.treeSha256 };
 	const hashed = hashSkillFolder(dir);
@@ -809,7 +967,14 @@ function ledgerKeyCandidates(root: SkillRoot, name: string): string[] {
 	return root.kind === "global-skills" ? [key, `project-skills:${name}`] : [key];
 }
 
-function verifyFolder(state: GateState, root: SkillRoot, skillDir: string): VerifyResult {
+/** Linked-package roots always hash the bytes on disk, never through the session cache:
+ * the package folder can sit inside another session's write reach, so a flip between
+ * the stamp walk and the byte read could poison the cache (F2, review round 2). */
+function needsUncachedHash(root: SkillRoot, uncached: boolean): boolean {
+	return uncached || root.linked === true;
+}
+
+function verifyFolder(state: GateState, root: SkillRoot, skillDir: string, uncached = false): VerifyResult {
 	const name = skillNameOfFolder(skillDir);
 	if (name === undefined) {
 		return { ok: false, reason: `skill folder ${skillDir} has no readable SKILL.md name; run ${STANDALONE_PLACES[0]} to audit it` };
@@ -823,7 +988,7 @@ function verifyFolder(state: GateState, root: SkillRoot, skillDir: string): Veri
 	if (entries.length === 0) {
 		return { ok: false, reason: `skill "${name}" (${keys[0]}) is not audited; run ${STANDALONE_PLACES[0]}` };
 	}
-	const hashed = treeSha256Cached(state, skillDir);
+	const hashed = needsUncachedHash(root, uncached) ? hashSkillFolder(skillDir) : treeSha256Cached(state, skillDir);
 	if ("error" in hashed) {
 		return { ok: false, reason: `cannot hash skill folder ${skillDir}: ${hashed.error}; run ${STANDALONE_PLACES[0]}` };
 	}
@@ -963,21 +1128,26 @@ export function verifyLoadedSkillFile(state: GateState, filePath: string): Verif
  * The ledger entry behind a loaded skill folder's SKILL.md, only when the folder
  * verifies (same lookup and hash rule as the gate). Standalone skills and anything
  * that does not verify return an error: they can never carry permissions.
+ * `uncached` hashes the bytes instead of trusting the mtime+size stamp: a swap that
+ * keeps every file's size and mtime must not keep a grant for unsandboxed commands.
+ * Linked-package roots are always uncached (needsUncachedHash, F2).
  */
 export function verifiedSkillEntry(
 	state: GateState,
 	filePath: string,
+	options: { uncached?: boolean } = {},
 ): { ok: true; name: string; skillDir: string; entry: LedgerEntry } | { ok: false; reason: string } {
 	const resolved = resolveInputPath(filePath, state.repoRoot);
 	const cls = classifyInState(state, resolved);
 	if (cls.kind !== "skill-folder" || resolved !== path.join(cls.skillDir, "SKILL.md")) {
 		return { ok: false, reason: `${filePath} is not the SKILL.md of a skill folder` };
 	}
-	const verdict = verifyFolder(state, cls.root, cls.skillDir);
+	const uncached = options.uncached === true;
+	const verdict = verifyFolder(state, cls.root, cls.skillDir, uncached);
 	if (!verdict.ok) return { ok: false, reason: verdict.reason ?? "the skill does not verify" };
 	const name = skillNameOfFolder(cls.skillDir);
 	const ledger = ledgerStateFor(state, cls.root.ledgerPath);
-	const hashed = treeSha256Cached(state, cls.skillDir);
+	const hashed = needsUncachedHash(cls.root, uncached) ? hashSkillFolder(cls.skillDir) : treeSha256Cached(state, cls.skillDir);
 	if (name === undefined || "error" in ledger || "error" in hashed) return { ok: false, reason: "the skill does not verify" };
 	const entry = ledgerKeyCandidates(cls.root, name)
 		.map((key) => ledger.entries.get(key))

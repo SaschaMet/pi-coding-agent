@@ -262,6 +262,43 @@ describe("cmux_orchestrate fleet verbs", () => {
         expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model zai/glm-5.3 --thinking medium");
     });
 
+    it("boot resolves a role name only a roles file defines", async () => {
+        const s = setup({ exec: fleetExec({ modelRole: JSON.stringify({ model: "zai/glm-5.3", thinking: "medium" }) }) });
+        await s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "writer" });
+        const roleCall = s.calls.find((c) => c.command.endsWith("model-role"));
+        expect(roleCall?.args).toEqual(["--", "writer", "--json"]);
+        const send = s.calls.find((c) => c.args[0] === "send");
+        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model zai/glm-5.3 --thinking medium");
+    });
+
+    it("boot refuses a role no roles file defines, naming it and the known roles", async () => {
+        const exec = (c: ExecCall): ExecResult | undefined =>
+            c.command.endsWith("model-role")
+                ? { stdout: "", stderr: "unknown role prose; available: lead, review, implementation, research\n", code: 2 }
+                : fleetExec()(c);
+        const s = setup({ exec });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "prose" })).rejects.toThrow(
+            /unknown role prose.*available: lead, review, implementation, research/,
+        );
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it.each([
+        ["uppercase", "Writer"],
+        ["a space", "a b"],
+        ["a leading dash", "-x"],
+        ["a leading digit", "1a"],
+        ["shell syntax", "a;b"],
+        ["a substitution", "$(id)"],
+        ["an over-long name", `a${"b".repeat(32)}`],
+        ["an empty name", ""],
+    ])("boot refuses a modelRole with %s before running model-role", async (_label, role) => {
+        const s = setup({ exec: fleetExec({ modelRole: JSON.stringify({ model: "zai/glm-5.3", thinking: "medium" }) }) });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: role })).rejects.toThrow();
+        expect(s.calls.filter((c) => c.command.endsWith("model-role"))).toEqual([]);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
     it("boot refuses a double boot: an agent already runs on the surface", async () => {
         const s = setup({ exec: fleetExec() });
         await expect(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3" })).rejects.toThrow(/already runs an agent/);

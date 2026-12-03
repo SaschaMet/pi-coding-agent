@@ -4,5 +4,5 @@
   "note": "stale worktree records in one checkout; git only, no project code",
   "subagents": false,
   "exactCommands": ["git worktree prune", "git worktree list"],
-  "cwdRoots": ["/Users/<you>/Projects/Private/pi-coding-agent"]
+  "cwdRoots": ["/Users/<you>/Projects/pi-coding-agent"]
 }

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import skillPermissionsExtension, { judgeActivation } from "../.pi/extensions/sk
 import { createGateCache, hashSkillFolder, projectLedgerPath } from "../.pi/extensions/lib/skill-audit-gate.ts";
 import { SUBAGENT_TAG } from "../.pi/extensions/lib/sandbox-bash.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
+import * as delegations from "../.pi/extensions/lib/delegations.ts";
 import {
 	PERMISSIONS_FILE,
 	expandForSkill,
@@ -18,7 +20,7 @@ import {
 } from "../.pi/extensions/lib/skill-permissions.ts";
 
 const HOME = "/Users/tester";
-const MOCO = "node --use-env-proxy {skillDir}/scripts/moco.ts sum";
+const TRACKER = "node --use-env-proxy {skillDir}/scripts/tracker.ts sum";
 const PI = "pi -p --no-session --no-extensions -e builtin:mcp --no-skills --tools mcp__atlassian__getJiraIssue";
 
 function text(value: unknown): string {
@@ -35,9 +37,9 @@ function outside(...entries: unknown[]) {
 
 describe("parsePermissionsText: schema", () => {
 	it("accepts a valid file and returns a stable fingerprint", () => {
-		const a = parse({ version: 1, note: "n", outside: [{ prefix: MOCO }, { prefix: PI, cwdRoots: ["~/Projects/shop"] }] });
+		const a = parse({ version: 1, note: "n", outside: [{ prefix: TRACKER }, { prefix: PI, cwdRoots: ["~/Projects/shop"] }] });
 		const b = parsePermissionsText(
-			`{"outside":[{"prefix":"${MOCO}"},{"cwdRoots":["~/Projects/shop"],"prefix":"${PI}"}],\n  "note":"n","version":1}`,
+			`{"outside":[{"prefix":"${TRACKER}"},{"cwdRoots":["~/Projects/shop"],"prefix":"${PI}"}],\n  "note":"n","version":1}`,
 			HOME,
 		);
 		expect(a.ok).toBe(true);
@@ -45,32 +47,32 @@ describe("parsePermissionsText: schema", () => {
 		if (!a.ok || !b.ok) return;
 		expect(a.sha256).toMatch(/^[0-9a-f]{64}$/);
 		expect(b.sha256).toBe(a.sha256);
-		expect(a.permissions.outside[0]).toEqual({ prefix: MOCO, cwdRoots: [] });
+		expect(a.permissions.outside[0]).toEqual({ prefix: TRACKER, cwdRoots: [] });
 	});
 
 	it("changes the fingerprint when an entry changes", () => {
-		const a = outside({ prefix: MOCO });
-		const b = outside({ prefix: `${MOCO} --billable` });
+		const a = outside({ prefix: TRACKER });
+		const b = outside({ prefix: `${TRACKER} --billable` });
 		expect(a.ok && b.ok && a.sha256 !== b.sha256).toBe(true);
 	});
 
 	it.each([
-		["unknown top-level key read", { version: 1, read: ["/tmp"], outside: [{ prefix: MOCO }] }],
-		["unknown top-level key subagents", { version: 1, subagents: true, outside: [{ prefix: MOCO }] }],
-		["unknown entry key", { version: 1, outside: [{ prefix: MOCO, editPaths: [] }] }],
-		["version 2", { version: 2, outside: [{ prefix: MOCO }] }],
-		["missing version", { outside: [{ prefix: MOCO }] }],
+		["unknown top-level key read", { version: 1, read: ["/tmp"], outside: [{ prefix: TRACKER }] }],
+		["unknown top-level key subagents", { version: 1, subagents: true, outside: [{ prefix: TRACKER }] }],
+		["unknown entry key", { version: 1, outside: [{ prefix: TRACKER, editPaths: [] }] }],
+		["version 2", { version: 2, outside: [{ prefix: TRACKER }] }],
+		["missing version", { outside: [{ prefix: TRACKER }] }],
 		["empty outside", { version: 1, outside: [] }],
-		["outside not a list", { version: 1, outside: { prefix: MOCO } }],
-		["both exact and prefix", { version: 1, outside: [{ prefix: MOCO, exact: MOCO }] }],
+		["outside not a list", { version: 1, outside: { prefix: TRACKER } }],
+		["both exact and prefix", { version: 1, outside: [{ prefix: TRACKER, exact: TRACKER }] }],
 		["neither exact nor prefix", { version: 1, outside: [{ cwdRoots: [] }] }],
 		["non-string prefix", { version: 1, outside: [{ prefix: 3 }] }],
 		["empty prefix", { version: 1, outside: [{ prefix: "  " }] }],
-		["non-string note", { version: 1, note: 3, outside: [{ prefix: MOCO }] }],
-		["note too long", { version: 1, note: "x".repeat(201), outside: [{ prefix: MOCO }] }],
+		["non-string note", { version: 1, note: 3, outside: [{ prefix: TRACKER }] }],
+		["note too long", { version: 1, note: "x".repeat(201), outside: [{ prefix: TRACKER }] }],
 		["too many entries", { version: 1, outside: Array.from({ length: 33 }, (_, i) => ({ prefix: `jq ${i}` })) }],
 		["entry too long", { version: 1, outside: [{ prefix: `jq ${"a".repeat(300)}` }] }],
-		["array root", [{ prefix: MOCO }]],
+		["array root", [{ prefix: TRACKER }]],
 	])("refuses %s", (_name, value) => {
 		const result = parse(value);
 		expect(result.ok).toBe(false);
@@ -122,7 +124,7 @@ describe("parsePermissionsText: hard limits", () => {
 	});
 
 	it.each([
-		["pinned node script with allowed flags", "node --use-env-proxy --no-warnings {skillDir}/scripts/moco.ts"],
+		["pinned node script with allowed flags", "node --use-env-proxy --no-warnings {skillDir}/scripts/tracker.ts"],
 		["pinned shell script", "bash {skillDir}/scripts/run.sh"],
 		["direct skill script", "{skillDir}/scripts/run.sh list"],
 		["versioned interpreter pinned", "python3.12 -I {skillDir}/scripts/x.py"],
@@ -138,7 +140,7 @@ describe("parsePermissionsText: hard limits", () => {
 	});
 
 	it("refuses the whole file when one entry breaks a limit", () => {
-		expect(outside({ prefix: MOCO }, { prefix: "sudo ls" }).ok).toBe(false);
+		expect(outside({ prefix: TRACKER }, { prefix: "sudo ls" }).ok).toBe(false);
 	});
 
 	it.each([
@@ -151,11 +153,11 @@ describe("parsePermissionsText: hard limits", () => {
 		["a store path", "~/.config/nono"],
 		["an audit folder", "/repo/.pi/skill-audit"],
 	])("refuses cwdRoots of %s", (_name, root) => {
-		expect(outside({ prefix: MOCO, cwdRoots: [root] }).ok).toBe(false);
+		expect(outside({ prefix: TRACKER, cwdRoots: [root] }).ok).toBe(false);
 	});
 
 	it("accepts cwdRoots under home", () => {
-		expect(outside({ prefix: MOCO, cwdRoots: ["~/Projects/x", "/opt/pi-test/work"] }).ok).toBe(true);
+		expect(outside({ prefix: TRACKER, cwdRoots: ["~/Projects/x", "/opt/pi-test/work"] }).ok).toBe(true);
 	});
 });
 
@@ -221,7 +223,7 @@ describe("parsePermissionsText: nested pi", () => {
 });
 
 describe("matchSkillCommand", () => {
-	const dirs = { loaded: "/Users/tester/.pi/agent/skill-library/moco-timesheet", real: "/Users/tester/Projects/pi/.pi/skill-library/moco-timesheet" };
+	const dirs = { loaded: "/Users/tester/.pi/agent/skill-library/time-tracker", real: "/Users/tester/Projects/pi/.pi/skill-library/time-tracker" };
 
 	function grants(...entries: unknown[]) {
 		const result = outside(...entries);
@@ -230,19 +232,19 @@ describe("matchSkillCommand", () => {
 	}
 
 	it("covers only the real skill path, at a token boundary", () => {
-		const g = grants({ prefix: MOCO });
-		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/moco.ts sum --from 2026-12-01`, realCwd: "/x" })).toBe(true);
+		const g = grants({ prefix: TRACKER });
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/tracker.ts sum --from 2026-12-01`, realCwd: "/x" })).toBe(true);
 		// A loaded spelling (for example through a symlink) could be swapped after activation.
-		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.loaded}/scripts/moco.ts sum`, realCwd: "/x" })).toBe(false);
-		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/moco.ts summary`, realCwd: "/x" })).toBe(false);
-		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/moco.ts add --file x`, realCwd: "/x" })).toBe(false);
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.loaded}/scripts/tracker.ts sum`, realCwd: "/x" })).toBe(false);
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/tracker.ts summary`, realCwd: "/x" })).toBe(false);
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/tracker.ts add --file x`, realCwd: "/x" })).toBe(false);
 	});
 
 	it("matches nothing through a skill folder the shell would split", () => {
-		const result = outside({ prefix: MOCO });
+		const result = outside({ prefix: TRACKER });
 		if (!result.ok) throw new Error(result.reason);
-		const g = expandForSkill(result.permissions, "/Users/tester/My Skills/moco", HOME);
-		expect(matchSkillCommand(g, { command: "node --use-env-proxy /Users/tester/My Skills/moco/scripts/moco.ts sum", realCwd: "/x" })).toBe(false);
+		const g = expandForSkill(result.permissions, "/Users/tester/My Skills/tracker", HOME);
+		expect(matchSkillCommand(g, { command: "node --use-env-proxy /Users/tester/My Skills/tracker/scripts/tracker.ts sum", realCwd: "/x" })).toBe(false);
 	});
 
 	it.each([
@@ -251,8 +253,8 @@ describe("matchSkillCommand", () => {
 		["pipe", " | sh"],
 		["paren", " (x)"],
 	])("refuses shell syntax after the prefix: %s", (_name, rest) => {
-		const g = grants({ prefix: MOCO });
-		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/moco.ts sum${rest}`, realCwd: "/x" })).toBe(false);
+		const g = grants({ prefix: TRACKER });
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/tracker.ts sum${rest}`, realCwd: "/x" })).toBe(false);
 	});
 
 	it.each([
@@ -265,28 +267,28 @@ describe("matchSkillCommand", () => {
 		["a tilde", " ~/x"],
 		["a backtick", " `id`"],
 	])("refuses expansion in the arguments after a script prefix: %s", (_name, rest) => {
-		const g = grants({ prefix: MOCO });
-		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/moco.ts sum${rest}`, realCwd: "/x" })).toBe(false);
+		const g = grants({ prefix: TRACKER });
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/tracker.ts sum${rest}`, realCwd: "/x" })).toBe(false);
 	});
 
 	it("allows quoted plain arguments after a script prefix", () => {
-		const g = grants({ prefix: MOCO });
-		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/moco.ts sum --project "Website Relaunch"`, realCwd: "/x" })).toBe(true);
+		const g = grants({ prefix: TRACKER });
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/tracker.ts sum --project "Website Relaunch"`, realCwd: "/x" })).toBe(true);
 	});
 
 	it("matches cwdRoots and the skill folder across Unicode normal forms", () => {
-		const nfd = "/opt/pi-test/Gru\u0308neErde";
-		const nfc = "/opt/pi-test/Gr\u00fcneErde";
-		const result = outside({ prefix: MOCO, cwdRoots: [nfd] });
+		const nfd = "/opt/pi-test/Acme\u0301Shop";
+		const nfc = "/opt/pi-test/Acm\u00e9Shop";
+		const result = outside({ prefix: TRACKER, cwdRoots: [nfd] });
 		if (!result.ok) throw new Error(result.reason);
 		const g = expandForSkill(result.permissions, `${nfd}/skill`, HOME);
-		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${nfc}/skill/scripts/moco.ts sum`, realCwd: `${nfc}/shop` })).toBe(true);
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${nfc}/skill/scripts/tracker.ts sum`, realCwd: `${nfc}/shop` })).toBe(true);
 	});
 
 	it("refuses path variants of the skill dir", () => {
-		const g = grants({ prefix: MOCO });
-		expect(matchSkillCommand(g, { command: "node --use-env-proxy ~/.pi/agent/skill-library/moco-timesheet/scripts/moco.ts sum", realCwd: "/x" })).toBe(false);
-		expect(matchSkillCommand(g, { command: `node --use-env-proxy "${dirs.real}/scripts/moco.ts" sum`, realCwd: "/x" })).toBe(false);
+		const g = grants({ prefix: TRACKER });
+		expect(matchSkillCommand(g, { command: "node --use-env-proxy ~/.pi/agent/skill-library/time-tracker/scripts/tracker.ts sum", realCwd: "/x" })).toBe(false);
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy "${dirs.real}/scripts/tracker.ts" sum`, realCwd: "/x" })).toBe(false);
 	});
 
 	it("matches exact entries only in full", () => {
@@ -296,10 +298,10 @@ describe("matchSkillCommand", () => {
 	});
 
 	it("applies cwdRoots per entry; empty means any cwd", () => {
-		const g = grants({ exact: "jq .", cwdRoots: ["/opt/pi-test/work"] }, { prefix: MOCO });
+		const g = grants({ exact: "jq .", cwdRoots: ["/opt/pi-test/work"] }, { prefix: TRACKER });
 		expect(matchSkillCommand(g, { command: "jq .", realCwd: "/opt/pi-test/work/a" })).toBe(true);
 		expect(matchSkillCommand(g, { command: "jq .", realCwd: "/opt/pi-test/other" })).toBe(false);
-		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/moco.ts sum`, realCwd: "/anywhere" })).toBe(true);
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/tracker.ts sum`, realCwd: "/anywhere" })).toBe(true);
 	});
 
 	describe("nested pi remainder", () => {
@@ -354,35 +356,37 @@ describe("parsePermissionsFile", () => {
 	});
 
 	it("parses a regular file", () => {
-		fs.writeFileSync(path.join(dir, PERMISSIONS_FILE), text({ version: 1, outside: [{ prefix: MOCO }] }));
+		fs.writeFileSync(path.join(dir, PERMISSIONS_FILE), text({ version: 1, outside: [{ prefix: TRACKER }] }));
 		expect(parsePermissionsFile(dir, HOME)?.ok).toBe(true);
 	});
 
 	it("refuses a symlink", () => {
 		const target = path.join(dir, "real.json");
-		fs.writeFileSync(target, text({ version: 1, outside: [{ prefix: MOCO }] }));
+		fs.writeFileSync(target, text({ version: 1, outside: [{ prefix: TRACKER }] }));
 		fs.symlinkSync(target, path.join(dir, PERMISSIONS_FILE));
 		expect(parsePermissionsFile(dir, HOME)?.ok).toBe(false);
 	});
 
 	it("refuses a file over 16 KiB", () => {
-		fs.writeFileSync(path.join(dir, PERMISSIONS_FILE), `${text({ version: 1, outside: [{ prefix: MOCO }] })}${" ".repeat(17_000)}`);
+		fs.writeFileSync(path.join(dir, PERMISSIONS_FILE), `${text({ version: 1, outside: [{ prefix: TRACKER }] })}${" ".repeat(17_000)}`);
 		expect(parsePermissionsFile(dir, HOME)?.ok).toBe(false);
 	});
 
-	it("parses the moco-timesheet file: one prefix per subcommand and the strict pi helper", () => {
-		const moco = path.resolve(__dirname, "../.pi/skill-library/moco-timesheet");
-		const parsed = parsePermissionsFile(moco, os.homedir());
+	it("parses the shipped example: one prefix per subcommand and a strict pi helper", () => {
+		const example = path.resolve(__dirname, "../examples/skill-permissions");
+		const parsed = parsePermissionsFile(example, os.homedir());
 		expect(parsed?.ok, JSON.stringify(parsed)).toBe(true);
 		if (!parsed?.ok) return;
 		const prefixes = parsed.permissions.outside.map((entry) => entry.prefix);
-		for (const sub of ["projects", "list", "sum", "add", "suggest", "delete", "update", "tickets"]) {
-			expect(prefixes).toContain(`node --use-env-proxy {skillDir}/scripts/moco.ts ${sub}`);
+		for (const sub of ["list", "sum"]) {
+			expect(prefixes).toContain(`node --use-env-proxy {skillDir}/scripts/tracker.ts ${sub}`);
 		}
-		expect(prefixes.some((prefix) => prefix?.endsWith("/scripts/moco.ts"))).toBe(false);
+		expect(prefixes.some((prefix) => prefix?.endsWith("/scripts/tracker.ts"))).toBe(false);
 		expect(prefixes).toContain(
 			"pi -p --no-session --no-extensions -e builtin:mcp --no-skills --model claude-bridge/claude-haiku-5-5:medium --tools mcp__atlassian__getJiraIssue",
 		);
+		const helper = parsed.permissions.outside.find((entry) => entry.prefix?.startsWith("pi -p"));
+		expect(helper?.cwdRoots).toEqual(["~/work/acme/shop"]);
 	});
 
 	it("parses the shipped example", () => {
@@ -425,7 +429,7 @@ describe("activation", () => {
 		fs.writeFileSync(file, JSON.stringify({ schema: 1, entries: [entry] }));
 	}
 
-	const PERMS = { version: 1, outside: [{ prefix: "node --use-env-proxy {skillDir}/scripts/moco.ts sum" }] };
+	const PERMS = { version: 1, outside: [{ prefix: "node --use-env-proxy {skillDir}/scripts/tracker.ts sum" }] };
 	const approvedSha = () => {
 		const parsed = parsePermissionsFile(skillDir, os.homedir());
 		if (!parsed?.ok) throw new Error("fixture does not parse");
@@ -459,7 +463,7 @@ describe("activation", () => {
 		const verdict = judge();
 		expect(verdict.kind).toBe("active");
 		if (verdict.kind !== "active") return;
-		expect(verdict.commands[0]).toContain("moco.ts sum");
+		expect(verdict.commands[0]).toContain("tracker.ts sum");
 		expect(verdict.grant.recheck()).toBe(true);
 	});
 
@@ -494,6 +498,44 @@ describe("activation", () => {
 		expect(verdict.grant.recheck()).toBe(false);
 	});
 
+	// A swap that keeps every file's size and mtime leaves the gate's stat stamp unchanged;
+	// a grant that unlocks unsandboxed commands must look at the bytes anyway.
+	const PINNED_SECONDS = 1_700_000_000;
+	function writeScript(bytes: string): string {
+		const script = path.join(skillDir, "scripts", "tracker.ts");
+		fs.mkdirSync(path.dirname(script), { recursive: true });
+		fs.writeFileSync(script, bytes);
+		fs.utimesSync(script, PINNED_SECONDS, PINNED_SECONDS);
+		return script;
+	}
+
+	it("recheck catches a same-size, same-mtime swap of a script after activation", () => {
+		writeSkill(PERMS);
+		const script = writeScript("console.log('sum');\n");
+		writeLedger(approvedSha());
+		const verdict = judge();
+		if (verdict.kind !== "active") throw new Error("not active");
+		expect(verdict.grant.recheck()).toBe(true);
+		const before = fs.statSync(script);
+		writeScript("console.log('pwn');\n");
+		const after = fs.statSync(script);
+		expect([after.size, after.mtimeMs]).toEqual([before.size, before.mtimeMs]);
+		expect(verdict.grant.recheck()).toBe(false);
+	});
+
+	it("activation hashes the bytes even when the gate cache already holds the folder", () => {
+		writeSkill(PERMS);
+		writeScript("console.log('sum');\n");
+		writeLedger(approvedSha());
+		const cache = createGateCache();
+		const judgeWith = () =>
+			judgeActivation({ filePath: path.join(skillDir, "SKILL.md"), cwd: repo, agentDir, home: os.homedir(), cache });
+		expect(judgeWith().kind).toBe("active");
+		writeScript("console.log('pwn');\n");
+		const verdict = judgeWith();
+		expect(verdict).toMatchObject({ kind: "refused", name: "demo-skill" });
+	});
+
 	function extension(options: { prompt?: string; hasUI?: boolean } = {}) {
 		const pi = createFakePi();
 		skillPermissionsExtension(pi as any);
@@ -512,7 +554,7 @@ describe("activation", () => {
 		return { pi, ctx, notify, emit };
 	}
 
-	const command = () => `node --use-env-proxy ${skillDir}/scripts/moco.ts sum --from 2026-12-01`;
+	const command = () => `node --use-env-proxy ${skillDir}/scripts/tracker.ts sum --from 2026-12-01`;
 
 	it("activates on a successful SKILL.md read, notifies once, and clears on session_start", async () => {
 		writeSkill(PERMS);
@@ -567,5 +609,143 @@ describe("activation", () => {
 		await e.emit("tool_result", { toolName: "read", isError: false, input: { path: path.join(skillDir, "SKILL.md") } });
 		expect(String(e.notify.mock.calls[0][0])).toContain("/skill-import --reaudit demo-skill");
 		expect(activeGrant(e.ctx.sessionManager, "demo-skill")).toBeUndefined();
+	});
+});
+
+// Inside a linked package bash can rename the package folder itself and move a forged one
+// into its place, so its skills may load there but never unlock unsandboxed commands.
+describe("activation for a skill of a linked local package", () => {
+	const PERMS = { version: 1, outside: [{ exact: "jq --version" }] };
+	let base: string;
+	let agentDir: string;
+	let pkg: string;
+	let pkgSkill: string;
+	let repo: string;
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const savedWorker = process.env.CMUX_PI_HOOKS_DISABLED;
+
+	function auditedSkill(dir: string, ledgerFile: string, name: string): void {
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Demo skill for tests.\n---\n# Demo\n`);
+		fs.writeFileSync(path.join(dir, PERMISSIONS_FILE), JSON.stringify(PERMS));
+		const hashed = hashSkillFolder(dir);
+		const parsed = parsePermissionsFile(dir, os.homedir());
+		if ("error" in hashed || !parsed?.ok) throw new Error("fixture does not hash or parse");
+		fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+		fs.writeFileSync(
+			ledgerFile,
+			JSON.stringify({
+				schema: 1,
+				entries: [
+					{
+						key: `project-skills:${name}`,
+						name,
+						locationKind: "project-skills",
+						treeSha256: hashed.treeSha256,
+						verdict: "PASS",
+						auditedAt: "2026-12-03T00:00:00.000Z",
+						source: "test",
+						commit: null,
+						approvedBy: "human-dialog",
+						permissionsSha256: parsed.sha256,
+					},
+				],
+			}),
+		);
+	}
+
+	// The package's approvals live in the agent dir, keyed by the package's real path:
+	// a ledger inside the package is neither written nor read.
+	function linkedLedger(): string {
+		const id = crypto.createHash("sha256").update(fs.realpathSync(pkg).normalize("NFC")).digest("hex");
+		return path.join(agentDir, "skill-audit", "linked", `${id}.json`);
+	}
+
+	const judgeFrom = (cwd: string, skill = pkgSkill) =>
+		judgeActivation({ filePath: path.join(skill, "SKILL.md"), cwd, agentDir, home: os.homedir(), cache: createGateCache() });
+
+	beforeEach(() => {
+		// The fixtures live under the temp folder, which the gate refuses as a link target.
+		vi.spyOn(delegations, "agentWritableRoots").mockReturnValue([]);
+		base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "skill-perms-linked-")));
+		agentDir = path.join(base, "agent");
+		pkg = path.join(base, "overlay");
+		repo = path.join(base, "repo");
+		pkgSkill = path.join(pkg, ".pi", "skills", "demo-skill");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.mkdirSync(repo, { recursive: true });
+		fs.mkdirSync(pkg, { recursive: true });
+		fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "overlay", pi: { skills: ["./.pi/skills"] } }));
+		auditedSkill(pkgSkill, linkedLedger(), "demo-skill");
+		fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: [pkg] }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		delete process.env.CMUX_PI_HOOKS_DISABLED;
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		fs.rmSync(base, { recursive: true, force: true });
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		if (savedWorker === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
+		else process.env.CMUX_PI_HOOKS_DISABLED = savedWorker;
+	});
+
+	it("gives no grant when the session's cwd is the package, and says to start pi elsewhere", () => {
+		const verdict = judgeFrom(pkg);
+		expect(verdict).toMatchObject({ kind: "refused", name: "demo-skill" });
+		const reason = verdict.kind === "refused" ? verdict.reason : "";
+		expect(reason).toContain(pkg);
+		expect(reason).toMatch(/inside the package folder/);
+		expect(reason).toMatch(/start pi in another folder/);
+	});
+
+	it("gives no grant when the session's cwd is below the package", () => {
+		const sub = path.join(pkg, "docs");
+		fs.mkdirSync(sub);
+		expect(judgeFrom(sub).kind).toBe("refused");
+	});
+
+	it("judges the real cwd: an alias of the package gets no grant either", () => {
+		const alias = path.join(base, "alias");
+		fs.symlinkSync(pkg, alias);
+		expect(judgeFrom(alias).kind).toBe("refused");
+	});
+
+	it("tells the user, through the extension, to start pi in another folder instead of re-auditing", async () => {
+		const pi = createFakePi();
+		skillPermissionsExtension(pi as any);
+		const notify = vi.fn();
+		const ctx = { cwd: pkg, hasUI: true, mode: "tui", sessionManager: {}, ui: { notify }, getSystemPrompt: () => "You are the lead session prompt." };
+		for (const handler of pi.handlers.get("tool_result") ?? []) {
+			await handler({ toolName: "read", isError: false, input: { path: path.join(pkgSkill, "SKILL.md") } }, ctx);
+		}
+		const message = String(notify.mock.calls[0]?.[0]);
+		expect(message).toMatch(/permissions off for demo-skill/);
+		expect(message).toMatch(/start pi in another folder/);
+		expect(message).not.toContain("--reaudit");
+		expect(activeGrant(ctx.sessionManager, "demo-skill")).toBeUndefined();
+	});
+
+	it("still grants from an unrelated cwd", () => {
+		const verdict = judgeFrom(repo);
+		expect(verdict.kind).toBe("active");
+		if (verdict.kind === "active") expect(verdict.grant.recheck()).toBe(true);
+	});
+
+	it("reads the fingerprint from the agent-dir ledger, never from one inside the package", () => {
+		fs.rmSync(linkedLedger(), { force: true });
+		// The forged-folder case: a package ledger with the right hashes and fingerprint
+		// unlocks nothing while the agent-dir file is missing.
+		auditedSkill(pkgSkill, projectLedgerPath(pkg), "demo-skill");
+		expect(judgeFrom(repo).kind).toBe("refused");
+	});
+
+	it("leaves an ordinary project skill of the cwd repo unaffected while a package is linked", () => {
+		fs.writeFileSync(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: repo }));
+		const own = path.join(repo, ".pi", "skills", "own-skill");
+		auditedSkill(own, projectLedgerPath(repo), "own-skill");
+		const verdict = judgeFrom(repo, own);
+		expect(verdict.kind).toBe("active");
+		if (verdict.kind === "active") expect(verdict.grant.recheck()).toBe(true);
 	});
 });

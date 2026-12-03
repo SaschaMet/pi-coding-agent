@@ -118,7 +118,11 @@ It then writes into the repo's own `.git/hooks/` (verified: pre-commit 4.6.2). T
 
 ## settings.json
 
-Merged, never overwritten. Shared keys: the source wins. Keys that exist only in the target are kept. `packages` are merged. `lastChangelogVersion` is per-machine and never copied.
+Merged, never overwritten. Shared keys: the source wins. Keys that exist only in the target are kept. `lastChangelogVersion` is per-machine and never copied.
+
+- `packages` are merged. An npm spec matches by package name (the target version wins); any other entry matches by exact string. An object entry (`{ "source": "...", ... }`) matches by its `source`; when both sides name the same source, the target entry wins. An entry only the target has is kept, so a local folder package that only `~/.pi/agent/settings.json` names (for example a private overlay) survives a push. An entry without a string `source` is kept untouched from the target. No entry is dropped or reordered.
+- On a `push`, `defaultProvider`, `defaultModel`, `enabledModels` and `theme` are first-install defaults: a value the global file already has stays (`enabledModels` is kept whole, never merged), and a key the global file lacks gets the repo value. A `pull` is unchanged: the global value wins for every shared key.
+- Every other shared key (`hideThinkingBlock`, `collapseChangelog`, `notices`, ...) still takes the source value in both directions.
 
 ## Skill Library
 
@@ -126,7 +130,7 @@ Merged, never overwritten. Shared keys: the source wins. Keys that exist only in
 
 Mirror semantics apply: a `push` deletes skill-library files that exist only globally, and a `pull` deletes those that exist only locally. If you maintain the library in the global dir (see its own `AGENTS.md`), run a `pull` first so the local copy is current before you `push` anything else.
 
-Exception: a `pull` keeps local-only folders under `skill-library/` or `skills/` that the audit ledger covers, and it keeps `skill-audit/ledger.json` itself — a missing ledger blocks every skill, so a pull never deletes it. A corrupt ledger aborts the sync before anything is copied or deleted. `skill-import.json` at the top level is per-machine config (it holds an absolute repo path) and never syncs.
+Exception: a `pull` keeps local-only folders under `skill-library/` or `skills/` that the audit ledger covers, and it keeps `skill-audit/ledger.json` itself — a missing ledger blocks every skill, so a pull never deletes it. A corrupt ledger aborts the sync before anything is copied or deleted. `skill-import.json` at the top level is per-machine config (it holds an absolute repo path) and never syncs. Files under `skill-audit/linked/` on the global side are the agent-dir ledgers of linked local packages — only `/skill-import` after its human dialog writes them, so neither direction copies, overwrites, or deletes them, and a push dry run never lists them.
 
 ## Extension Directory Pruning
 

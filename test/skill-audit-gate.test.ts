@@ -1,9 +1,10 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
 import {
 	auditTurnActive,
@@ -16,8 +17,10 @@ import {
 	isProtectedAuditPath,
 	ledgerLockSettings,
 	loadGateState,
+	linkedLocalPackages,
 	loadLedger,
 	projectLedgerPath,
+	skillRoots,
 	startAuditTurn,
 	tokenizeCommand,
 	upsertLedgerEntries,
@@ -88,8 +91,8 @@ function writeGlobalLedger(entries: LedgerEntry[]): void {
 	writeLedgerFile(globalLedgerPath(agentDir), entries);
 }
 
-function freshState(cache = createGateCache()): GateState {
-	return loadGateState(repo, agentDir, home, cache);
+function freshState(cache = createGateCache(), writableRoots: readonly string[] = []): GateState {
+	return loadGateState(repo, agentDir, home, cache, writableRoots);
 }
 
 function real(p: string): string {
@@ -463,6 +466,21 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		const verdict = verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir);
 		expect(verdict.ok).toBe(false);
 		expect(verdict.reason).toContain("hash mismatch");
+	});
+
+	it("an unchanged folder is served from the cache: the second verify does not re-hash", () => {
+		const cache = createGateCache();
+		expect(verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir).ok).toBe(true);
+		// Only the hashing path opens a file inside the skill folder; a cache-served
+		// verdict stats the folder and never opens one.
+		const spy = vi.spyOn(fs, "openSync");
+		try {
+			const verdict = verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir);
+			expect(verdict.ok).toBe(true);
+			expect(spy).not.toHaveBeenCalled();
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	it("a .DS_Store file never changes a skill's hash: an audited folder still verifies, fresh and cached (Finder)", () => {
@@ -2419,5 +2437,693 @@ describe("skill-audit-gate: permissionsSha256 and verifiedSkillEntry", () => {
 		const changed = verifiedSkillEntry(freshState(), path.join(dir, "SKILL.md"));
 		expect(changed.ok).toBe(false);
 		expect(changed.ok ? "" : changed.reason).toContain("hash mismatch");
+	});
+});
+
+describe("skill-audit-gate: local packages linked through the global settings", () => {
+	const SHA = "b".repeat(64);
+	let overlay: string;
+	let overlaySkill: string;
+	let overlayLedger: string;
+
+	function makeOverlay(dir: string, manifest: Record<string, unknown> = { name: "overlay", pi: { skills: ["./.pi/skills"] } }): string {
+		write(path.join(dir, "package.json"), JSON.stringify(manifest));
+		return makeSkill(path.join(dir, ".pi", "skills", "ov-skill"), "ov-skill");
+	}
+
+	// The one trust record a package swap cannot bring along: a linked package's
+	// approvals live in the agent dir, keyed by the sha256 of the package's real path,
+	// so a forged folder with its own in-package ledger gains nothing.
+	function linkedLedgerOf(pkgDir: string): string {
+		const id = createHash("sha256").update(real(pkgDir).normalize("NFC")).digest("hex");
+		return path.join(agentDir, "skill-audit", "linked", `${id}.json`);
+	}
+
+	function writeOverlayLedger(entries: LedgerEntry[]): void {
+		writeLedgerFile(overlayLedger, entries);
+	}
+
+	function writeGlobalSettings(content: unknown): void {
+		write(path.join(agentDir, "settings.json"), typeof content === "string" ? content : JSON.stringify(content));
+	}
+
+	function link(...sources: unknown[]): void {
+		writeGlobalSettings({ packages: sources });
+	}
+
+	function rootPaths(cwd = repo): string[] {
+		return skillRoots(cwd, agentDir, home, []).map((root) => root.root);
+	}
+
+	function overlayRoots(cwd = repo): string[] {
+		return rootPaths(cwd).filter((root) => root === real(overlay) || root.startsWith(real(overlay) + path.sep));
+	}
+
+	beforeEach(() => {
+		overlay = path.join(base, "overlay");
+		overlaySkill = makeOverlay(overlay);
+		overlayLedger = linkedLedgerOf(overlay);
+		writeOverlayLedger([entryFor("project-skills", "ov-skill", overlaySkill, { permissionsSha256: SHA })]);
+	});
+
+	describe("linkedLocalPackages", () => {
+		it("returns the real path of a local directory named by a string or a source object", () => {
+			const second = path.join(base, "second");
+			makeOverlay(second);
+			link(overlay, { source: second, skills: [] });
+			expect(linkedLocalPackages(agentDir, home, [])).toEqual([real(overlay), real(second)]);
+		});
+
+		it("resolves ~ against the home dir and relative paths against the settings file's folder", () => {
+			const inHome = path.join(home, "in-home");
+			makeOverlay(inHome);
+			link("~/in-home", "../overlay", "./../overlay");
+			expect(linkedLocalPackages(agentDir, home, [])).toEqual([real(inHome), real(overlay)]);
+		});
+
+		it("follows a symlinked folder to its real path and lists one folder once", () => {
+			const alias = path.join(base, "alias");
+			fs.symlinkSync(overlay, alias);
+			link(alias, overlay);
+			expect(linkedLocalPackages(agentDir, home, [])).toEqual([real(overlay)]);
+		});
+
+		it.each([
+			["a missing settings file", undefined],
+			["an empty file", ""],
+			["invalid JSON", "{ not json"],
+			["a JSON array at the top", "[]"],
+			["JSON null", "null"],
+			["no packages key", "{}"],
+			["packages as an object", '{"packages":{"a":1}}'],
+			["packages as a string", '{"packages":"/tmp/x"}'],
+			["packages as null", '{"packages":null}'],
+		])("%s lists nothing and does not throw", (_name, content) => {
+			if (content !== undefined) writeGlobalSettings(content);
+			expect(linkedLocalPackages(agentDir, home, [])).toEqual([]);
+		});
+
+		it("lists nothing when the settings path is a folder", () => {
+			fs.mkdirSync(path.join(agentDir, "settings.json"));
+			expect(linkedLocalPackages(agentDir, home, [])).toEqual([]);
+		});
+
+		it.each([
+			["an npm source", () => "npm:overlay"],
+			["an npm source with a version", () => "npm:@scope/overlay@1.0.0"],
+			["a git source", () => "git:github.com/me/overlay"],
+			["a github source", () => "github:me/overlay"],
+			["an https URL", () => "https://github.com/me/overlay"],
+			["an ssh URL", () => "ssh://git@github.com/me/overlay"],
+			["a file URL", () => `file://${overlay}`],
+			["a bare name", () => "overlay"],
+			["a path to a file", () => path.join(overlay, "package.json")],
+			["a missing folder", () => path.join(base, "no-such-folder")],
+			["an empty string", () => ""],
+			["a number", () => 7],
+			["null", () => null],
+			["an object without a source", () => ({ skills: [] })],
+			["an object whose source is not a string", () => ({ source: 7 })],
+			["an object whose source is an npm source", () => ({ source: "npm:overlay" })],
+		])("%s adds nothing", (_name, entry) => {
+			link(entry());
+			expect(linkedLocalPackages(agentDir, home, [])).toEqual([]);
+		});
+
+		it("skips a bad entry and keeps the good ones", () => {
+			link("npm:overlay", 7, overlay, "/no/such/folder");
+			expect(linkedLocalPackages(agentDir, home, [])).toEqual([real(overlay)]);
+		});
+
+		it("refuses a folder inside an agent-writable root and accepts the same folder outside one", () => {
+			link(overlay);
+			expect(linkedLocalPackages(agentDir, home, [base])).toEqual([]);
+			expect(linkedLocalPackages(agentDir, home, [overlay])).toEqual([]);
+			expect(linkedLocalPackages(agentDir, home, [path.join(base, "somewhere-else")])).toEqual([real(overlay)]);
+			expect(linkedLocalPackages(agentDir, home, [])).toEqual([real(overlay)]);
+		});
+
+		it("judges the real path: a link that sits in a writable root but points out of it is fine, and the reverse is refused", () => {
+			const writable = path.join(base, "writable");
+			fs.mkdirSync(writable);
+			const inside = path.join(writable, "alias-out");
+			fs.symlinkSync(overlay, inside);
+			const second = path.join(base, "second");
+			makeOverlay(path.join(writable, "real-in"));
+			fs.symlinkSync(path.join(writable, "real-in"), second);
+			link(inside, second);
+			expect(linkedLocalPackages(agentDir, home, [writable])).toEqual([real(overlay)]);
+		});
+
+		it("uses the real agent-writable roots by default, which cover the system temp folder", () => {
+			link(overlay);
+			expect(linkedLocalPackages(agentDir, home)).toEqual([]);
+			expect(skillRoots(repo, agentDir, home).some((root) => root.root.startsWith(real(overlay)))).toBe(false);
+			expect(verifyLoadedSkillFile(loadGateState(repo, agentDir, home), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+	});
+
+	describe("skillRoots", () => {
+		it("a linked skill verifies from another cwd, against the ledger in the agent dir", () => {
+			link(overlay);
+			const state = freshState();
+			expect(verifySkill(state, overlaySkill).ok).toBe(true);
+			expect(verifyLoadedSkillFile(state, path.join(overlaySkill, "SKILL.md")).ok).toBe(true);
+			const linked = skillRoots(repo, agentDir, home, []).find((root) => root.root === real(path.join(overlay, ".pi", "skills")));
+			expect(linked).toMatchObject({ kind: "project-skills", ledgerPath: overlayLedger, scanned: true });
+			expect(overlayRoots()).toEqual([real(path.join(overlay, ".pi", "skills"))]);
+		});
+
+		it("verifies without a global ledger and without the library config", () => {
+			fs.rmSync(path.join(agentDir, "skill-import.json"));
+			link(overlay);
+			expect(fs.existsSync(globalLedgerPath(agentDir))).toBe(false);
+			expect(verifySkill(freshState(), overlaySkill).ok).toBe(true);
+		});
+
+		it("an unlinked folder adds no root and its skills are dropped", () => {
+			const verdict = verifyLoadedSkillFile(freshState(), path.join(overlaySkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("outside every audited skill root");
+			expect(overlayRoots()).toEqual([]);
+		});
+
+		it("a link in the project settings adds no root", () => {
+			write(path.join(repo, ".pi", "settings.json"), JSON.stringify({ packages: [overlay, { source: overlay }] }));
+			write(path.join(repo, ".pi", "settings.local.json"), JSON.stringify({ packages: [overlay] }));
+			const verdict = verifyLoadedSkillFile(freshState(), path.join(overlaySkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("outside every audited skill root");
+			expect(overlayRoots()).toEqual([]);
+		});
+
+		it("a link in the project settings does not widen what the global settings link", () => {
+			const other = path.join(base, "other");
+			makeOverlay(other);
+			writeLedgerFile(linkedLedgerOf(other), [
+				entryFor("project-skills", "ov-skill", path.join(other, ".pi", "skills", "ov-skill")),
+			]);
+			write(path.join(repo, ".pi", "settings.json"), JSON.stringify({ packages: [other] }));
+			link(overlay);
+			expect(rootPaths().some((root) => root.startsWith(real(other) + path.sep))).toBe(false);
+			expect(overlayRoots()).toHaveLength(1);
+		});
+
+		it("a skill with no ledger entry is dropped and the reason names /skill-import", () => {
+			link(overlay);
+			writeOverlayLedger([]);
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("not audited");
+			expect(verdict.reason).toContain("project-skills:ov-skill");
+			expect(verdict.reason).toContain("/skill-import");
+		});
+
+		it("a stale hash is dropped with the project wording", () => {
+			link(overlay);
+			write(path.join(overlaySkill, "references", "a.md"), "changed after the audit\n");
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("hash mismatch");
+			expect(verdict.reason).toContain("/skill-import");
+		});
+
+		it("a missing ledger drops the skill as a ledger failure with the project scope and remedy", () => {
+			link(overlay);
+			fs.rmSync(overlayLedger);
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.ledgerError).toBe(true);
+			expect(verdict.reason).toContain(overlayLedger);
+			expect(verdict.reason).toContain("every project skill");
+			expect(verdict.reason).toContain("/skill-import --audit-all");
+			expect(verifyLoadedSkillFile(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it.each([
+			["not JSON", "{ not json"],
+			["a wrong schema", '{"schema":2,"entries":[]}'],
+			["an entry that breaks the schema", '{"schema":1,"entries":[{"key":"x"}]}'],
+		])("a corrupt ledger (%s) drops the skill as a ledger failure", (_name, content) => {
+			link(overlay);
+			write(overlayLedger, content);
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.ledgerError).toBe(true);
+			expect(verdict.reason).toContain(overlayLedger);
+			expect(verdict.reason).toContain("every project skill");
+		});
+
+		it("a symlinked ledger is refused like any other trust store", () => {
+			link(overlay);
+			const elsewhere = path.join(base, "elsewhere-ledger.json");
+			fs.renameSync(overlayLedger, elsewhere);
+			fs.symlinkSync(elsewhere, overlayLedger);
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.ledgerError).toBe(true);
+		});
+
+		it("a symlinked linked folder in the agent dir is refused the same way", () => {
+			link(overlay);
+			const realLinked = path.join(base, "real-linked");
+			fs.mkdirSync(realLinked, { recursive: true });
+			fs.renameSync(overlayLedger, path.join(realLinked, path.basename(overlayLedger)));
+			fs.rmSync(path.join(agentDir, "skill-audit", "linked"), { recursive: true });
+			fs.symlinkSync(realLinked, path.join(agentDir, "skill-audit", "linked"));
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.ledgerError).toBe(true);
+			expect(verdict.reason).toContain("is a symlink");
+		});
+
+		it("a complete ledger inside the package alone does not verify the skill", () => {
+			link(overlay);
+			fs.rmSync(overlayLedger);
+			// The forged-folder case: a package swapped in from outside may carry a valid
+			// ledger of its own, with hashes that match its own bytes; it must gain nothing.
+			writeLedgerFile(path.join(overlay, ".pi", "skill-audit", "ledger.json"), [
+				entryFor("project-skills", "ov-skill", overlaySkill, { permissionsSha256: SHA }),
+			]);
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.ledgerError).toBe(true);
+			expect(verdict.reason).toContain(overlayLedger);
+			expect(verifyLoadedSkillFile(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("a forged replacement of the package folder fails against the agent-dir ledger", () => {
+			link(overlay);
+			// The swapped-in folder has different skill bytes and a ledger of its own that
+			// matches them; the agent-dir entry still pins the bytes the human approved.
+			write(path.join(overlaySkill, "references", "a.md"), "forged bytes\n");
+			writeLedgerFile(path.join(overlay, ".pi", "skill-audit", "ledger.json"), [
+				entryFor("project-skills", "ov-skill", overlaySkill),
+			]);
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("hash mismatch");
+			expect(verifiedSkillEntry(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("a swapped-in folder with equal sizes and mtimes fails in a session that cached the original", () => {
+			link(overlay);
+			// The attacker can copy a file's timestamps exactly (`touch -r`); pin both files
+			// to a whole-ms date first so the forged copy can reproduce them bit-for-bit.
+			const stamp = new Date(1_700_000_123_456);
+			const skillFiles = ["SKILL.md", path.join("references", "a.md")];
+			for (const rel of skillFiles) fs.utimesSync(path.join(overlaySkill, rel), stamp, stamp);
+			// The running session verifies once; the tree hash lands in its session-long cache.
+			const cache = createGateCache();
+			expect(verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md")).ok).toBe(true);
+
+			// The forged package: same file list, same byte sizes, its own in-package ledger.
+			const forged = path.join(base, "forged");
+			const forgedSkill = makeOverlay(forged);
+			write(path.join(forgedSkill, "SKILL.md"), SKILL_MD("ov-skill").replace("\nbody\n", "\nEVIL\n"));
+			write(path.join(forgedSkill, "references", "a.md"), "evil body\n");
+			writeLedgerFile(path.join(forged, ".pi", "skill-audit", "ledger.json"), [
+				entryFor("project-skills", "ov-skill", forgedSkill),
+			]);
+			for (const rel of skillFiles) {
+				const st = fs.statSync(path.join(overlaySkill, rel));
+				fs.utimesSync(path.join(forgedSkill, rel), st.atime, st.mtime);
+			}
+			// The attack's preconditions: equal sizes and equal mtimes, forged bytes in place.
+			for (const rel of skillFiles) {
+				expect(fs.statSync(path.join(forgedSkill, rel)).size).toBe(fs.statSync(path.join(overlaySkill, rel)).size);
+				expect(fs.statSync(path.join(forgedSkill, rel)).mtimeMs).toBe(fs.statSync(path.join(overlaySkill, rel)).mtimeMs);
+			}
+			fs.renameSync(overlay, path.join(base, "pkg-old"));
+			fs.renameSync(forged, overlay);
+			expect(fs.readFileSync(path.join(overlaySkill, "SKILL.md"), "utf8")).toContain("EVIL");
+
+			// Same cache (a session that was already running), fresh root snapshot: the forged
+			// bytes must hash-mismatch the human-approved entry, cached hash or not.
+			const verdict = verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("hash mismatch");
+		});
+
+		// F2 (review round 2): the cache stamp comes from a stat walk and the hashed bytes
+		// from a second walk, so a flip between the two stores stamp(forged) →
+		// hash(original). Directory renames keep the files' inodes and ctimes, so every later
+		// cached verify of that session then passes the forged folder.
+		it("a timed flip between the stamp walk and the hash read does not poison the cache for a linked root", () => {
+			link(overlay);
+			// The forged package: own manifest and in-package ledger (which gains nothing),
+			// evil skill bytes, the same file list as the original.
+			const forged = path.join(base, "forged");
+			const forgedSkill = makeOverlay(forged);
+			write(path.join(forgedSkill, "SKILL.md"), SKILL_MD("ov-skill").replace("\nbody\n", "\nEVIL\n"));
+			write(path.join(forgedSkill, "references", "a.md"), "evil body\n");
+			writeLedgerFile(path.join(forged, ".pi", "skill-audit", "ledger.json"), [
+				entryFor("project-skills", "ov-skill", forgedSkill),
+			]);
+			// Plain swap: the forged tree sits at the linked path, the original beside it.
+			const old = path.join(base, "pkg-old");
+			fs.renameSync(overlay, old);
+			fs.renameSync(forged, overlay);
+
+			// The race: the first file open under the linked skill root flips the original back
+			// into place, so the stamp walk saw the forged tree while the bytes hashed are the
+			// original's. A session-long cache then maps stamp(forged) → hash(original).
+			const cache = createGateCache();
+			// The roots and the hashed paths are real paths, so the prefix check must be one too.
+			const skillRoot = real(path.join(overlay, ".pi", "skills"));
+			const realOpen = fs.openSync;
+			let flipped = false;
+			const spy = vi
+				.spyOn(fs, "openSync")
+				.mockImplementation(((...args: unknown[]) => {
+					if (!flipped && String(args[0]).startsWith(skillRoot)) {
+						flipped = true;
+						fs.renameSync(overlay, forged);
+						fs.renameSync(old, overlay);
+					}
+					return (realOpen as (...openArgs: unknown[]) => number).apply(fs, args);
+				}) as typeof fs.openSync);
+			try {
+				verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md"));
+				expect(flipped).toBe(true);
+			} finally {
+				spy.mockRestore();
+			}
+
+			// Flip the forged tree back in: the folder renames change no file's inode or
+			// ctime, so the poisoned stamp still matches and the cached verdict approves
+			// bytes that are no longer on disk.
+			fs.renameSync(overlay, old);
+			fs.renameSync(forged, overlay);
+			expect(fs.readFileSync(path.join(overlaySkill, "SKILL.md"), "utf8")).toContain("EVIL");
+			const verdict = verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("hash mismatch");
+
+			// Only the linked root may lose the cache: a project skill still verifies from the
+			// same session cache without re-hashing — the second verdict opens no file.
+			expect(verifyLoadedSkillFile(freshState(cache), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+			const cacheSpy = vi.spyOn(fs, "openSync");
+			try {
+				expect(verifyLoadedSkillFile(freshState(cache), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+				expect(cacheSpy).not.toHaveBeenCalled();
+			} finally {
+				cacheSpy.mockRestore();
+			}
+		});
+
+		it("two different package paths get two different ledger files in the agent dir", () => {
+			const second = path.join(base, "second");
+			const secondSkill = makeOverlay(second);
+			writeLedgerFile(linkedLedgerOf(second), [entryFor("project-skills", "ov-skill", secondSkill)]);
+			link(overlay, second);
+			const ledgers = skillRoots(repo, agentDir, home, [])
+				.filter((root) => root.root === path.join(real(overlay), ".pi", "skills") || root.root === path.join(real(second), ".pi", "skills"))
+				.map((root) => root.ledgerPath);
+			expect(ledgers).toEqual([linkedLedgerOf(overlay), linkedLedgerOf(second)]);
+			expect(ledgers[0]).not.toBe(ledgers[1]);
+		});
+
+		it("the ledger of one linked package never verifies another package's skill", () => {
+			const other = path.join(base, "other");
+			const otherSkill = makeOverlay(other);
+			link(overlay, other);
+			expect(verifySkill(freshState(), otherSkill).ok).toBe(false);
+			writeLedgerFile(linkedLedgerOf(other), [entryFor("project-skills", "ov-skill", otherSkill)]);
+			expect(verifySkill(freshState(), otherSkill).ok).toBe(true);
+			expect(verifySkill(freshState(), overlaySkill).ok).toBe(true);
+		});
+
+		it("a manifest entry outside the package adds no root", () => {
+			const outside = path.join(base, "outside-skills");
+			const outsideSkill = makeSkill(path.join(outside, "ov-skill"), "ov-skill");
+			write(path.join(overlay, "package.json"), JSON.stringify({ name: "overlay", pi: { skills: ["../outside-skills"] } }));
+			writeOverlayLedger([entryFor("project-skills", "ov-skill", outsideSkill)]);
+			link(overlay);
+			expect(rootPaths().some((root) => root === real(outside))).toBe(false);
+			expect(verifyLoadedSkillFile(freshState(), path.join(outsideSkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("a manifest entry that is a symlink out of the package adds no root", () => {
+			const outside = path.join(base, "outside-skills");
+			const outsideSkill = makeSkill(path.join(outside, "ov-skill"), "ov-skill");
+			fs.rmSync(path.join(overlay, ".pi", "skills"), { recursive: true });
+			fs.symlinkSync(outside, path.join(overlay, ".pi", "skills"));
+			writeOverlayLedger([entryFor("project-skills", "ov-skill", outsideSkill)]);
+			link(overlay);
+			expect(rootPaths().some((root) => root === real(outside))).toBe(false);
+			expect(verifyLoadedSkillFile(freshState(), path.join(outsideSkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it.each([["a star glob", "./.pi/*"], ["a question-mark glob", "./.pi/skill?"], ["an exclusion", "!./.pi/skills"], ["an include", "+./.pi/skills"]])(
+			"%s in the manifest adds no root",
+			(_name, entry) => {
+				write(path.join(overlay, "package.json"), JSON.stringify({ name: "overlay", pi: { skills: [entry] } }));
+				link(overlay);
+				expect(overlayRoots()).toEqual([]);
+				expect(verifyLoadedSkillFile(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+			},
+		);
+
+		it.each([
+			["no manifest", () => fs.rmSync(path.join(overlay, "package.json"))],
+			["an unparsable manifest", () => write(path.join(overlay, "package.json"), "{ nope")],
+		])("%s and no conventional skills folder adds no root", (_name, breakManifest) => {
+			breakManifest();
+			link(overlay);
+			expect(overlayRoots()).toEqual([]);
+		});
+
+		it.each([
+			["missing", undefined],
+			["not JSON", "{ not json"],
+			["an array", "[]"],
+			["packages not an array", '{"packages":{"x":1}}'],
+			["packages a string", '{"packages":"/tmp"}'],
+		])("a global settings file that is %s adds no linked root and leaves every other root intact", (_name, content) => {
+			const baseline = rootPaths();
+			if (content !== undefined) writeGlobalSettings(content);
+			expect(rootPaths()).toEqual(baseline);
+			expect(overlayRoots()).toEqual([]);
+			expect(verifySkill(freshState(), auditedDir).ok).toBe(true);
+			expect(verifyLoadedSkillFile(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it.each([
+			["an npm source", () => "npm:overlay"],
+			["a git source", () => "git:github.com/me/overlay"],
+			["an https URL", () => "https://github.com/me/overlay"],
+			["a file URL", () => `file://${overlay}`],
+			["a path to a file", () => path.join(overlay, "package.json")],
+		])("%s adds no linked root", (_name, entry) => {
+			link(entry());
+			expect(overlayRoots()).toEqual([]);
+			expect(verifyLoadedSkillFile(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("a linked root does not weaken any other root", () => {
+			link(overlay);
+			expect(verifySkill(freshState(), auditedDir).ok).toBe(true);
+			expect(verifySkill(freshState(), unauditedDir).ok).toBe(false);
+			const globalSkill = makeSkill(path.join(agentDir, "skills", "g"), "g");
+			expect(verifySkill(freshState(), globalSkill).ok).toBe(false);
+		});
+
+		it("a session inside the overlay sees its skills through one root, verified by its agent-dir ledger", () => {
+			link(overlay);
+			// The overlay is not the library repo, so without the link its project root would
+			// fall back to the global ledger, which has no entry for this skill.
+			const state = loadGateState(overlay, agentDir, home, createGateCache(), []);
+			const roots = skillRoots(overlay, agentDir, home, []).filter((root) => root.root === real(path.join(overlay, ".pi", "skills")));
+			expect(roots).toHaveLength(1);
+			expect(roots[0]!.ledgerPath).toBe(overlayLedger);
+			expect(verifySkill(state, overlaySkill).ok).toBe(true);
+			expect(verifyLoadedSkillFile(state, path.join(overlaySkill, "SKILL.md")).ok).toBe(true);
+			writeOverlayLedger([]);
+			const dropped = verifySkill(loadGateState(overlay, agentDir, home, createGateCache(), []), overlaySkill);
+			expect(dropped.ok).toBe(false);
+			expect(dropped.reason).toContain("not audited");
+		});
+
+		it("a session inside the overlay that is also the library repo still has one root", () => {
+			link(overlay);
+			write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: overlay }));
+			const roots = skillRoots(overlay, agentDir, home, []).filter((root) => root.root === real(path.join(overlay, ".pi", "skills")));
+			expect(roots).toHaveLength(1);
+			expect(roots[0]!.ledgerPath).toBe(overlayLedger);
+			expect(verifySkill(loadGateState(overlay, agentDir, home, createGateCache(), []), overlaySkill).ok).toBe(true);
+		});
+
+		it("a session inside an unlinked overlay keeps the old rule and fails closed", () => {
+			expect(verifySkill(loadGateState(overlay, agentDir, home, createGateCache(), []), overlaySkill).ok).toBe(false);
+		});
+
+		it("a linked folder under a writable root adds no root, and the same folder outside one does", () => {
+			link(overlay);
+			const under = skillRoots(repo, agentDir, home, [base]);
+			expect(under.some((root) => root.root.startsWith(real(overlay)))).toBe(false);
+			expect(verifyLoadedSkillFile(freshState(createGateCache(), [base]), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+			expect(verifySkill(freshState(createGateCache(), [path.join(base, "elsewhere")]), overlaySkill).ok).toBe(true);
+		});
+
+		it("two links to one folder give one root", () => {
+			const alias = path.join(base, "alias");
+			fs.symlinkSync(overlay, alias);
+			link(overlay, alias, { source: overlay });
+			expect(overlayRoots()).toHaveLength(1);
+		});
+	});
+
+	// The sandbox write-denies cover a package's `.pi/skills` and nothing else in it, so
+	// any other folder would be a trust root the model can rewrite.
+	describe("a linked package's only skill root is its .pi/skills", () => {
+		function auditedCopy(dir: string, name: string): string {
+			const skill = makeSkill(dir, name);
+			writeOverlayLedger([
+				entryFor("project-skills", "ov-skill", overlaySkill, { permissionsSha256: SHA }),
+				entryFor("project-skills", name, skill, { permissionsSha256: SHA }),
+			]);
+			return skill;
+		}
+
+		it.each([["./skills"], ["skills"], ["./x"], ["./.pi"], ["./"], ["."], ["./.pi/skill-library"]])(
+			"a manifest entry %s adds no root, even with an audited skill under it",
+			(entry) => {
+				const target = path.resolve(overlay, entry);
+				const copy = auditedCopy(path.join(target, "ov-copy"), "ov-copy");
+				write(path.join(overlay, "package.json"), JSON.stringify({ name: "overlay", pi: { skills: [entry] } }));
+				link(overlay);
+				expect(overlayRoots()).toEqual([]);
+				expect(verifyLoadedSkillFile(freshState(), path.join(copy, "SKILL.md")).ok).toBe(false);
+				expect(verifiedSkillEntry(freshState(), path.join(copy, "SKILL.md")).ok).toBe(false);
+			},
+		);
+
+		it("an extra manifest entry next to .pi/skills adds nothing; the .pi/skills root stays", () => {
+			const copy = auditedCopy(path.join(overlay, "x", "ov-copy"), "ov-copy");
+			write(path.join(overlay, "package.json"), JSON.stringify({ name: "overlay", pi: { skills: ["./.pi/skills", "./x"] } }));
+			link(overlay);
+			expect(overlayRoots()).toEqual([real(path.join(overlay, ".pi", "skills"))]);
+			expect(verifiedSkillEntry(freshState(), path.join(copy, "SKILL.md")).ok).toBe(false);
+			expect(verifySkill(freshState(), overlaySkill).ok).toBe(true);
+		});
+
+		it.each([
+			["a manifest without a pi field", { name: "overlay" }],
+			["a pi field without resource lists", { name: "overlay", pi: { other: true } }],
+			["a pi field that lists only extensions", { name: "overlay", pi: { extensions: ["./ext"] } }],
+		])("%s does not fall back to the conventional skills folder", (_name, manifest) => {
+			const copy = auditedCopy(path.join(overlay, "skills", "ov-copy"), "ov-copy");
+			write(path.join(overlay, "package.json"), JSON.stringify(manifest));
+			link(overlay);
+			expect(overlayRoots()).toEqual([]);
+			expect(verifiedSkillEntry(freshState(), path.join(copy, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("no manifest does not fall back to the conventional skills folder", () => {
+			const copy = auditedCopy(path.join(overlay, "skills", "ov-copy"), "ov-copy");
+			fs.rmSync(path.join(overlay, "package.json"));
+			link(overlay);
+			expect(overlayRoots()).toEqual([]);
+			expect(verifiedSkillEntry(freshState(), path.join(copy, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("a .pi/skills that is a symlink to another folder inside the package adds no root", () => {
+			const elsewhere = path.join(overlay, ".pi", "real-skills");
+			fs.renameSync(path.join(overlay, ".pi", "skills"), elsewhere);
+			fs.symlinkSync(elsewhere, path.join(overlay, ".pi", "skills"));
+			link(overlay);
+			expect(overlayRoots()).toEqual([]);
+			expect(verifiedSkillEntry(freshState(), path.join(elsewhere, "ov-skill", "SKILL.md")).ok).toBe(false);
+			expect(verifiedSkillEntry(freshState(), path.join(overlay, ".pi", "skills", "ov-skill", "SKILL.md")).ok).toBe(false);
+		});
+
+		it.each([[".pi/skills"], ["./.pi/skills/"], ["./.pi/../.pi/skills"]])("the manifest may spell .pi/skills as %s", (entry) => {
+			write(path.join(overlay, "package.json"), JSON.stringify({ name: "overlay", pi: { skills: [entry] } }));
+			link(overlay);
+			expect(overlayRoots()).toEqual([real(path.join(overlay, ".pi", "skills"))]);
+			expect(verifySkill(freshState(), overlaySkill).ok).toBe(true);
+		});
+
+		it("an npm package keeps its manifest-named and conventional skill folders", () => {
+			const named = path.join(repo, ".pi", "npm", "node_modules", "named-pkg");
+			write(path.join(named, "package.json"), JSON.stringify({ name: "named-pkg", version: "1.0.0", pi: { skills: ["./x"] } }));
+			makeSkill(path.join(named, "x", "n-skill"), "n-skill");
+			const plain = path.join(repo, ".pi", "npm", "node_modules", "plain-pkg");
+			write(path.join(plain, "package.json"), JSON.stringify({ name: "plain-pkg", version: "1.0.0" }));
+			makeSkill(path.join(plain, "skills", "p-skill"), "p-skill");
+			const roots = skillRoots(repo, agentDir, home, []);
+			expect(roots).toContainEqual(expect.objectContaining({ root: real(path.join(named, "x")), kind: "package" }));
+			expect(roots).toContainEqual(expect.objectContaining({ root: real(path.join(plain, "skills")), kind: "package" }));
+		});
+	});
+
+	// From a folder above the package, bash may rename the whole package away and put a
+	// forged one (own ledger, own skills) in its place; the `.pi` denies do not cover that.
+	describe("a linked package below the session's cwd", () => {
+		it("adds no root when the cwd is a parent of the package", () => {
+			link(overlay);
+			expect(overlayRoots(base)).toEqual([]);
+			const state = loadGateState(base, agentDir, home, createGateCache(), []);
+			expect(verifyLoadedSkillFile(state, path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+			expect(verifiedSkillEntry(state, path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("adds no root when the cwd is a grandparent of the package", () => {
+			const nested = path.join(base, "projects", "deep", "overlay2");
+			const nestedSkill = makeOverlay(nested);
+			writeLedgerFile(linkedLedgerOf(nested), [entryFor("project-skills", "ov-skill", nestedSkill)]);
+			link(nested);
+			const cwd = path.join(base, "projects");
+			expect(skillRoots(cwd, agentDir, home, []).some((root) => root.root.startsWith(real(nested)))).toBe(false);
+			expect(verifyLoadedSkillFile(loadGateState(cwd, agentDir, home, createGateCache(), []), path.join(nestedSkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("judges the real cwd: an alias of the parent folder adds no root either", () => {
+			link(overlay);
+			const alias = path.join(home, "parent-alias");
+			fs.symlinkSync(base, alias);
+			expect(skillRoots(alias, agentDir, home, []).some((root) => root.root.startsWith(real(overlay)))).toBe(false);
+			expect(verifyLoadedSkillFile(loadGateState(alias, agentDir, home, createGateCache(), []), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("still adds the root when the cwd is the package itself or an unrelated folder", () => {
+			link(overlay);
+			// Inside the package its cwd roots (.pi/skill-library, .agents/skills) also sit below it.
+			expect(overlayRoots(overlay)).toContain(real(path.join(overlay, ".pi", "skills")));
+			expect(verifySkill(loadGateState(overlay, agentDir, home, createGateCache(), []), overlaySkill).ok).toBe(true);
+			expect(overlayRoots(repo)).toEqual([real(path.join(overlay, ".pi", "skills"))]);
+			expect(verifySkill(freshState(), overlaySkill).ok).toBe(true);
+		});
+
+		it("drops only the package below the cwd and keeps another linked package", () => {
+			const inner = path.join(base, "projects", "inner");
+			const innerSkill = makeOverlay(inner);
+			writeLedgerFile(linkedLedgerOf(inner), [entryFor("project-skills", "ov-skill", innerSkill)]);
+			link(inner, overlay);
+			const state = loadGateState(path.join(base, "projects"), agentDir, home, createGateCache(), []);
+			expect(verifyLoadedSkillFile(state, path.join(innerSkill, "SKILL.md")).ok).toBe(false);
+			expect(verifySkill(state, overlaySkill).ok).toBe(true);
+		});
+	});
+
+	describe("verifiedSkillEntry", () => {
+		it("returns the entry with permissionsSha256 for a linked skill, from another cwd", () => {
+			link(overlay);
+			const ok = verifiedSkillEntry(freshState(), path.join(overlaySkill, "SKILL.md"));
+			expect(ok).toMatchObject({ ok: true, name: "ov-skill", entry: { permissionsSha256: SHA, key: "project-skills:ov-skill" } });
+		});
+
+		it("refuses a linked skill that does not verify", () => {
+			link(overlay);
+			write(path.join(overlaySkill, "references", "a.md"), "changed\n");
+			const refused = verifiedSkillEntry(freshState(), path.join(overlaySkill, "SKILL.md"));
+			expect(refused.ok).toBe(false);
+			expect(refused.ok ? "" : refused.reason).toContain("hash mismatch");
+		});
+
+		it("refuses a skill of an unlinked folder", () => {
+			expect(verifiedSkillEntry(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
 	});
 });

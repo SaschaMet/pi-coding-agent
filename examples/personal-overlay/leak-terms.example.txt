@@ -1,0 +1,5 @@
+# One term per line. Blank lines and lines starting with # are ignored.
+# The public repo's leak test searches its tracked files for each term, ignoring case.
+# Keep your real list in the overlay, never in the public repo.
+examplecorp
+acme-internal

@@ -152,7 +152,7 @@ mkdir -p ~/.pi/agent
 }
 ```
 
-- The synced `settings.json` sets the default to provider `iqRouter`, model `grunt`, and enables `zai/glm-5.[3-9]*`, `claude-bridge/claude-*-5-[2-9]*`, and `iqRouter/*` models. Keep the provider names so the shipped default resolves. Do not edit `defaultProvider`/`defaultModel` in `~/.pi/agent/settings.json`: on a push repo keys win over global keys, and only `packages` (merged by name) and `lastChangelogVersion` survive from the global side — the next sync would drop your edit ([configuration.md](reference/configuration.md)). To start with a different default model, change `defaultProvider`/`defaultModel` in this repo's `.pi/settings.json` in your clone and push. For one session pick with `/model` (it never changes the startup default); for one run use `pi --model <pattern>`.
+- The synced `settings.json` sets the default to provider `iqRouter`, model `grunt`, and enables `zai/glm-5.[3-9]*`, `claude-bridge/claude-*-5-[2-9]*`, and `iqRouter/*` models. Keep the provider names so the shipped default resolves. Your own `defaultProvider`, `defaultModel`, `enabledModels` and `theme` in `~/.pi/agent/settings.json` survive a push: a value the global file already has stays, and the repo value is the first-install default; only `packages` (merged) and `lastChangelogVersion` are per-machine besides ([configuration.md](reference/configuration.md)). To change the default for a fresh machine, change `defaultProvider`/`defaultModel` in this repo's `.pi/settings.json` in your clone and push. For one session pick with `/model` (it never changes the startup default); for one run use `pi --model <pattern>`.
 - Where keys come from: iqRouter is the owner's internal gateway — ask the owner for its `baseUrl` and key. Pi's built-in providers (per Pi's own providers.md, linked below): z.ai — `ZAI_API_KEY`, or `ZAI_CODING_CN_API_KEY` for the China plan (provider ids `zai` and `zai-coding-cn`); Anthropic — `/login` (OAuth or API-key flow, saved to `auth.json`) or `ANTHROPIC_API_KEY`; OpenRouter — `/login openrouter` or `OPENROUTER_API_KEY`. `claude-bridge` needs no key: install Claude Code and log in ([step 7](#7-claude-models-optional)). LM Studio is optional and local (no real key).
 - The Hindsight start script reads the `iqRouter` entry's literal `apiKey` and `baseUrl` (step 8). A key starting with `!` (a command reference) is ignored there.
 - Thinking levels are not part of the synced settings. Set them per session with `pi --model <provider>/<model>:<level>`, or per role in `.pi/model-roles.json` (synced; the role file uses `medium` for the claude-bridge models).
@@ -240,7 +240,7 @@ scripts/mcp-gateways-install.sh --dry-run   # review
 scripts/mcp-gateways-install.sh             # creates the token and plists, loads them
 ```
 
-The token is created for you at `~/.config/pi-mcp-gateway/token` (mode 0600). Without the install, those two MCP servers fail. A fourth server, `atlassian`, ships disabled (OAuth dynamic client registration); enable it with `/mcp` if you use Jira or Confluence. Details: [mcp-gateways.md](reference/mcp-gateways.md).
+The token is created for you at `~/.config/pi-mcp-gateway/token` (mode 0600). Without the install, those two MCP servers fail. The repo ships no `atlassian` server: if you use Jira or Confluence, add your own entry to `~/.pi/agent/mcp.json` and enable it with `/mcp` (a push keeps a server only that file names, and your entry wins on a name clash). Details: [mcp-gateways.md](reference/mcp-gateways.md).
 
 ### 6.9 Security guard — one-time machine setup
 
@@ -493,6 +493,86 @@ Every `docker` call passes the docker guard. Works: `run`, `build`, `compose`, `
 ### 10.5 Repo memory
 
 Hindsight needs the machine setup first: the config from step 6.7 and the server and runtime from step 8. Then opt each repo in — `piSettings.json` with `{ "useMemory": true }` at the repo's top folder (example: `examples/machine-config/repo/piSettings.json`). Memory is decided when Pi starts, so start Pi inside the repo. A repo you clone can carry the file and switch memory on for itself — check `piSettings.json` in repos you clone. Details: [hindsight.md](reference/hindsight.md).
+
+### 10.6 Personal overlay
+
+A personal overlay is a small private git repo that holds the skills and agents only you use — a private skill you do not want in the public repo, an agent with your own wording. Pi loads it in place as a local package: nothing is copied into the public repo or into `~/.pi/agent`, and a push (`npm run pi:sync-global`) never touches it. Only your machine links it, so no colleague sees it. Skeleton to copy: [examples/personal-overlay/](../examples/personal-overlay/README.md).
+
+Layout:
+
+```text
+~/Projects/Private/pi-personal/
+  package.json              the pi manifest: `pi.skills` must name `./.pi/skills`
+  leak-terms.txt            your leak-guard term list (yours only; see below)
+  .pi/
+    skills/<name>/SKILL.md  one folder per skill
+    agents/<name>.md        one file per agent
+```
+
+`package.json` (the `pi` object names the folders; for skills only `./.pi/skills` loads):
+
+```json
+{
+  "private": true,
+  "pi": { "skills": ["./.pi/skills"], "subagents": ["./.pi/agents"] }
+}
+```
+
+`pi.skills` must name `./.pi/skills` exactly, and the folder must be a real folder, not a symlink: a linked package adds exactly one skill root, `<package>/.pi/skills`. Other skill entries and a top-level `skills/` folder are ignored — the sandbox write denies cover a package's `.pi/skills` and `.pi/skill-audit` and nothing else in it, so any other folder would be a trust root the model can rewrite. `pi.subagents` loads the agents folder as before.
+
+Where it may live: a folder you own that is not agent-writable ground — never inside a temp folder or `~/.pi-sandbox`. The skill-audit gate refuses such a link: a folder the session can write could have its skill files swapped after the gate verifies them. A normal choice is `~/Projects/Private/pi-personal`. One limit on where you start pi: a linked package strictly below the session's working directory adds no root, so a session in a parent folder of the overlay (`~/Projects` or `~/Projects/Private` above it) sees none of its skills — kept as defense in depth: on macOS, exact-path Seatbelt write denies on the package and each of its folders down from the session cwd stop that rename-and-replace (Linux/Landlock has no such rule, unverified). A session inside the overlay, in a sibling project, or anywhere unrelated sees them.
+
+Link it from a normal terminal (the command writes the entry into `~/.pi/agent/settings.json`, which Pi's sandbox cannot write). Use the real binary when your shell has a `pi` shim (step 2):
+
+```bash
+$(npm prefix -g)/bin/pi install /Users/<you>/Projects/Private/pi-personal
+```
+
+*unverified: the vendored Pi docs show local package installs as relative paths (`pi install ./local-package`); the absolute-path spelling follows the forms the skill-audit gate accepts.*
+
+Only the global settings file links an overlay. A `packages` entry in a project's `.pi/settings.json` adds nothing — a folder the agent can write must never become a trust root. Restart pi after linking or unlinking.
+
+Audit: pi hides every skill a human has not approved. Start pi **inside the overlay folder** and run `/skill-import --reaudit <name>` once per skill, or `/skill-import --audit-all` for all of them; the approval lands in `~/.pi/agent/skill-audit/linked/<sha256-of-the-overlay's-real-path>.json` — the agent dir, not the overlay — and the skill then loads from every project. That in-place audit needs no `skill-import.json` entry (step 6.4) and no `.pi/skill-library` folder. From any other folder a re-audit of an overlay skill is refused and the message names the overlay folder; `--audit-all` elsewhere skips the overlay's skills. Any edit to a skill folder un-trusts it until you re-audit.
+
+A skill's `pi-permissions.json` grants stay off while the session runs inside the overlay folder: bash there could swap the package, so the refusal says to start pi in another folder, and a re-audit does not help. From other projects the grants work as usual.
+
+Unlink:
+
+```bash
+$(npm prefix -g)/bin/pi remove /Users/<you>/Projects/Private/pi-personal
+```
+
+The overlay's skills and agents disappear; nothing else changes.
+
+Leak guard: with `PI_PERSONAL_TERMS` pointing at your term list, `npm test` in the public repo fails when a tracked file's name or content contains one of the terms (case-insensitive; one term per line, `#` starts a comment; a name hit reports `path: term`, a content hit reports file and line). Add the export to your shell profile:
+
+```bash
+export PI_PERSONAL_TERMS=~/Projects/Private/pi-personal/leak-terms.txt
+```
+
+Without the variable the test is skipped.
+
+**Never put keys or tokens in the overlay.** It is a repo you push to a remote; secrets live in `~/.pi/agent/models.json` (step 6.1) or the keychain.
+
+Check: start pi in a project that is not a parent folder of the overlay; the session lists the overlay's skills with the others. A parent folder lists none of them.
+
+### 10.7 Your own defaults
+
+What survives a push in `~/.pi/agent/settings.json`: the values of `defaultProvider`, `defaultModel`, `enabledModels` and `theme` when the global file already has the key (the repo value is the first-install default); every `packages` entry only your file names — the overlay above, for example; and `lastChangelogVersion`. Every other shared key: the repo wins. Details: [sync-pi-config.md](../../scripts/sync-pi-config.md).
+
+Your own roles: `~/.config/pi/model-roles.local.json` (env override `PI_MODEL_ROLES_LOCAL`), merged per role over the shared `~/.pi/agent/model-roles.json`, local wins. Copy the example and set the mode — anything wrong with the file (a symlink, a group- or other-writable mode, a different owner, invalid JSON) fails closed: no role resolves and `Agent` spawns are refused:
+
+```bash
+mkdir -p ~/.config/pi
+cp -n examples/machine-config/pi/model-roles.local.json ~/.config/pi/model-roles.local.json
+chmod 600 ~/.config/pi/model-roles.local.json
+```
+
+A role the shared file defines still needs a `claude-bridge/` id in its chain when your file replaces it; a role only your file defines does not. A missing file changes nothing. Linux note: the sandbox profile grants read of the local roles file on macOS only; on Linux add `$HOME/.config/pi/model-roles.local.json` under `read_file` in `~/.config/nono/pi-local.json` (step 6.5). *Unverified: whether that read path suffices under Landlock on Linux — check with `nono why --self --path ~/.config/pi/model-roles.local.json --op read`.* Check: `~/.pi/agent/bin/model-role -- <role>` prints the merged model; an unknown role name exits 2 with the available roles.
+
+Personal read paths: the shared sandbox profile grants no personal folder. Grant your own in `~/.config/nono/pi-local.json` (step 6.5).
+
+Your own MCP servers: add them to `~/.pi/agent/mcp.json` — for example your own `atlassian` entry (step 6.8). A push keeps a server only that file names, and your entry wins on a name clash.
 
 ## 11. First session
 

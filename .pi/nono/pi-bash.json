@@ -34,10 +34,12 @@
       "$HOME/.pi/agent/extensions",
       "$HOME/.pi/agent/local-packages",
       { "path": "$HOME/Projects", "when": "macos" },
-      { "path": "$HOME/Documents/Documents", "when": "macos" },
       { "path": "$HOME/Library/Preferences", "when": "macos" }
     ],
-    "read_file": ["$HOME/.pi/agent/model-roles.json"],
+    "read_file": [
+      "$HOME/.pi/agent/model-roles.json",
+      { "path": "$HOME/.config/pi/model-roles.local.json", "when": "macos" }
+    ],
     "deny": [
       "$HOME/.pi/agent/auth.json",
       "$HOME/.pi/agent/models.json",

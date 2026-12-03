@@ -591,7 +591,7 @@ describe("isWithinMainCheckout: review fixes", () => {
 });
 
 // Read tools pass wherever sandboxed bash may read: the nono profile's read and allow grants
-// (project, temp, caches, Mac ~/Projects and vault) plus pi-local.json read paths (AC6b).
+// (project, temp, caches, Mac ~/Projects) plus pi-local.json read paths (AC6b).
 describe("read reach matches bash", () => {
 	const savedLocal = process.env.PI_NONO_LOCAL;
 	let base: string;
@@ -625,10 +625,10 @@ describe("read reach matches bash", () => {
 
 	const mac = process.platform === "darwin";
 
-	it.each(["read", "grep", "find", "ls"])("lets %s read another project and the vault without a prompt on the Mac", async (tool) => {
+	it.each(["read", "grep", "find", "ls"])("lets %s read another project without a prompt on the Mac", async (tool) => {
 		setupDirs();
 		const { run } = guard();
-		for (const target of [path.join(os.homedir(), "Projects", "other", "README.md"), path.join(os.homedir(), "Documents", "Documents", "note.md")]) {
+		for (const target of [path.join(os.homedir(), "Projects", "other", "README.md")]) {
 			const result = await run(tool, target);
 			if (mac) expect(result, target).toBeUndefined();
 			else expect(result?.block, target).toBe(true);

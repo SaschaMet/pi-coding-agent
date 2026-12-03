@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import type { WriteAllowlist } from "../../security/git-write-allowlist.ts";
 import { policy } from "../../security/policy.ts";
-import { expandProfilePath, type PiLocalGrants } from "./extension-helpers.ts";
+import { expandProfilePath, isWithinRoot, type PiLocalGrants } from "./extension-helpers.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "./protected-config.ts";
+import { ancestorsOf, linkedLocalPackages } from "./skill-audit-gate.ts";
 
 // The pi-local.json and read-reach helpers live in extension-helpers.ts, which the global read
 // guard shares; this project-only file re-exports them so callers keep one import.
@@ -580,6 +581,10 @@ export function tmpDotenvRule(realTmpdir: string): string {
  * permissions run its scripts outside the sandbox after a hash check, and bash must not
  * swap a script between that check and the spawn. Skills change through the file tools
  * and a re-audit, never through bash.
+ * A package linked in the global settings is a trust root outside those `.pi` denies — a
+ * session whose write reach covers it can swap the whole folder — so each of its folders
+ * from the package up to the cwd also gets an exact-path write deny: renaming or removing
+ * the folder is denied, creating files inside it stays allowed (F3, review round 2).
  * Bracket classes, no inline flags, after the cwd. Null when
  * a path holds a character a Seatbelt string cannot carry: no rule beats a broken profile.
  */
@@ -610,6 +615,22 @@ const agent = pathRegex(agentDir);
 	for (const regex of [cwdAudit, cwdSchedule, ...cwdConfigs, ...cwdSkills, cwdAgentsSkills, agentAudit, agentConfig, ...agentSkills]) {
 		for (const op of ["file-write*", "file-link"]) rules.push(`(deny ${op} (regex #"${regex}"))`);
 	}
+	// F3 (review round 2): a linked package is the first skill root another session can
+	// replace wholesale — its write reach covers the package and the folders between its
+	// cwd and the package — so every folder from the package up to this session's cwd gets
+	// an exact-path write deny: `mv P x; mv forged P` stops at the first rename.
+	const linked: string[] = [];
+	for (const pkg of linkedLocalPackages(agentDir)) {
+		for (const target of ancestorsOf(pkg)) {
+			// Only folders at or below the cwd are in this session's write reach; denying the
+			// rest would only spend Seatbelt rules.
+			if (!isWithinRoot(target, realCwd)) continue;
+			if (/["\r\n\0]/.test(target)) return null;
+			linked.push(`(deny file-write* (regex #"^${pathRegex(target)}$"))`);
+		}
+	}
+	// Two linked packages can share ancestors; one rule per folder is enough.
+	for (const rule of new Set(linked)) rules.push(rule);
 	return rules;
 }
 
@@ -1086,7 +1107,7 @@ export function protectedPaths(home: string): string[] {
 			...underHome(".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono", ".config/orca", ".orca"),
 			...underHome(".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/sandbox-run", ".pi/agent/sessions"),
 			...underHome(".claude/.credentials.json", ".local/state/nono", "Library/Keychains"),
-			// The vault stays readable through the base profile, so nothing under Documents needs a grant.
+			// Personal folders are never grantable by a session; a human adds one in pi-local.json.
 			...underHome("Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library"),
 			"/Volumes",
 		]),

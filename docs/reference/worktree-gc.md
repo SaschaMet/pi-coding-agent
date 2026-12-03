@@ -47,7 +47,7 @@ Preview (changes nothing):
 
 ```bash
 bash scripts/worktree-gc.sh            # or: npm run worktree:gc
-bash scripts/worktree-gc.sh --days 30 --root ~/Projects/Private
+bash scripts/worktree-gc.sh --days 30 --root ~/Projects/work
 ```
 
 Act: add `--apply`. The last line is a summary: `worktree-gc: <n> removed, <m> kept, <k> records pruned (dry run|applied)`. Exit code is 0 when the run completed.

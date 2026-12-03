@@ -52,6 +52,7 @@ import {
 } from "../.pi/extensions/lib/sandbox-bash.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "../.pi/extensions/lib/protected-config.ts";
 import { parseAllowlist } from "../.pi/security/git-write-allowlist.ts";
+import * as delegations from "../.pi/extensions/lib/delegations.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
 let scratch: string;
@@ -450,13 +451,13 @@ describe("buildSessionProfile", () => {
 				for (const p of [
 					`${cwd}/.pi/skills`,
 					`${cwd}/.pi/skills/a/SKILL.md`,
-					`${cwd}/.pi/skill-library/moco-timesheet/scripts/moco.ts`,
+					`${cwd}/.pi/skill-library/time-tracker/scripts/tracker.ts`,
 					`${cwd}/.PI/Skill-Library/x`,
 					`${cwd}/.worktrees/x/.pi/skill-library/y/z.ts`,
 					`${cwd}/.agents/skills/a/SKILL.md`,
 					`${cwd}/sub/.agents/skills`,
 					`${agentDir}/skills/a/SKILL.md`,
-					`${agentDir}/skill-library/moco-timesheet/scripts/moco.ts`,
+					`${agentDir}/skill-library/time-tracker/scripts/tracker.ts`,
 				]) expect(denied(op, p), `${op} ${p}`).toBe(true);
 			}
 			// The .agents entry itself (rename or replace with a link), like the .pi entry.
@@ -469,6 +470,108 @@ describe("buildSessionProfile", () => {
 				`${cwd}/.agents/other/a.md`,
 				`${agentDir}/sessions/x.jsonl`,
 			]) expect(denied("file-write*", p), p).toBe(false);
+		});
+
+		it("denies writes into the skills of a linked overlay folder when the session cwd is the overlay or a parent of it", () => {
+			// An overlay linked through the global settings keeps its skills under `.pi/skills`, so the
+			// per-cwd skill-root rules already cover it; a cwd elsewhere has no write grant to it at all.
+			const parent = "/Users/me/Projects";
+			const overlay = `${parent}/pi-personal`;
+			const fromParent = auditSeatbeltRules(parent, agentDir) as string[];
+			const fromOverlay = auditSeatbeltRules(overlay, agentDir) as string[];
+			const deniedBy = (set: string[], op: string, p: string): boolean =>
+				set.filter((r) => r.startsWith(`(deny ${op} `)).some((r) => regexOf(r).test(p));
+			for (const op of ["file-write*", "file-link"]) {
+				expect(deniedBy(fromParent, op, `${parent}/pi-personal/.pi/skills/x/SKILL.md`), `${op} from the parent`).toBe(true);
+				expect(deniedBy(fromOverlay, op, `${overlay}/.pi/skills/x/SKILL.md`), `${op} from the overlay`).toBe(true);
+			}
+			expect(deniedBy(fromParent, "file-write*", `${parent}/pi-personal/.pi/skill-audit/ledger.json`)).toBe(true);
+			expect(deniedBy(fromOverlay, "file-write*", `${overlay}/.pi/skill-audit/ledger.json`)).toBe(true);
+			// A cwd in another project matches nothing here: the overlay is simply outside its write reach.
+			const elsewhere = auditSeatbeltRules("/Users/me/Projects/other", agentDir) as string[];
+			expect(deniedBy(elsewhere, "file-write*", `${overlay}/.pi/skills/x/SKILL.md`)).toBe(false);
+		});
+
+		// F3 (review round 2): a linked package is the first skill root another session can
+		// replace wholesale — its write reach covers the package and the folders between its
+		// cwd and the package, so `mv P x; mv forged P` flips trust. Exact-path denies on the
+		// package and each ancestor at or below the session's cwd take the swap primitive
+		// away while file creation inside those folders stays allowed.
+		describe("linked-package exact-path denies (F3, review round 2)", () => {
+			let linkedAgent: string;
+			let pkg: string;
+
+			beforeEach(() => {
+				// The fixture lives under the temp folder, which the default agent-writable roots
+				// refuse as a link target; the spy makes it count as human-owned, the same way the
+				// gate suite's linked-package fixtures do.
+				vi.spyOn(delegations, "agentWritableRoots").mockReturnValue([]);
+				linkedAgent = path.join(scratch, "agent");
+				pkg = path.join(scratch, "a", "b", "pkg");
+				fs.mkdirSync(linkedAgent, { recursive: true });
+				fs.mkdirSync(pkg, { recursive: true });
+				fs.writeFileSync(path.join(linkedAgent, "settings.json"), JSON.stringify({ packages: [pkg] }));
+			});
+
+			afterEach(() => {
+				vi.restoreAllMocks();
+			});
+
+			const deniedBy = (set: string[], op: string, p: string): boolean =>
+				set.filter((r) => r.startsWith(`(deny ${op} `)).some((r) => regexOf(r).test(p));
+
+			it("denies the package and each ancestor at or below the cwd, none above it, when the cwd is a parent", () => {
+				const parent = path.join(scratch, "a");
+				const rules = auditSeatbeltRules(parent, linkedAgent) as string[];
+				for (const p of [parent, path.join(scratch, "a", "b"), pkg]) {
+					expect(deniedBy(rules, "file-write*", p), p).toBe(true);
+				}
+				// The folder above the cwd is outside the session's write reach: no rule for it.
+				expect(deniedBy(rules, "file-write*", scratch)).toBe(false);
+				// Exact-path anchor: creating files inside the package stays allowed.
+				expect(deniedBy(rules, "file-write*", path.join(pkg, "child"))).toBe(false);
+			});
+
+			it("denies only the package itself when the cwd is the package", () => {
+				const rules = auditSeatbeltRules(pkg, linkedAgent) as string[];
+				expect(deniedBy(rules, "file-write*", pkg)).toBe(true);
+				// Ancestors above the cwd are outside the session's write reach.
+				expect(deniedBy(rules, "file-write*", path.join(scratch, "a", "b"))).toBe(false);
+				expect(deniedBy(rules, "file-write*", path.join(scratch, "a"))).toBe(false);
+			});
+
+			it("adds no linked rule when the cwd is unrelated to the package", () => {
+				const elsewhere = path.join(scratch, "elsewhere");
+				fs.mkdirSync(elsewhere);
+				const rules = auditSeatbeltRules(elsewhere, linkedAgent) as string[];
+				expect(deniedBy(rules, "file-write*", pkg)).toBe(false);
+				expect(deniedBy(rules, "file-write*", path.join(scratch, "a", "b"))).toBe(false);
+				expect(deniedBy(rules, "file-write*", path.join(scratch, "a"))).toBe(false);
+			});
+
+			it("anchors a linked deny on the exact path, any letter case", () => {
+				const rules = auditSeatbeltRules(path.join(scratch, "a"), linkedAgent) as string[];
+				// macOS disks ignore case, so another spelling of the same path must not slip past.
+				expect(deniedBy(rules, "file-write*", pkg.toUpperCase())).toBe(true);
+				expect(deniedBy(rules, "file-write*", path.join(pkg, "child"))).toBe(false);
+				expect(deniedBy(rules, "file-write*", `${pkg}x`)).toBe(false);
+			});
+
+			it("without a settings file the rules equal an unlinked agent dir's (today's list)", () => {
+				const parent = path.join(scratch, "a");
+				// Same agent dir throughout, so only linked rules can differ: remove the settings
+				// file, re-link it, remove it again — the first and last lists must match.
+				fs.rmSync(path.join(linkedAgent, "settings.json"));
+				const bare = auditSeatbeltRules(parent, linkedAgent) as string[];
+				fs.writeFileSync(path.join(linkedAgent, "settings.json"), JSON.stringify({ packages: [pkg] }));
+				const linked = auditSeatbeltRules(parent, linkedAgent) as string[];
+				fs.rmSync(path.join(linkedAgent, "settings.json"));
+				const withoutSettings = auditSeatbeltRules(parent, linkedAgent) as string[];
+				expect(withoutSettings).toEqual(bare);
+				expect(deniedBy(withoutSettings, "file-write*", pkg)).toBe(false);
+				expect(deniedBy(bare, "file-write*", pkg)).toBe(false);
+				expect(linked).not.toEqual(bare);
+			});
 		});
 
 		it("returns null when the cwd or agent dir cannot be carried in a Seatbelt string", () => {
@@ -588,14 +691,14 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 	// A per-owner gh config sits where session bash could read it (a project's .gh): only gh may.
 	it("lets only the gh command sandbox read each mapped gh config folder", () => {
 		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
-		const input = { access: "readwrite" as const, cmuxDeny: [], extraAllow: [], gitRules: [], ghConfigDirs: ["/p/shopware/.gh"] };
+		const input = { access: "readwrite" as const, cmuxDeny: [], extraAllow: [], gitRules: [], ghConfigDirs: ["/p/shop/.gh"] };
 		const mac = buildSessionProfile(base, { ...input, platform: "darwin" }) as any;
 		const commands = mac.platform_overrides.macos.command_policies.commands;
-		expect(commands.gh.from.session.sandbox.fs_read).toContain("/p/shopware/.gh");
-		expect(commands.ssh.from.session.sandbox.fs_read).not.toContain("/p/shopware/.gh");
-		expect(mac.filesystem.deny).toContain("/p/shopware/.gh");
+		expect(commands.gh.from.session.sandbox.fs_read).toContain("/p/shop/.gh");
+		expect(commands.ssh.from.session.sandbox.fs_read).not.toContain("/p/shop/.gh");
+		expect(mac.filesystem.deny).toContain("/p/shop/.gh");
 		const linux = buildSessionProfile(base, { ...input, platform: "linux" }) as any;
-		expect(JSON.stringify(linux)).not.toContain("/p/shopware/.gh");
+		expect(JSON.stringify(linux)).not.toContain("/p/shop/.gh");
 	});
 
 	it("maps a write allowlist to the real paths of its existing gh config folders", () => {
@@ -613,9 +716,9 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 
 	// The deny covers the folder itself (reads and renames); a writable folder above it could still be renamed.
 	it("names mapped gh config folders that a rename above them could move out of the deny", () => {
-		const roots = ["/work/shopware", "/tmp"];
-		expect(ghConfigRenameRisks(["/work/shopware/.gh", "/work/shopware/sub/.gh", "/elsewhere/.gh", "/tmp/a/.gh"], roots)).toEqual([
-			"/work/shopware/sub/.gh",
+		const roots = ["/work/shop", "/tmp"];
+		expect(ghConfigRenameRisks(["/work/shop/.gh", "/work/shop/sub/.gh", "/elsewhere/.gh", "/tmp/a/.gh"], roots)).toEqual([
+			"/work/shop/sub/.gh",
 			"/tmp/a/.gh",
 		]);
 	});
@@ -1657,11 +1760,11 @@ describe("lead grant rules", () => {
 	it("refuses a protected path, anything inside it, and any folder that contains one", () => {
 		for (const rel of [".ssh", ".config/gh", "Documents", "Library/Keychains", ".pi/agent/sessions"]) mk(rel);
 		mk(".ssh", "sub");
-		mk("Documents", "Documents");
+		mk("Documents", "Notes");
 		mk(".config");
 		mk(".pi", "agent");
 		fs.writeFileSync(path.join(home, ".npmrc"), "t");
-		for (const p of [".ssh", ".ssh/sub", ".config/gh", ".config", "Documents", "Documents/Documents", "Library/Keychains", "Library", ".pi/agent", ".pi/agent/sessions", ".npmrc"]) {
+		for (const p of [".ssh", ".ssh/sub", ".config/gh", ".config", "Documents", "Documents/Notes", "Library/Keychains", "Library", ".pi/agent", ".pi/agent/sessions", ".npmrc"]) {
 			expect(refusedBy(path.join(home, p)), p).toMatch(/protected/);
 		}
 	});

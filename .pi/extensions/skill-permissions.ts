@@ -3,8 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isSubagentContext } from "./lib/delegations.ts";
-import { isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
-import { createGateCache, loadGateState, verifiedSkillEntry, type GateCache } from "./lib/skill-audit-gate.ts";
+import { isShadowedProjectCopy, isWithinRoot, resolveInputPath, resolvePathWithRealAncestor } from "./lib/extension-helpers.ts";
+import {
+	createGateCache,
+	linkedLocalPackages,
+	linkedPackageSkillRoot,
+	loadGateState,
+	verifiedSkillEntry,
+	type GateCache,
+} from "./lib/skill-audit-gate.ts";
 import {
 	activateGrant,
 	activeGrant,
@@ -24,11 +31,27 @@ const REGISTERED = Symbol.for("pi.extensions.skill-permissions.registered");
 export type Activation =
 	| { kind: "none" }
 	| { kind: "active"; grant: ActiveGrant; commands: string[] }
-	| { kind: "refused"; name: string; reason: string };
+	// `reauditHelps: false`: the reason names its own remedy, and a re-audit would not help.
+	| { kind: "refused"; name: string; reason: string; reauditHelps?: false };
 
 function expandHome(raw: string): string {
 	if (raw === "~") return os.homedir();
 	return raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : raw;
+}
+
+/**
+ * The linked package that holds `skillDir` when the session runs inside that package.
+ * There bash can rename the package folder itself and move a forged one (own ledger, own
+ * skill) into its place, which the `.pi` write denies never see; so such a skill may load
+ * but never unlock commands outside the sandbox. A cwd above the package adds no root.
+ */
+function enclosingLinkedPackage(skillDir: string, cwd: string, agentDir: string, home: string): string | undefined {
+	const realCwd = resolvePathWithRealAncestor(cwd);
+	for (const pkg of linkedLocalPackages(agentDir, home)) {
+		const root = linkedPackageSkillRoot(pkg);
+		if (root !== undefined && isWithinRoot(skillDir, root) && isWithinRoot(realCwd, pkg)) return pkg;
+	}
+	return undefined;
 }
 
 /**
@@ -41,9 +64,21 @@ export function judgeActivation(input: { filePath: string; cwd: string; agentDir
 	const realFile = resolveInputPath(input.filePath, input.cwd);
 	if (!fs.existsSync(path.join(path.dirname(realFile), PERMISSIONS_FILE))) return { kind: "none" };
 	const stateNow = () => loadGateState(input.cwd, input.agentDir, input.home, input.cache);
-	const verified = verifiedSkillEntry(stateNow(), realFile);
+	// Uncached: a grant runs commands outside the sandbox, so it is judged on the bytes,
+	// never on a stat stamp a same-size, same-mtime swap would keep.
+	const verified = verifiedSkillEntry(stateNow(), realFile, { uncached: true });
 	const fallbackName = path.basename(path.dirname(realFile));
 	if (!verified.ok) return { kind: "refused", name: fallbackName, reason: verified.reason };
+	const insidePackage = () => enclosingLinkedPackage(verified.skillDir, input.cwd, input.agentDir, input.home);
+	const pkg = insidePackage();
+	if (pkg !== undefined) {
+		return {
+			kind: "refused",
+			name: verified.name,
+			reason: `permissions are off inside the package folder ${pkg}; start pi in another folder to use them`,
+			reauditHelps: false,
+		};
+	}
 	const parsed = parsePermissionsFile(verified.skillDir, input.home);
 	if (parsed === undefined) return { kind: "none" };
 	if (!parsed.ok) return { kind: "refused", name: verified.name, reason: `${PERMISSIONS_FILE} is invalid: ${parsed.reason}` };
@@ -56,8 +91,9 @@ export function judgeActivation(input: { filePath: string; cwd: string; agentDir
 		sha256: parsed.sha256,
 		entries: expandForSkill(parsed.permissions, skillDir, input.home),
 		recheck: () => {
-			const again = verifiedSkillEntry(stateNow(), realFile);
+			const again = verifiedSkillEntry(stateNow(), realFile, { uncached: true });
 			if (!again.ok || again.entry.permissionsSha256 !== parsed.sha256) return false;
+			if (insidePackage() !== undefined) return false;
 			const now = parsePermissionsFile(skillDir, input.home);
 			return now?.ok === true && now.sha256 === parsed.sha256;
 		},
@@ -100,7 +136,8 @@ export default function skillPermissions(pi: ExtensionAPI): void {
 			const verdict = judgeActivation({ filePath, cwd: ctx.cwd, agentDir, home: os.homedir(), cache });
 			if (verdict.kind === "none") return;
 			if (verdict.kind === "refused") {
-				notify(ctx, `skill permissions off for ${verdict.name}: ${verdict.reason}; fix: /skill-import --reaudit ${verdict.name}`, "warning");
+				const fix = verdict.reauditHelps === false ? "" : `; fix: /skill-import --reaudit ${verdict.name}`;
+				notify(ctx, `skill permissions off for ${verdict.name}: ${verdict.reason}${fix}`, "warning");
 				return;
 			}
 			if (activeGrant(session, verdict.grant.name)?.sha256 === verdict.grant.sha256) return;

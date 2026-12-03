@@ -109,14 +109,13 @@ describe("mcp.json", () => {
         expect(Object.keys(readJson(file))).toEqual(["mcpServers"]);
     });
 
-    it("has the three docker servers plus the atlassian remote", () => {
-        expect(Object.keys(readJson(file).mcpServers).sort()).toEqual([...names, "atlassian"].sort());
+    it("has exactly the three docker servers", () => {
+        expect(Object.keys(readJson(file).mcpServers).sort()).toEqual([...names].sort());
     });
 
     // context7 and fetch_web_search share one launchd-run gateway each (scripts/mcp-gateways-install.sh);
     // test/mcp-gateways.test.ts pins their URLs. Playwright stays a per-session stdio gateway.
     // The sandbox server was removed on 2026-12-01: nono guards host commands and nothing called its tools.
-    // atlassian is a remote, not a docker gateway; its own test pins it.
     it("runs each server through the docker gateway with codemode exposure", () => {
         const servers = readJson(file).mcpServers;
         for (const name of names) {
@@ -133,21 +132,9 @@ describe("mcp.json", () => {
         }
     });
 
-    // Remote Jira/Confluence server (read issues, JQL, pages) with oauth dynamic
-    // client registration on first use; disabled by default like Playwright.
-    it("pins the atlassian remote as a codemode-exposed oauth server", () => {
-        const s = readJson(file).mcpServers.atlassian;
-        expect(s.url).toBe("https://mcp.atlassian.com/v2/mcp?tools=all");
-        expect(s.exposure).toBe("codemode");
-        expect(s.oauth).toEqual({ clientRegistration: "dcr" });
-        expect(s.command).toBeUndefined();
-        expect(s.enabled).toBe(false);
-    });
-
-    it("keeps only Playwright and atlassian disabled", () => {
+    it("keeps only Playwright disabled", () => {
         const servers = readJson(file).mcpServers;
         expect(servers.MCP_DOCKER_PLAYWRIGHT.enabled).toBe(false);
-        expect(servers.atlassian.enabled).toBe(false);
         for (const name of names.filter((n) => n !== "MCP_DOCKER_PLAYWRIGHT")) {
             expect(servers[name].enabled, name).not.toBe(false);
         }
@@ -155,7 +142,7 @@ describe("mcp.json", () => {
 
     it("carries no adapter-only keys", () => {
         const servers = readJson(file).mcpServers;
-        for (const name of [...names, "atlassian"]) {
+        for (const name of names) {
             for (const key of ["directTools", "lifecycle", "idleTimeout", "type"]) {
                 expect(servers[name], `${name}.${key}`).not.toHaveProperty(key);
             }

@@ -27,7 +27,7 @@ const AGENT_PROGRAMS = new Set(["pi", "claude", "codex", "gemini", "opencode", "
 const MODEL_LITERAL = /^[A-Za-z0-9][A-Za-z0-9._/:-]*$/;
 const MODEL_VARIABLE = /^\$(?:WORKER_MODEL|\{WORKER_MODEL(?::\?)?\})$/;
 const MODEL_ROLE_SUBSTITUTION =
-    /^\$\(~\/\.pi\/agent\/bin\/model-role -- (?:implementation|review|research|lead|orchestrator|copywriter)(?: --fallback(?: \d+)?| --chain| --thinking [a-z]{3,8})*\)$/;
+    /^\$\(~\/\.pi\/agent\/bin\/model-role -- [a-z][a-z0-9-]{0,31}(?: --fallback(?: \d+)?| --chain| --thinking [a-z]{3,8})*\)$/;
 const LEVEL = /^[a-z]{3,8}$/;
 const ASSIGNMENT = /^([A-Za-z_]\w*)=([\s\S]*)$/;
 

@@ -74,11 +74,48 @@ describe("parseBootCommand", () => {
 
     it("rejects an assignment that is not a literal id or a model-role call", () => {
         const text = "pi --no-session --model $WORKER_MODEL";
-        for (const value of ["a;b", "a b", "$(id)", "`id`", "a|b", "a&b", "a>b", "a$b", "a\nb", "$(~/.pi/agent/bin/model-role -- admin)"]) {
+        for (const value of ["a;b", "a b", "$(id)", "`id`", "a|b", "a&b", "a>b", "a$b", "a\nb", "$(~/.pi/agent/bin/model-role -- Admin)"]) {
             expect(parseBootCommand(text, withModel(value)), value).toBe("other");
         }
         expect(parseBootCommand(text, withModel("$(~/.pi/agent/bin/model-role -- review --fallback 2)"))).toBe("boot");
         expect(parseBootCommand(text, withModel("$(~/.pi/agent/bin/model-role -- research --thinking medium)"))).toBe("boot");
+    });
+
+    it("accepts a model-role call for any well-formed role name a roles file may define", () => {
+        const text = "pi --no-session --model $WORKER_MODEL";
+        for (const role of ["writer", "a", "copy-edit", "x1", `a${"b".repeat(31)}`]) {
+            expect(parseBootCommand(text, withModel(`$(~/.pi/agent/bin/model-role -- ${role})`)), role).toBe("boot");
+            expect(parseBootCommand(text, withModel(`$(~/.pi/agent/bin/model-role -- ${role} --fallback 2 --thinking high)`)), role).toBe("boot");
+        }
+    });
+
+    it("refuses a model-role call whose role is not a plain lowercase name", () => {
+        const text = "pi --no-session --model $WORKER_MODEL";
+        const roles = [
+            "Writer",
+            "WRITER",
+            "a b",
+            "-x",
+            "--chain",
+            "1a",
+            "a_b",
+            "a;id",
+            "a|id",
+            "a&id",
+            "a>x",
+            "$(id)",
+            "`id`",
+            "a$b",
+            "a\nb",
+            `a${"b".repeat(32)}`,
+            "",
+        ];
+        for (const role of roles) {
+            expect(parseBootCommand(text, withModel(`$(~/.pi/agent/bin/model-role -- ${role})`)), role).toBe("other");
+        }
+        // a valid role followed by shell syntax is no role call at all
+        expect(parseBootCommand(text, withModel("$(~/.pi/agent/bin/model-role -- writer; id)"))).toBe("other");
+        expect(parseBootCommand(text, withModel("$(~/.pi/agent/bin/model-role -- writer $(id))"))).toBe("other");
     });
 });
 
