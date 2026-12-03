@@ -127,9 +127,9 @@ Check: `ls ~/.pi/agent/extensions` lists `sandbox-bash.ts` and the other guards.
 
 ## 6. Per-machine files
 
-Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for six of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10) live in [examples/machine-config/](../examples/machine-config/README.md) — copy, replace the placeholders, done.
+Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for seven of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10, 6.11) live in [examples/machine-config/](../examples/machine-config/README.md) — copy, replace the placeholders, done.
 
-A dialog guards protected config — the entries of any `.pi` folder (and of `~/.pi/agent`) that later sessions load, execute, or route: `extensions/`, `nono/`, `security/`, `bin/`, `npm/`, `local-packages/`, `settings.json`, `agents/`, `subagents.json`, `mcp.json`, `mcp-adapter.json`, `models.json`, `model-roles.json`, `patches/`, `headroom/`. When a Pi session edits one, the dialog asks: "Allow once", "Allow config edits for this session", or "No" (no answer within 120 s blocks the edit with `NEEDS_HUMAN`). Subagents and print-mode runs get no dialog — they are blocked with `NEEDS_HUMAN` — so approve such edits in an interactive session. Sandboxed bash cannot write them at all. The entry list and every rule: [configuration.md](reference/configuration.md) (Protected config).
+A dialog guards protected config — the entries of any `.pi` folder (and of `~/.pi/agent`) that later sessions load, execute, or route: `extensions/`, `nono/`, `security/`, `bin/`, `npm/`, `local-packages/`, `settings.json`, `agents/`, `subagents.json`, `mcp.json`, `mcp-adapter.json`, `models.json`, `model-roles.json`, `patches/`, `headroom/`. When a Pi session edits one, the dialog asks: "Allow once", "Allow config edits for this session", or "No" (no answer within 120 s blocks the edit with `NEEDS_HUMAN`). Subagents and print-mode runs get no dialog: without a matching human-owned delegation file (`~/.config/pi/delegations/*.json`, whose `editPaths` pre-approve exact hits; step 6.11) they are blocked with `NEEDS_HUMAN`, so approve such edits in an interactive session or grant them by delegation file. Sandboxed bash cannot write them at all. The entry list and every rule: [configuration.md](reference/configuration.md) (Protected config).
 
 ### 6.1 Model providers — `~/.pi/agent/models.json`
 
@@ -293,6 +293,18 @@ cp docs/reference/ui-config/my-dark.json ~/.pi/agent/themes/
 ```
 
 Check: start `pi`; the footer and colors match [ui-customization.md](reference/ui-customization.md). Without the files you get the default UI — nothing breaks.
+
+### 6.11 Outside-sandbox delegations — `~/.config/pi/delegations/*.json` (optional)
+
+The `run_outside_sandbox` tool runs one command outside nono. In an interactive session it asks you with a dialog. Subagents, print-mode runs and cmux workers get no dialog: they run a command only when a delegation file you own covers it, else the refusal ends with `NEEDS_HUMAN`. You own the folder; the sandbox cannot write `~/.config`, and file-tool writes there are vetoed.
+
+```bash
+mkdir -p ~/.config/pi/delegations && chmod go-w ~/.config/pi/delegations
+cp -n examples/machine-config/pi-delegations/example.json ~/.config/pi/delegations/worktree-prune.json
+chmod 600 ~/.config/pi/delegations/worktree-prune.json
+```
+
+Edit `expires` (a real ISO-8601 date, a few hours or days ahead) and `cwdRoots`. Missing, expired, unsafe (group- or world-writable, not yours) or invalid files grant nothing. Never delegate `bash`, `npm`, `npx`, `node` or `make` commands: they run files an agent can edit. As shipped (`"subagents": false`) the file covers print-mode runs only; set `"subagents": true` to cover subagents and cmux workers too. Check: `pi -p "use run_outside_sandbox to run: git worktree list"` from the checkout in `cwdRoots` runs without a dialog, and a line appears in `~/.config/pi/audit/run-outside-sandbox.jsonl`. Without the file nothing breaks; you answer the dialog instead. Schema and rules: [gates-and-guards.md](reference/gates-and-guards.md) ("Run outside sandbox").
 
 ## 7. Claude models (optional)
 
@@ -476,7 +488,7 @@ Only skills with an entry in `.pi/skill-audit/ledger.json` — same name, whole-
 
 - **You edited a skill** (`.pi/skills/` or `.pi/skill-library/`): the gate blocks it until you re-audit it with `/skill-import --reaudit <name>`. After a push, `~/.pi/agent/skills/<name>` holds a byte-identical copy of the project skill; `--reaudit` treats it as the same skill (one audit, one dialog, one ledger entry) and still refuses when the copies differ in bytes.
 - **A skill from another repo or vendor**: bring it in with `/skill-import <path>` — read-only audit, a dialog you approve, then a ledger entry. That is the only install path.
-- **Right after clone**, a skill can still fail with `hash mismatch … run /skill-import`: the committed ledger is older than the committed skill folder. At the time of writing `graphify` and `obsidian-search` (project) and `impeccable` (library) are in that state; run `/skill-import --reaudit <name>` for each, or `/skill-import --audit-all` from inside this repo.
+- **Right after clone**, a skill can still fail with `hash mismatch … run /skill-import`: the committed ledger is older than the committed skill folder. This happens whenever a commit edits a skill without a new ledger entry (PR #44 edited `cmux-orchestration`, `graphify`, `handsoff`, `hill-climb` and `sandboxed-bash`); run `/skill-import --reaudit <name>` for each, or `/skill-import --audit-all` from inside this repo.
 
 Details: [gates-and-guards.md](reference/gates-and-guards.md) (Skill audit gate).
 

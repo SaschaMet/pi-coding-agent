@@ -3,7 +3,7 @@
 Anonymized templates for the per-machine files behind [docs/setup.md](../../docs/setup.md). A second person copies each file to its target path, replaces the placeholders, and works on the same projects the same way. No real data is in this folder: every name, path, host, and token is a placeholder.
 
 - Placeholders: `<you>` (your macOS user name), `your-github-user` and `your-org` (GitHub owner names), `<host>` (gateway host), `<your-key>` (API key).
-- Subfolders mirror the target paths: `pi-agent/` → `~/.pi/agent/`, `hindsight/` → `~/.hindsight/`, `nono/` → `~/.config/nono/`, `ssh/` → `~/.ssh/`, `repo/` → a repo's top folder.
+- Subfolders mirror the target paths: `pi-agent/` → `~/.pi/agent/`, `hindsight/` → `~/.hindsight/`, `nono/` → `~/.config/nono/`, `pi-delegations/` → `~/.config/pi/delegations/`, `ssh/` → `~/.ssh/`, `repo/` → a repo's top folder.
 - Everything here is a grants-only, fail-safe file: when one is missing or invalid, the stack runs with fewer rights, never more. Guards and rules: [gates-and-guards.md](../../docs/reference/gates-and-guards.md).
 
 ## Files
@@ -18,6 +18,7 @@ Anonymized templates for the per-machine files behind [docs/setup.md](../../docs
 | `hindsight/coding-agent.json` | `~/.hindsight/coding-agent.json` | `apiToken` | yes (token) | 6.7 |
 | `nono/pi-local.json` | `~/.config/nono/pi-local.json` | the example read grant | no | 6.5 |
 | `nono/pi-git-write.json` | `~/.config/nono/pi-git-write.json` | repos, `.gh` path | no (tokens live in `.gh`) | 10 |
+| `pi-delegations/example.json` | `~/.config/pi/delegations/<name>.json` (optional) | `expires`, `cwdRoots`, the commands | no | 6.11 |
 | `ssh/config.snippet` | append to `~/.ssh/config` | key file names | no | 10 |
 | `repo/piSettings.json` | `<repo>/piSettings.json` | nothing | no | 10 |
 | `repo/.cmux/cmux.json` | `<repo>/.cmux/cmux.json` | nothing (optional) | no | — |
@@ -38,6 +39,14 @@ cp -n examples/machine-config/hindsight/coding-agent.json ~/.hindsight/coding-ag
 chmod 600 ~/.hindsight/coding-agent.json
 cp -n examples/machine-config/nono/pi-local.json ~/.config/nono/pi-local.json
 cp -n examples/machine-config/nono/pi-git-write.json ~/.config/nono/pi-git-write.json
+```
+
+The delegation file is optional; copy it only when you want agents to run named commands outside the sandbox without a dialog:
+
+```bash
+mkdir -p ~/.config/pi/delegations && chmod go-w ~/.config/pi/delegations
+cp -n examples/machine-config/pi-delegations/example.json ~/.config/pi/delegations/worktree-prune.json
+chmod 600 ~/.config/pi/delegations/worktree-prune.json
 ```
 
 Per repo, and only when you want them:
@@ -76,7 +85,9 @@ GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com 
 
 **`repo/piSettings.json`** — Per-repo memory opt-in; only the exact boolean `true` turns memory on. A repo you clone can carry this file and switch memory on for itself — check `piSettings.json` in repos you clone.
 
-**`repo/.cmux/cmux.json`** — Optional cmux preset that boots two worker panes. Copy it into a repo's `.cmux/` folder if you use cmux. It works only in a clone of this repo (it runs `npm run agent`); in other repos replace each `command` with your own `pi` launch.
+**`pi-delegations/example.json`** — One file is one delegation entry for the `run_outside_sandbox` tool. Sessions without a dialog (print mode) run a matching command outside nono; an interactive session always asks instead and never reads the file. Until you replace the `expires` placeholder with a real ISO-8601 date the file is ignored, so an unedited copy grants nothing. Keep entries narrow: prefer `exactCommands`, set a short `expires`, and limit `cwdRoots` to one checkout. Never delegate `bash`, `npm`, `npx`, `node` or `make` commands — they run files an agent can edit, which equals delegating arbitrary code. As shipped (`"subagents": false`) it covers print-mode runs only; `"subagents": true` also covers subagents and cmux workers, so set it only when you mean that. Every call is logged to `~/.config/pi/audit/run-outside-sandbox.jsonl`. Delete the file when the need ends. Rules: [gates-and-guards.md](../../docs/reference/gates-and-guards.md) ("Run outside sandbox").
+
+**`repo/.cmux/cmux.json`** — Optional cmux preset that boots two worker panes. Copy it into a repo's `.cmux/` folder if you use cmux, and start it yourself from the cmux UI: its `npm run agent` command is not a boot line the cmux escape check accepts, so an agent that starts these panes gets a dialog (or a block without a screen). It works only in a clone of this repo (it runs `npm run agent`); in other repos replace each `command` with your own `pi` launch.
 
 ## Not shipped on purpose
 
@@ -87,6 +98,7 @@ GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com 
 | `~/.config/gh` | gh CLI config with its token. | `gh auth login` in a normal terminal (setup step 1). |
 | `~/.config/glab-cli` | glab CLI config with its token. | The glab login in setup step 1. |
 | `~/.local/state/pi-pii-redaction/hmac.key` | The PII redaction key. | Created automatically on the first private session. |
+| `~/.config/pi/audit/run-outside-sandbox.jsonl` | Append-only log of every `run_outside_sandbox` call, with command text and verdict. | Created by the first call; you rotate it by hand. |
 | `~/.config/pi-mcp-gateway/token` | The MCP gateway bearer token. | `scripts/mcp-gateways-install.sh` creates it (setup step 6.8). |
 
 ## Check

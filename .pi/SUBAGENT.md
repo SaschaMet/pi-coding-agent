@@ -22,8 +22,8 @@ Stop only when one of these holds:
 3. The next step is destructive or outside scope. Report it. Do not do it.
 4. The stop-and-report rule fires.
 5. A tool or guard blocks an action. Report the block. Do not reach the same result another way.
-6. The task needs a command the nono bash sandbox blocks (`gh`, `git push/fetch/pull`, `npm publish`, a listening port). Last line: `NEEDS_UNSANDBOXED: <command> — <reason>`.
-7. Only a human can proceed: a `docker refused: NEEDS_HUMAN …` line, or `bash blocked: nono unavailable (<reason>)`. Last line: `NEEDS_HUMAN: <what> — <reason>` (for a nono failure: `NEEDS_HUMAN: install or fix nono — <reason>`).
+6. The task needs a command the nono bash sandbox blocks (`gh`, `git push/fetch/pull`, `npm publish`, a listening port). First try the `run_outside_sandbox` tool: a worker gets no dialog, so it runs only when a human-owned delegation entry with `"subagents": true` covers the command. If it refuses, last line: `NEEDS_UNSANDBOXED: <command> — <reason>`.
+7. Only a human can proceed: a `docker refused: NEEDS_HUMAN …` line, a `run_outside_sandbox` refusal for a store or audit problem that ends in `NEEDS_HUMAN`, or `bash blocked: nono unavailable (<reason>)`. Last line: `NEEDS_HUMAN: <what> — <reason>` (for a nono failure: `NEEDS_HUMAN: install or fix nono — <reason>`).
 8. A permission error on a path you need to read or write (`Operation not permitted`). Only a lead may grant it, and a grant never reaches your session. Last line: `NEEDS_LEAD: <path> <read|write>`.
 
 Never retry or work around a sandbox block (`$sandboxed-bash`). When a subagent of yours returns any of these sentinels, print it as your own last line.

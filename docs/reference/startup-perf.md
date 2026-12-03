@@ -84,7 +84,7 @@ Measured breakdown for this project, one real invocation:
 | `pi-spark` | 59ms | global |
 | `@raquezha/noheadroom` | 13ms | global + project |
 | `pi-cache-optimizer` | 4ms | global |
-| this project's local `.pi/extensions/*.ts` (4 files then; **27 now**) | ~17ms combined | project |
+| this project's local `.pi/extensions/*.ts` (4 files then; **29 now**) | ~17ms combined | project |
 | **Total** | **~795ms** | |
 
 This dwarfs everything else above and is paid on *every* real `pi` session,

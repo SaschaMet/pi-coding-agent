@@ -19,6 +19,7 @@ Dev utilities outside the runtime: bidirectional config sync (`.pi/` ↔ `~/.pi/
 - `gate.ts` — runs `npm run typecheck`, `npm test`, `npm run smoke` in order, all of them regardless of earlier failures; prints each exit code; exits non-zero if any failed. `--expect-drift` forwards to smoke only.
 - `headroom-up.sh` — brings up the Docker headroom service (`headroom-compose.yml`).
 - `hindsight-up.sh` — start the Hindsight memory server without waiting for health; exits 0 when Docker, the iqRouter key, or the API token is missing.
+- `presidio-up.sh` — ensures the Presidio PII analyzer for pii-redaction runs (`presidio-compose.yml`); idempotent, returns at once when `/health` answers, always exits 0; `--quiet` for the `agent:private` hook.
 - `mcp-gateway-run.sh` / `mcp-gateways-install.sh` — launchd-run shared Docker MCP gateways (one per profile) that `.pi/mcp.json` points at; see `docs/reference/mcp-gateways.md` and `test/mcp-gateways.test.ts`.
 - `headroom-log-rotate.sh` — rotates the proxy log inside the headroom container (weekly cron); accepts a local directory argument for deterministic tests (`test/headroom-log-rotate.test.ts`).
 - `nono-probe.sh` — proves the nono bash profile: secrets stay unreadable, everyday dev work still runs; `--time` start-up speed, `--docker` docker-guard rules, `--audit-env <root>` relocated dot-env check, `--git-creds`. See `docs/reference/server-procedures.md`.
