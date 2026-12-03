@@ -913,7 +913,20 @@ async function requireTempPaths(deps: Deps, values: Values): Promise<void> {
 		}
 		const rel = relative(root, real);
 		if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw refuse();
+		// Later steps use the checked real path, so a link swapped in afterwards is not followed.
+		values[flag as keyof typeof FILE_FLAGS] = real;
 	}
+}
+
+// Right before a write: the folder must still be the real folder that was checked.
+async function requireUnchangedFolder(deps: Deps, path: string): Promise<void> {
+	let now: string | undefined;
+	try {
+		now = await deps.realpath(dirname(path));
+	} catch {
+		now = undefined;
+	}
+	if (now !== dirname(path)) throw new UsageError(`the folder of ${path} changed after the check; nothing more was written. Run suggest again with a new --out`);
 }
 
 async function suggestCommand(deps: Deps, values: Values, connectToMoco: () => Promise<Moco>): Promise<number> {
@@ -969,6 +982,7 @@ async function suggestCommand(deps: Deps, values: Values, connectToMoco: () => P
 		if (await deps.exists(path)) throw new UsageError(`${path} already exists. Pick another --out or remove it.`);
 	}
 	for (const [i, path] of targets.entries()) {
+		await requireUnchangedFolder(deps, path);
 		await deps.writeFile(path, `${JSON.stringify(rows.slice(i * MAX_ROWS, (i + 1) * MAX_ROWS), null, 2)}\n`);
 		written.push(path);
 	}

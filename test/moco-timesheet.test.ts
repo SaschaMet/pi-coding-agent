@@ -762,6 +762,11 @@ describe("file arguments stay inside the temp folder", () => {
 		expect(t.stderr()).toContain("inside the temp folder /t");
 	});
 
+	it("reads through the checked real path, not the given link", async () => {
+		const t = setup({ tmpdir: "/t", links: { "/t/rows.json": "/t/real.json" }, files: { "/t/real.json": ROWS } });
+		expect(await run(["add", "--file", "/t/rows.json"], t.deps)).toBe(0);
+	});
+
 	it("reads a file inside the temp folder", async () => {
 		const t = setup({ tmpdir: "/t", files: { "/t/rows.json": ROWS } });
 		expect(await run(["add", "--file", "/t/rows.json"], t.deps)).toBe(0);

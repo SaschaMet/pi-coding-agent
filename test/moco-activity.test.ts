@@ -1877,3 +1877,14 @@ describe("tickets", () => {
 		expect(t.stderr()).toContain("--from");
 	});
 });
+
+describe("suggest --out stays inside the temp folder", () => {
+	it("refuses to write when the out folder turns into a link after the check", async () => {
+		const t = setup({ sessions: [pi("a", piSession(A, [at("09:00"), at("09:15"), at("09:30"), at("09:45")]))] });
+		let calls = 0;
+		t.deps.realpath = async (path) => (path === "/o" && calls++ > 0 ? "/h/elsewhere" : path);
+		expect(await t.suggest()).toBe(1);
+		expect(t.writes).toEqual([]);
+		expect(t.stderr()).toContain("changed after the check");
+	});
+});
