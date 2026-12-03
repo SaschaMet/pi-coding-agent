@@ -107,7 +107,9 @@ export function isWithinRoot(targetPath: string, rootPath: string): boolean {
    const relative = path.relative(rootPath, targetPath);
    return (
       relative.length === 0 ||
-      (!relative.startsWith("..") && !path.isAbsolute(relative))
+      // Only a real parent escape is outside: `..` itself or a `../` prefix. A
+      // folder name that merely starts with ".." (`..x`) is an ordinary child.
+      (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
    );
 }
 

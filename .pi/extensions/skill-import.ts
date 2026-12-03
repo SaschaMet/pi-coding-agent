@@ -45,6 +45,7 @@ import {
     hashSkillFolder,
     ledgerKeyOf,
     ledgerScopeFor,
+    linkedLedgerPath,
     linkedLocalPackages,
     linkedPackageSkillRoot,
     loadGateState,
@@ -54,6 +55,7 @@ import {
     skillRoots,
     startAuditTurn as registerAuditTurn,
     upsertLedgerEntries,
+    upsertLinkedLedgerEntries,
     verifyPath,
     type LedgerEntry,
     type SkillRoot,
@@ -85,6 +87,10 @@ type PendingImport = {
     /** Where ledger entries land: the library repo for installs, cwd for in-place
      *  reaudits and batches — a worktree writes its own git-tracked ledger (M6). */
     ledgerRoot: string;
+    /** The real path of the linked package whose agent-dir ledger a package-mode run
+     *  writes; undefined for every repo-rooted run. A ledger inside the package is
+     *  never a target: it would travel with a folder swapped in from outside. */
+    linkedPkg: string | undefined;
     /** Tool list to put back; set only while the audit turn runs with the narrowed set. */
     savedTools: string[] | undefined;
     /** The session that owns this import; the audit-turn exemption is bound to it (F1). */
@@ -98,8 +104,8 @@ type PendingImport = {
 
 /**
  * Skill root -> real package folder for every local package linked in the global
- * settings. A linked skill's entry belongs in its package's ledger, which only a session
- * whose cwd is that package writes; every other session must leave it alone.
+ * settings. A linked skill's entry belongs in its package's agent-dir ledger, which only
+ * a session whose cwd is that package writes; every other session must leave it alone.
  */
 function linkedSkillRoots(agentDir: string): Map<string, string> {
     const roots = new Map<string, string>();
@@ -134,7 +140,7 @@ function linkedOwnerOf(linked: Map<string, string>, name: string): string | unde
 
 /**
  * Where an import or audit run writes. A `--reaudit`/`--audit-all` run whose real cwd IS
- * a linked package audits that package's own skills into its own ledger: it needs no
+ * a linked package records that package's own skills in its agent-dir ledger: it needs no
  * library repo and leaves the library config alone (`packageRoot` set). Everything else
  * needs the configured library repo with its `.pi/skill-library` folder.
  */
@@ -295,10 +301,27 @@ function kindLabel(subject: SkillSubject): string {
         : subject.root.kind;
 }
 
+/**
+ * Where one audit run's entries land: the package's agent-dir ledger when the run sits
+ * inside a linked package, the repo's project ledger otherwise.
+ */
+function runLedgerFile(current: PendingImport): string {
+    return current.linkedPkg === undefined
+        ? projectLedgerPath(current.ledgerRoot)
+        : linkedLedgerPath(getAgentDir(), current.linkedPkg);
+}
+
+/** The run's ledger write: upserts entries to where `runLedgerFile` points. */
+function writeRunLedger(current: PendingImport, entries: LedgerEntry[]): string {
+    if (current.linkedPkg === undefined) upsertLedgerEntries(current.ledgerRoot, entries);
+    else upsertLinkedLedgerEntries(getAgentDir(), current.linkedPkg, entries);
+    return runLedgerFile(current);
+}
+
 /** The ONE dialog table: name, kind, verdict, tree hash, flagged scripts/binaries, source (D7). */
-function auditAllSummary(run: AuditAllMode, writableCount: number, ledgerRoot: string): string {
+function auditAllSummary(run: AuditAllMode, writableCount: number, ledgerFile: string): string {
     const lines = [
-        `Verdict table for ${run.rows.length} skill(s); approving writes ${writableCount} PASS/REVIEW ledger entries to ${projectLedgerPath(ledgerRoot)}.`,
+        `Verdict table for ${run.rows.length} skill(s); approving writes ${writableCount} PASS/REVIEW ledger entries to ${ledgerFile}.`,
         "",
         ...run.rows.map((row) => {
             const flagged = row.files.filter((file) => file.flags.length > 0).length;
@@ -459,15 +482,15 @@ export default function skillImport(pi: ExtensionAPI): void {
         pending = undefined;
         clearAuditExemption();
         try {
-            upsertLedgerEntries(current.ledgerRoot, [entryFor(subject, verdict, confirmedPermissions(subject.dir, permissions))]);
+            const written = writeRunLedger(current, [entryFor(subject, verdict, confirmedPermissions(subject.dir, permissions))]);
+            ctx.ui.notify(
+                `skill-import: reaudited ${subject.name}; ledger entry ${subject.key} written to ${written}`,
+                "info",
+            );
         } catch (error) {
             ctx.ui.notify(`skill-import failed: ${(error as Error).message}`, "error");
             return;
         }
-        ctx.ui.notify(
-            `skill-import: reaudited ${subject.name}; ledger entry ${subject.key} written to ${projectLedgerPath(current.ledgerRoot)}`,
-            "info",
-        );
     };
 
     const settleImport = async (
@@ -599,7 +622,7 @@ export default function skillImport(pi: ExtensionAPI): void {
         try {
             approved = await ctx.ui.confirm(
                 `Write ledger entries for ${writable.length} skill(s)?`,
-                auditAllSummary(run, writable.length, current.ledgerRoot),
+                auditAllSummary(run, writable.length, runLedgerFile(current)),
             );
         } catch {
             approved = false;
@@ -624,15 +647,12 @@ export default function skillImport(pi: ExtensionAPI): void {
             entries.push(entryFor(row.subject, row.verdict === "PASS" ? "PASS" : "REVIEW"));
         }
         try {
-            upsertLedgerEntries(current.ledgerRoot, entries);
+            const written = writeRunLedger(current, entries);
+            ctx.ui.notify(`skill-import: wrote ${entries.length} ledger entries to ${written}`, "info");
         } catch (error) {
             ctx.ui.notify(`skill-import failed: ${(error as Error).message}`, "error");
             return;
         }
-        ctx.ui.notify(
-            `skill-import: wrote ${entries.length} ledger entries to ${projectLedgerPath(current.ledgerRoot)}`,
-            "info",
-        );
         notifyNotWritten();
     };
 
@@ -877,6 +897,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                     mode: { kind: "reaudit", subject },
                     libraryRepo,
                     ledgerRoot,
+                    linkedPkg: insidePackage ? realCwd : undefined,
                     savedTools: [...pi.getActiveTools()],
                     session: ctx.sessionManager,
                     auditing: false,
@@ -933,6 +954,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                     mode: run,
                     libraryRepo,
                     ledgerRoot,
+                    linkedPkg: insidePackage ? realCwd : undefined,
                     savedTools: [...pi.getActiveTools()],
                     session: ctx.sessionManager,
                     auditing: false,
@@ -992,6 +1014,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                 mode: { kind: "install", staged, target: parsed.target, source, commit: provenance.commit },
                 libraryRepo,
                 ledgerRoot: libraryRepo,
+                linkedPkg: undefined,
                 savedTools: [...pi.getActiveTools()],
                 session: ctx.sessionManager,
                 auditing: false,

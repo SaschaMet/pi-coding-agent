@@ -66,6 +66,11 @@ const EXTENSIONS_RELATIVE_PATH = "extensions";
 // The trust store the skill-audit gate fails closed on: a pull must not delete a
 // project copy just because the global side has none (Fix A, spec AI-Notes).
 const LEDGER_RELATIVE_PATH = "skill-audit/ledger.json";
+// The agent-dir ledgers of linked local packages. Only the pi host process writes
+// there (`skill-import` after the human dialog), and they are the one trust record a
+// package-folder swap cannot forge — so neither sync direction may copy, overwrite,
+// or delete them.
+const LINKED_LEDGER_RELATIVE_DIR = "skill-audit/linked";
 
 function resolveGlobalAgentDir(): string {
 	const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
@@ -445,6 +450,10 @@ function isLedgeredSkillPath(
 	return ledgerKeys.has(`${kind}:${parts[1]}`);
 }
 
+function isLinkedLedgerRelativePath(relativePath: string): boolean {
+	return relativePath.split(path.sep).join("/").startsWith(`${LINKED_LEDGER_RELATIVE_DIR}/`);
+}
+
 function isPreservedTargetOnlyRelativePath(
 	mode: Mode,
 	relativePath: string,
@@ -458,6 +467,9 @@ function isPreservedTargetOnlyRelativePath(
 	// Same for the ledger itself: without it every skill is blocked (fail closed).
 	if (mode === "pull" && relativePath.split(path.sep).join("/") === LEDGER_RELATIVE_PATH)
 		return true;
+	// A push deleting a linked package's agent-dir ledger would swap that package's
+	// trust record for nothing at all.
+	if (mode === "push" && isLinkedLedgerRelativePath(relativePath)) return true;
 	return relativePath === MCP_RELATIVE_PATH;
 }
 
@@ -558,7 +570,9 @@ export function syncManagedPiDirectory(
 					globalAgentDir,
 				)
 			: listRelativeFilesRecursive(sourceRoot);
-	const sourceFiles = listedSourceFiles.filter((file) => !underPruned(file));
+	// A linked package's agent-dir ledger never travels: a push must not overwrite the
+	// global copy, and a pull must not import it into the repo.
+	const sourceFiles = listedSourceFiles.filter((file) => !underPruned(file) && !isLinkedLedgerRelativePath(file));
 	const sourceSet = new Set(sourceFiles);
 
 	const updated: string[] = [];

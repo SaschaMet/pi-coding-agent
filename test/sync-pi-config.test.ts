@@ -1040,6 +1040,43 @@ describe("sync-pi-config", () => {
 		expect(fs.existsSync(path.join(localPiDir, "skill-import.json"))).toBe(false);
 	});
 
+	// The agent-dir ledger of a linked package is the one trust record a package swap
+	// cannot forge, so neither direction of the sync may touch or ship it.
+	it("push keeps a linked-package ledger under skill-audit/linked and a dry run does not list it", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-linked-ledger-keep-");
+		const linkedFile = path.join(globalAgentDir, "skill-audit", "linked", `${"a".repeat(64)}.json`);
+		writeJson(linkedFile, { schema: 1, entries: [] });
+
+		const dry = syncManagedPiDirectory("push", localPiDir, globalAgentDir, { dryRun: true });
+		expect(dry.deleted.filter((rel) => rel.split(path.sep).join("/").startsWith("skill-audit/linked/"))).toEqual([]);
+
+		const pushed = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(pushed.deleted.filter((rel) => rel.split(path.sep).join("/").startsWith("skill-audit/linked/"))).toEqual([]);
+		expect(fs.existsSync(linkedFile)).toBe(true);
+	});
+
+	it("push never overwrites a linked-package ledger with a repo file of the same relative path", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-linked-ledger-overwrite-");
+		const rel = path.join("skill-audit", "linked", `${"b".repeat(64)}.json`);
+		writeJson(path.join(globalAgentDir, rel), { schema: 1, entries: [{ key: "project-skills:kept" }] });
+		writeJson(path.join(localPiDir, rel), { schema: 1, entries: [] });
+
+		const pushed = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+
+		expect(pushed.updated.filter((rel2) => rel2.split(path.sep).join("/").startsWith("skill-audit/linked/"))).toEqual([]);
+		expect(JSON.parse(fs.readFileSync(path.join(globalAgentDir, rel), "utf8")).entries).toHaveLength(1);
+	});
+
+	it("pull copies no linked-package ledger into the repo", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-linked-ledger-pull-");
+		writeJson(path.join(globalAgentDir, "skill-audit", "linked", `${"c".repeat(64)}.json`), { schema: 1, entries: [] });
+
+		const pulled = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+
+		expect(pulled.updated.filter((rel) => rel.split(path.sep).join("/").startsWith("skill-audit/linked/"))).toEqual([]);
+		expect(fs.existsSync(path.join(localPiDir, "skill-audit", "linked"))).toBe(false);
+	});
+
 	it("push copies the skill-import extension and its lib file to global, not project-only", () => {
 		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-skill-import-ext-");
 		const ext = path.join(localPiDir, "extensions", "skill-import.ts");

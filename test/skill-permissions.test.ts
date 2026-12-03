@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -623,17 +624,16 @@ describe("activation for a skill of a linked local package", () => {
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const savedWorker = process.env.CMUX_PI_HOOKS_DISABLED;
 
-	function auditedSkill(dir: string, ledgerRoot: string, name: string): void {
+	function auditedSkill(dir: string, ledgerFile: string, name: string): void {
 		fs.mkdirSync(dir, { recursive: true });
 		fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Demo skill for tests.\n---\n# Demo\n`);
 		fs.writeFileSync(path.join(dir, PERMISSIONS_FILE), JSON.stringify(PERMS));
 		const hashed = hashSkillFolder(dir);
 		const parsed = parsePermissionsFile(dir, os.homedir());
 		if ("error" in hashed || !parsed?.ok) throw new Error("fixture does not hash or parse");
-		const file = projectLedgerPath(ledgerRoot);
-		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
 		fs.writeFileSync(
-			file,
+			ledgerFile,
 			JSON.stringify({
 				schema: 1,
 				entries: [
@@ -654,6 +654,13 @@ describe("activation for a skill of a linked local package", () => {
 		);
 	}
 
+	// The package's approvals live in the agent dir, keyed by the package's real path:
+	// a ledger inside the package is neither written nor read.
+	function linkedLedger(): string {
+		const id = crypto.createHash("sha256").update(fs.realpathSync(pkg).normalize("NFC")).digest("hex");
+		return path.join(agentDir, "skill-audit", "linked", `${id}.json`);
+	}
+
 	const judgeFrom = (cwd: string, skill = pkgSkill) =>
 		judgeActivation({ filePath: path.join(skill, "SKILL.md"), cwd, agentDir, home: os.homedir(), cache: createGateCache() });
 
@@ -669,7 +676,7 @@ describe("activation for a skill of a linked local package", () => {
 		fs.mkdirSync(repo, { recursive: true });
 		fs.mkdirSync(pkg, { recursive: true });
 		fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "overlay", pi: { skills: ["./.pi/skills"] } }));
-		auditedSkill(pkgSkill, pkg, "demo-skill");
+		auditedSkill(pkgSkill, linkedLedger(), "demo-skill");
 		fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: [pkg] }));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		delete process.env.CMUX_PI_HOOKS_DISABLED;
@@ -725,10 +732,18 @@ describe("activation for a skill of a linked local package", () => {
 		if (verdict.kind === "active") expect(verdict.grant.recheck()).toBe(true);
 	});
 
+	it("reads the fingerprint from the agent-dir ledger, never from one inside the package", () => {
+		fs.rmSync(linkedLedger(), { force: true });
+		// The forged-folder case: a package ledger with the right hashes and fingerprint
+		// unlocks nothing while the agent-dir file is missing.
+		auditedSkill(pkgSkill, projectLedgerPath(pkg), "demo-skill");
+		expect(judgeFrom(repo).kind).toBe("refused");
+	});
+
 	it("leaves an ordinary project skill of the cwd repo unaffected while a package is linked", () => {
 		fs.writeFileSync(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: repo }));
 		const own = path.join(repo, ".pi", "skills", "own-skill");
-		auditedSkill(own, repo, "own-skill");
+		auditedSkill(own, projectLedgerPath(repo), "own-skill");
 		const verdict = judgeFrom(repo, own);
 		expect(verdict.kind).toBe("active");
 		if (verdict.kind === "active") expect(verdict.grant.recheck()).toBe(true);

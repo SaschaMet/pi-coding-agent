@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -2429,11 +2430,18 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 	let overlay: string;
 	let overlaySkill: string;
 	let overlayLedger: string;
-	let realOverlayLedger: string;
 
 	function makeOverlay(dir: string, manifest: Record<string, unknown> = { name: "overlay", pi: { skills: ["./.pi/skills"] } }): string {
 		write(path.join(dir, "package.json"), JSON.stringify(manifest));
 		return makeSkill(path.join(dir, ".pi", "skills", "ov-skill"), "ov-skill");
+	}
+
+	// The one trust record a package swap cannot bring along: a linked package's
+	// approvals live in the agent dir, keyed by the sha256 of the package's real path,
+	// so a forged folder with its own in-package ledger gains nothing.
+	function linkedLedgerOf(pkgDir: string): string {
+		const id = createHash("sha256").update(real(pkgDir).normalize("NFC")).digest("hex");
+		return path.join(agentDir, "skill-audit", "linked", `${id}.json`);
 	}
 
 	function writeOverlayLedger(entries: LedgerEntry[]): void {
@@ -2459,8 +2467,7 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 	beforeEach(() => {
 		overlay = path.join(base, "overlay");
 		overlaySkill = makeOverlay(overlay);
-		overlayLedger = path.join(overlay, ".pi", "skill-audit", "ledger.json");
-		realOverlayLedger = path.join(real(overlay), ".pi", "skill-audit", "ledger.json");
+		overlayLedger = linkedLedgerOf(overlay);
 		writeOverlayLedger([entryFor("project-skills", "ov-skill", overlaySkill, { permissionsSha256: SHA })]);
 	});
 
@@ -2562,13 +2569,13 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 	});
 
 	describe("skillRoots", () => {
-		it("a linked skill verifies from another cwd, against the package's own ledger", () => {
+		it("a linked skill verifies from another cwd, against the ledger in the agent dir", () => {
 			link(overlay);
 			const state = freshState();
 			expect(verifySkill(state, overlaySkill).ok).toBe(true);
 			expect(verifyLoadedSkillFile(state, path.join(overlaySkill, "SKILL.md")).ok).toBe(true);
 			const linked = skillRoots(repo, agentDir, home, []).find((root) => root.root === real(path.join(overlay, ".pi", "skills")));
-			expect(linked).toMatchObject({ kind: "project-skills", ledgerPath: realOverlayLedger, scanned: true });
+			expect(linked).toMatchObject({ kind: "project-skills", ledgerPath: overlayLedger, scanned: true });
 			expect(overlayRoots()).toEqual([real(path.join(overlay, ".pi", "skills"))]);
 		});
 
@@ -2598,7 +2605,7 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 		it("a link in the project settings does not widen what the global settings link", () => {
 			const other = path.join(base, "other");
 			makeOverlay(other);
-			writeLedgerFile(path.join(other, ".pi", "skill-audit", "ledger.json"), [
+			writeLedgerFile(linkedLedgerOf(other), [
 				entryFor("project-skills", "ov-skill", path.join(other, ".pi", "skills", "ov-skill")),
 			]);
 			write(path.join(repo, ".pi", "settings.json"), JSON.stringify({ packages: [other] }));
@@ -2662,12 +2669,66 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 			expect(verdict.ledgerError).toBe(true);
 		});
 
+		it("a symlinked linked folder in the agent dir is refused the same way", () => {
+			link(overlay);
+			const realLinked = path.join(base, "real-linked");
+			fs.mkdirSync(realLinked, { recursive: true });
+			fs.renameSync(overlayLedger, path.join(realLinked, path.basename(overlayLedger)));
+			fs.rmSync(path.join(agentDir, "skill-audit", "linked"), { recursive: true });
+			fs.symlinkSync(realLinked, path.join(agentDir, "skill-audit", "linked"));
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.ledgerError).toBe(true);
+			expect(verdict.reason).toContain("is a symlink");
+		});
+
+		it("a complete ledger inside the package alone does not verify the skill", () => {
+			link(overlay);
+			fs.rmSync(overlayLedger);
+			// The forged-folder case: a package swapped in from outside may carry a valid
+			// ledger of its own, with hashes that match its own bytes; it must gain nothing.
+			writeLedgerFile(path.join(overlay, ".pi", "skill-audit", "ledger.json"), [
+				entryFor("project-skills", "ov-skill", overlaySkill, { permissionsSha256: SHA }),
+			]);
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.ledgerError).toBe(true);
+			expect(verdict.reason).toContain(overlayLedger);
+			expect(verifyLoadedSkillFile(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("a forged replacement of the package folder fails against the agent-dir ledger", () => {
+			link(overlay);
+			// The swapped-in folder has different skill bytes and a ledger of its own that
+			// matches them; the agent-dir entry still pins the bytes the human approved.
+			write(path.join(overlaySkill, "references", "a.md"), "forged bytes\n");
+			writeLedgerFile(path.join(overlay, ".pi", "skill-audit", "ledger.json"), [
+				entryFor("project-skills", "ov-skill", overlaySkill),
+			]);
+			const verdict = verifySkill(freshState(), overlaySkill);
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("hash mismatch");
+			expect(verifiedSkillEntry(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("two different package paths get two different ledger files in the agent dir", () => {
+			const second = path.join(base, "second");
+			const secondSkill = makeOverlay(second);
+			writeLedgerFile(linkedLedgerOf(second), [entryFor("project-skills", "ov-skill", secondSkill)]);
+			link(overlay, second);
+			const ledgers = skillRoots(repo, agentDir, home, [])
+				.filter((root) => root.root === path.join(real(overlay), ".pi", "skills") || root.root === path.join(real(second), ".pi", "skills"))
+				.map((root) => root.ledgerPath);
+			expect(ledgers).toEqual([linkedLedgerOf(overlay), linkedLedgerOf(second)]);
+			expect(ledgers[0]).not.toBe(ledgers[1]);
+		});
+
 		it("the ledger of one linked package never verifies another package's skill", () => {
 			const other = path.join(base, "other");
 			const otherSkill = makeOverlay(other);
 			link(overlay, other);
 			expect(verifySkill(freshState(), otherSkill).ok).toBe(false);
-			writeLedgerFile(path.join(other, ".pi", "skill-audit", "ledger.json"), [entryFor("project-skills", "ov-skill", otherSkill)]);
+			writeLedgerFile(linkedLedgerOf(other), [entryFor("project-skills", "ov-skill", otherSkill)]);
 			expect(verifySkill(freshState(), otherSkill).ok).toBe(true);
 			expect(verifySkill(freshState(), overlaySkill).ok).toBe(true);
 		});
@@ -2747,14 +2808,14 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 			expect(verifySkill(freshState(), globalSkill).ok).toBe(false);
 		});
 
-		it("a session inside the overlay sees its skills through one root, verified by the overlay ledger", () => {
+		it("a session inside the overlay sees its skills through one root, verified by its agent-dir ledger", () => {
 			link(overlay);
 			// The overlay is not the library repo, so without the link its project root would
 			// fall back to the global ledger, which has no entry for this skill.
 			const state = loadGateState(overlay, agentDir, home, createGateCache(), []);
 			const roots = skillRoots(overlay, agentDir, home, []).filter((root) => root.root === real(path.join(overlay, ".pi", "skills")));
 			expect(roots).toHaveLength(1);
-			expect(roots[0]!.ledgerPath).toBe(realOverlayLedger);
+			expect(roots[0]!.ledgerPath).toBe(overlayLedger);
 			expect(verifySkill(state, overlaySkill).ok).toBe(true);
 			expect(verifyLoadedSkillFile(state, path.join(overlaySkill, "SKILL.md")).ok).toBe(true);
 			writeOverlayLedger([]);
@@ -2768,7 +2829,7 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 			write(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: overlay }));
 			const roots = skillRoots(overlay, agentDir, home, []).filter((root) => root.root === real(path.join(overlay, ".pi", "skills")));
 			expect(roots).toHaveLength(1);
-			expect(roots[0]!.ledgerPath).toBe(realOverlayLedger);
+			expect(roots[0]!.ledgerPath).toBe(overlayLedger);
 			expect(verifySkill(loadGateState(overlay, agentDir, home, createGateCache(), []), overlaySkill).ok).toBe(true);
 		});
 
@@ -2890,7 +2951,7 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 		it("adds no root when the cwd is a grandparent of the package", () => {
 			const nested = path.join(base, "projects", "deep", "overlay2");
 			const nestedSkill = makeOverlay(nested);
-			writeLedgerFile(path.join(nested, ".pi", "skill-audit", "ledger.json"), [entryFor("project-skills", "ov-skill", nestedSkill)]);
+			writeLedgerFile(linkedLedgerOf(nested), [entryFor("project-skills", "ov-skill", nestedSkill)]);
 			link(nested);
 			const cwd = path.join(base, "projects");
 			expect(skillRoots(cwd, agentDir, home, []).some((root) => root.root.startsWith(real(nested)))).toBe(false);
@@ -2917,7 +2978,7 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 		it("drops only the package below the cwd and keeps another linked package", () => {
 			const inner = path.join(base, "projects", "inner");
 			const innerSkill = makeOverlay(inner);
-			writeLedgerFile(path.join(inner, ".pi", "skill-audit", "ledger.json"), [entryFor("project-skills", "ov-skill", innerSkill)]);
+			writeLedgerFile(linkedLedgerOf(inner), [entryFor("project-skills", "ov-skill", innerSkill)]);
 			link(inner, overlay);
 			const state = loadGateState(path.join(base, "projects"), agentDir, home, createGateCache(), []);
 			expect(verifyLoadedSkillFile(state, path.join(innerSkill, "SKILL.md")).ok).toBe(false);

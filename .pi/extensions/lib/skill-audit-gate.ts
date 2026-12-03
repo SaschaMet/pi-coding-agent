@@ -115,6 +115,18 @@ export function globalLedgerPath(agentDir: string): string {
 }
 
 /**
+ * A linked local package's trust record: `<agentDir>/skill-audit/linked/<sha256 of the
+ * package's real path>.json`. Sandbox write-denies and the protected-path rules cover
+ * the whole agent-dir `skill-audit` folder, and a package folder swapped in from outside
+ * can bring its own skills and its own in-package ledger — never this file — so this is
+ * the one approval record a swap cannot forge.
+ */
+export function linkedLedgerPath(agentDir: string, realPkg: string): string {
+	const id = crypto.createHash("sha256").update(realPkg.normalize("NFC")).digest("hex");
+	return path.join(agentDir, "skill-audit", "linked", `${id}.json`);
+}
+
+/**
  * Which ledger verifies project-side roots (D1, review F2): the project ledger only
  * when the repo IS the library repo from `<agentDir>/skill-import.json` (realpath
  * equality, so symlinked spellings agree) or one of its git worktrees; every other
@@ -401,9 +413,9 @@ function withLedgerLock<T>(dir: string, write: () => T): T {
 }
 
 /** The raw atomic write: temp file plus rename, entries sorted. Caller holds the lock. */
-function writeLedgerFile(dir: string, entries: LedgerEntry[]): void {
-	const file = path.join(dir, LEDGER_FILE);
-	const temp = path.join(dir, `.${LEDGER_FILE}.tmp-${crypto.randomBytes(6).toString("hex")}`);
+function writeLedgerFile(dir: string, entries: LedgerEntry[], fileName = LEDGER_FILE): void {
+	const file = path.join(dir, fileName);
+	const temp = path.join(dir, `.${fileName}.tmp-${crypto.randomBytes(6).toString("hex")}`);
 	try {
 		fs.writeFileSync(temp, `${JSON.stringify({ schema: LEDGER_SCHEMA, entries }, null, 2)}\n`);
 		fs.renameSync(temp, file);
@@ -434,15 +446,12 @@ export function writeLedgerAtomic(repoRoot: string, entries: LedgerEntry[]): voi
 }
 
 /**
- * The import's ledger write: merges entries into the repo's ledger, replacing by key,
- * with the lock held across the whole read-modify-write so two Pi processes cannot
- * lose an update (review F10). A missing ledger starts empty (day-one bootstrap); an
- * unreadable one refuses the write rather than replacing evidence of corruption.
+ * The read-modify-write every ledger upsert shares: load under the exclusive lock,
+ * merge by key, write atomically, so two Pi processes cannot lose an update (review
+ * F10). A missing ledger starts empty (day-one bootstrap); an unreadable one refuses
+ * the write rather than replacing evidence of corruption.
  */
-export function upsertLedgerEntries(repoRoot: string, entries: LedgerEntry[]): void {
-	const file = projectLedgerPath(repoRoot);
-	const dir = path.dirname(file);
-	fs.mkdirSync(dir, { recursive: true });
+function mergeLedgerFile(file: string, dir: string, entries: LedgerEntry[]): void {
 	withLedgerLock(dir, () => {
 		const loaded: LedgerState = fs.existsSync(file)
 			? loadLedger(file, "project")
@@ -450,8 +459,31 @@ export function upsertLedgerEntries(repoRoot: string, entries: LedgerEntry[]): v
 		if ("error" in loaded) throw new Error(loaded.error);
 		const merged = new Map(loaded.entries);
 		for (const entry of entries) merged.set(entry.key, entry);
-		writeLedgerFile(dir, [...merged.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)));
+		writeLedgerFile(dir, [...merged.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)), path.basename(file));
 	});
+}
+
+/**
+ * The import's ledger write: merges entries into the repo's ledger, replacing by key,
+ * with the lock held across the whole read-modify-write.
+ */
+export function upsertLedgerEntries(repoRoot: string, entries: LedgerEntry[]): void {
+	const file = projectLedgerPath(repoRoot);
+	const dir = path.dirname(file);
+	fs.mkdirSync(dir, { recursive: true });
+	mergeLedgerFile(file, dir, entries);
+}
+
+/**
+ * The same write for a linked local package's agent-dir ledger. A ledger file inside
+ * the package is neither written nor read: it would travel with a folder swapped in
+ * from outside, which is exactly the record that must not be forgeable.
+ */
+export function upsertLinkedLedgerEntries(agentDir: string, realPkg: string, entries: LedgerEntry[]): void {
+	const file = linkedLedgerPath(agentDir, realPkg);
+	const dir = path.dirname(file);
+	fs.mkdirSync(dir, { recursive: true });
+	mergeLedgerFile(file, dir, entries);
 }
 
 // --- Skill roots and classification ------------------------------------------
@@ -651,10 +683,11 @@ export function skillRoots(
 	const roots: SkillRoot[] = [];
 	roots.push(...packageSkillRoots(path.join(repoRoot, ".pi", "npm", "node_modules"), projectLedger));
 	roots.push(...packageSkillRoots(path.join(agentDir, "npm", "node_modules"), globalLedger));
-	// A linked package's skills are audited from a session inside it, which writes its own
-	// `project-skills` entries, so the root keeps that kind and verifies against the package's
-	// ledger from any cwd. It goes ahead of the cwd root: a session inside the package would
-	// otherwise fall back to the global ledger, which holds none of these entries.
+	// A linked package's skills are audited from a session inside it, which records the
+	// package's own `project-skills` entries in its agent-dir ledger, so the root keeps
+	// that kind and verifies against that file from any cwd. It goes ahead of the cwd
+	// root: a session inside the package would otherwise fall back to the global ledger,
+	// which holds none of these entries.
 	// A package strictly below the cwd is dropped: from there bash can rename the whole
 	// package folder away and move a forged one (own ledger, own skills) into its place,
 	// which the `.pi` write denies do not cover. cwd == package stays supported.
@@ -669,7 +702,7 @@ export function skillRoots(
 			root: dir,
 			kind: "project-skills",
 			scanned: true,
-			ledgerPath: projectLedgerPath(pkgDir),
+			ledgerPath: linkedLedgerPath(agentDir, pkgDir),
 		});
 	}
 	const cwdSkills = resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skills"));
