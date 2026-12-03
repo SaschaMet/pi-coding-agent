@@ -263,58 +263,74 @@ function parseNpmPackageName(spec: string): string | undefined {
 	return raw.slice(0, atIndex);
 }
 
-function mergePackages(
-	sourcePackages: string[],
-	targetPackages: string[],
-): string[] {
-	const merged: string[] = [];
-	const addExact = (value: string) => {
-		if (!merged.includes(value)) merged.push(value);
+// Two entries name the same package when this key matches: npm specs by package name (so a
+// version difference is a conflict, not a second entry), everything else by exact string. An
+// object entry ({ source, skills, ... }) is keyed by its source; an entry with no string
+// source has no key and is only ever compared whole.
+function packageIdentity(entry: unknown): string | undefined {
+	const spec =
+		typeof entry === "string"
+			? entry
+			: entry && typeof entry === "object" && typeof (entry as JsonObject).source === "string"
+				? ((entry as JsonObject).source as string)
+				: undefined;
+	if (spec === undefined) return undefined;
+	const npmName = parseNpmPackageName(spec);
+	return npmName ? `npm:${npmName}` : `spec:${spec}`;
+}
+
+function mergePackages(sourcePackages: unknown[], targetPackages: unknown[]): unknown[] {
+	const merged: unknown[] = [];
+	const addExact = (value: unknown) => {
+		if (!merged.some((candidate) => isDeepStrictEqual(candidate, value))) merged.push(value);
 	};
 
 	for (const sourceValue of sourcePackages) addExact(sourceValue);
 
 	for (const targetValue of targetPackages) {
-		const targetName = parseNpmPackageName(targetValue);
-		if (!targetName) {
+		const targetId = packageIdentity(targetValue);
+		const existingIndex =
+			targetId === undefined
+				? -1
+				: merged.findIndex((candidate) => packageIdentity(candidate) === targetId);
+		if (existingIndex === -1) {
 			addExact(targetValue);
 			continue;
 		}
 
-		const existingByNameIndex = merged.findIndex(
-			(candidate) => parseNpmPackageName(candidate) === targetName,
-		);
-		if (existingByNameIndex === -1) {
-			addExact(targetValue);
-			continue;
-		}
-
-		merged[existingByNameIndex] = targetValue;
+		merged[existingIndex] = targetValue;
 	}
 
 	return merged;
 }
 
+// Only a push applies this: the repo value is a first-install default, so a value the user
+// already has must survive. MACHINE_LOCAL_SETTINGS_KEYS is the wrong list for it because it
+// deletes the key when the target lacks it, which would strip a fresh install of its defaults.
+const USER_DEFAULT_SETTINGS_KEYS = ["defaultProvider", "defaultModel", "enabledModels", "theme"];
+
 function mergeSettingsPackages(
 	sourceBuf: Buffer,
 	targetBuf: Buffer,
+	{ keepTargetDefaults = false }: { keepTargetDefaults?: boolean } = {},
 ): Buffer | undefined {
 	const sourceJson = parseObjectJson(sourceBuf.toString("utf-8"));
 	const targetJson = parseObjectJson(targetBuf.toString("utf-8"));
 	if (!sourceJson || !targetJson) return undefined;
 
-	const sourcePackages = Array.isArray(sourceJson.packages)
-		? sourceJson.packages.filter((v): v is string => typeof v === "string")
-		: [];
-	const targetPackages = Array.isArray(targetJson.packages)
-		? targetJson.packages.filter((v): v is string => typeof v === "string")
-		: [];
+	const sourcePackages = Array.isArray(sourceJson.packages) ? sourceJson.packages : [];
+	const targetPackages = Array.isArray(targetJson.packages) ? targetJson.packages : [];
 
 	const merged: JsonObject = { ...targetJson, ...sourceJson };
 	merged.packages = mergePackages(sourcePackages, targetPackages);
 	for (const key of MACHINE_LOCAL_SETTINGS_KEYS) {
 		if (key in targetJson) merged[key] = targetJson[key];
 		else delete merged[key];
+	}
+	if (keepTargetDefaults) {
+		for (const key of USER_DEFAULT_SETTINGS_KEYS) {
+			if (key in targetJson) merged[key] = targetJson[key];
+		}
 	}
 	return Buffer.from(`${JSON.stringify(merged, null, 2)}\n`, "utf-8");
 }
@@ -370,7 +386,7 @@ function copyFileIfChanged(
 		const targetBuf = fs.readFileSync(target);
 		let merged: Buffer | undefined;
 		if (relativePath === SETTINGS_RELATIVE_PATH) {
-			merged = mergeSettingsPackages(sourceBuf, targetBuf);
+			merged = mergeSettingsPackages(sourceBuf, targetBuf, { keepTargetDefaults: keepMode });
 		}
 		if (relativePath === MCP_RELATIVE_PATH) {
 			merged = mergeMcpServers(sourceBuf, targetBuf);
