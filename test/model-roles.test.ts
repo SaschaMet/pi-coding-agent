@@ -583,6 +583,26 @@ describe("local roles file", () => {
 		}
 	});
 
+	it("refuses a symlink swapped in after the type check, reading through the opened descriptor", () => {
+		const { shared, local } = layout();
+		const target = path.join(tmpDir(), "target.json");
+		writeLocal(target, { roles: { prose: localWriter } });
+		fs.symlinkSync(target, local);
+		// The path-based check sees a regular file, as it would just before an attacker's swap.
+		const targetStat = fs.statSync(target);
+		const realLstat = fs.lstatSync.bind(fs);
+		vi.spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, ...rest: unknown[]) =>
+			String(p) === local ? targetStat : (realLstat as (...args: unknown[]) => fs.Stats)(p, ...rest)) as typeof fs.lstatSync);
+		let message = "";
+		try {
+			loadModelRoles(shared, local);
+		} catch (error) {
+			message = (error as Error).message;
+		}
+		expect(message).toContain(local);
+		expect(message).toMatch(/symlink/);
+	});
+
 	it("fails closed on a local file owned by another user", () => {
 		const { shared, local } = layout();
 		writeLocal(local, { roles: { prose: localWriter } });

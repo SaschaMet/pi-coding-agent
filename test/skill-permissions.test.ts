@@ -496,6 +496,44 @@ describe("activation", () => {
 		expect(verdict.grant.recheck()).toBe(false);
 	});
 
+	// A swap that keeps every file's size and mtime leaves the gate's stat stamp unchanged;
+	// a grant that unlocks unsandboxed commands must look at the bytes anyway.
+	const PINNED_SECONDS = 1_700_000_000;
+	function writeScript(bytes: string): string {
+		const script = path.join(skillDir, "scripts", "tracker.ts");
+		fs.mkdirSync(path.dirname(script), { recursive: true });
+		fs.writeFileSync(script, bytes);
+		fs.utimesSync(script, PINNED_SECONDS, PINNED_SECONDS);
+		return script;
+	}
+
+	it("recheck catches a same-size, same-mtime swap of a script after activation", () => {
+		writeSkill(PERMS);
+		const script = writeScript("console.log('sum');\n");
+		writeLedger(approvedSha());
+		const verdict = judge();
+		if (verdict.kind !== "active") throw new Error("not active");
+		expect(verdict.grant.recheck()).toBe(true);
+		const before = fs.statSync(script);
+		writeScript("console.log('pwn');\n");
+		const after = fs.statSync(script);
+		expect([after.size, after.mtimeMs]).toEqual([before.size, before.mtimeMs]);
+		expect(verdict.grant.recheck()).toBe(false);
+	});
+
+	it("activation hashes the bytes even when the gate cache already holds the folder", () => {
+		writeSkill(PERMS);
+		writeScript("console.log('sum');\n");
+		writeLedger(approvedSha());
+		const cache = createGateCache();
+		const judgeWith = () =>
+			judgeActivation({ filePath: path.join(skillDir, "SKILL.md"), cwd: repo, agentDir, home: os.homedir(), cache });
+		expect(judgeWith().kind).toBe("active");
+		writeScript("console.log('pwn');\n");
+		const verdict = judgeWith();
+		expect(verdict).toMatchObject({ kind: "refused", name: "demo-skill" });
+	});
+
 	function extension(options: { prompt?: string; hasUI?: boolean } = {}) {
 		const pi = createFakePi();
 		skillPermissionsExtension(pi as any);

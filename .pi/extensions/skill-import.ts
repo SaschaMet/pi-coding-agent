@@ -45,9 +45,12 @@ import {
     hashSkillFolder,
     ledgerKeyOf,
     ledgerScopeFor,
+    linkedLocalPackages,
+    linkedPackageSkillRoot,
     loadGateState,
     loadLedger,
     projectLedgerPath,
+    realPathOrNull,
     skillRoots,
     startAuditTurn as registerAuditTurn,
     upsertLedgerEntries,
@@ -92,6 +95,68 @@ type PendingImport = {
     auditStarted: boolean;
     assistantText: string;
 };
+
+/**
+ * Skill root -> real package folder for every local package linked in the global
+ * settings. A linked skill's entry belongs in its package's ledger, which only a session
+ * whose cwd is that package writes; every other session must leave it alone.
+ */
+function linkedSkillRoots(agentDir: string): Map<string, string> {
+    const roots = new Map<string, string>();
+    for (const pkg of linkedLocalPackages(agentDir)) {
+        const root = linkedPackageSkillRoot(pkg);
+        if (root !== undefined) roots.set(root, pkg);
+    }
+    return roots;
+}
+
+/** The linked package whose skill root holds a skill folder or root-level file named `name`. */
+function linkedOwnerOf(linked: Map<string, string>, name: string): string | undefined {
+    for (const [root, pkg] of linked) {
+        if (isDirectory(path.join(root, name))) return pkg;
+        let children: string[];
+        try {
+            children = fs.readdirSync(root);
+        } catch {
+            continue;
+        }
+        for (const child of children) {
+            if (!child.endsWith(".md") || !isFile(path.join(root, child))) continue;
+            try {
+                if (readSkillName(fs.readFileSync(path.join(root, child), "utf8")) === name) return pkg;
+            } catch {
+                // An unreadable file names no skill.
+            }
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Where an import or audit run writes. A `--reaudit`/`--audit-all` run whose real cwd IS
+ * a linked package audits that package's own skills into its own ledger: it needs no
+ * library repo and leaves the library config alone (`packageRoot` set). Everything else
+ * needs the configured library repo with its `.pi/skill-library` folder.
+ */
+function auditScope(
+    cwd: string,
+    agentDir: string,
+    inPlace: boolean,
+): { libraryRepo: string; linked: Map<string, string>; realCwd: string | undefined; packageRoot: string | undefined } | { error: string } {
+    const realCwd = realPathOrNull(cwd);
+    const linked = linkedSkillRoots(agentDir);
+    const ownRoot = [...linked].find(([, pkg]) => pkg === realCwd)?.[0];
+    if (inPlace && ownRoot !== undefined) return { libraryRepo: realCwd!, linked, realCwd, packageRoot: ownRoot };
+    const config = readConfig(agentDir);
+    if (isError(config)) return config;
+    const library = path.join(config.libraryRepo, ".pi", "skill-library");
+    if (!isDirectory(library)) return { error: `${library} does not exist` };
+    return { libraryRepo: config.libraryRepo, linked, realCwd, packageRoot: undefined };
+}
+
+function startInsidePackage(name: string, pkg: string): string {
+    return `${name} belongs to the linked package ${pkg}; its ledger entry is written only from a session inside that folder — start pi in ${pkg} and run /skill-import --reaudit ${name} there`;
+}
 
 function messageText(message: unknown): string {
     const content = (message as { content?: unknown }).content;
@@ -766,16 +831,20 @@ export default function skillImport(pi: ExtensionAPI): void {
             if (!ctx.isIdle()) return refuse(ctx, "agent is busy");
             if (pending) return refuse(ctx, `import of ${pendingLabel(pending)} is still pending`);
 
-            const config = readConfig(getAgentDir());
-            if (isError(config)) return refuse(ctx, config.error);
-            const { libraryRepo } = config;
-            if (!isDirectory(path.join(libraryRepo, ".pi", "skill-library"))) {
-                return refuse(ctx, `${path.join(libraryRepo, ".pi", "skill-library")} does not exist`);
-            }
-
+            const agentDir = getAgentDir();
             const parsed = parseArgs(args);
+            const scope = auditScope(ctx.cwd, agentDir, !isError(parsed) && parsed.mode !== "install");
+            if (isError(scope)) return refuse(ctx, scope.error);
+            const { libraryRepo, linked, realCwd, packageRoot } = scope;
+            const insidePackage = packageRoot !== undefined;
+
             if (isError(parsed)) return refuse(ctx, parsed.error);
-            if (parsed.mode !== "install") {
+            if (parsed.mode === "reaudit") {
+                // Any other cwd would write the entry to a ledger the package never reads.
+                const owner = linkedOwnerOf(linked, parsed.name);
+                if (owner !== undefined && owner !== realCwd) return refuse(ctx, startInsidePackage(parsed.name, owner));
+            }
+            if (parsed.mode !== "install" && !insidePackage) {
                 // F10/M6: subjects come from ctx.cwd's roots while entries land in cwd's own
                 // ledger; cwd must be the library repo or one of its git worktrees, else
                 // the entries would record keys no checkout verifies against. Refused up
@@ -792,14 +861,22 @@ export default function skillImport(pi: ExtensionAPI): void {
             const auditTools = AUDIT_TOOLS.filter((name) => catalogue.has(name));
             if (auditTools.length === 0) return refuse(ctx, "no read-only tools available for the audit");
 
-            const agentDir = getAgentDir();
+            const ledgerRoot = insidePackage ? realCwd! : ctx.cwd;
             if (parsed.mode === "reaudit") {
                 const subject = resolveReauditSubject(ctx.cwd, agentDir, parsed.name);
                 if ("error" in subject) return refuse(ctx, subject.error);
+                const owner = linked.get(subject.root.root);
+                if (owner !== undefined && owner !== realCwd) return refuse(ctx, startInsidePackage(subject.name, owner));
+                if (insidePackage && subject.root.root !== packageRoot) {
+                    return refuse(
+                        ctx,
+                        `inside the linked package ${realCwd} --reaudit records only the package's own skills (${packageRoot}); ${subject.name} lives at ${subject.dir}`,
+                    );
+                }
                 pending = {
                     mode: { kind: "reaudit", subject },
                     libraryRepo,
-                    ledgerRoot: ctx.cwd,
+                    ledgerRoot,
                     savedTools: [...pi.getActiveTools()],
                     session: ctx.sessionManager,
                     auditing: false,
@@ -815,7 +892,14 @@ export default function skillImport(pi: ExtensionAPI): void {
             if (parsed.mode === "audit-all") {
                 const enumeration = enumerateSubjects(ctx.cwd, agentDir);
                 if ("error" in enumeration) return refuse(ctx, enumeration.error);
-                let subjects = enumeration.subjects;
+                // Each linked skill is recorded only by a session inside its own package.
+                const ownSubject = (subject: SkillSubject): boolean =>
+                    insidePackage ? subject.root.root === packageRoot : !linked.has(subject.root.root);
+                const ownSkipped = (line: string): boolean => {
+                    const under = (root: string) => line.startsWith(`${root}${path.sep}`);
+                    return insidePackage ? under(packageRoot!) : ![...linked.keys()].some(under);
+                };
+                let subjects = enumeration.subjects.filter(ownSubject);
                 if (parsed.only !== undefined) {
                     // item 11: restrict the batch to the named skills so several sessions
                     // can audit disjoint subsets in parallel; a name the batch would not
@@ -843,12 +927,12 @@ export default function skillImport(pi: ExtensionAPI): void {
                     rows: [],
                     audited: new Map(),
                     cursor: 0,
-                    skipped: enumeration.skipped,
+                    skipped: enumeration.skipped.filter(ownSkipped),
                 };
                 pending = {
                     mode: run,
                     libraryRepo,
-                    ledgerRoot: ctx.cwd,
+                    ledgerRoot,
                     savedTools: [...pi.getActiveTools()],
                     session: ctx.sessionManager,
                     auditing: false,

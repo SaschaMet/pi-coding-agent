@@ -23,6 +23,7 @@ import {
 	verifySkill,
 } from "../.pi/extensions/lib/skill-audit-gate.ts";
 import { parsePermissionsFile } from "../.pi/extensions/lib/skill-permissions.ts";
+import * as delegations from "../.pi/extensions/lib/delegations.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
 const SKILL_MD = "---\nname: demo-skill\ndescription: demo\n---\n# Demo\n";
@@ -1672,5 +1673,118 @@ describe("skill-import: skill permissions", () => {
 		const entries = readLedgerEntries();
 		expect(entries).toHaveLength(1);
 		expect(entries[0].permissionsSha256).toBeUndefined();
+	});
+});
+
+describe("skill-import: a local package linked in the global settings", () => {
+	const PERMS = { version: 1, outside: [{ exact: "jq --version" }] };
+	let pkg: string;
+	let pkgSkill: string;
+
+	function pkgLedger(): string {
+		return path.join(pkg, ".pi", "skill-audit", "ledger.json");
+	}
+
+	function readPkgLedger(): Array<Record<string, unknown>> {
+		return JSON.parse(fs.readFileSync(pkgLedger(), "utf8")).entries;
+	}
+
+	beforeEach(() => {
+		// The fixtures live under the temp folder, which the gate refuses as a link target.
+		vi.spyOn(delegations, "agentWritableRoots").mockReturnValue([]);
+		pkg = path.join(root, "overlay");
+		pkgSkill = path.join(pkg, ".pi", "skills", "demo-skill");
+		write(path.join(pkg, "package.json"), JSON.stringify({ name: "overlay", pi: { skills: ["./.pi/skills"] } }));
+		write(path.join(pkgSkill, "SKILL.md"), skillMdFor("demo-skill"));
+		write(path.join(pkgSkill, "pi-permissions.json"), JSON.stringify(PERMS));
+		write(path.join(agentDir, "settings.json"), JSON.stringify({ packages: [pkg] }));
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("--reaudit inside the package writes the package ledger, with the permissions dialog", async () => {
+		const config = fs.readFileSync(path.join(agentDir, "skill-import.json"), "utf8");
+		cwd = pkg;
+		const env = setup({ select: async () => "Approve permissions" });
+		await run(env, "--reaudit demo-skill");
+
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+		expect(env.pi.sentUserMessages[0]).toContain("demo-skill");
+		await settle(env, "Report\nVerdict: PASS");
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		expect(env.select).toHaveBeenCalledTimes(1);
+		const parsed = parsePermissionsFile(pkgSkill, os.homedir());
+		const entries = readPkgLedger();
+		expect(entries).toHaveLength(1);
+		expect(entries[0]).toMatchObject({
+			key: "project-skills:demo-skill",
+			treeSha256: hashOf(pkgSkill),
+			verdict: "PASS",
+			approvedBy: "human-dialog",
+			permissionsSha256: parsed?.ok ? parsed.sha256 : "missing",
+		});
+		expect(fs.readFileSync(path.join(agentDir, "skill-import.json"), "utf8")).toBe(config);
+		expect(fs.existsSync(path.join(pkg, ".pi", "skill-library"))).toBe(false);
+		expect(fs.existsSync(path.join(lib, ".pi", "skill-audit", "ledger.json"))).toBe(false);
+		// The entry is valid from any other cwd.
+		expect(verifySkill(loadGateState(path.join(root, "elsewhere"), agentDir, os.homedir()), pkgSkill).ok).toBe(true);
+	});
+
+	it("--audit-all inside the package audits the package's skills and writes the package ledger", async () => {
+		write(path.join(pkg, ".pi", "skills", "second-skill", "SKILL.md"), skillMdFor("second-skill"));
+		// An unaudited global skill is not the package's to record.
+		write(path.join(agentDir, "skills", "global-one", "SKILL.md"), skillMdFor("global-one"));
+		cwd = pkg;
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all");
+		for (let turn = 0; turn < 5 && env.pi.sentUserMessages.length > turn; turn++) {
+			const prompt = env.pi.sentUserMessages.at(-1);
+			await emit(env, "before_agent_start", { messageType: "user", prompt });
+			await emit(env, "message_end", assistant("Verdict: PASS"));
+			await emit(env, "agent_settled", { aborted: false });
+		}
+		const prompts = env.pi.sentUserMessages.join("\n");
+		expect(prompts).toContain(fs.realpathSync(pkgSkill));
+		expect(prompts).toContain(fs.realpathSync(path.join(pkg, ".pi", "skills", "second-skill")));
+		expect(prompts).not.toContain("global-one");
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		const keys = readPkgLedger().map((entry) => entry.key).sort();
+		expect(keys).toEqual(["project-skills:demo-skill", "project-skills:second-skill"]);
+		expect(fs.existsSync(path.join(pkg, ".pi", "skill-library"))).toBe(false);
+	});
+
+	it("--reaudit from another cwd refuses a linked skill and names the package folder", async () => {
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+		const text = env.notifications.join("\n");
+		expect(text).toContain("refused");
+		expect(text).toContain(fs.realpathSync(pkg));
+		expect(text).toMatch(/inside/);
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(env.setActiveTools).not.toHaveBeenCalled();
+		expect(fs.existsSync(pkgLedger())).toBe(false);
+	});
+
+	it("--reaudit from the library repo refuses a linked skill and writes no ledger", async () => {
+		useCwdAsLibraryRepo();
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+		const text = env.notifications.join("\n");
+		expect(text).toContain("refused");
+		expect(text).toContain(fs.realpathSync(pkg));
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(fs.existsSync(path.join(cwd, ".pi", "skill-audit", "ledger.json"))).toBe(false);
+		expect(fs.existsSync(pkgLedger())).toBe(false);
+	});
+
+	it("--audit-all from the library repo leaves a linked skill to the package", async () => {
+		useCwdAsLibraryRepo();
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all");
+		expect(env.pi.sentUserMessages.join("\n")).not.toContain(fs.realpathSync(pkgSkill));
+		expect(env.pi.sentUserMessages.join("\n")).not.toContain(pkgSkill);
+		expect(fs.existsSync(pkgLedger())).toBe(false);
 	});
 });

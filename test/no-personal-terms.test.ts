@@ -31,9 +31,17 @@ function readTerms(file: string): string[] {
 }
 
 // One line per hit: file, line number and the listed term. The matched line itself is never printed.
+// A term in a tracked path leaks as surely as one in the content, so names count too (`path: term`).
 function findHits(cwd: string, terms: string[], selfPath = SELF): string[] {
 	const hits: string[] = [];
+	const listed = spawnSync("git", ["ls-files", "-z"], { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+	if (listed.status !== 0) throw new Error(`git ls-files failed (${listed.status}): ${listed.stderr.trim()}`);
+	const tracked = listed.stdout.split("\0").filter((file) => file !== "" && file !== selfPath);
 	for (const term of terms) {
+		const needle = term.toLowerCase();
+		for (const file of tracked) {
+			if (file.toLowerCase().includes(needle)) hits.push(`${file}: ${term}`);
+		}
 		const res = spawnSync("git", ["grep", "-n", "-I", "-i", "-F", "-e", term, "--", ".", `:(exclude)${selfPath}`], { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 		if (res.status === 1) continue;
 		if (res.status !== 0) throw new Error(`git grep failed (${res.status}): ${res.stderr.trim()}`);
@@ -107,6 +115,26 @@ describe("term search helpers", () => {
 	it("treats a term literally, not as a pattern", () => {
 		const repo = scratchRepo({ "a.txt": "plain text\n", "b.txt": "a.c and a+c\n" });
 		expect(findHits(repo, ["a.c", "a+c", ".*"])).toEqual(["b.txt:1: a.c", "b.txt:1: a+c"]);
+	});
+
+	it("reports a tracked path that holds a term, whatever its letter case", () => {
+		const repo = scratchRepo({ "docs/Zorblax-notes.md": "clean\n", "b.txt": "clean\n" });
+		expect(findHits(repo, ["zorblax"])).toEqual(["docs/Zorblax-notes.md: zorblax"]);
+	});
+
+	it("reports a term in a folder name and in the content of the same file, once each", () => {
+		const repo = scratchRepo({ "zorblax/a.txt": "mentions zorblax\n" });
+		expect(findHits(repo, ["zorblax"]).sort()).toEqual(["zorblax/a.txt: zorblax", "zorblax/a.txt:1: zorblax"].sort());
+	});
+
+	it("matches a term in a path literally, not as a pattern", () => {
+		const repo = scratchRepo({ "abc.txt": "clean\n", "a.c.txt": "clean\n" });
+		expect(findHits(repo, ["a.c"])).toEqual(["a.c.txt: a.c"]);
+	});
+
+	it("ignores an untracked file whose name holds a term", () => {
+		const repo = scratchRepo({ "a.txt": "clean\n" }, { "zorblax.txt": "clean\n" });
+		expect(findHits(repo, ["zorblax"])).toEqual([]);
 	});
 
 	it("searches tracked files only", () => {

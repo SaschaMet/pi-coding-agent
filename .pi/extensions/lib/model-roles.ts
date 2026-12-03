@@ -203,6 +203,10 @@ function readRolesFile(file: string): Record<string, unknown> {
 	} catch {
 		throw new Error(`${file}: not found or unreadable`);
 	}
+	return parseRolesText(text, file);
+}
+
+function parseRolesText(text: string, file: string): Record<string, unknown> {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(text);
@@ -219,20 +223,36 @@ function readRolesFile(file: string): Record<string, unknown> {
  * user, no group or other write.
  */
 function readLocalRoles(file: string): Record<string, unknown> | undefined {
-	let stat: fs.Stats;
+	// One descriptor for the checks and the read: a path check followed by a path read
+	// lets a symlink swapped in between slip through. O_NOFOLLOW refuses a symlink at
+	// open; O_NONBLOCK keeps a FIFO from hanging before fstat can refuse it.
+	let fd: number;
 	try {
-		stat = fs.lstatSync(file);
+		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw new Error(`${file}: cannot stat (${error instanceof Error ? error.message : String(error)})`);
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return undefined;
+		if (code === "ELOOP" || code === "EMLINK") throw new Error(`${file}: is a symlink or not a regular file`);
+		throw new Error(`${file}: cannot open (${error instanceof Error ? error.message : String(error)})`);
 	}
-	if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`${file}: is a symlink or not a regular file`);
-	const uid = process.getuid?.();
-	if (uid !== undefined && stat.uid !== uid) throw new Error(`${file}: owned by uid ${stat.uid}, not ${uid}`);
-	if (stat.mode & 0o022) {
-		throw new Error(`${file}: mode ${(stat.mode & 0o777).toString(8)} is group/other writable; run chmod 600 ${file}`);
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile()) throw new Error(`${file}: is a symlink or not a regular file`);
+		const uid = process.getuid?.();
+		if (uid !== undefined && stat.uid !== uid) throw new Error(`${file}: owned by uid ${stat.uid}, not ${uid}`);
+		if (stat.mode & 0o022) {
+			throw new Error(`${file}: mode ${(stat.mode & 0o777).toString(8)} is group/other writable; run chmod 600 ${file}`);
+		}
+		let text: string;
+		try {
+			text = fs.readFileSync(fd, "utf8");
+		} catch {
+			throw new Error(`${file}: not found or unreadable`);
+		}
+		return parseRolesText(text, file);
+	} finally {
+		fs.closeSync(fd);
 	}
-	return readRolesFile(file);
 }
 
 /**

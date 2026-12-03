@@ -41,7 +41,9 @@ export function judgeActivation(input: { filePath: string; cwd: string; agentDir
 	const realFile = resolveInputPath(input.filePath, input.cwd);
 	if (!fs.existsSync(path.join(path.dirname(realFile), PERMISSIONS_FILE))) return { kind: "none" };
 	const stateNow = () => loadGateState(input.cwd, input.agentDir, input.home, input.cache);
-	const verified = verifiedSkillEntry(stateNow(), realFile);
+	// Uncached: a grant runs commands outside the sandbox, so it is judged on the bytes,
+	// never on a stat stamp a same-size, same-mtime swap would keep.
+	const verified = verifiedSkillEntry(stateNow(), realFile, { uncached: true });
 	const fallbackName = path.basename(path.dirname(realFile));
 	if (!verified.ok) return { kind: "refused", name: fallbackName, reason: verified.reason };
 	const parsed = parsePermissionsFile(verified.skillDir, input.home);
@@ -56,7 +58,7 @@ export function judgeActivation(input: { filePath: string; cwd: string; agentDir
 		sha256: parsed.sha256,
 		entries: expandForSkill(parsed.permissions, skillDir, input.home),
 		recheck: () => {
-			const again = verifiedSkillEntry(stateNow(), realFile);
+			const again = verifiedSkillEntry(stateNow(), realFile, { uncached: true });
 			if (!again.ok || again.entry.permissionsSha256 !== parsed.sha256) return false;
 			const now = parsePermissionsFile(skillDir, input.home);
 			return now?.ok === true && now.sha256 === parsed.sha256;

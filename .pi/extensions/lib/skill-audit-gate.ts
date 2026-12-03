@@ -533,6 +533,37 @@ function packageSkillRootDirs(pkgDir: string): string[] {
 	return roots;
 }
 
+/**
+ * The one skill root a linked local package may have: `<realPkg>/.pi/skills`, only when
+ * the manifest's `pi.skills` names it and the folder is no symlink. The sandbox write
+ * denies cover a package's `.pi/skills` and `.pi/skill-audit` and nothing else in it, so
+ * any other folder (a second manifest entry, the conventional `skills/`, a `.pi/skills`
+ * that points elsewhere) would be a trust root the model can rewrite.
+ */
+export function linkedPackageSkillRoot(realPkg: string): string | undefined {
+	let manifest: unknown;
+	try {
+		manifest = JSON.parse(fs.readFileSync(path.join(realPkg, "package.json"), "utf8"));
+	} catch {
+		return undefined;
+	}
+	if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) return undefined;
+	const piField = (manifest as { pi?: unknown }).pi;
+	if (piField === null || typeof piField !== "object" || Array.isArray(piField)) return undefined;
+	const declared = (piField as Record<string, unknown>).skills;
+	if (!Array.isArray(declared) || !declared.every((entry) => typeof entry === "string")) return undefined;
+	const expected = path.join(realPkg, ".pi", "skills");
+	const named = declared.some((entry) => entry.trim() !== "" && path.resolve(realPkg, entry) === expected);
+	if (!named) return undefined;
+	try {
+		const stat = fs.lstatSync(expected);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined;
+	} catch {
+		return undefined;
+	}
+	return realPathOrNull(expected) === expected ? expected : undefined;
+}
+
 function packageSkillRoots(npmModulesDir: string, ledgerPath: string): SkillRoot[] {
 	const roots: SkillRoot[] = [];
 	let names: string[];
@@ -624,18 +655,22 @@ export function skillRoots(
 	// `project-skills` entries, so the root keeps that kind and verifies against the package's
 	// ledger from any cwd. It goes ahead of the cwd root: a session inside the package would
 	// otherwise fall back to the global ledger, which holds none of these entries.
+	// A package strictly below the cwd is dropped: from there bash can rename the whole
+	// package folder away and move a forged one (own ledger, own skills) into its place,
+	// which the `.pi` write denies do not cover. cwd == package stays supported.
+	const realCwd = resolvePathWithRealAncestor(repoRoot);
 	const linkedRoots = new Set<string>();
 	for (const pkgDir of linkedLocalPackages(agentDir, home, writableRoots)) {
-		for (const dir of packageSkillRootDirs(pkgDir)) {
-			if (linkedRoots.has(dir) || roots.some((existing) => existing.root === dir)) continue;
-			linkedRoots.add(dir);
-			roots.push({
-				root: dir,
-				kind: "project-skills",
-				scanned: true,
-				ledgerPath: projectLedgerPath(pkgDir),
-			});
-		}
+		if (pkgDir !== realCwd && isWithinRoot(pkgDir, realCwd)) continue;
+		const dir = linkedPackageSkillRoot(pkgDir);
+		if (dir === undefined || linkedRoots.has(dir) || roots.some((existing) => existing.root === dir)) continue;
+		linkedRoots.add(dir);
+		roots.push({
+			root: dir,
+			kind: "project-skills",
+			scanned: true,
+			ledgerPath: projectLedgerPath(pkgDir),
+		});
 	}
 	const cwdSkills = resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skills"));
 	if (!linkedRoots.has(cwdSkills)) {
@@ -888,7 +923,7 @@ function ledgerKeyCandidates(root: SkillRoot, name: string): string[] {
 	return root.kind === "global-skills" ? [key, `project-skills:${name}`] : [key];
 }
 
-function verifyFolder(state: GateState, root: SkillRoot, skillDir: string): VerifyResult {
+function verifyFolder(state: GateState, root: SkillRoot, skillDir: string, uncached = false): VerifyResult {
 	const name = skillNameOfFolder(skillDir);
 	if (name === undefined) {
 		return { ok: false, reason: `skill folder ${skillDir} has no readable SKILL.md name; run ${STANDALONE_PLACES[0]} to audit it` };
@@ -902,7 +937,7 @@ function verifyFolder(state: GateState, root: SkillRoot, skillDir: string): Veri
 	if (entries.length === 0) {
 		return { ok: false, reason: `skill "${name}" (${keys[0]}) is not audited; run ${STANDALONE_PLACES[0]}` };
 	}
-	const hashed = treeSha256Cached(state, skillDir);
+	const hashed = uncached ? hashSkillFolder(skillDir) : treeSha256Cached(state, skillDir);
 	if ("error" in hashed) {
 		return { ok: false, reason: `cannot hash skill folder ${skillDir}: ${hashed.error}; run ${STANDALONE_PLACES[0]}` };
 	}
@@ -1042,21 +1077,25 @@ export function verifyLoadedSkillFile(state: GateState, filePath: string): Verif
  * The ledger entry behind a loaded skill folder's SKILL.md, only when the folder
  * verifies (same lookup and hash rule as the gate). Standalone skills and anything
  * that does not verify return an error: they can never carry permissions.
+ * `uncached` hashes the bytes instead of trusting the mtime+size stamp: a swap that
+ * keeps every file's size and mtime must not keep a grant for unsandboxed commands.
  */
 export function verifiedSkillEntry(
 	state: GateState,
 	filePath: string,
+	options: { uncached?: boolean } = {},
 ): { ok: true; name: string; skillDir: string; entry: LedgerEntry } | { ok: false; reason: string } {
 	const resolved = resolveInputPath(filePath, state.repoRoot);
 	const cls = classifyInState(state, resolved);
 	if (cls.kind !== "skill-folder" || resolved !== path.join(cls.skillDir, "SKILL.md")) {
 		return { ok: false, reason: `${filePath} is not the SKILL.md of a skill folder` };
 	}
-	const verdict = verifyFolder(state, cls.root, cls.skillDir);
+	const uncached = options.uncached === true;
+	const verdict = verifyFolder(state, cls.root, cls.skillDir, uncached);
 	if (!verdict.ok) return { ok: false, reason: verdict.reason ?? "the skill does not verify" };
 	const name = skillNameOfFolder(cls.skillDir);
 	const ledger = ledgerStateFor(state, cls.root.ledgerPath);
-	const hashed = treeSha256Cached(state, cls.skillDir);
+	const hashed = uncached ? hashSkillFolder(cls.skillDir) : treeSha256Cached(state, cls.skillDir);
 	if (name === undefined || "error" in ledger || "error" in hashed) return { ok: false, reason: "the skill does not verify" };
 	const entry = ledgerKeyCandidates(cls.root, name)
 		.map((key) => ledger.entries.get(key))
