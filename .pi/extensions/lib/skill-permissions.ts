@@ -40,7 +40,12 @@ const MCP_TOOL = /^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+$/;
 // One pinned model, provider/id with an optional thinking level; nothing the shell could expand.
 const MODEL_ID = /^[a-z0-9][a-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9._-]*(:(off|minimal|low|medium|high|xhigh|max))?$/;
 // After a pi prefix the rest is exactly one double-quoted prompt: no flag can follow.
-const PI_REMAINDER = /^\s+"[^"$\\`\n\r]*"$/;
+// The prompt may not start with "-" (pi would read an option) and may hold no "@" at all
+// (pi includes an @path argument's file in the prompt, unsandboxed). Fail closed.
+const PI_REMAINDER = /^\s+"(?!-)[^"$\\`\n\r@]*"$/;
+// After a script prefix: no variable, glob, brace or tilde expansion; quotes stay allowed
+// because with $, backtick and backslash banned nothing inside them expands.
+const SCRIPT_ARG_EXPANSION = /[$`*?[\]{}~]/;
 
 export type OutsideEntry = { exact?: string; prefix?: string; cwdRoots: string[] };
 export type SkillPermissions = { version: 1; note?: string; outside: OutsideEntry[] };
@@ -270,10 +275,12 @@ const UNSAFE_DIR = /[\s"'$`\\*?[\]{}();&|<>~#!]/;
  * symlink could be swapped for another folder after activation, while the tree hash
  * pins only the real folder. An unsafe realpath leaves those entries unmatched.
  */
-export function expandForSkill(permissions: SkillPermissions, realSkillDir: string, home: string): ExpandedEntry[] {
+export function expandForSkill(permissions: SkillPermissions, realSkillDirRaw: string, home: string): ExpandedEntry[] {
+	// One Unicode form on both sides: macOS paths may arrive decomposed (Grüne Erde).
+	const realSkillDir = realSkillDirRaw.normalize("NFC");
 	const usable = path.isAbsolute(realSkillDir) && !UNSAFE_DIR.test(realSkillDir);
 	return permissions.outside.map((entry) => {
-		const command = entry.exact ?? entry.prefix ?? "";
+		const command = (entry.exact ?? entry.prefix ?? "").normalize("NFC");
 		const variants = command.includes(PLACEHOLDER)
 			? usable ? [command.split(PLACEHOLDER).join(realSkillDir)] : []
 			: [command];
@@ -281,7 +288,7 @@ export function expandForSkill(permissions: SkillPermissions, realSkillDir: stri
 			kind: entry.exact !== undefined ? "exact" : "prefix",
 			variants,
 			pi: path.basename(command.split(/\s+/)[0]) === "pi",
-			cwdRoots: entry.cwdRoots.map((root) => resolvePathWithRealAncestor(expandHome(root, home))),
+			cwdRoots: entry.cwdRoots.map((root) => resolvePathWithRealAncestor(expandHome(root, home)).normalize("NFC")),
 		};
 	});
 }
@@ -290,18 +297,19 @@ function entryCovers(entry: ExpandedEntry, command: string): boolean {
 	return entry.variants.some((variant) => {
 		if (entry.kind === "exact") return command === variant;
 		if (entry.pi) return command.startsWith(variant) && PI_REMAINDER.test(command.slice(variant.length)) && !SHELL_SYNTAX.test(command.slice(variant.length));
-		return prefixCovers(command, variant);
+		return prefixCovers(command, variant) && !SCRIPT_ARG_EXPANSION.test(command.slice(variant.length));
 	});
 }
 
 /** True when one entry covers the trimmed command and its cwd rule holds; never throws. */
 export function matchSkillCommand(entries: readonly ExpandedEntry[], request: { command: string; realCwd: string }): boolean {
 	try {
-		const command = request.command.trim();
+		const command = request.command.trim().normalize("NFC");
+		const realCwd = request.realCwd.normalize("NFC");
 		return entries.some(
 			(entry) =>
 				entryCovers(entry, command) &&
-				(entry.cwdRoots.length === 0 || entry.cwdRoots.some((root) => isWithinRoot(request.realCwd, root))),
+				(entry.cwdRoots.length === 0 || entry.cwdRoots.some((root) => isWithinRoot(realCwd, root))),
 		);
 	} catch {
 		return false;

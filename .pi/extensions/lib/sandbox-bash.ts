@@ -571,6 +571,11 @@ export function tmpDotenvRule(realTmpdir: string): string {
  * (PROTECTED_CONFIG_ENTRIES — code and rules that later sessions load, execute or route;
  * a sandboxed rewrite of them would reach live config at the next sync) or its content at
  * any depth under cwd, and `<agentDir>/skill-audit` plus `<agentDir>/skill-import.json`.
+ * Skill roots (`.pi/skills`, `.pi/skill-library`, `.agents/skills` at any depth under cwd,
+ * `<agentDir>/skills`, `<agentDir>/skill-library`) are write-denied too: a skill's approved
+ * permissions run its scripts outside the sandbox after a hash check, and bash must not
+ * swap a script between that check and the spawn. Skills change through the file tools
+ * and a re-audit, never through bash.
  * Bracket classes, no inline flags, after the cwd. Null when
  * a path holds a character a Seatbelt string cannot carry: no rule beats a broken profile.
  */
@@ -591,10 +596,13 @@ const agent = pathRegex(agentDir);
 	// One rule per entry: a single alternation of all entries adds ~585 chars to the cwd regex and
 	// hits Seatbelt's 1023-char string limit at ~110-140 chars of cwd.
 	const cwdConfigs = PROTECTED_CONFIG_ENTRIES.map((e) => `^${cwd}/(.*/)?${dotPi}/${anyCase(e).replace(/\./g, "\\.")}(/.*)?$`);
+	const cwdSkills = ["skills", "skill-library"].map((e) => `^${cwd}/(.*/)?${dotPi}/${anyCase(e)}(/.*)?$`);
+	const cwdAgentsSkills = `^${cwd}/(.*/)?\\.${anyCase("agents")}/${anyCase("skills")}(/.*)?$`;
+	const agentSkills = ["skills", "skill-library"].map((e) => `^${agent}/${anyCase(e)}(/.*)?$`);
 	const agentAudit = `^${agent}/${auditDir}(/.*)?$`;
 	const agentConfig = `^${agent}/${anyCase("skill-import.json")}$`;
 	const rules = [`(deny file-write* (regex #"${cwdEntry}"))`];
-	for (const regex of [cwdAudit, cwdSchedule, ...cwdConfigs, agentAudit, agentConfig]) {
+	for (const regex of [cwdAudit, cwdSchedule, ...cwdConfigs, ...cwdSkills, cwdAgentsSkills, agentAudit, agentConfig, ...agentSkills]) {
 		for (const op of ["file-write*", "file-link"]) rules.push(`(deny ${op} (regex #"${regex}"))`);
 	}
 	return rules;

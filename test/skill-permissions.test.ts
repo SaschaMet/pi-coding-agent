@@ -255,6 +255,34 @@ describe("matchSkillCommand", () => {
 		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/moco.ts sum${rest}`, realCwd: "/x" })).toBe(false);
 	});
 
+	it.each([
+		["a variable", " $HOME"],
+		["a braced variable", " ${HOME}"],
+		["a glob star", " /tmp/*"],
+		["a glob question mark", " /tmp/a?"],
+		["a glob class", " /tmp/[ab]"],
+		["brace expansion", " {a,b}"],
+		["a tilde", " ~/x"],
+		["a backtick", " `id`"],
+	])("refuses expansion in the arguments after a script prefix: %s", (_name, rest) => {
+		const g = grants({ prefix: MOCO });
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/moco.ts sum${rest}`, realCwd: "/x" })).toBe(false);
+	});
+
+	it("allows quoted plain arguments after a script prefix", () => {
+		const g = grants({ prefix: MOCO });
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${dirs.real}/scripts/moco.ts sum --project "Website Relaunch"`, realCwd: "/x" })).toBe(true);
+	});
+
+	it("matches cwdRoots and the skill folder across Unicode normal forms", () => {
+		const nfd = "/opt/pi-test/Gru\u0308neErde";
+		const nfc = "/opt/pi-test/Gr\u00fcneErde";
+		const result = outside({ prefix: MOCO, cwdRoots: [nfd] });
+		if (!result.ok) throw new Error(result.reason);
+		const g = expandForSkill(result.permissions, `${nfd}/skill`, HOME);
+		expect(matchSkillCommand(g, { command: `node --use-env-proxy ${nfc}/skill/scripts/moco.ts sum`, realCwd: `${nfc}/shop` })).toBe(true);
+	});
+
 	it("refuses path variants of the skill dir", () => {
 		const g = grants({ prefix: MOCO });
 		expect(matchSkillCommand(g, { command: "node --use-env-proxy ~/.pi/agent/skill-library/moco-timesheet/scripts/moco.ts sum", realCwd: "/x" })).toBe(false);
@@ -297,6 +325,11 @@ describe("matchSkillCommand", () => {
 			["backtick inside", ' "read `id`"'],
 			["semicolon inside", ' "read; x"'],
 			["two prompts", ' "a" "b"'],
+			["an @file include", ' "@/Users/u/.config/gh/hosts.yml"'],
+			["an @file later in the prompt", ' "read SHOP-1 @/etc/hosts"'],
+			["an @ anywhere", ' "mail a@b"'],
+			["a leading dash", ' "--no-sandbox"'],
+			["a leading single dash", ' "-e x"'],
 		])("refuses %s", (_name, rest) => {
 			expect(run(rest)).toBe(false);
 		});
