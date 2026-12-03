@@ -72,6 +72,9 @@ export type SkillRoot = {
 	scanned: boolean;
 	/** The ledger file that verifies skills under this root. */
 	ledgerPath: string;
+	/** True for a linked package's root: the package folder can sit inside another
+	 * session's write reach, so its hashes never go through the session cache (F2). */
+	linked?: boolean;
 };
 
 export type PathClass =
@@ -210,7 +213,8 @@ export function realPathOrNull(p: string): string | undefined {
 		return undefined;
 	}
 }
-function ancestorsOf(start: string): string[] {
+/** The path itself and every ancestor up to the root, each resolved. */
+export function ancestorsOf(start: string): string[] {
 	const out: string[] = [];
 	let cursor = path.resolve(start);
 	for (;;) {
@@ -703,6 +707,7 @@ export function skillRoots(
 			kind: "project-skills",
 			scanned: true,
 			ledgerPath: linkedLedgerPath(agentDir, pkgDir),
+			linked: true,
 		});
 	}
 	const cwdSkills = resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skills"));
@@ -824,7 +829,10 @@ function classifyInState(state: GateState, resolved: string): PathClass {
 
 // --- Hashing ------------------------------------------------------------------
 
-type StatFile = { relPath: string; mtimeMs: number; size: number };
+// One file's identity for the cache stamp. mtimeMs and size catch an edit; dev, ino and
+// ctimeMs catch a replaced file: `touch -r` copies atime/mtime but never ctime, and a
+// renamed-in file keeps its own new inode, so a swapped-in folder re-hashes.
+type StatFile = { relPath: string; mtimeMs: number; size: number; ino: number; dev: number; ctimeMs: number };
 
 /**
  * Stat-only walk mirroring `walkTree`'s traversal rules exactly (same skips, same
@@ -867,7 +875,7 @@ function statWalk(root: string, skipGit: boolean): { files: StatFile[] } | { err
 			if (files.length + 1 > MAX_FILES) return `Refused: more than ${MAX_FILES} files`;
 			total += stat.size;
 			if (total > MAX_TOTAL_BYTES) return `Refused: more than ${MAX_TOTAL_BYTES} bytes in total`;
-			files.push({ relPath, mtimeMs: stat.mtimeMs, size: stat.size });
+			files.push({ relPath, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, dev: stat.dev, ctimeMs: stat.ctimeMs });
 		}
 		return undefined;
 	};
@@ -897,11 +905,14 @@ export function hashSkillFile(file: string): { treeSha256: string } | { error: s
 	}
 }
 
-/** treeHash through the mtime+size cache: an edit changes the stamp and forces a re-hash (AC3). */
+/**
+ * treeHash through the stat-stamp cache: an edit — or a whole folder swapped in with
+ * equal sizes and copied mtimes — changes the stamp and forces a re-hash (AC3).
+ */
 function treeSha256Cached(state: GateState, dir: string): { treeSha256: string } | { error: string } {
 	const walked = statWalk(dir, true);
 	if ("error" in walked) return { error: walked.error };
-	const stamp = walked.files.map((f) => `${f.relPath}\0${f.mtimeMs}\0${f.size}`).join("\n");
+	const stamp = walked.files.map((f) => `${f.relPath}\0${f.mtimeMs}\0${f.size}\0${f.ino}\0${f.dev}\0${f.ctimeMs}`).join("\n");
 	const cached = state.cache.hashes.get(dir);
 	if (cached !== undefined && cached.stamp === stamp) return { treeSha256: cached.treeSha256 };
 	const hashed = hashSkillFolder(dir);
@@ -956,6 +967,13 @@ function ledgerKeyCandidates(root: SkillRoot, name: string): string[] {
 	return root.kind === "global-skills" ? [key, `project-skills:${name}`] : [key];
 }
 
+/** Linked-package roots always hash the bytes on disk, never through the session cache:
+ * the package folder can sit inside another session's write reach, so a flip between
+ * the stamp walk and the byte read could poison the cache (F2, review round 2). */
+function needsUncachedHash(root: SkillRoot, uncached: boolean): boolean {
+	return uncached || root.linked === true;
+}
+
 function verifyFolder(state: GateState, root: SkillRoot, skillDir: string, uncached = false): VerifyResult {
 	const name = skillNameOfFolder(skillDir);
 	if (name === undefined) {
@@ -970,7 +988,7 @@ function verifyFolder(state: GateState, root: SkillRoot, skillDir: string, uncac
 	if (entries.length === 0) {
 		return { ok: false, reason: `skill "${name}" (${keys[0]}) is not audited; run ${STANDALONE_PLACES[0]}` };
 	}
-	const hashed = uncached ? hashSkillFolder(skillDir) : treeSha256Cached(state, skillDir);
+	const hashed = needsUncachedHash(root, uncached) ? hashSkillFolder(skillDir) : treeSha256Cached(state, skillDir);
 	if ("error" in hashed) {
 		return { ok: false, reason: `cannot hash skill folder ${skillDir}: ${hashed.error}; run ${STANDALONE_PLACES[0]}` };
 	}
@@ -1112,6 +1130,7 @@ export function verifyLoadedSkillFile(state: GateState, filePath: string): Verif
  * that does not verify return an error: they can never carry permissions.
  * `uncached` hashes the bytes instead of trusting the mtime+size stamp: a swap that
  * keeps every file's size and mtime must not keep a grant for unsandboxed commands.
+ * Linked-package roots are always uncached (needsUncachedHash, F2).
  */
 export function verifiedSkillEntry(
 	state: GateState,
@@ -1128,7 +1147,7 @@ export function verifiedSkillEntry(
 	if (!verdict.ok) return { ok: false, reason: verdict.reason ?? "the skill does not verify" };
 	const name = skillNameOfFolder(cls.skillDir);
 	const ledger = ledgerStateFor(state, cls.root.ledgerPath);
-	const hashed = uncached ? hashSkillFolder(cls.skillDir) : treeSha256Cached(state, cls.skillDir);
+	const hashed = needsUncachedHash(cls.root, uncached) ? hashSkillFolder(cls.skillDir) : treeSha256Cached(state, cls.skillDir);
 	if (name === undefined || "error" in ledger || "error" in hashed) return { ok: false, reason: "the skill does not verify" };
 	const entry = ledgerKeyCandidates(cls.root, name)
 		.map((key) => ledger.entries.get(key))

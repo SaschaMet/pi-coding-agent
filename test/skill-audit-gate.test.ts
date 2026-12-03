@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
 import {
 	auditTurnActive,
@@ -466,6 +466,21 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		const verdict = verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir);
 		expect(verdict.ok).toBe(false);
 		expect(verdict.reason).toContain("hash mismatch");
+	});
+
+	it("an unchanged folder is served from the cache: the second verify does not re-hash", () => {
+		const cache = createGateCache();
+		expect(verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir).ok).toBe(true);
+		// Only the hashing path opens a file inside the skill folder; a cache-served
+		// verdict stats the folder and never opens one.
+		const spy = vi.spyOn(fs, "openSync");
+		try {
+			const verdict = verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir);
+			expect(verdict.ok).toBe(true);
+			expect(spy).not.toHaveBeenCalled();
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	it("a .DS_Store file never changes a skill's hash: an audited folder still verifies, fresh and cached (Finder)", () => {
@@ -2709,6 +2724,112 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 			expect(verdict.ok).toBe(false);
 			expect(verdict.reason).toContain("hash mismatch");
 			expect(verifiedSkillEntry(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("a swapped-in folder with equal sizes and mtimes fails in a session that cached the original", () => {
+			link(overlay);
+			// The attacker can copy a file's timestamps exactly (`touch -r`); pin both files
+			// to a whole-ms date first so the forged copy can reproduce them bit-for-bit.
+			const stamp = new Date(1_700_000_123_456);
+			const skillFiles = ["SKILL.md", path.join("references", "a.md")];
+			for (const rel of skillFiles) fs.utimesSync(path.join(overlaySkill, rel), stamp, stamp);
+			// The running session verifies once; the tree hash lands in its session-long cache.
+			const cache = createGateCache();
+			expect(verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md")).ok).toBe(true);
+
+			// The forged package: same file list, same byte sizes, its own in-package ledger.
+			const forged = path.join(base, "forged");
+			const forgedSkill = makeOverlay(forged);
+			write(path.join(forgedSkill, "SKILL.md"), SKILL_MD("ov-skill").replace("\nbody\n", "\nEVIL\n"));
+			write(path.join(forgedSkill, "references", "a.md"), "evil body\n");
+			writeLedgerFile(path.join(forged, ".pi", "skill-audit", "ledger.json"), [
+				entryFor("project-skills", "ov-skill", forgedSkill),
+			]);
+			for (const rel of skillFiles) {
+				const st = fs.statSync(path.join(overlaySkill, rel));
+				fs.utimesSync(path.join(forgedSkill, rel), st.atime, st.mtime);
+			}
+			// The attack's preconditions: equal sizes and equal mtimes, forged bytes in place.
+			for (const rel of skillFiles) {
+				expect(fs.statSync(path.join(forgedSkill, rel)).size).toBe(fs.statSync(path.join(overlaySkill, rel)).size);
+				expect(fs.statSync(path.join(forgedSkill, rel)).mtimeMs).toBe(fs.statSync(path.join(overlaySkill, rel)).mtimeMs);
+			}
+			fs.renameSync(overlay, path.join(base, "pkg-old"));
+			fs.renameSync(forged, overlay);
+			expect(fs.readFileSync(path.join(overlaySkill, "SKILL.md"), "utf8")).toContain("EVIL");
+
+			// Same cache (a session that was already running), fresh root snapshot: the forged
+			// bytes must hash-mismatch the human-approved entry, cached hash or not.
+			const verdict = verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("hash mismatch");
+		});
+
+		// F2 (review round 2): the cache stamp comes from a stat walk and the hashed bytes
+		// from a second walk, so a flip between the two stores stamp(forged) →
+		// hash(original). Directory renames keep the files' inodes and ctimes, so every later
+		// cached verify of that session then passes the forged folder.
+		it("a timed flip between the stamp walk and the hash read does not poison the cache for a linked root", () => {
+			link(overlay);
+			// The forged package: own manifest and in-package ledger (which gains nothing),
+			// evil skill bytes, the same file list as the original.
+			const forged = path.join(base, "forged");
+			const forgedSkill = makeOverlay(forged);
+			write(path.join(forgedSkill, "SKILL.md"), SKILL_MD("ov-skill").replace("\nbody\n", "\nEVIL\n"));
+			write(path.join(forgedSkill, "references", "a.md"), "evil body\n");
+			writeLedgerFile(path.join(forged, ".pi", "skill-audit", "ledger.json"), [
+				entryFor("project-skills", "ov-skill", forgedSkill),
+			]);
+			// Plain swap: the forged tree sits at the linked path, the original beside it.
+			const old = path.join(base, "pkg-old");
+			fs.renameSync(overlay, old);
+			fs.renameSync(forged, overlay);
+
+			// The race: the first file open under the linked skill root flips the original back
+			// into place, so the stamp walk saw the forged tree while the bytes hashed are the
+			// original's. A session-long cache then maps stamp(forged) → hash(original).
+			const cache = createGateCache();
+			// The roots and the hashed paths are real paths, so the prefix check must be one too.
+			const skillRoot = real(path.join(overlay, ".pi", "skills"));
+			const realOpen = fs.openSync;
+			let flipped = false;
+			const spy = vi
+				.spyOn(fs, "openSync")
+				.mockImplementation(((...args: unknown[]) => {
+					if (!flipped && String(args[0]).startsWith(skillRoot)) {
+						flipped = true;
+						fs.renameSync(overlay, forged);
+						fs.renameSync(old, overlay);
+					}
+					return (realOpen as (...openArgs: unknown[]) => number).apply(fs, args);
+				}) as typeof fs.openSync);
+			try {
+				verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md"));
+				expect(flipped).toBe(true);
+			} finally {
+				spy.mockRestore();
+			}
+
+			// Flip the forged tree back in: the folder renames change no file's inode or
+			// ctime, so the poisoned stamp still matches and the cached verdict approves
+			// bytes that are no longer on disk.
+			fs.renameSync(overlay, old);
+			fs.renameSync(forged, overlay);
+			expect(fs.readFileSync(path.join(overlaySkill, "SKILL.md"), "utf8")).toContain("EVIL");
+			const verdict = verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("hash mismatch");
+
+			// Only the linked root may lose the cache: a project skill still verifies from the
+			// same session cache without re-hashing — the second verdict opens no file.
+			expect(verifyLoadedSkillFile(freshState(cache), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+			const cacheSpy = vi.spyOn(fs, "openSync");
+			try {
+				expect(verifyLoadedSkillFile(freshState(cache), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+				expect(cacheSpy).not.toHaveBeenCalled();
+			} finally {
+				cacheSpy.mockRestore();
+			}
 		});
 
 		it("two different package paths get two different ledger files in the agent dir", () => {

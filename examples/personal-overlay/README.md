@@ -2,7 +2,7 @@
 
 A personal overlay is a small private repo that holds the skills and agents only you use. The public `pi-coding-agent` repo ships to colleagues; the overlay never does. Pi loads it in place as a local package, so nothing is copied into the public repo or into `~/.pi/agent`.
 
-Copy this folder to a new location outside the public repo (for example `~/Projects/pi-personal`), run `git init`, and push it to a **private** remote. Keep it out of the temp folders and `~/.pi-sandbox`: the skill-audit gate refuses a linked folder the session can write, because its ledger would be forgeable.
+Copy this folder to a new location outside the public repo (for example `~/Projects/pi-personal`), run `git init`, and push it to a **private** remote. Keep it out of the temp folders and `~/.pi-sandbox`: the skill-audit gate refuses a linked folder the session can write, because its skill files could be swapped after the gate verifies them.
 
 ## Layout
 
@@ -14,7 +14,6 @@ pi-personal/
   .pi/
     skills/<name>/SKILL.md    one folder per skill
     agents/<name>.md          one file per agent
-    skill-audit/ledger.json   created by /skill-import; the approval list for this overlay
 ```
 
 `package.json` names the folders under `pi`:
@@ -44,9 +43,9 @@ Pi hides every skill a human has not approved. Start a session **inside the over
 /skill-import --audit-all
 ```
 
-Review the verdict and approve. The approval is written to `.pi/skill-audit/ledger.json` in the overlay and is valid from every other project. Any later edit to the skill folder removes the approval until you audit it again.
+Review the verdict and approve. The approval is written to `~/.pi/agent/skill-audit/linked/<sha256-of-the-overlay's-real-path>.json` in the agent dir, not in the overlay, and is valid from every other project. Any later edit to the skill folder removes the approval until you audit it again.
 
-The session in the overlay folder audits in place: no `skill-import.json` change and no `.pi/skill-library` folder is needed. From any other folder a re-audit of an overlay skill is refused and the message names the overlay folder; `--audit-all` there skips the overlay's skills. The skill-audit gate itself trusts the overlay's ledger from every project either way.
+The session in the overlay folder audits in place: no `skill-import.json` change and no `.pi/skill-library` folder is needed. From any other folder a re-audit of an overlay skill is refused and the message names the overlay folder; `--audit-all` there skips the overlay's skills. The skill-audit gate itself verifies the overlay's skills against that agent-dir ledger from every project either way.
 
 ## Unlink it
 

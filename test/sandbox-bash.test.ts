@@ -52,6 +52,7 @@ import {
 } from "../.pi/extensions/lib/sandbox-bash.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "../.pi/extensions/lib/protected-config.ts";
 import { parseAllowlist } from "../.pi/security/git-write-allowlist.ts";
+import * as delegations from "../.pi/extensions/lib/delegations.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
 let scratch: string;
@@ -489,6 +490,88 @@ describe("buildSessionProfile", () => {
 			// A cwd in another project matches nothing here: the overlay is simply outside its write reach.
 			const elsewhere = auditSeatbeltRules("/Users/me/Projects/other", agentDir) as string[];
 			expect(deniedBy(elsewhere, "file-write*", `${overlay}/.pi/skills/x/SKILL.md`)).toBe(false);
+		});
+
+		// F3 (review round 2): a linked package is the first skill root another session can
+		// replace wholesale — its write reach covers the package and the folders between its
+		// cwd and the package, so `mv P x; mv forged P` flips trust. Exact-path denies on the
+		// package and each ancestor at or below the session's cwd take the swap primitive
+		// away while file creation inside those folders stays allowed.
+		describe("linked-package exact-path denies (F3, review round 2)", () => {
+			let linkedAgent: string;
+			let pkg: string;
+
+			beforeEach(() => {
+				// The fixture lives under the temp folder, which the default agent-writable roots
+				// refuse as a link target; the spy makes it count as human-owned, the same way the
+				// gate suite's linked-package fixtures do.
+				vi.spyOn(delegations, "agentWritableRoots").mockReturnValue([]);
+				linkedAgent = path.join(scratch, "agent");
+				pkg = path.join(scratch, "a", "b", "pkg");
+				fs.mkdirSync(linkedAgent, { recursive: true });
+				fs.mkdirSync(pkg, { recursive: true });
+				fs.writeFileSync(path.join(linkedAgent, "settings.json"), JSON.stringify({ packages: [pkg] }));
+			});
+
+			afterEach(() => {
+				vi.restoreAllMocks();
+			});
+
+			const deniedBy = (set: string[], op: string, p: string): boolean =>
+				set.filter((r) => r.startsWith(`(deny ${op} `)).some((r) => regexOf(r).test(p));
+
+			it("denies the package and each ancestor at or below the cwd, none above it, when the cwd is a parent", () => {
+				const parent = path.join(scratch, "a");
+				const rules = auditSeatbeltRules(parent, linkedAgent) as string[];
+				for (const p of [parent, path.join(scratch, "a", "b"), pkg]) {
+					expect(deniedBy(rules, "file-write*", p), p).toBe(true);
+				}
+				// The folder above the cwd is outside the session's write reach: no rule for it.
+				expect(deniedBy(rules, "file-write*", scratch)).toBe(false);
+				// Exact-path anchor: creating files inside the package stays allowed.
+				expect(deniedBy(rules, "file-write*", path.join(pkg, "child"))).toBe(false);
+			});
+
+			it("denies only the package itself when the cwd is the package", () => {
+				const rules = auditSeatbeltRules(pkg, linkedAgent) as string[];
+				expect(deniedBy(rules, "file-write*", pkg)).toBe(true);
+				// Ancestors above the cwd are outside the session's write reach.
+				expect(deniedBy(rules, "file-write*", path.join(scratch, "a", "b"))).toBe(false);
+				expect(deniedBy(rules, "file-write*", path.join(scratch, "a"))).toBe(false);
+			});
+
+			it("adds no linked rule when the cwd is unrelated to the package", () => {
+				const elsewhere = path.join(scratch, "elsewhere");
+				fs.mkdirSync(elsewhere);
+				const rules = auditSeatbeltRules(elsewhere, linkedAgent) as string[];
+				expect(deniedBy(rules, "file-write*", pkg)).toBe(false);
+				expect(deniedBy(rules, "file-write*", path.join(scratch, "a", "b"))).toBe(false);
+				expect(deniedBy(rules, "file-write*", path.join(scratch, "a"))).toBe(false);
+			});
+
+			it("anchors a linked deny on the exact path, any letter case", () => {
+				const rules = auditSeatbeltRules(path.join(scratch, "a"), linkedAgent) as string[];
+				// macOS disks ignore case, so another spelling of the same path must not slip past.
+				expect(deniedBy(rules, "file-write*", pkg.toUpperCase())).toBe(true);
+				expect(deniedBy(rules, "file-write*", path.join(pkg, "child"))).toBe(false);
+				expect(deniedBy(rules, "file-write*", `${pkg}x`)).toBe(false);
+			});
+
+			it("without a settings file the rules equal an unlinked agent dir's (today's list)", () => {
+				const parent = path.join(scratch, "a");
+				// Same agent dir throughout, so only linked rules can differ: remove the settings
+				// file, re-link it, remove it again — the first and last lists must match.
+				fs.rmSync(path.join(linkedAgent, "settings.json"));
+				const bare = auditSeatbeltRules(parent, linkedAgent) as string[];
+				fs.writeFileSync(path.join(linkedAgent, "settings.json"), JSON.stringify({ packages: [pkg] }));
+				const linked = auditSeatbeltRules(parent, linkedAgent) as string[];
+				fs.rmSync(path.join(linkedAgent, "settings.json"));
+				const withoutSettings = auditSeatbeltRules(parent, linkedAgent) as string[];
+				expect(withoutSettings).toEqual(bare);
+				expect(deniedBy(withoutSettings, "file-write*", pkg)).toBe(false);
+				expect(deniedBy(bare, "file-write*", pkg)).toBe(false);
+				expect(linked).not.toEqual(bare);
+			});
 		});
 
 		it("returns null when the cwd or agent dir cannot be carried in a Seatbelt string", () => {

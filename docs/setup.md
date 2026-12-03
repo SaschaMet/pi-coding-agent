@@ -507,7 +507,6 @@ Layout:
   .pi/
     skills/<name>/SKILL.md  one folder per skill
     agents/<name>.md        one file per agent
-    skill-audit/ledger.json written by /skill-import; the overlay's approval list
 ```
 
 `package.json` (the `pi` object names the folders; for skills only `./.pi/skills` loads):
@@ -521,7 +520,7 @@ Layout:
 
 `pi.skills` must name `./.pi/skills` exactly, and the folder must be a real folder, not a symlink: a linked package adds exactly one skill root, `<package>/.pi/skills`. Other skill entries and a top-level `skills/` folder are ignored — the sandbox write denies cover a package's `.pi/skills` and `.pi/skill-audit` and nothing else in it, so any other folder would be a trust root the model can rewrite. `pi.subagents` loads the agents folder as before.
 
-Where it may live: a folder you own that is not agent-writable ground — never inside a temp folder or `~/.pi-sandbox`. The skill-audit gate refuses such a link: a folder the session can write has a ledger it could forge. A normal choice is `~/Projects/Private/pi-personal`. One limit on where you start pi: a linked package strictly below the session's working directory adds no root, so a session in a parent folder of the overlay (`~/Projects` or `~/Projects/Private` above it) sees none of its skills — from there bash could rename the whole package away and move a forged one into its place. A session inside the overlay, in a sibling project, or anywhere unrelated sees them.
+Where it may live: a folder you own that is not agent-writable ground — never inside a temp folder or `~/.pi-sandbox`. The skill-audit gate refuses such a link: a folder the session can write could have its skill files swapped after the gate verifies them. A normal choice is `~/Projects/Private/pi-personal`. One limit on where you start pi: a linked package strictly below the session's working directory adds no root, so a session in a parent folder of the overlay (`~/Projects` or `~/Projects/Private` above it) sees none of its skills — kept as defense in depth: on macOS, exact-path Seatbelt write denies on the package and each of its folders down from the session cwd stop that rename-and-replace (Linux/Landlock has no such rule, unverified). A session inside the overlay, in a sibling project, or anywhere unrelated sees them.
 
 Link it from a normal terminal (the command writes the entry into `~/.pi/agent/settings.json`, which Pi's sandbox cannot write). Use the real binary when your shell has a `pi` shim (step 2):
 
@@ -533,7 +532,7 @@ $(npm prefix -g)/bin/pi install /Users/<you>/Projects/Private/pi-personal
 
 Only the global settings file links an overlay. A `packages` entry in a project's `.pi/settings.json` adds nothing — a folder the agent can write must never become a trust root. Restart pi after linking or unlinking.
 
-Audit: pi hides every skill a human has not approved. Start pi **inside the overlay folder** and run `/skill-import --reaudit <name>` once per skill, or `/skill-import --audit-all` for all of them; the approval lands in the overlay's `.pi/skill-audit/ledger.json` and the skill then loads from every project. That in-place audit needs no `skill-import.json` entry (step 6.4) and no `.pi/skill-library` folder. From any other folder a re-audit of an overlay skill is refused and the message names the overlay folder; `--audit-all` elsewhere skips the overlay's skills. Any edit to a skill folder un-trusts it until you re-audit.
+Audit: pi hides every skill a human has not approved. Start pi **inside the overlay folder** and run `/skill-import --reaudit <name>` once per skill, or `/skill-import --audit-all` for all of them; the approval lands in `~/.pi/agent/skill-audit/linked/<sha256-of-the-overlay's-real-path>.json` — the agent dir, not the overlay — and the skill then loads from every project. That in-place audit needs no `skill-import.json` entry (step 6.4) and no `.pi/skill-library` folder. From any other folder a re-audit of an overlay skill is refused and the message names the overlay folder; `--audit-all` elsewhere skips the overlay's skills. Any edit to a skill folder un-trusts it until you re-audit.
 
 A skill's `pi-permissions.json` grants stay off while the session runs inside the overlay folder: bash there could swap the package, so the refusal says to start pi in another folder, and a re-audit does not help. From other projects the grants work as usual.
 

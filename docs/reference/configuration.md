@@ -349,7 +349,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 | --- | --- |
 | `~/.pi/agent/sessions/` | Session transcripts |
 | `~/.pi/agent/npm/` | Installed Pi packages (created by `pi install`; a fresh clone has no `.pi/npm` at all) |
-| a linked local package's folder (anywhere you own, e.g. `~/Projects/Private/pi-personal`) | A personal overlay: skills and agents loaded in place — `pi.skills` must name `./.pi/skills`, the one skill root a linked package adds (a real folder, not a symlink; a session in a parent folder of it sees none) — linked by a `packages` entry in `~/.pi/agent/settings.json` (`pi install <folder>`); its skills verify against its own `.pi/skill-audit/ledger.json` — [gates-and-guards.md](gates-and-guards.md) (Skill audit gate) |
+| a linked local package's folder (anywhere you own, e.g. `~/Projects/Private/pi-personal`) | A personal overlay: skills and agents loaded in place — `pi.skills` must name `./.pi/skills`, the one skill root a linked package adds (a real folder, not a symlink; a session in a parent folder of it sees none) — linked by a `packages` entry in `~/.pi/agent/settings.json` (`pi install <folder>`); its skills verify against its ledger in the agent dir, `~/.pi/agent/skill-audit/linked/<sha256-of-its-real-path>.json` — [gates-and-guards.md](gates-and-guards.md) (Skill audit gate) |
 | `~/.pi/agent/mcp-cache.json`, `models-store.json`, `mcp-project-approvals.json`, `mcp-auth.json`, `mcp.log`, `mcp-last-seen-version.json` | MCP and model-catalog runtime state |
 | `~/.pi/agent/claude-bridge.json`, `claude-bridge-diag.log`, `claude-bridge/` | claude-bridge provider state |
 | `~/.pi/agent/pi-cache-optimizer-stats.d/`, `compact-tools-notices/` | Package runtime state |
