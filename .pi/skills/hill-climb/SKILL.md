@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Climb only what you can measure. The verifier is the ruler, the workers are the legs, and you, the orchestrator, hold the ruler. A score you did not compute yourself is not a score.
 
-Companion skills: `$cmux-orchestration` for every pane verb (boot, dispatch, watch, teardown), `$sandboxed-bash` when a worker reports a block.
+Companion skills: `$cmux-orchestration` for every pane verb through the `cmux_orchestrate` tool (boot, dispatch, watch, teardown), `$sandboxed-bash` when a worker reports a block.
 
 ## Definition of Done
 
@@ -82,7 +82,7 @@ Repeat until `close-round` prints a non-null `stop`.
    # on `Operation not permitted`, stop and ask the user.
    ```
    Outside git: `WT=$RUN/wt` and `cp -R "$BEST" "$WT/r<N>-w<n>"`. Git worktrees never go under `$TMPDIR`: a pane whose cwd is there loses the guards' temp exemptions and prompts for every run-folder and temp file.
-3. **Dispatch** per `$cmux-orchestration`: boot one pane per worker with `cd <worktree> && CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL`, confirm the model line, send the task from the template below, run `confirm_dispatch`, then `bash <cmux-orchestration skill dir>/scripts/wait-or-prompt.sh <token> <surface>` for every worker. Relay prompts to the user; never answer them yourself.
+3. **Dispatch** per `$cmux-orchestration`: `split` a surface per worker, then `boot` it with `cwd: <worktree>` and `modelRole: "implementation"` (the tool types `cd <worktree> && CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL`, where `$WORKER_MODEL` is the model id it resolved), confirm the model line, `send` the task from the template below plus `send-key` `enter`, confirm the dispatch (`read-screen` shows `Working…` within 15 seconds), then `wait` with the worker's token `hc-<run>-r<N>-w<n>` on its surface for every worker (it returns `signalled`, `timeout`, `prompt`, `sandbox-stop` or `idle`). Relay prompts to the user; never answer them yourself.
 4. **Re-score every result yourself.** The worker's own number is a hint, yours is the record:
    ```bash
    git -C "$WT/r<N>-w<n>" diff --quiet <baseline-sha> -- package.json package-lock.json; [ $? -eq 1 ] && (cd "$WT/r<N>-w<n>" && npm ci)   # git worktrees only; 1 = changed
@@ -109,10 +109,10 @@ Check: the report's first line names `targets_met`, `plateau`, or `budget`, and 
 
 ## Worker task template
 
-One message per worker, one line, ending with `$(ts)`:
+One message per worker, one line (sent with `send`, then `send-key` `enter`), ending with the time signal:
 
 ```
-You are a cmux worker. Your system prompt already contains the durable rules (SYSTEM.md) and, if present, this repo's AGENTS.md — follow them. Read the subagent rules: `.pi/SUBAGENT.md` if it exists, otherwise `~/.pi/agent/SUBAGENT.md`. Use `general-purpose` subagents for any subagent work. HILL-CLIMB round <N>, worker w<n>. Artifact: <path> in this worktree (cwd). Goal: improve the scores in <RUN>/matrix.json (read-only). Current best aggregate: <x>; last attempts and their results: <one line each, or "none">. Your direction: <one hypothesis, concrete>. Measure yourself with: cd <worktree> && <verifier_cmd>  (the verifier at <RUN>/<verifier> is read-only; never edit, copy, or work around it, and never edit matrix.json). Rules: stay inside this worktree; keep every floor criterion at or above its floor; commit your change with a message that states the hypothesis; write a change note (what you changed, why, your measured JSON) to $TMPDIR/pi-reports/hc-<run>-r<N>-w<n>.md; print `HC_DONE aggregate=<your number>` as your last chat line; then run `cmux wait-for -S hc-<run>-r<N>-w<n>`. Stop after one coherent attempt; do not loop. [time: ...]
+You are a cmux worker. Your system prompt already contains the durable rules (SYSTEM.md) and, if present, this repo's AGENTS.md — follow them. Read the subagent rules: `.pi/SUBAGENT.md` if it exists, otherwise `~/.pi/agent/SUBAGENT.md`. Use `general-purpose` subagents for any subagent work. HILL-CLIMB round <N>, worker w<n>. Artifact: <path> in this worktree (cwd). Goal: improve the scores in <RUN>/matrix.json (read-only). Current best aggregate: <x>; last attempts and their results: <one line each, or "none">. Your direction: <one hypothesis, concrete>. Measure yourself with: cd <worktree> && <verifier_cmd>  (the verifier at <RUN>/<verifier> is read-only; never edit, copy, or work around it, and never edit matrix.json). Rules: stay inside this worktree; keep every floor criterion at or above its floor; commit your change with a message that states the hypothesis; write a change note (what you changed, why, your measured JSON) to $TMPDIR/pi-reports/hc-<run>-r<N>-w<n>.md; print `HC_DONE aggregate=<your number>` as your last chat line; then call `cmux_orchestrate` with `verb: "signal"` and token `hc-<run>-r<N>-w<n>`. Stop after one coherent attempt; do not loop. [time: ...]
 ```
 
 ## Gotchas

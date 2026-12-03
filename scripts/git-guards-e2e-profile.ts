@@ -10,11 +10,11 @@ import { defaultBaseProfilePath, defaultPiLocalPath, loadPiLocal } from "../.pi/
 import {
 	buildSessionProfile,
 	canonicalPath,
+	cmuxSocketDeny,
 	gitPointerLiterals,
 	gitWriteDenyRules,
 	linkedWorktreeGitWrites,
 	type SessionProfileInput,
-	sessionSockets,
 	sshAgentAccess,
 	sshPublicKeys,
 	ghConfigDirs,
@@ -48,7 +48,8 @@ function main(): void {
 	const input: SessionProfileInput = {
 		access,
 		platform: process.platform,
-		sockets: sessionSockets("worker", process.env),
+		// The cmux socket is denied to session bash in real renders; the e2e profile matches that.
+		cmuxDeny: cmuxSocketDeny(process.env),
 		local: loadPiLocal(defaultPiLocalPath()),
 		...(access === "readwrite" ? gitInputs(cwd, home) : { extraAllow: [], gitRules: [] }),
 		realTmpdir: tmpDotenvDir(process.platform, canonicalPath(os.tmpdir()), canonicalPath(cwd)),

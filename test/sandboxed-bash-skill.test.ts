@@ -209,6 +209,61 @@ describe("sandboxed-bash skill", () => {
         });
     });
 
+    it("says the cmux socket is denied to bash and routes cmux work to the tool", () => {
+        const { text } = readSkill();
+        expect(text).toContain("the cmux control socket is denied to bash");
+        expect(text).toMatch(/`cmux` CLI from bash fails with a connection error/);
+        expect(text).toContain("`cmux_orchestrate` tool");
+        expect(text).toMatch(/a worker may only `signal` and `ping`/);
+    });
+
+    // AC13: the orchestration skills drive cmux through the tool; no bash recipe calls the CLI and no template makes a worker run it.
+    it("keeps the cmux CLI out of fenced bash blocks of handsoff, hill-climb and their references, and out of worker templates", () => {
+        const skills = path.join(process.cwd(), ".pi", "skills");
+        const files = [
+            ["handsoff", "SKILL.md"],
+            ["handsoff", "references", "lead-playbook.md"],
+            ["handsoff", "references", "templates.md"],
+            ["handsoff", "references", "eval-scenarios.md"],
+            ["hill-climb", "SKILL.md"],
+            ["hill-climb", "references", "verifier-recipes.md"],
+        ];
+        for (const parts of files) {
+            const body = fs.readFileSync(path.join(skills, ...parts), "utf-8");
+            for (const m of body.matchAll(/^```(?:bash|sh|zsh)\n([\s\S]*?)^```/gm)) expect(m[1], parts.join("/")).not.toMatch(/\bcmux\s/);
+            expect(body, parts.join("/")).not.toMatch(/cmux (wait-for|send|new-split|read-screen|close-surface|ping)/);
+            expect(body, parts.join("/")).not.toContain("wait-or-prompt");
+        }
+    });
+
+    it("boots handsoff leads with lead: true so they keep the spawn verbs, and workers only signal", () => {
+        const skills = path.join(process.cwd(), ".pi", "skills");
+        const handsoff = fs.readFileSync(path.join(skills, "handsoff", "SKILL.md"), "utf-8");
+        expect(handsoff).toContain("lead: true");
+        expect(handsoff).toContain("CMUX_PI_LEAD=1");
+        const playbook = fs.readFileSync(path.join(skills, "handsoff", "references", "lead-playbook.md"), "utf-8");
+        expect(playbook).toContain('verb: "signal"');
+        const hillClimb = fs.readFileSync(path.join(skills, "hill-climb", "SKILL.md"), "utf-8");
+        expect(hillClimb).toContain('`verb: "signal"`');
+        const subagent = fs.readFileSync(path.join(process.cwd(), ".pi", "SUBAGENT.md"), "utf-8");
+        expect(subagent).toContain("refuses every verb except `signal` and `ping`");
+    });
+
+    it("documents the cmux_orchestrate tool and the socket deny where the code is described", () => {
+        const read = (...parts: string[]) => fs.readFileSync(path.join(process.cwd(), ...parts), "utf-8");
+        const guards = read("docs", "reference", "gates-and-guards.md");
+        expect(guards).toContain("### cmux_orchestrate tool");
+        expect(guards).toContain("cmuxSocketDeny");
+        expect(guards).toContain("CMUX_PI_LEAD=1");
+        expect(guards).toMatch(/Unix sockets \| `\$TMPDIR\/tsx-<uid>\/`[^\n]*cmux control socket \(denied/);
+        expect(guards).not.toContain("The cmux socket is allowed");
+        expect(read("docs", "reference", "commands.md")).toContain("| `cmux_orchestrate` | `cmux-orchestrate.ts` |");
+        expect(read("docs", "reference", "configuration.md")).toContain("| `CMUX_PI_LEAD` |");
+        expect(read("docs", "Architecture.md")).toContain("`cmux-orchestrate`");
+        expect(read(".pi", "extensions", "AGENTS.md")).toContain("`cmux-orchestrate.ts`");
+        expect(read("scripts", "git-guards-e2e.sh")).toContain("extensions/lib/cmux-orchestrate.ts");
+    });
+
     // Models change; the skill follows the cmux skill's worker model rule instead.
     it("names no fixed model", () => {
         expect(readSkill().text).not.toMatch(/[A-Za-z0-9-]+\/[A-Za-z0-9.-]+:(low|medium|high)/);
