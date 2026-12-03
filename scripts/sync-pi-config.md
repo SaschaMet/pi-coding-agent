@@ -38,6 +38,7 @@ All files under `.pi/` except:
 | `subagents.json` | pi-subagents scheduling policy, per machine. The repo copy pins `"schedulingEnabled": false` (project-local policy, applies to this repo only); the global `~/.pi/agent/subagents.json` needs the same key set once per machine, or the skill-audit gate blocks every `Agent`/`SubagentWorkflow` call in any other repo (fail closed) |
 | `skill-import.json` | `/skill-import` config: holds the per-machine absolute repo path that `/skill-import` installs into; a push must not delete it, a pull must not copy it into the project |
 | `state` | Security-guard judged-call records: per-machine runtime state written by Pi's guard and deleted by the Claude Code hook |
+| `install/`, `bin/pi` | pi's self-managed install (managed releases, staging, launcher): a push never deletes or overwrites it, a pull never imports it — deleting either removes the running pi |
 
 Sync leaves `sandbox-run/` files of crashed sessions behind. Files whose pid no longer runs are safe to delete by hand; never delete the file of a running session.
 
@@ -130,7 +131,7 @@ Merged, never overwritten. Shared keys: the source wins. Keys that exist only in
 
 Mirror semantics apply: a `push` deletes skill-library files that exist only globally, and a `pull` deletes those that exist only locally. If you maintain the library in the global dir (see its own `AGENTS.md`), run a `pull` first so the local copy is current before you `push` anything else.
 
-Exception: a `pull` keeps local-only folders under `skill-library/` or `skills/` that the audit ledger covers, and it keeps `skill-audit/ledger.json` itself — a missing ledger blocks every skill, so a pull never deletes it. A corrupt ledger aborts the sync before anything is copied or deleted. `skill-import.json` at the top level is per-machine config (it holds an absolute repo path) and never syncs. Files under `skill-audit/linked/` on the global side are the agent-dir ledgers of linked local packages — only `/skill-import` after its human dialog writes them, so neither direction copies, overwrites, or deletes them, and a push dry run never lists them.
+Exception: a `pull` keeps local-only folders under `skill-library/` or `skills/` that the audit ledger covers, and it keeps `skill-audit/ledger.json` itself — a missing ledger blocks every skill, so a pull never deletes it. A corrupt ledger aborts the sync before anything is copied or deleted. `skill-import.json` at the top level is per-machine config (it holds an absolute repo path) and never syncs. Files under `skill-audit/linked/` on the global side are the agent-dir ledgers of linked local packages — only `/skill-import` after its human dialog writes them, so neither direction copies, overwrites, or deletes them, and a push dry run never lists them. pi's self-managed install (`install/` and the `bin/pi` launcher) never travels either: a push keeps the global copy untouched and never lists it under `Would delete`, a pull copies none of it into the repo, and pruning keeps empty dirs under `install/` (staging between releases).
 
 ## Extension Directory Pruning
 

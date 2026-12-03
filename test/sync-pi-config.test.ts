@@ -1077,6 +1077,111 @@ describe("sync-pi-config", () => {
 		expect(fs.existsSync(path.join(localPiDir, "skill-audit", "linked"))).toBe(false);
 	});
 
+	// pi installs itself inside the agent dir — `install/` holds the managed releases,
+	// `bin/pi` is the launcher that execs the current one. Deleting either would remove
+	// the running pi, so no sync direction may copy, overwrite, delete, or list them.
+	const isPiInstallRelativePath = (rel: string) => {
+		const normalized = rel.split(path.sep).join("/");
+		return normalized === "bin/pi" || normalized.startsWith("install/");
+	};
+
+	it("push keeps pi's self-managed install and launcher; a dry run does not list them", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-managed-install-keep-");
+		const currentVersion = path.join(globalAgentDir, "install", "current-version");
+		const releaseLauncher = path.join(
+			globalAgentDir,
+			"install",
+			"releases",
+			"1.8.0",
+			"node_modules",
+			".bin",
+			"pi",
+		);
+		const staging = path.join(globalAgentDir, "install", "staging");
+		const launcher = path.join(globalAgentDir, "bin", "pi");
+		fs.mkdirSync(path.dirname(releaseLauncher), { recursive: true });
+		fs.mkdirSync(staging, { recursive: true });
+		fs.mkdirSync(path.dirname(launcher), { recursive: true });
+		fs.writeFileSync(currentVersion, "1.8.0\n", "utf-8");
+		fs.writeFileSync(releaseLauncher, "#!/bin/sh\n", "utf-8");
+		fs.writeFileSync(launcher, "#!/bin/sh\nexec pi\n", "utf-8");
+
+		const dry = syncManagedPiDirectory("push", localPiDir, globalAgentDir, { dryRun: true });
+		expect(dry.deleted.filter(isPiInstallRelativePath)).toEqual([]);
+
+		const pushed = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(pushed.deleted.filter(isPiInstallRelativePath)).toEqual([]);
+		expect(fs.existsSync(currentVersion)).toBe(true);
+		expect(fs.existsSync(releaseLauncher)).toBe(true);
+		expect(fs.existsSync(staging)).toBe(true);
+		expect(fs.existsSync(launcher)).toBe(true);
+		expect(protectedConfigChanges(pushed, globalAgentDir)).not.toContain("bin/pi");
+	});
+
+	it("push never overwrites pi's install or launcher with repo files of the same relative path", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-managed-install-overwrite-");
+		const globalVersion = path.join(globalAgentDir, "install", "current-version");
+		const globalLauncher = path.join(globalAgentDir, "bin", "pi");
+		fs.mkdirSync(path.dirname(globalVersion), { recursive: true });
+		fs.writeFileSync(globalVersion, "1.8.0\n", "utf-8");
+		fs.mkdirSync(path.dirname(globalLauncher), { recursive: true });
+		fs.writeFileSync(globalLauncher, "real launcher\n", "utf-8");
+		fs.mkdirSync(path.join(localPiDir, "install"), { recursive: true });
+		fs.writeFileSync(path.join(localPiDir, "install", "current-version"), "9.9.9\n", "utf-8");
+		fs.mkdirSync(path.join(localPiDir, "bin"), { recursive: true });
+		fs.writeFileSync(path.join(localPiDir, "bin", "pi"), "fake launcher\n", "utf-8");
+
+		const pushed = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+
+		expect(pushed.updated).not.toContain("install/current-version");
+		expect(pushed.updated).not.toContain("bin/pi");
+		expect(fs.readFileSync(globalVersion, "utf-8")).toBe("1.8.0\n");
+		expect(fs.readFileSync(globalLauncher, "utf-8")).toBe("real launcher\n");
+	});
+
+	it("pull copies no part of pi's self-managed install into the repo", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-managed-install-pull-");
+		const currentVersion = path.join(globalAgentDir, "install", "current-version");
+		const releaseLauncher = path.join(
+			globalAgentDir,
+			"install",
+			"releases",
+			"1.8.0",
+			"node_modules",
+			".bin",
+			"pi",
+		);
+		const launcher = path.join(globalAgentDir, "bin", "pi");
+		fs.mkdirSync(path.dirname(releaseLauncher), { recursive: true });
+		fs.mkdirSync(path.dirname(launcher), { recursive: true });
+		fs.writeFileSync(currentVersion, "1.8.0\n", "utf-8");
+		fs.writeFileSync(releaseLauncher, "#!/bin/sh\n", "utf-8");
+		fs.writeFileSync(launcher, "#!/bin/sh\nexec pi\n", "utf-8");
+
+		const pulled = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+
+		expect(pulled.updated.filter(isPiInstallRelativePath)).toEqual([]);
+		expect(fs.existsSync(path.join(localPiDir, "install"))).toBe(false);
+		expect(fs.existsSync(path.join(localPiDir, "bin", "pi"))).toBe(false);
+	});
+
+	// The rule is a scalpel, not a net: only the launcher file `bin/pi` is pi's own.
+	it("push still deletes a global-only bin file pi does not manage", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-bin-not-pi-");
+		const launcher = path.join(globalAgentDir, "bin", "pi");
+		const otherTool = path.join(globalAgentDir, "bin", "other-tool");
+		fs.mkdirSync(path.dirname(launcher), { recursive: true });
+		fs.writeFileSync(launcher, "#!/bin/sh\nexec pi\n", "utf-8");
+		fs.writeFileSync(otherTool, "#!/bin/sh\n", "utf-8");
+
+		const pushed = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+
+		expect(pushed.deleted).toContain("bin/other-tool");
+		expect(pushed.deleted).not.toContain("bin/pi");
+		expect(fs.existsSync(otherTool)).toBe(false);
+		expect(fs.existsSync(launcher)).toBe(true);
+	});
+
 	it("push copies the skill-import extension and its lib file to global, not project-only", () => {
 		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-skill-import-ext-");
 		const ext = path.join(localPiDir, "extensions", "skill-import.ts");

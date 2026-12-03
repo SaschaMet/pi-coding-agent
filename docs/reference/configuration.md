@@ -11,7 +11,7 @@ The repo is the source of truth; the machine runs a copy:
 - **`.pi/` in this repo** — tracked in git. Edit here.
 - **`~/.pi/agent`** — the live global runtime the `pi` command loads. `npm run pi:sync-global` (push) mirrors the repo's `.pi/` there. `npm run pi:pull-global` (pull) mirrors it back.
 
-A push mirrors and deletes: it removes global files the repo lacks (it stops first and prints the list until you rerun with `--allow-delete`; run `--dry-run` to preview). It copies file modes (an executable stays executable), checks the security policy first, and copies `.pi/SYSTEM.md` to `~/.claude/CLAUDE.md`. A pull mirrors the global tree into the repo and deletes repo-only files, but it keeps local-only extension files, every ledgered skill folder, and the audit ledger itself. Neither direction deletes `mcp.json` as target-only (it merges instead). Push details, exclusions, and the security-policy check: [scripts/sync-pi-config.md](../../scripts/sync-pi-config.md).
+A push mirrors and deletes: it removes global files the repo lacks (it stops first and prints the list until you rerun with `--allow-delete`; run `--dry-run` to preview). It copies file modes (an executable stays executable), checks the security policy first, and copies `.pi/SYSTEM.md` to `~/.claude/CLAUDE.md`. A pull mirrors the global tree into the repo and deletes repo-only files, but it keeps local-only extension files, every ledgered skill folder, and the audit ledger itself. Neither direction deletes `mcp.json` as target-only (it merges instead), and neither ever touches pi's self-managed `install/` or `bin/pi` — a push never deletes or overwrites them, a pull never imports them (deleting either removes the running pi). Push details, exclusions, and the security-policy check: [scripts/sync-pi-config.md](../../scripts/sync-pi-config.md).
 
 Files that never sync either direction (`EXCLUDED_TOP_LEVEL_PATHS` in `scripts/sync-pi-config.ts`, per-machine because they hold credentials, machine-local paths, or runtime state):
 
@@ -28,6 +28,8 @@ Files that never sync either direction (`EXCLUDED_TOP_LEVEL_PATHS` in `scripts/s
 | `claude-bridge.json`, `claude-bridge-diag.log`, `claude-bridge/` | claude-bridge provider state |
 | `pi-cache-optimizer-stats.d/`, `compact-tools-notices/` | Package runtime state |
 | `sandbox-run/`, `sandbox.json` | Live per-session sandbox settings; a push that deletes them kills bash in running sessions |
+
+pi's self-managed install — `install/` and the `bin/pi` launcher — never syncs either direction, via its own preserve rule rather than `EXCLUDED_TOP_LEVEL_PATHS` (the rest of `bin/` syncs).
 
 Two files merge instead of overwrite:
 

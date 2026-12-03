@@ -454,6 +454,14 @@ function isLinkedLedgerRelativePath(relativePath: string): boolean {
 	return relativePath.split(path.sep).join("/").startsWith(`${LINKED_LEDGER_RELATIVE_DIR}/`);
 }
 
+// pi installs itself into the agent dir — `install/` holds the managed releases and
+// `bin/pi` is the launcher that execs the current one. Deleting or overwriting either
+// removes the running pi, so no sync direction may touch them.
+function isManagedInstallRelativePath(relativePath: string): boolean {
+	const normalized = relativePath.split(path.sep).join("/");
+	return normalized === "bin/pi" || normalized === "install" || normalized.startsWith("install/");
+}
+
 function isPreservedTargetOnlyRelativePath(
 	mode: Mode,
 	relativePath: string,
@@ -470,6 +478,9 @@ function isPreservedTargetOnlyRelativePath(
 	// A push deleting a linked package's agent-dir ledger would swap that package's
 	// trust record for nothing at all.
 	if (mode === "push" && isLinkedLedgerRelativePath(relativePath)) return true;
+	// pi installs itself in the agent dir; a push deleting `install/` or `bin/pi`
+	// would remove the running pi with it.
+	if (mode === "push" && isManagedInstallRelativePath(relativePath)) return true;
 	return relativePath === MCP_RELATIVE_PATH;
 }
 
@@ -521,6 +532,9 @@ function pruneEmptyManagedDirectories(root: string, relativeDir = ""): void {
 			: entry.name;
 
 		if (!isManagedRelativePath(childRelative)) continue;
+		// pi's install dir can hold empty staging between releases; pruning it would
+		// strip the running pi's home out of the agent dir.
+		if (isManagedInstallRelativePath(childRelative)) continue;
 		pruneEmptyManagedDirectories(root, childRelative);
 	}
 
@@ -571,8 +585,16 @@ export function syncManagedPiDirectory(
 				)
 			: listRelativeFilesRecursive(sourceRoot);
 	// A linked package's agent-dir ledger never travels: a push must not overwrite the
-	// global copy, and a pull must not import it into the repo.
-	const sourceFiles = listedSourceFiles.filter((file) => !underPruned(file) && !isLinkedLedgerRelativePath(file));
+	// global copy, and a pull must not import it into the repo. Same for pi's
+	// self-managed install (`install/` and the `bin/pi` launcher): a repo twin must
+	// not overwrite the running global install, and a pull must not import the
+	// global install into the repo.
+	const sourceFiles = listedSourceFiles.filter(
+		(file) =>
+			!underPruned(file) &&
+			!isLinkedLedgerRelativePath(file) &&
+			!isManagedInstallRelativePath(file),
+	);
 	const sourceSet = new Set(sourceFiles);
 
 	const updated: string[] = [];

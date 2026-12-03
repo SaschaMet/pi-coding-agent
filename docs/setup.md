@@ -111,7 +111,7 @@ Check: `pi list` shows all 11 packages. The first Pi start re-applies the local 
 
 ## 5. Push the config into the global runtime
 
-Pi loads this stack only after the push. Push mirrors `.pi/` onto `~/.pi/agent` and **deletes global files the project lacks** — so always dry-run first:
+Pi loads this stack only after the push. Push mirrors `.pi/` onto `~/.pi/agent` and **deletes global files the project lacks** — pi's self-managed `install/` and `bin/pi` are never touched — so always dry-run first:
 
 ```bash
 npm run pi:sync-global -- --dry-run
