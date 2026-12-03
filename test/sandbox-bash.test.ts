@@ -459,6 +459,9 @@ describe("buildSessionProfile", () => {
 					`${agentDir}/skill-library/moco-timesheet/scripts/moco.ts`,
 				]) expect(denied(op, p), `${op} ${p}`).toBe(true);
 			}
+			// The .agents entry itself (rename or replace with a link), like the .pi entry.
+			for (const p of [`${cwd}/.agents`, `${cwd}/sub/.AGENTS`]) expect(denied("file-write*", p), p).toBe(true);
+			expect(denied("file-write*", `${cwd}/.agentsx`)).toBe(false);
 			for (const p of [
 				"/private/var/T/repo/.pi/skill-library/x/SKILL.md",
 				`${cwd}/.pi/skillsx/a.md`,

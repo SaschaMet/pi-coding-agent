@@ -601,7 +601,8 @@ const agent = pathRegex(agentDir);
 	const agentSkills = ["skills", "skill-library"].map((e) => `^${agent}/${anyCase(e)}(/.*)?$`);
 	const agentAudit = `^${agent}/${auditDir}(/.*)?$`;
 	const agentConfig = `^${agent}/${anyCase("skill-import.json")}$`;
-	const rules = [`(deny file-write* (regex #"${cwdEntry}"))`];
+	const cwdAgentsEntry = `^${cwd}/(.*/)?\\.${anyCase("agents")}$`;
+	const rules = [`(deny file-write* (regex #"${cwdEntry}"))`, `(deny file-write* (regex #"${cwdAgentsEntry}"))`];
 	for (const regex of [cwdAudit, cwdSchedule, ...cwdConfigs, ...cwdSkills, cwdAgentsSkills, agentAudit, agentConfig, ...agentSkills]) {
 		for (const op of ["file-write*", "file-link"]) rules.push(`(deny ${op} (regex #"${regex}"))`);
 	}
