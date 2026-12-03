@@ -74,6 +74,8 @@ function setup(
 		secrets?: Record<string, string | undefined>;
 		files?: Record<string, string>;
 		existing?: Activity[];
+		tmpdir?: string;
+		links?: Record<string, string>;
 	} = {},
 ) {
 	const calls: Call[] = [];
@@ -114,6 +116,9 @@ function setup(
 		findRepos: async () => [],
 		git: async () => "",
 		home: "/h",
+		// "/" keeps every fixture path inside the temp folder; the temp-folder tests narrow it.
+		tmpdir: opts.tmpdir ?? "/",
+		realpath: async (path) => opts.links?.[path] ?? path,
 		now: () => new Date("2026-11-19T12:00:00Z"),
 		out: (text) => out.push(text),
 		err: (text) => err.push(text),
@@ -730,5 +735,36 @@ describe("moco-timesheet update (descriptions)", () => {
 		expect(await run(args, t.deps)).toBe(0);
 		expect(await run([...args, "--confirm", codeFrom(t.stdout())], t.deps)).toBe(0);
 		expect(t.stdout() + t.stderr()).not.toContain(KEY);
+	});
+});
+
+describe("file arguments stay inside the temp folder", () => {
+	const ROWS = JSON.stringify([{ date: "2026-11-18", project: "Website Relaunch", task: "Development", hours: "1:00", description: "x" }]);
+
+	it.each([
+		["add --file outside", ["add", "--file", "/h/.ssh/id_rsa"]],
+		["update --file outside", ["update", "--file", "/etc/passwd"]],
+		["suggest --out outside", ["suggest", "--out", "/h/.config/pi/delegations/x"]],
+		["suggest --meetings outside", ["suggest", "--out", "/t/o", "--meetings", "/h/notes.json"]],
+		["suggest --estimates outside", ["suggest", "--out", "/t/o", "--estimates", "/h/notes.json"]],
+		["a relative path", ["add", "--file", "rows.json"]],
+	])("refuses %s before any request", async (_name, argv) => {
+		const t = setup({ tmpdir: "/t", files: { "/h/.ssh/id_rsa": "SECRET-KEY", "/etc/passwd": "root", "/h/notes.json": "[]" } });
+		expect(await run(argv, t.deps)).toBe(1);
+		expect(t.stderr()).toContain("inside the temp folder /t");
+		expect(t.stderr()).not.toContain("SECRET-KEY");
+		expect(t.calls).toEqual([]);
+	});
+
+	it("refuses a temp-folder symlink that points outside", async () => {
+		const t = setup({ tmpdir: "/t", links: { "/t/rows.json": "/h/.ssh/id_rsa" }, files: { "/t/rows.json": ROWS } });
+		expect(await run(["add", "--file", "/t/rows.json"], t.deps)).toBe(1);
+		expect(t.stderr()).toContain("inside the temp folder /t");
+	});
+
+	it("reads a file inside the temp folder", async () => {
+		const t = setup({ tmpdir: "/t", files: { "/t/rows.json": ROWS } });
+		expect(await run(["add", "--file", "/t/rows.json"], t.deps)).toBe(0);
+		expect(t.stderr()).not.toContain("temp folder");
 	});
 });

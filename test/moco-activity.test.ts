@@ -208,6 +208,9 @@ function setup(opts: { config?: unknown; rawConfig?: string; sessions?: SessionF
 				.join("");
 		},
 		home: HOME,
+		// "/" keeps every fixture path inside the temp folder.
+		tmpdir: "/",
+		realpath: async (path) => path,
 		now: () => new Date(localMs(opts.now ?? "2026-11-19 12:00")),
 		out: (text) => out.push(text),
 		err: (text) => err.push(text),

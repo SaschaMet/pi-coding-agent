@@ -13,7 +13,7 @@ Read the user's own MOCO hours, book time, change descriptions, and delete "TBD"
 node --use-env-proxy <skill-dir>/scripts/moco.ts <command> [options]
 ```
 
-Run it with `run_outside_sandbox`, exactly in this form, with `<skill-dir>` written as the real path of the folder you read this SKILL.md from (no symlink, no `~`, no quotes). The approved `pi-permissions.json` next to this file lets these commands run without a dialog. Keep `( ) ; & | < > \` out of every argument; a command with one of them asks the user first.
+Run it with `run_outside_sandbox`, exactly in this form, with `<skill-dir>` written as the real path of the folder you read this SKILL.md from (no symlink, no `~`, no quotes). The approved `pi-permissions.json` next to this file lets these commands run without a dialog. Keep `( ) ; & | < > \` and `$ * ? [ ] { } ~` out of every argument; a command with one of them asks the user first. Write every file argument (`--file`, `--meetings`, `--estimates`, `--out`) as an absolute path inside the temp folder, with `$TMPDIR` written out as its value: the script refuses files anywhere else.
 
 ## Definition of Done
 

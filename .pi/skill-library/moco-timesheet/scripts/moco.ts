@@ -3,8 +3,9 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { access, readdir, readFile, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { access, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, relative } from "node:path";
 import { parseArgs } from "node:util";
 import {
 	type ActivityEvent,
@@ -38,6 +39,10 @@ export interface Deps {
 	// Repo roots (directories holding .git) at or under dir, at most maxDepth levels down.
 	findRepos: (dir: string, maxDepth: number) => Promise<string[]>;
 	home: string;
+	// The only folder file arguments may name: an approved skill permission runs this
+	// script outside the sandbox, so it must never read or write files elsewhere for a caller.
+	tmpdir: string;
+	realpath: (path: string) => Promise<string>;
 	now: () => Date;
 	out: (text: string) => void;
 	err: (text: string) => void;
@@ -885,6 +890,32 @@ async function ticketsCommand(deps: Deps, values: Values): Promise<number> {
 	return 0;
 }
 
+const FILE_FLAGS = { file: "read", meetings: "read", estimates: "read", out: "write" } as const;
+
+async function requireTempPaths(deps: Deps, values: Values): Promise<void> {
+	let root: string;
+	try {
+		root = await deps.realpath(deps.tmpdir);
+	} catch {
+		throw new UsageError(`cannot resolve the temp folder ${deps.tmpdir}`);
+	}
+	for (const [flag, kind] of Object.entries(FILE_FLAGS)) {
+		const given = values[flag as keyof typeof FILE_FLAGS];
+		if (typeof given !== "string") continue;
+		const refuse = () => new UsageError(`--${flag} must name a file inside the temp folder ${root} (an absolute path, no link out of it); got ${given}`);
+		if (!isAbsolute(given)) throw refuse();
+		let real: string;
+		try {
+			// A read follows the file itself; a write creates a new file, so its folder decides.
+			real = kind === "read" ? await deps.realpath(given) : `${await deps.realpath(dirname(given))}/${basename(given)}`;
+		} catch {
+			throw refuse();
+		}
+		const rel = relative(root, real);
+		if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw refuse();
+	}
+}
+
 async function suggestCommand(deps: Deps, values: Values, connectToMoco: () => Promise<Moco>): Promise<number> {
 	if (values.out === undefined) throw new UsageError("suggest needs --out <path prefix>");
 	const given = {
@@ -959,6 +990,7 @@ export async function run(argv: string[], unsafeDeps: Deps): Promise<number> {
 		}
 		const options = COMMANDS[command as Command];
 		const values = parseArgs({ args: rest, options, strict: true, allowPositionals: false }).values as Values;
+		await requireTempPaths(deps, values);
 		let rows: Row[] = [];
 		if (command === "add") {
 			if (typeof values.file !== "string") throw new UsageError("add needs --file <json>");
@@ -1062,6 +1094,8 @@ if (import.meta.main) {
 		),
 		findRepos: findGitRepos,
 		home: homedir(),
+		tmpdir: tmpdir(),
+		realpath: (path) => realpath(path),
 		now: () => new Date(),
 		out: (text) => console.log(text),
 		err: (text) => console.error(text),
