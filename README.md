@@ -192,7 +192,6 @@ pisync() {
 
 - `generic-readonly`: read-only subagent for research, planning, summaries
 - `generic-worker`: mutating subagent for implementation and file edits
-- `copywriter`: isolated German copywriter for the practice-marketing business (`zai/glm-5.3`, never applies text)
 
 ## Delegation
 

@@ -10,10 +10,9 @@ import {
 	defaultModelRolesPath,
 	loadModelRoles,
 	roleChain,
+	roleNames,
 	roleRef,
-	ROLE_NAMES,
 	THINKING_LEVELS,
-	type RoleName,
 	type ThinkingLevel,
 } from "../extensions/lib/model-roles.ts";
 
@@ -68,13 +67,9 @@ try {
 	const opts = parseArgs(process.argv.slice(2));
 	// Load before touching the role: a broken file fails closed even for a bogus role.
 	const roles = loadModelRoles(opts.file ?? defaultModelRolesPath());
-	if (
-		opts.role === undefined ||
-		!ROLE_NAMES.includes(opts.role as RoleName) ||
-		roles.roles[opts.role as RoleName] === undefined
-	) {
-		const defined = ROLE_NAMES.filter((name) => roles.roles[name] !== undefined);
-		process.stderr.write(`unknown role; available: ${defined.join(", ")}\n`);
+	const role = opts.role;
+	if (role === undefined || !Object.hasOwn(roles.roles, role)) {
+		process.stderr.write(`unknown role${role === undefined ? "" : ` ${role}`}; available: ${roleNames(roles).join(", ")}\n`);
 		process.exit(2);
 	}
 	let thinking: ThinkingLevel | undefined;
@@ -91,12 +86,12 @@ try {
 		return { model: ref.slice(0, split), thinking: ref.slice(split + 1) };
 	};
 	if (opts.chain) {
-		const chain = roleChain(roles, opts.role as RoleName).map((ref) =>
+		const chain = roleChain(roles, role).map((ref) =>
 			thinking === undefined ? ref : `${ref.slice(0, ref.lastIndexOf(":"))}:${thinking}`,
 		);
 		process.stdout.write(opts.json ? `${JSON.stringify(chain.map(toObject))}\n` : `${chain.join("\n")}\n`);
 	} else {
-		const ref = roleRef(roles, opts.role as RoleName, { fallback: opts.fallback, thinking });
+		const ref = roleRef(roles, role, { fallback: opts.fallback, thinking });
 		process.stdout.write(opts.json ? `${JSON.stringify(toObject(ref))}\n` : `${ref}\n`);
 	}
 } catch (error) {

@@ -3,7 +3,7 @@
 Anonymized templates for the per-machine files behind [docs/setup.md](../../docs/setup.md). A second person copies each file to its target path, replaces the placeholders, and works on the same projects the same way. No real data is in this folder: every name, path, host, and token is a placeholder.
 
 - Placeholders: `<you>` (your macOS user name), `your-github-user` and `your-org` (GitHub owner names), `<host>` (gateway host), `<your-key>` (API key).
-- Subfolders mirror the target paths: `pi-agent/` → `~/.pi/agent/`, `hindsight/` → `~/.hindsight/`, `nono/` → `~/.config/nono/`, `pi-delegations/` → `~/.config/pi/delegations/`, `ssh/` → `~/.ssh/`, `repo/` → a repo's top folder.
+- Subfolders mirror the target paths: `pi-agent/` → `~/.pi/agent/`, `hindsight/` → `~/.hindsight/`, `nono/` → `~/.config/nono/`, `pi-delegations/` → `~/.config/pi/delegations/`, `pi/` → `~/.config/pi/`, `ssh/` → `~/.ssh/`, `repo/` → a repo's top folder.
 - Everything here is a grants-only, fail-safe file: when one is missing or invalid, the stack runs with fewer rights, never more. Guards and rules: [gates-and-guards.md](../../docs/reference/gates-and-guards.md).
 
 ## Files
@@ -19,6 +19,7 @@ Anonymized templates for the per-machine files behind [docs/setup.md](../../docs
 | `nono/pi-local.json` | `~/.config/nono/pi-local.json` | the example read grant | no | 6.5 |
 | `nono/pi-git-write.json` | `~/.config/nono/pi-git-write.json` | repos, `.gh` path, `sshHosts` | no (tokens live in `.gh`) | 10 |
 | `pi-delegations/example.json` | `~/.config/pi/delegations/<name>.json` (optional) | `expires`, `cwdRoots`, the commands | no | 6.11 |
+| `pi/model-roles.local.json` | `~/.config/pi/model-roles.local.json` (optional) | the roles you add or replace | no | — |
 | `ssh/config.snippet` | append to `~/.ssh/config` | key file names | no | 10 |
 | `repo/piSettings.json` | `<repo>/piSettings.json` | nothing | no | 10 |
 | `repo/.cmux/cmux.json` | `<repo>/.cmux/cmux.json` | nothing (optional) | no | — |
@@ -47,6 +48,14 @@ The delegation file is optional; copy it only when you want agents to run named 
 mkdir -p ~/.config/pi/delegations && chmod go-w ~/.config/pi/delegations
 cp -n examples/machine-config/pi-delegations/example.json ~/.config/pi/delegations/worktree-prune.json
 chmod 600 ~/.config/pi/delegations/worktree-prune.json
+```
+
+The local model-roles file is optional; it adds roles or replaces shared ones, per role, for you only. It must be your own regular file without group or other write, or no role resolves:
+
+```bash
+mkdir -p ~/.config/pi
+cp -n examples/machine-config/pi/model-roles.local.json ~/.config/pi/model-roles.local.json
+chmod 600 ~/.config/pi/model-roles.local.json
 ```
 
 Per repo, and only when you want them:

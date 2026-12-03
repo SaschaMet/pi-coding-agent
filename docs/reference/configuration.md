@@ -102,7 +102,8 @@ The `notices` object needs Pi's newer settings schema (verified against the inst
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. Edit here, then `npm run pi:sync-global`.
 - **Purpose**: which model and thinking level each agent role uses, with ordered fallbacks. `model-roles-guard.ts` blocks `Agent` calls whose model is not in this file, so it is the allowlist for delegated models.
-- **Keys**: `roles` → one entry per role: `model` (string), `thinking` (`minimal|low|medium|high|xhigh|max`), optional `fallback` (array of `{model, thinking}` in order). Required roles: `lead`, `review`, `implementation`, `research`, `copywriter`; `orchestrator` is optional. `copywriter` may be a bare array instead of an object — then it is read as its own fallback chain (first entry is the primary).
+- **Keys**: `roles` → one entry per role: `model` (string), `thinking` (`minimal|low|medium|high|xhigh|max`), optional `fallback` (array of `{model, thinking}` in order). Required roles: `lead`, `review`, `implementation`, `research`; `orchestrator` is optional; any other name matching `[a-z][a-z0-9-]{0,31}` is valid when a file defines it. A role may be a bare array instead of an object — then it is read as its own fallback chain (first entry is the primary).
+- **Local roles file**: `~/.config/pi/model-roles.local.json` (override: `PI_MODEL_ROLES_LOCAL`), human-owned, never synced, optional; example in `examples/machine-config/pi/model-roles.local.json`. Every reader merges it over the shared file per role, local wins; a missing file changes nothing. It must be a regular file, not a symlink, owned by you, with no group or other write (`chmod 600`), and valid; otherwise loading fails closed with the file and the reason, no role resolves, and `Agent` spawns are refused. A role the shared file defines still needs a `claude-bridge/` id in its chain when the local file replaces it; a role only the local file defines does not.
 - **Example**: this repo's file maps `implementation` to `zai/glm-5.3` high (pi offers only low, high and max for this model and clamps a `medium` to `high`, so the file names the level that runs) with fallbacks `claude-bridge/claude-sonnet-5-5`, then `iqRouter/grunt`.
 - **What breaks**: a broken JSON file or a bad option fails closed — `model-role` exits 1; an unknown role name also fails closed with exit 2. Either way the guard blocks non-listed models.
 
@@ -320,7 +321,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo.
 - **Frontmatter keys**: `description` (when the agent applies), `tools` (comma list, `ext:<name>` for extension tools), `exclude_extensions` (e.g. `builtin:mcp`), `skills` (`false` blocks skill loading), `prompt_mode` (`replace` or `append`), `isolated` (`true` = no engineering prompts/extensions/skills), `model`, `thinking`.
-- **This repo**: `generic-readonly` (read-only research/planning; prompt replaced), `generic-worker` (mutating implementation; prompt appended), `copywriter` (isolated German copywriter, `zai/glm-5.3`, never applies text; its folder holds voice references and `check_text.py`).
+- **This repo**: `generic-readonly` (read-only research/planning; prompt replaced), `generic-worker` (mutating implementation; prompt appended).
 - **What breaks**: an agent file that would drop the skill-audit gate while skills load is refused before it lands; a `schedule` argument on an `Agent` call is refused outright.
 
 ### `.pi/SYSTEM.md`, `.pi/SUBAGENT.md`, and the `AGENTS.md` files

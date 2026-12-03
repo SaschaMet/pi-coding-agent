@@ -20,7 +20,6 @@ const MODEL_ROLES_FIXTURE = `${JSON.stringify(
             review: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
             implementation: { model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }, { model: "iqRouter/grunt", thinking: "medium" }] },
             research: { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low", fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
-            copywriter: { model: "openrouter/z-ai/glm-5.3", thinking: "medium" },
         },
     },
     null,
@@ -28,6 +27,8 @@ const MODEL_ROLES_FIXTURE = `${JSON.stringify(
 )}\n`;
 
 const modelRolesPath = (): string => path.join(agentDir, "model-roles.json");
+// Inside the private agent dir, which each test removes.
+const localRolesPath = (): string => path.join(agentDir, "model-roles.local.json");
 
 const newEvent = () => ({
     systemPromptOptions: { sections: { other: "KEEP" } as Record<string, string> },
@@ -51,6 +52,9 @@ describe("subagent delegation policy extension", () => {
         agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "model-roles-policy-"));
         fs.writeFileSync(modelRolesPath(), MODEL_ROLES_FIXTURE);
         process.env.PI_CODING_AGENT_DIR = agentDir;
+        // The real ~/.config/pi/model-roles.local.json must not change what renders.
+        saved.PI_MODEL_ROLES_LOCAL = process.env.PI_MODEL_ROLES_LOCAL;
+        process.env.PI_MODEL_ROLES_LOCAL = localRolesPath();
     });
 
     afterEach(() => {
@@ -60,6 +64,8 @@ describe("subagent delegation policy extension", () => {
         }
         if (saved.PI_CODING_AGENT_DIR === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = saved.PI_CODING_AGENT_DIR;
+        if (saved.PI_MODEL_ROLES_LOCAL === undefined) delete process.env.PI_MODEL_ROLES_LOCAL;
+        else process.env.PI_MODEL_ROLES_LOCAL = saved.PI_MODEL_ROLES_LOCAL;
         fs.rmSync(socketDir, { recursive: true, force: true });
         fs.rmSync(agentDir, { recursive: true, force: true });
     });
@@ -171,6 +177,24 @@ describe("subagent delegation policy extension", () => {
         expect(policy).toContain(path.join(agentDir, "model-roles.json"));
         expect(policy).not.toContain("openrouter/z-ai");
         expect(policy).not.toContain("claude-bridge/claude-haiku");
+    });
+
+    it("renders the local file's replacement for a shared role", async () => {
+        fs.writeFileSync(
+            localRolesPath(),
+            JSON.stringify({ roles: { implementation: { model: "zai/glm-5.4", thinking: "high", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "high" } } } }),
+        );
+        fs.chmodSync(localRolesPath(), 0o600);
+        const policy = await policyText({ hasUI: false });
+        expect(policy).toContain("implementation `zai/glm-5.4` high");
+    });
+
+    it("renders the do-not-spawn line when the local role file is unsafe", async () => {
+        fs.writeFileSync(localRolesPath(), JSON.stringify({ roles: {} }));
+        fs.chmodSync(localRolesPath(), 0o666);
+        const policy = await policyText({ hasUI: false });
+        expect(policy).toContain(DO_NOT_SPAWN_LINE);
+        expect(policy).not.toContain("openrouter/z-ai");
     });
 
     it("adds the cmux pane rule in an interactive cmux session", async () => {

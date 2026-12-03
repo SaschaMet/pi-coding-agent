@@ -1,7 +1,9 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
+import * as modelRoles from "../.pi/extensions/lib/model-roles.ts";
 
 // The examples are copied by hand onto a second machine, so they must stay valid
 // against the loader that reads them, and fail closed until the human edits them.
@@ -34,5 +36,48 @@ describe("machine-config delegation example", () => {
         const readme = fs.readFileSync(README, "utf8");
         expect(readme).toContain("`pi-delegations/example.json`");
         expect(readme).toContain("~/.config/pi/delegations/");
+    });
+});
+
+describe("machine-config local model-roles example", () => {
+    const ROLES_EXAMPLE = path.join(ROOT, "examples/machine-config/pi/model-roles.local.json");
+    const SHARED = path.join(ROOT, ".pi/model-roles.json");
+
+    // The loader refuses a group/other-writable local file, and a checkout may carry
+    // any mode, so the example is judged from a private copy with the mode the docs ask for.
+    function privateCopy(): { file: string; cleanup: () => void } {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-roles-example-"));
+        const file = path.join(dir, "model-roles.local.json");
+        fs.copyFileSync(ROLES_EXAMPLE, file);
+        fs.chmodSync(file, 0o600);
+        return { file, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+    }
+
+    it("adds one extra role named writer and replaces research", () => {
+        const raw = JSON.parse(fs.readFileSync(ROLES_EXAMPLE, "utf8")) as { roles: Record<string, unknown> };
+        expect(Object.keys(raw.roles).sort()).toEqual(["research", "writer"]);
+    });
+
+    it("loads on top of the shared roles file, local wins", () => {
+        const { file, cleanup } = privateCopy();
+        try {
+            const merged = modelRoles.loadModelRoles(SHARED, file);
+            const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { roles: Record<string, { model: string } | { model: string }[]> };
+            const primary = (role: string): string => {
+                const entry = raw.roles[role];
+                return Array.isArray(entry) ? entry[0].model : entry.model;
+            };
+            expect(modelRoles.roleChain(merged, "writer")[0]).toMatch(new RegExp(`^${primary("writer").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:`));
+            expect(modelRoles.roleChain(merged, "research")[0]).toMatch(new RegExp(`^${primary("research").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:`));
+            expect(modelRoles.roleChain(merged, "lead")).toEqual(modelRoles.roleChain(modelRoles.loadModelRoles(SHARED, null), "lead"));
+        } finally {
+            cleanup();
+        }
+    });
+
+    it("is listed in the examples README with its target path", () => {
+        const readme = fs.readFileSync(README, "utf8");
+        expect(readme).toContain("`pi/model-roles.local.json`");
+        expect(readme).toContain("~/.config/pi/model-roles.local.json");
     });
 });

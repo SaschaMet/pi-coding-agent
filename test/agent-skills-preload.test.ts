@@ -142,10 +142,10 @@ describe("agent-skills-preload", () => {
 	it("no agent file this repo loads trips the check (F7, AC14)", () => {
 		// A scan that saw no files would pass vacuously; .pi/agents is git-tracked.
 		const project = fs.readdirSync(projectAgentsDir).filter((name) => name.endsWith(".md"));
-		expect(project).toEqual(expect.arrayContaining(["copywriter.md", "generic-readonly.md", "generic-worker.md"]));
+		expect(project).toEqual(expect.arrayContaining(["generic-readonly.md", "generic-worker.md"]));
 		// The real loader over the real repo: the session's own roots decide.
 		const agents = loadFrom(repoRoot);
-		expect([...agents.keys()]).toEqual(expect.arrayContaining(["copywriter", "generic-readonly", "generic-worker"]));
+		expect([...agents.keys()]).toEqual(expect.arrayContaining(["generic-readonly", "generic-worker"]));
 		expect(nonCompliant(agents)).toEqual([]);
 	});
 
