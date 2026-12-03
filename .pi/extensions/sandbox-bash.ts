@@ -46,7 +46,7 @@ import {
 	profileWritableRoots,
 	type SessionProfileInput,
 	sameRealPath,
-	sessionSockets,
+	cmuxSocketDeny,
 	sshAgentAccess,
 	sshPublicKeys,
 	ghConfigDirs,
@@ -674,8 +674,8 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		const input: SessionProfileInput = {
 			access,
 			platform: process.platform,
-			// cmux's socket for both roles.
-			sockets: sessionSockets(process.env.WB_WORKER === "1" ? "worker" : "lead", process.env),
+			// The cmux socket is denied: bash never drives cmux; the cmux_orchestrate tool does.
+			cmuxDeny: cmuxSocketDeny(process.env),
 			local,
 			extraAllow,
 			gitRules,
@@ -990,7 +990,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 				`Sandbox active (nono ${s.version}: ${s.nonoPath})`,
 				`Profile: ${s.profilePath}`,
 				access === "none" ? `Project access: no project access (${s.accessReason ?? s.cwd})` : `Project access: read-write (${s.cwd})`,
-				`Unix sockets: ${s.input.sockets.join(", ") || "(none)"}`,
+				`Unix sockets: none (cmux socket denied: ${s.input.cmuxDeny.join(", ")}; orchestration runs through the cmux_orchestrate tool)`,
 				s.local ? `pi-local.json: loaded ${s.localFile}` : `pi-local.json: not present (${s.localFile})`,
 				...localPaths.map((p) => `  ${p}`),
 				s.docker.ok ? `Docker config: rendered (${s.docker.detail})` : `Docker config: not rendered: ${s.docker.detail}`,
