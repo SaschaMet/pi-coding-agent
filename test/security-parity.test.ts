@@ -46,6 +46,61 @@ function runCli(payload: unknown, cli = CLI) {
 	});
 }
 
+interface CliResult {
+	status: number | null;
+	stderr: string;
+}
+
+// Same spawn as runCli, but async, so several hook CLIs can run at once. Never rejects: a spawn
+// error resolves with status null, which every case reads as a failure ("exit null").
+function runCliAsync(payload: unknown): Promise<CliResult> {
+	return new Promise((resolve) => {
+		const child = spawn(process.execPath, [CLI], { env: hookEnv(), timeout: 20_000 });
+		let stderr = "";
+		child.stderr.setEncoding("utf8");
+		child.stderr.on("data", (chunk: string) => {
+			stderr += chunk;
+		});
+		child.stdout.resume();
+		child.stdin.on("error", () => undefined);
+		child.stdin.end(JSON.stringify(payload));
+		child.on("error", (error) => resolve({ status: null, stderr: `${stderr}${error.message}` }));
+		child.on("close", (status) => resolve({ status, stderr }));
+	});
+}
+
+// The table cases spawn ~870 hook CLIs. One at a time that took a minute; a pool of 8 runs them
+// at once. Each case still gets its own CLI run and asserts on it; only the waiting overlaps.
+const CLI_POOL_SIZE = 8;
+// A case waits for its queued run, and a filtered (-t) late case waits behind most of the queue:
+// the waits get a minute, not vitest's 5 s, so a loaded machine cannot fail a correct case.
+const QUEUE_WAIT_MS = 60_000;
+
+function createPool(size: number) {
+	let active = 0;
+	const queue: Array<() => void> = [];
+	const next = (): void => {
+		if (active >= size) return;
+		const start = queue.shift();
+		if (!start) return;
+		active++;
+		start();
+	};
+	return <T>(task: () => Promise<T>): Promise<T> =>
+		new Promise<T>((resolve) => {
+			queue.push(() => {
+				// A task that rejects still frees its slot and settles its case (as a failure).
+				void task()
+					.then(resolve, (error: unknown) => resolve({ status: null, stderr: String(error) } as T))
+					.finally(() => {
+						active--;
+						next();
+					});
+			});
+			next();
+		});
+}
+
 // Per-call guard records: pi's guard writes one record per bridged call it judged, and the
 // Claude Code hook consumes that record instead of re-denying the same call.
 function recordDir(): string {
@@ -84,6 +139,15 @@ function listStateFiles(): string[] {
 
 let repos: Record<"main" | "feature", string>;
 let scratch: string;
+const adapterRuns = new Map<ToolCase, Promise<CliResult>>();
+const promptRuns = new Map<(typeof promptCases)[number], Promise<CliResult>>();
+const bridgedRuns = new Map<ToolCase, Promise<CliResult>>();
+
+function queuedRun<K>(runs: Map<K, Promise<CliResult>>, testCase: K): Promise<CliResult> {
+	const run = runs.get(testCase);
+	if (!run) throw new Error("no hook CLI run was queued for this case");
+	return run;
+}
 
 beforeAll(() => {
 	scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pi-security-parity-"));
@@ -94,11 +158,50 @@ beforeAll(() => {
 		return dir;
 	};
 	repos = { main: init("main", "main"), feature: init("feature", "feature/x") };
+
+	// Queued in the order the cases run, so each case usually finds its result ready. The table
+	// payloads carry no tool_use_id, so these runs never read or consume a guard record, and the
+	// scratch repos are only read (git symbolic-ref): the runs share no mutable state.
+	const pool = createPool(CLI_POOL_SIZE);
+	for (const testCase of toolCases) {
+		adapterRuns.set(
+			testCase,
+			pool(() =>
+				runCliAsync({
+					hook_event_name: "PreToolUse",
+					tool_name: CLAUDE_TOOL_NAMES[testCase.tool] ?? testCase.tool,
+					tool_input: toClaudeInput(testCase),
+					cwd: repos[testCase.branch ?? "feature"],
+				}),
+			),
+		);
+	}
+	for (const testCase of promptCases) {
+		promptRuns.set(
+			testCase,
+			pool(() => runCliAsync({ hook_event_name: "UserPromptSubmit", prompt: testCase.text, cwd: repos.feature })),
+		);
+	}
+	for (const testCase of toolCases) {
+		bridgedRuns.set(
+			testCase,
+			pool(() =>
+				runCliAsync({
+					hook_event_name: "PreToolUse",
+					tool_name: `mcp__custom-tools__${testCase.tool}`,
+					tool_input: testCase.input,
+					cwd: repos[testCase.branch ?? "feature"],
+				}),
+			),
+		);
+	}
 });
 
-afterAll(() => {
+afterAll(async () => {
+	// A filtered run (-t) skips cases whose CLI runs are still queued; let them end before the repos go.
+	await Promise.all([...adapterRuns.values(), ...promptRuns.values(), ...bridgedRuns.values()]);
 	fs.rmSync(scratch, { recursive: true, force: true });
-});
+}, QUEUE_WAIT_MS);
 
 describe("PI and Claude adapters agree", () => {
 	it.each(toolCases.map((c) => [c.name, c] as const))("%s", async (_name, testCase) => {
@@ -109,40 +212,30 @@ describe("PI and Claude adapters agree", () => {
 		const piResult = await handler({ toolName: testCase.tool, input: testCase.input }, { hasUI: false, cwd });
 		const piDecision = piResult?.block ? "deny" : "allow";
 
-		const cli = runCli({
-			hook_event_name: "PreToolUse",
-			tool_name: CLAUDE_TOOL_NAMES[testCase.tool] ?? testCase.tool,
-			tool_input: toClaudeInput(testCase),
-			cwd,
-		});
+		const cli = await queuedRun(adapterRuns, testCase);
 		const cliDecision = cli.status === 2 ? "deny" : cli.status === 0 ? "allow" : `exit ${cli.status}`;
 
 		expect(piDecision).toBe(testCase.expect);
 		expect(cliDecision).toBe(testCase.expect);
 		if (cliDecision === "deny") expect(cli.stderr.trim()).toBeTruthy();
-	});
+	}, QUEUE_WAIT_MS);
 
-	it.each(promptCases.map((c) => [c.name, c] as const))("prompt: %s", (_name, testCase) => {
-		const cli = runCli({ hook_event_name: "UserPromptSubmit", prompt: testCase.text, cwd: repos.feature });
+	it.each(promptCases.map((c) => [c.name, c] as const))("prompt: %s", async (_name, testCase) => {
+		const cli = await queuedRun(promptRuns, testCase);
 		expect(cli.status).toBe(testCase.expect === "block" ? 2 : 0);
 		if (testCase.pattern) expect(cli.stderr).toContain(testCase.pattern);
 		for (const secret of Object.values(fakeSecrets)) expect(cli.stderr).not.toContain(secret);
-	});
+	}, QUEUE_WAIT_MS);
 });
 
 // claude-bridge serves Pi's tools to Claude Code as mcp__custom-tools__<tool>, with Pi's own input keys.
 describe("Claude hook CLI checks bridged tool names like the tools they serve", () => {
-	it.each(toolCases.map((c) => [c.name, c] as const))("%s", (_name, testCase) => {
-		const cli = runCli({
-			hook_event_name: "PreToolUse",
-			tool_name: `mcp__custom-tools__${testCase.tool}`,
-			tool_input: testCase.input,
-			cwd: repos[testCase.branch ?? "feature"],
-		});
+	it.each(toolCases.map((c) => [c.name, c] as const))("%s", async (_name, testCase) => {
+		const cli = await queuedRun(bridgedRuns, testCase);
 		const cliDecision = cli.status === 2 ? "deny" : cli.status === 0 ? "allow" : `exit ${cli.status}`;
 		expect(cliDecision).toBe(testCase.expect);
 		if (cliDecision === "deny") expect(cli.stderr.trim()).toBeTruthy();
-	});
+	}, QUEUE_WAIT_MS);
 });
 
 describe("Claude hook CLI defers pi's tools to pi's guard", () => {

@@ -406,7 +406,7 @@ describe("findEscapes: text typed into a pane", () => {
         for (const command of ['for S in surface:41 surface:42; do cmux send --surface "${S:?}" "Read the source of src/main.ts and export a summary"; cmux send-key --surface "${S:?}" enter; done', 'W=surface:42; cmux send --surface "${W:?}" "Run the local tests and report"', 'W=surface:42; cmux send --surface "${W:?}" "Use x += 1 in the loop"', 'WS="$CMUX_WORKSPACE_ID" W1=surface:42; cmux send --workspace "${WS:?}" --surface "${W1:?}" "Status?"']) {
             expect(kinds(command, agent), command).toEqual([]);
         }
-        expect(kinds('WORKER_MODEL="$(~/.pi/agent/bin/model-role -- implementation)"; export TEST_WORKERS=2; cmux send --surface surface:5 "CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL"')).toEqual([]);
+        expect(kinds('WORKER_MODEL="$(~/.pi/agent/bin/model-role -- implementation)"; export TEST_WORKERS=8; cmux send --surface surface:5 "CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL"')).toEqual([]);
         expect(kinds('WORKER_MODEL="$(~/.pi/agent/bin/model-role -- implementation)"; cmux send --surface surface:5 "CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL"; cmux send --surface surface:42 "Read the source first"', agent)).toEqual([]);
     });
     it("drops a binding whose name the command writes anywhere else", () => {

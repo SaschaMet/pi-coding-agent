@@ -10,6 +10,8 @@ export default defineConfig({
     isolate: true,
     // Layer 1 of the load cap: unset keeps vitest defaults.
     ...(process.env.TEST_WORKERS ? { maxWorkers: Number(process.env.TEST_WORKERS) } : {}),
+    // Concurrent suites (spawn-heavy files like smoke.test.ts) may run 8 cases at once, not 5.
+    maxConcurrency: 8,
     restoreMocks: true,
     clearMocks: true,
     coverage: {
