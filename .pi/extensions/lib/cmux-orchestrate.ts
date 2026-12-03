@@ -46,6 +46,7 @@ export const VERB_PARAMETERS = Type.Union(
                 agent: Type.Union([Type.Literal("pi"), Type.Literal("claude"), Type.Literal("codex"), Type.Literal("gemini")]),
                 model: Type.Optional(Type.String()),
                 modelRole: Type.Optional(Type.String({ pattern: ROLE_NAME_SOURCE })),
+                alternative: Type.Optional(Type.Integer({ minimum: 1, maximum: 9 })),
                 thinking: Type.Optional(Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)))),
                 private: Type.Optional(Type.Boolean()),
                 lead: Type.Optional(Type.Boolean()),
@@ -108,9 +109,19 @@ export const TOOL_PARAMETERS = Type.Object(
             Type.Union([Type.Literal("pi"), Type.Literal("claude"), Type.Literal("codex"), Type.Literal("gemini")], { description: "boot (required)" }),
         ),
         model: Type.Optional(Type.String({ description: "boot" })),
-        modelRole: Type.Optional(Type.String({ pattern: ROLE_NAME_SOURCE, description: "boot: a role the roles files define" })),
+        modelRole: Type.Optional(
+            Type.String({
+                pattern: ROLE_NAME_SOURCE,
+                description: "boot: a role the roles files define; thinking with it must be a level the role allows",
+            }),
+        ),
+        alternative: Type.Optional(
+            Type.Integer({ minimum: 1, maximum: 9, description: "boot: with modelRole, alternative n of the role (1-based)" }),
+        ),
         thinking: Type.Optional(
-            Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)), { description: "boot" }),
+            Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)), {
+                description: "boot: a thinking level; with modelRole it must be one the role allows",
+            }),
         ),
         private: Type.Optional(Type.Boolean({ description: "boot" })),
         lead: Type.Optional(Type.Boolean({ description: "boot: a handsoff lead that may spawn its own workers (pi only)" })),
@@ -183,8 +194,8 @@ export function bootInputProblem(
     const hasModel = params.model !== undefined;
     const hasRole = params.modelRole !== undefined;
     if (hasModel && hasRole) return "give exactly one of model or modelRole, not both";
-    if (hasRole && params.thinking !== undefined) {
-        return "modelRole already carries the role's thinking; pass modelRole alone, or model plus thinking";
+    if (params.alternative !== undefined && !hasRole) {
+        return "alternative selects one of a modelRole's options; pass modelRole, not a bare model";
     }
     if (hasModel && typeof params.model === "string" && !MODEL_LITERAL.test(params.model)) {
         return `model "${params.model}" is not a plain model id (letters, digits, . _ / : - only); shell syntax is refused`;
@@ -289,18 +300,24 @@ export function buildBootLine(input: BootInput): string {
     }
 }
 
-const SAFE_SLASH_COMMANDS = ["/clear", "/compact", "/model", "/skill:"] as const;
+const SAFE_SLASH_COMMANDS = ["/clear", "/compact", "/skill:"] as const;
 // Control characters minus \t, \n and \r: those three are legal prose, the rest could inject keystrokes.
 const CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/;
 const BYTE_ESCAPE = /\\x[0-9a-fA-F]{2}|\\[0-7]{1,3}/;
 
-/** Why text sent to an agent pane is refused: a `!` or non-allowlisted `/` line, or bytes the pane must not receive. */
+/** Why text sent to an agent pane is refused: a `!` line, a `/model` line, another non-allowlisted `/` line, or bytes the pane must not receive. */
 export function textRisk(text: string): string | undefined {
     // Line breaks include the typed escapes `\n` and `\r`, and a leading typed `\t` or backslash is stripped, as the shell-text guard reads them.
     for (const raw of text.split(/\r\n|\n|\r|\\n|\\r/)) {
         const line = raw.replace(/^(?:\s|\\t|\\)+/, "");
         if (line.startsWith("!")) {
             return "a text line starts with `!` (a shell escape into the pane); send prose, run commands through the worker's own tools";
+        }
+        // pi runs /model as its own command: it drops a :level suffix and opens a fuzzy
+        // picker for a near-match id, so no /model form can be checked against the role
+        // file; a new boot with modelRole is the only checked way to change the model.
+        if (line.startsWith("/model")) {
+            return "/model is refused: pi ignores a :level suffix and opens a fuzzy picker for a near match, so no checked model switch exists; close the pane and boot again with modelRole, alternative and thinking";
         }
         if (line.startsWith("/") && !SAFE_SLASH_COMMANDS.some((command) => line.startsWith(command))) {
             return `a text line starts with a slash command outside ${SAFE_SLASH_COMMANDS.join(" ")}; send prose only`;

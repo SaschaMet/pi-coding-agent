@@ -197,7 +197,7 @@ pisync() {
 
 - Normal inspection and edits stay in the current session.
 - Use `Agent` from `@tintinweb/pi-subagents` only when you ask for delegation.
-- Resolve the role's model first, then pass it: `~/.pi/agent/bin/model-role -- <role>` prints the model and thinking level (also `--fallback`, `--chain`, `--json`). Pass the resolved `model` and `thinking` to `Agent`. The model-roles guard blocks model ids outside the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`).
+- Resolve the role's model first, then pass it: `~/.pi/agent/bin/model-role -- <role>` prints the model and its default thinking level (also `--fallback <n>` for alternative n, `--chain`, `--thinking <level>`, `--json`, `--describe`). Pass the resolved `model` and `thinking` to `Agent`. The model-roles guard blocks model ids outside the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`) and thinking levels the file does not allow for that model.
 - Get background results with `get_subagent_result`. Redirect a running agent with `steer_subagent`.
 - Custom agents must live in `.pi/agents/`, `$PI_CODING_AGENT_DIR/agents/`, or a linked personal overlay's agents folder.
 

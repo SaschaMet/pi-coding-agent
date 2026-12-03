@@ -5,14 +5,16 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import modelRolesGuardExtension from "../.pi/extensions/model-roles-guard.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
-// The fixture the guard reads: the same four roles as .pi/model-roles.json, so the allowed
-// set matches a synced global agent dir without ever touching the real ~/.pi/agent.
+// The fixture the guard reads: the same four roles as .pi/model-roles.json in the current
+// shape, so the allowed set matches a synced global agent dir without ever touching the real
+// ~/.pi/agent. The lead role pins zai/glm-5.3 to high so a level check has something to refuse.
 const ROLES_FIXTURE = JSON.stringify({
 	roles: {
-		lead: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: [{ model: "zai/z-ai/glm-5.3", thinking: "high" }, { model: "iqRouter/grunt", thinking: "high" }] },
-		review: { model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
-		implementation: { model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: { model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" } },
-		research: { model: "openrouter/z-ai/glm-5.3-flash", thinking: "low", fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
+		lead: { description: "Owns the brief.", model: "claude-bridge/claude-opus-5-5", thinking: ["medium", "high"], alternatives: [{ model: "zai/glm-5.3", thinking: "high" }, { model: "iqRouter/grunt", thinking: "high" }] },
+		// the old fallback spelling, still read as one alternative
+		review: { description: "Reviews the diff.", model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
+		implementation: { description: "Writes the code.", model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }] },
+		research: { description: "Reads and reports.", model: "openrouter/z-ai/glm-5.3-flash", thinking: ["low", "medium"], fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
 	},
 });
 
@@ -97,11 +99,11 @@ describe("model roles guard", () => {
 		expect(result?.block).not.toBe(true);
 	});
 
-	it("allows an Agent model that is the second entry of a fallback array", async () => {
+	it("allows an Agent model that is the second option of a role", async () => {
 		const handler = registeredHandler();
 
 		const result = await callAgent(handler, { model: "iqRouter/grunt" });
-		const first = await callAgent(handler, { model: "zai/z-ai/glm-5.3" });
+		const first = await callAgent(handler, { model: "zai/glm-5.3" });
 
 		expect(result?.block).not.toBe(true);
 		expect(first?.block).not.toBe(true);
@@ -150,6 +152,39 @@ describe("model roles guard", () => {
 		expect(withoutModel?.block).not.toBe(true);
 	});
 
+	it("blocks a thinking level no role allows for the model, naming the allowed levels", async () => {
+		const handler = registeredHandler();
+
+		// the fixture pins zai/glm-5.3 to high, so medium is a listed model at an unlisted level
+		const result = await callAgent(handler, { model: "zai/glm-5.3", thinking: "medium" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/thinking medium is not allowed for zai\/glm-5\.3/);
+		expect(result?.reason).toMatch(/allowed: high/);
+
+		const allowed = await callAgent(handler, { model: "zai/glm-5.3", thinking: "high" });
+		expect(allowed?.block).not.toBe(true);
+	});
+
+	it("allows a listed model without thinking: the level is the agent default's to choose", async () => {
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { model: "zai/glm-5.3" });
+		const listed = await callAgent(handler, { model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" });
+
+		expect(result?.block).not.toBe(true);
+		expect(listed?.block).not.toBe(true);
+	});
+
+	it("blocks a non-string thinking with a model", async () => {
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { model: "zai/glm-5.3", thinking: 5 });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/thinking/);
+	});
+
 	it("ignores tools other than Agent", async () => {
 		const handler = registeredHandler();
 
@@ -190,6 +225,19 @@ describe("model roles guard", () => {
 
 		expect(result?.block).toBe(true);
 		expect(result?.reason).toContain(localFile);
+	});
+
+	it("blocks every model when a shared role lacks its description", async () => {
+		// The shared file must describe every role: the descriptions reach the system prompt.
+		const broken = JSON.parse(ROLES_FIXTURE) as { roles: Record<string, { description?: string }> };
+		delete broken.roles.lead.description;
+		fs.writeFileSync(rolesFile, JSON.stringify(broken));
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { model: "zai/glm-5.3" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/description/);
 	});
 
 	it("blocks an Agent model when the roles file is missing", async () => {

@@ -18,6 +18,7 @@ let tmpDir: string;
 
 beforeEach(() => {
     for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
+    savedEnv.PI_MODEL_ROLES_LOCAL = process.env.PI_MODEL_ROLES_LOCAL;
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cmux-orchestrate-"));
     process.env.CMUX_SURFACE_ID = "caller-surface-id";
     process.env.CMUX_SOCKET_PATH = path.join(tmpDir, "cmux.sock");
@@ -25,6 +26,9 @@ beforeEach(() => {
     process.env.CMUX_WORKSPACE_ID = WORKSPACE;
     delete process.env.CMUX_PI_HOOKS_DISABLED;
     delete process.env.CMUX_PI_LEAD;
+    // The in-process role-file check also reads the local layer; the machine's real
+    // local roles file must never change what a boot may use.
+    process.env.PI_MODEL_ROLES_LOCAL = path.join(tmpDir, "absent.local.json");
 });
 
 afterEach(() => {
@@ -67,6 +71,29 @@ function setup(options: Setup = {}) {
 
 const textOf = (result: any): string => result.content[0].text as string;
 
+// The fixture a literal-model boot is checked against in-process: the vitest setup
+// file's isolated agent dir holds it, so the check never reads the real ~/.pi/agent.
+const ROLES_FIXTURE = JSON.stringify({
+    roles: {
+        lead: { description: "Owns the brief.", model: "claude-bridge/claude-opus-5-5", thinking: ["medium", "high"], alternatives: [{ model: "iqRouter/grunt", thinking: "high" }] },
+        review: { description: "Reviews the diff.", model: "claude-bridge/claude-opus-5-5", thinking: "medium", alternatives: [{ model: "iqRouter/grunt", thinking: "high" }] },
+        implementation: { description: "Writes the code.", model: "zai/glm-5.3", thinking: "medium", alternatives: [{ model: "claude-bridge/claude-sonnet-5-5" }] },
+        research: { description: "Reads and reports.", model: "zai/glm-5.3-flash", thinking: ["low", "medium"], alternatives: [{ model: "claude-bridge/claude-haiku-5-5" }] },
+    },
+});
+
+function writeRoles(raw: unknown = ROLES_FIXTURE): void {
+    const dir = process.env.PI_CODING_AGENT_DIR;
+    if (dir === undefined) throw new Error("the vitest setup file must set PI_CODING_AGENT_DIR");
+    fs.writeFileSync(path.join(dir, "model-roles.json"), typeof raw === "string" ? raw : JSON.stringify(raw));
+}
+
+// pi runs /model as its own command: it drops a :level suffix and opens a fuzzy picker
+// for any id that is not an exact match, so no /model form can be a checked model
+// switch. The refusal reason points at the one checked way to change a pane's model.
+const MODEL_REFUSAL =
+    "/model is refused: pi ignores a :level suffix and opens a fuzzy picker for a near match, so no checked model switch exists; close the pane and boot again with modelRole, alternative and thinking";
+
 describe("cmux_orchestrate registration", () => {
     // Anthropic's API rejects a tool whose input_schema is not a plain object at the top
     // (no anyOf/oneOf/allOf there), and the whole request fails, so a union here breaks
@@ -86,6 +113,15 @@ describe("cmux_orchestrate registration", () => {
         expect(schema.required).toEqual(["verb"]);
         const verbs = schema.properties.verb.anyOf.map((member: any) => member.const);
         expect(verbs).toEqual(["ping", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "signal", "wait", "pane"]);
+    });
+
+    it("carries the boot alternative field in the flat schema, bounded to a role's option count", () => {
+        const pi = createFakePi();
+        cmuxOrchestrateExtension(asExtensionAPI(pi));
+        const schema = (pi.tools.get("cmux_orchestrate") as any).parameters;
+        expect(schema.properties.alternative).toMatchObject({ type: "integer", minimum: 1, maximum: 9 });
+        expect(schema.properties.alternative.description).toContain("modelRole");
+        expect(schema.properties.alternative.description).toContain("1-based");
     });
 
     it("still refuses a field the chosen verb does not take, through the strict per-verb check", async () => {
@@ -233,6 +269,7 @@ describe("cmux_orchestrate fleet verbs", () => {
     });
 
     it("boot types the validated line into a shell pane and presses Enter", async () => {
+        writeRoles();
         const s = setup({ exec: fleetExec() });
         const result = await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" });
         const sends = s.calls.filter((c) => c.args[0] === "send");
@@ -254,6 +291,7 @@ describe("cmux_orchestrate fleet verbs", () => {
     });
 
     it("boot resolves modelRole through model-role --json and uses model plus thinking", async () => {
+        writeRoles();
         const s = setup({ exec: fleetExec({ modelRole: JSON.stringify({ model: "zai/glm-5.3", thinking: "medium" }) }) });
         await s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "implementation" });
         const roleCall = s.calls.find((c) => c.command.endsWith("model-role"));
@@ -263,12 +301,96 @@ describe("cmux_orchestrate fleet verbs", () => {
     });
 
     it("boot resolves a role name only a roles file defines", async () => {
+        writeRoles();
         const s = setup({ exec: fleetExec({ modelRole: JSON.stringify({ model: "zai/glm-5.3", thinking: "medium" }) }) });
         await s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "writer" });
         const roleCall = s.calls.find((c) => c.command.endsWith("model-role"));
         expect(roleCall?.args).toEqual(["--", "writer", "--json"]);
         const send = s.calls.find((c) => c.args[0] === "send");
         expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model zai/glm-5.3 --thinking medium");
+    });
+
+    it("boot resolves modelRole with alternative n through model-role --fallback and types the picked level", async () => {
+        // lead's alternative 2 is zai/glm-5.3 pinned at high, so the in-process re-check
+        // accepts exactly what the scripted model-role prints
+        writeRoles(JSON.stringify({
+            roles: {
+                lead: { description: "Owns the brief.", model: "claude-bridge/claude-opus-5-5", thinking: ["medium", "high"], alternatives: [{ model: "iqRouter/grunt", thinking: "high" }, { model: "zai/glm-5.3", thinking: "high" }] },
+                review: { description: "Reviews the diff.", model: "claude-bridge/claude-opus-5-5", thinking: "medium", alternatives: [{ model: "iqRouter/grunt", thinking: "high" }] },
+                implementation: { description: "Writes the code.", model: "zai/glm-5.3", thinking: "medium", alternatives: [{ model: "claude-bridge/claude-sonnet-5-5" }] },
+                research: { description: "Reads and reports.", model: "zai/glm-5.3-flash", thinking: ["low", "medium"], alternatives: [{ model: "claude-bridge/claude-haiku-5-5" }] },
+            },
+        }));
+        const s = setup({ exec: fleetExec({ modelRole: JSON.stringify({ model: "zai/glm-5.3", thinking: "high", levels: ["high"] }) }) });
+        await s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "lead", alternative: 2 });
+        const roleCall = s.calls.find((c) => c.command.endsWith("model-role"));
+        expect(roleCall?.args).toEqual(["--", "lead", "--fallback", "2", "--json"]);
+        const send = s.calls.find((c) => c.args[0] === "send");
+        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model zai/glm-5.3 --thinking high");
+    });
+
+    it("boot passes a modelRole thinking level through to model-role and types the resolved level", async () => {
+        writeRoles();
+        const s = setup({ exec: fleetExec({ modelRole: JSON.stringify({ model: "claude-bridge/claude-opus-5-5", thinking: "high", levels: ["medium", "high"] }) }) });
+        await s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "lead", thinking: "high" });
+        const roleCall = s.calls.find((c) => c.command.endsWith("model-role"));
+        expect(roleCall?.args).toEqual(["--", "lead", "--thinking", "high", "--json"]);
+        const send = s.calls.find((c) => c.args[0] === "send");
+        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model claude-bridge/claude-opus-5-5 --thinking high");
+    });
+
+    it("boot refuses a level the chosen alternative pins away, typing nothing", async () => {
+        const exec = (c: ExecCall): ExecResult | undefined =>
+            c.command.endsWith("model-role")
+                ? { stdout: "", stderr: "review: thinking medium is not allowed for zai/glm-5.3; allowed: high\n", code: 1 }
+                : fleetExec()(c);
+        const s = setup({ exec });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "review", alternative: 1, thinking: "medium" })).rejects.toThrow(
+            /not allowed/,
+        );
+        const roleCall = s.calls.find((c) => c.command.endsWith("model-role"));
+        expect(roleCall?.args).toEqual(["--", "review", "--fallback", "1", "--thinking", "medium", "--json"]);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("boot refuses an alternative without modelRole, before any exec", async () => {
+        const s = setup({ exec: fleetExec({ modelRole: JSON.stringify({ model: "zai/glm-5.3", thinking: "high" }) }) });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", alternative: 1 })).rejects.toThrow(/alternative/);
+        expect(s.calls).toEqual([]);
+    });
+
+    it("boot refuses a literal model outside the role file, typing nothing", async () => {
+        writeRoles();
+        const s = setup({ exec: fleetExec() });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-9.9" })).rejects.toThrow(/not in|role file|use one of/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("boot refuses a literal model at a level the role file does not allow", async () => {
+        writeRoles();
+        const s = setup({ exec: fleetExec() });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "high" })).rejects.toThrow(/not allowed/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("boot checks a claude model as its claude-bridge id from the role file", async () => {
+        writeRoles();
+        const s = setup({ exec: fleetExec() });
+        await s.run({ verb: "boot", surface: "surface:6", agent: "claude", model: "claude-opus-5-5" });
+        expect(s.calls.find((c) => c.args[0] === "send")?.args.at(-1)).toBe("claude --permission-mode auto --model claude-opus-5-5");
+
+        const s2 = setup({ exec: fleetExec() });
+        await expect(s2.run({ verb: "boot", surface: "surface:6", agent: "claude", model: "claude-fable-5-2" })).rejects.toThrow(
+            /not in|role file|use one of/i,
+        );
+        expect(s2.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("boot refuses every literal model when the role file is broken", async () => {
+        writeRoles("{ not json");
+        const s = setup({ exec: fleetExec() });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3" })).rejects.toThrow(/model-roles\.json|role file|invalid/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
     });
 
     it("boot refuses a role no roles file defines, naming it and the known roles", async () => {
@@ -312,8 +434,9 @@ describe("cmux_orchestrate fleet verbs", () => {
     });
 
     it("boot skips the Enter key when the boot line was not delivered", async () => {
+        writeRoles();
         const s = setup({ exec: (c) => (c.args[0] === "send" ? { stderr: "dialog open", code: 1 } : fleetExec()(c)) });
-        const result = await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3" });
+        const result = await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" });
         expect(textOf(result)).toContain("exit 1");
         expect(s.calls.filter((c) => c.args[0] === "send-key")).toEqual([]);
     });
@@ -402,10 +525,11 @@ describe("cmux_orchestrate fleet refusals (fail closed)", () => {
     });
 
     it("boot accepts a cwd inside the temp dir", async () => {
+        writeRoles();
         const s = setup({ exec: (c) => (c.args[0] === "top" ? { stdout: TABLE } : undefined) });
         const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "boot-cwd-"));
         try {
-            await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", cwd });
+            await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium", cwd });
             expect(s.calls.find((c) => c.args[0] === "send")?.args.at(-1)).toContain(`cd -P -- '${fs.realpathSync(cwd)}' &&`);
         } finally {
             fs.rmSync(cwd, { recursive: true, force: true });
@@ -716,7 +840,8 @@ describe("cmux_orchestrate review fixes", () => {
     });
 
     it("only an unmarked orchestrator may boot a lead; a lead or worker may not mint leads", async () => {
-        const params = { verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", lead: true };
+        writeRoles();
+        const params = { verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium", lead: true };
         for (const env of [{ CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" }, { CMUX_PI_HOOKS_DISABLED: "1" }]) {
             const s = setup({ env, exec: (c) => (c.args[0] === "top" ? { stdout: tableShell } : undefined) });
             await expect(s.run(params)).rejects.toThrow(/lead|SUBAGENT/);
@@ -771,11 +896,12 @@ describe("cmux_orchestrate second review fixes", () => {
     });
 
     it("a marked session (lead) may boot pi only", async () => {
+        writeRoles();
         const table = [["0", "0", "1", "process", "20", "surface:6", "zsh"]].map((row) => row.join("\t")).join("\n");
         const s = setup({ env: { CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" }, exec: (c) => (c.args[0] === "top" ? { stdout: table } : undefined) });
         await expect(s.run({ verb: "boot", surface: "surface:6", agent: "claude", model: "claude-opus-5-5" })).rejects.toThrow(/pi workers only/);
         expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([]);
-        await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3" });
+        await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" });
         expect(s.calls.some((c) => c.args[0] === "send")).toBe(true);
     });
 
@@ -791,6 +917,7 @@ describe("cmux_orchestrate third review fixes", () => {
     const tableShell = [["0", "0", "1", "process", "20", "surface:6", "zsh"]].map((row) => row.join("\t")).join("\n");
 
     it("types the path that was checked even when the link is swapped during a later await", async () => {
+        writeRoles();
         const good = path.join(tmpDir, "good");
         fs.mkdirSync(good);
         const evil = path.join(tmpDir, "$(touch pwned)");
@@ -803,7 +930,8 @@ describe("cmux_orchestrate third review fixes", () => {
                 if (c.command.endsWith("model-role")) {
                     fs.rmSync(link);
                     fs.symlinkSync(evil, link);
-                    return { stdout: JSON.stringify({ model: "zai/glm-5.3" }) };
+                    // a pi modelRole boot needs a complete resolution: model plus thinking
+                    return { stdout: JSON.stringify({ model: "zai/glm-5.3", thinking: "medium" }) };
                 }
                 return undefined;
             },
@@ -824,6 +952,119 @@ describe("cmux_orchestrate third review fixes", () => {
     it("send refuses C1 control characters", () => {
         expect(textRisk("hello\u0085world")).toMatch(/control/);
         expect(textRisk("hello\u009bworld")).toMatch(/control/);
+    });
+});
+
+describe("cmux_orchestrate fourth review fixes", () => {
+    // A literal-model boot and a modelRole re-check read the role file in-process, so the
+    // fixture must exist for those cases; a /model line is refused before any file is
+    // read, so even a broken file opens no hole.
+    const TABLE = [
+        ["0", "0", "1", "process", "20", "surface:6", "zsh"],
+        ["0", "0", "1", "process", "21", "surface:7", "node"],
+    ]
+        .map((row) => row.join("\t"))
+        .join("\n");
+    const IDENTIFY = JSON.stringify({ caller: { surface_ref: "surface:9" } });
+    const fleet = (call: ExecCall): ExecResult | undefined => {
+        if (call.args[0] === "top") return { stdout: TABLE };
+        if (call.args[0] === "identify") return { stdout: IDENTIFY };
+        return undefined;
+    };
+
+    it("boot refuses a literal pi model without a thinking level, naming the allowed ones", async () => {
+        writeRoles();
+        const s = setup({ exec: fleet });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3" })).rejects.toThrow(
+            /pass thinking.*medium/i,
+        );
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("send refuses every /model line, even an id and level the role file allows, typing nothing", async () => {
+        writeRoles();
+        // every form below is one pi would execute as its own /model command: bare, with
+        // an argument, with a :level pi drops, after whitespace pi trims, or as a later
+        // line of a longer text
+        for (const text of [
+            "/model",
+            "/model zai/glm-5.3",
+            "/model zai/glm-5.3:medium",
+            "  /model zai/glm-5.3",
+            "\t/model",
+            "do the task\n/model zai/glm-5.3:medium",
+        ]) {
+            const s = setup({ exec: fleet });
+            await expect(s.run({ verb: "send", surface: "surface:7", text }), JSON.stringify(text)).rejects.toThrow(MODEL_REFUSAL);
+            expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+        }
+    });
+
+    it("send refuses bare /model, extra words, an unknown id and a disallowed level, typing nothing", async () => {
+        writeRoles();
+        for (const text of [
+            "/model",
+            "/model zai/glm-5.3 extra",
+            "/model zai/glm-5.3:medium extra",
+            "/model zai/glm-9.9",
+            "/model zai/glm-5.3:high",
+        ]) {
+            const s = setup({ exec: fleet });
+            await expect(s.run({ verb: "send", surface: "surface:7", text }), JSON.stringify(text)).rejects.toThrow(/refused/i);
+            expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+        }
+    });
+
+    it("send refuses every /model line when the role file is broken", async () => {
+        writeRoles("{ not json");
+        const s = setup({ exec: fleet });
+        await expect(s.run({ verb: "send", surface: "surface:7", text: "/model zai/glm-5.3" })).rejects.toThrow(/refused/i);
+        expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+    });
+
+    it("boot re-checks a model-role resolution against the role file, not just the spelling", async () => {
+        writeRoles();
+        // a stale model-role script can resolve ids and levels the file no longer allows
+        const stale = (resolved: unknown) => (call: ExecCall): ExecResult | undefined => {
+            if (call.args[0] === "top") return { stdout: TABLE };
+            if (call.command.endsWith("model-role")) return { stdout: JSON.stringify(resolved) };
+            return undefined;
+        };
+        const level = setup({ exec: stale({ model: "zai/glm-5.3", thinking: "high" }) });
+        await expect(level.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "implementation" })).rejects.toThrow(/refused/i);
+        expect(level.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+        const model = setup({ exec: stale({ model: "zai/glm-9.9", thinking: "medium" }) });
+        await expect(model.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "implementation" })).rejects.toThrow(/refused/i);
+        expect(model.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+    });
+
+    it("boot refuses a pi modelRole whose model-role output prints no thinking, typing nothing", async () => {
+        writeRoles();
+        // a resolution with no level would boot the pane at pi's default level, which
+        // the role file never checks
+        const noLevel = (call: ExecCall): ExecResult | undefined => {
+            if (call.args[0] === "top") return { stdout: TABLE };
+            if (call.command.endsWith("model-role")) return { stdout: JSON.stringify({ model: "zai/glm-5.3" }) };
+            return undefined;
+        };
+        const s = setup({ exec: noLevel });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "implementation" })).rejects.toThrow(/no thinking/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("boot still boots a claude modelRole whose model-role output prints no thinking", async () => {
+        writeRoles();
+        // a claude boot line carries no thinking flag, so a level-less resolution is
+        // fine there; only pi's line needs the level
+        const noLevel = (call: ExecCall): ExecResult | undefined => {
+            if (call.args[0] === "top") return { stdout: TABLE };
+            if (call.command.endsWith("model-role")) return { stdout: JSON.stringify({ model: "claude-bridge/claude-opus-5-5" }) };
+            return undefined;
+        };
+        const s = setup({ exec: noLevel });
+        await s.run({ verb: "boot", surface: "surface:6", agent: "claude", modelRole: "lead" });
+        const send = s.calls.find((c) => c.args[0] === "send");
+        expect(send?.args.at(-1)).toBe("claude --permission-mode auto --model claude-bridge/claude-opus-5-5");
     });
 });
 
@@ -865,7 +1106,8 @@ describe("textRisk (prose rules for the send verb)", () => {
         expect(textRisk("build the feature now")).toBeUndefined();
         expect(textRisk("line one\nline two")).toBeUndefined();
         expect(textRisk("  /clear")).toBeUndefined();
-        expect(textRisk("/model zai/glm-5.3")).toBeUndefined();
+        // pi runs /model only when a line starts with it; mid-prose it is just words
+        expect(textRisk("try /model mid-prose")).toBeUndefined();
         expect(textRisk("/skill:tdd")).toBeUndefined();
         expect(textRisk("/compact extra args")).toBeUndefined();
     });
@@ -878,5 +1120,14 @@ describe("textRisk (prose rules for the send verb)", () => {
         expect(textRisk("has\x07bell")).toMatch(/control/);
         expect(textRisk("printf \\x41")).toMatch(/escape/i);
         expect(textRisk("printf \\101")).toMatch(/escape/i);
+    });
+
+    it("refuses every /model line with the boot-again reason", () => {
+        expect(textRisk("/model")).toBe(MODEL_REFUSAL);
+        expect(textRisk("/model zai/glm-5.3")).toBe(MODEL_REFUSAL);
+        expect(textRisk("/model zai/glm-5.3:medium")).toBe(MODEL_REFUSAL);
+        expect(textRisk("  /model")).toBe(MODEL_REFUSAL);
+        expect(textRisk("\\t/model")).toBe(MODEL_REFUSAL);
+        expect(textRisk("prose\n  /model zai/glm-5.3")).toBe(MODEL_REFUSAL);
     });
 });

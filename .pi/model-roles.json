@@ -1,63 +1,46 @@
 {
     "roles": {
         "orchestrator": {
+            "description": "Plans the goal, writes delegated briefs, boots lead agents, tracks their done signals, verifies each report against its evidence, and escalates decisions to the human. It never implements, researches or reviews itself.",
             "model": "claude-bridge/claude-fable-5-2",
             "thinking": "medium"
         },
         "lead": {
+            "description": "Owns one delegated brief end to end: writes the spec or plan, dispatches implementation, research and review workers, verifies their output, runs the gate and reports. It never implements or reviews itself. Use high for cross-module or security work; pick an alternative for routine work or when the default is unavailable.",
             "model": "claude-bridge/claude-opus-5-5",
-            "thinking": "medium",
-            "fallback": [
-                {
-                    "model": "zai/glm-5.3",
-                    "thinking": "high"
-                },
-                {
-                    "model": "iqRouter/grunt",
-                    "thinking": "high"
-                }
+            "thinking": ["medium", "high"],
+            "alternatives": [
+                { "model": "zai/glm-5.4" },
+                { "model": "zai/glm-5.3", "thinking": "high" },
+                { "model": "iqRouter/grunt", "thinking": "high" }
             ]
         },
         "review": {
+            "description": "Reviews a diff, spec or plan with fresh context and returns a verdict with only the findings that affect correctness, security or stated requirements. It never edits code. Use high for security boundaries and large diffs, medium otherwise.",
             "model": "claude-bridge/claude-opus-5-5",
-            "thinking": "medium",
-            "fallback": [
-                {
-                    "model": "zai/glm-5.3",
-                    "thinking": "high"
-                },
-                {
-                    "model": "iqRouter/grunt",
-                    "thinking": "high"
-                }
+            "thinking": ["medium", "high"],
+            "alternatives": [
+                { "model": "zai/glm-5.3", "thinking": "high" },
+                { "model": "zai/glm-5.4" },
+                { "model": "iqRouter/grunt", "thinking": "high" }
             ]
         },
         "implementation": {
+            "description": "Writes code, tests and docs inside an approved plan, test first, and reports the commands it ran with their output. It never widens scope or approves its own work. Pick the Claude alternative for subtle TypeScript or a task the default failed twice.",
             "model": "zai/glm-5.3",
-            "thinking": "high",
-            "fallback": [
-                {
-                    "model": "claude-bridge/claude-sonnet-5-5",
-                    "thinking": "medium"
-                },
-                {
-                    "model": "iqRouter/grunt",
-                    "thinking": "medium"
-                }
+            "thinking": "medium",
+            "alternatives": [
+                { "model": "claude-bridge/claude-sonnet-5-5" },
+                { "model": "iqRouter/grunt", "thinking": "medium" }
             ]
         },
         "research": {
+            "description": "Reads code, docs and the web and returns a cited summary. It never edits files. Use low for lookups and medium when the result feeds a document; pick the Claude alternative for long or ambiguous sources.",
             "model": "zai/glm-5.3-flash",
-            "thinking": "low",
-            "fallback": [
-                {
-                    "model": "claude-bridge/claude-haiku-5-5",
-                    "thinking": "medium"
-                },
-                {
-                    "model": "iqRouter/grunt",
-                    "thinking": "medium"
-                }
+            "thinking": ["low", "medium"],
+            "alternatives": [
+                { "model": "claude-bridge/claude-haiku-5-5" },
+                { "model": "iqRouter/grunt" }
             ]
         }
     }
