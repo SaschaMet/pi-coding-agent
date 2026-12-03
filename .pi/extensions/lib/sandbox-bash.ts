@@ -311,20 +311,35 @@ export function startFolderAccess(cwd: string, home: string): { access: WorkdirA
 	return reason ? { access: "none", reason } : { access: "readwrite" };
 }
 
-export type SessionRole = "lead" | "worker";
-
 /**
- * Sockets the session's bash may connect to. One switch for a lead and a worker (WB_WORKER=1);
- * This spec grants only cmux's socket, which both roles need to signal.
- * Never the SSH agent: only the ssh command sandbox reaches it (sshAgentAccess).
+ * The cmux control socket, denied to the session's bash: cmux runs whatever a socket client asks
+ * (new-split --command, typed shell lines), so bash must never reach it. Orchestration goes through
+ * the cmux_orchestrate tool, which runs in the pi process, outside nono.
+ * macOS: one deny blocks connect at both the filesystem and network layers (nono profile guide,
+ * "Blocking container access"); Linux: pathname sockets are default-deny under af_unix_mediation,
+ * so dropping the old grant is what closes it there. A realpath failure falls back to the literal
+ * path — never to no deny at all.
  */
-export function sessionSockets(
-	_role: SessionRole,
+export function cmuxSocketDeny(
 	env: NodeJS.ProcessEnv,
-	exists: (p: string) => boolean = fs.existsSync,
+	realpath: (p: string) => string = (p) => {
+		try {
+			return fs.realpathSync(p);
+		} catch {
+			return p;
+		}
+	},
 ): string[] {
-	const cmux = env.CMUX_SOCKET_PATH;
-	return cmux && path.isAbsolute(cmux) && exists(cmux) ? [cmux] : [];
+	const canonical = path.join(os.userInfo().homedir, ".local", "state", "cmux");
+	// The literal path and its real path: a symlinked ~/.local must not let the socket through.
+	const deny = new Set([canonical, realpath(canonical)]);
+	const fromEnv = env.CMUX_SOCKET_PATH;
+	// Both the written and the real path, as for the canonical folder.
+	if (fromEnv && path.isAbsolute(fromEnv)) {
+		deny.add(fromEnv);
+		deny.add(realpath(fromEnv));
+	}
+	return [...deny];
 }
 
 export interface SshAgentAccess {
@@ -620,7 +635,8 @@ export function gitWriteDenyRules(input: { top: string; common: string; main: bo
 export interface SessionProfileInput {
 	access: WorkdirAccess;
 	platform: NodeJS.Platform;
-	sockets: readonly string[];
+	/** Paths denied to session bash: the cmux control socket (cmuxSocketDeny). */
+	cmuxDeny: readonly string[];
 	local?: PiLocalGrants;
 	/** Canonical git paths a linked worktree needs (its index and branch tips live in the main repo). */
 	extraAllow: readonly string[];
@@ -846,7 +862,7 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	const filesystem = child(profile, "filesystem");
 	for (const [field, entries] of Object.entries(input.local?.filesystem ?? {})) appendList(filesystem, field, entries ?? []);
 	appendList(filesystem, "allow", input.extraAllow);
-	appendList(filesystem, "unix_socket", input.sockets);
+	appendList(filesystem, "deny", input.cmuxDeny);
 	if (input.platform === "darwin") addGuardHome(profile);
 	if (input.platform === "darwin" && input.sshAgent) addSshAgent(profile, filesystem, input.sshAgent);
 	if (input.platform === "darwin" && input.sshPublicKeys?.length) addSshPublicKeys(profile, input.sshPublicKeys);

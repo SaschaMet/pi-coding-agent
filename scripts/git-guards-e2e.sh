@@ -351,7 +351,7 @@ if [ "$FAILS" != 0 ]; then
 	exit 1
 fi
 if [ "$DEPLOY" = 1 ]; then
-	for f in bin/gh-guard bin/ssh-guard extensions/lib/sandbox-bash.ts extensions/sandbox-bash.ts extensions/read-boundary-guard.ts nono/pi-bash.json \
+	for f in bin/gh-guard bin/ssh-guard extensions/lib/sandbox-bash.ts extensions/sandbox-bash.ts extensions/read-boundary-guard.ts extensions/cmux-orchestrate.ts extensions/lib/cmux-orchestrate.ts nono/pi-bash.json \
 		security/gh-guard-cli.ts security/gh-policy.ts security/git-write-allowlist.ts security/policy.ts \
 		security/ssh-guard-cli.ts security/ssh-policy.ts bin/docker-guard security/docker-guard-cli.ts \
 		skills/cmux-orchestration/SKILL.md skills/sandboxed-bash/SKILL.md; do

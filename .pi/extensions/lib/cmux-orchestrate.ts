@@ -1,0 +1,459 @@
+/**
+ * Pure logic for the cmux_orchestrate tool: the closed verb schema, surface-ref
+ * validation, and argv construction. The extension layer (cmux-orchestrate.ts)
+ * owns pi.exec, dialogs and context checks; this file has no pi, no ctx, no I/O
+ * beyond the injectable socket-existence probe.
+ */
+import fs from "node:fs";
+import { Type } from "typebox";
+
+/** Refs the tool accepts: literal surface:N, never an index, UUID or variable. */
+export const SURFACE_REF = /^surface:\d+$/;
+
+/** The thinking levels a boot line may carry: the schema and the model-role check read this one list. */
+const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/** The closed verb union; every member refuses unknown fields (a union-level option would break typebox Check). */
+export const VERB_PARAMETERS = Type.Union(
+    [
+        Type.Object({ verb: Type.Literal("ping") }, { additionalProperties: false }),
+        Type.Object({ verb: Type.Literal("tree") }, { additionalProperties: false }),
+        Type.Object(
+            {
+                verb: Type.Literal("read-screen"),
+                surface: Type.String(),
+                lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000 })),
+                scrollback: Type.Optional(Type.Boolean()),
+            },
+            { additionalProperties: false },
+        ),
+        Type.Object(
+            {
+                verb: Type.Literal("split"),
+                direction: Type.Union([Type.Literal("right"), Type.Literal("down")]),
+                anchor: Type.Optional(Type.String()),
+            },
+            { additionalProperties: false },
+        ),
+        Type.Object(
+            {
+                verb: Type.Literal("boot"),
+                surface: Type.String(),
+                agent: Type.Union([Type.Literal("pi"), Type.Literal("claude"), Type.Literal("codex"), Type.Literal("gemini")]),
+                model: Type.Optional(Type.String()),
+                modelRole: Type.Optional(
+                    Type.Union([
+                        Type.Literal("orchestrator"),
+                        Type.Literal("lead"),
+                        Type.Literal("review"),
+                        Type.Literal("implementation"),
+                        Type.Literal("research"),
+                        Type.Literal("copywriter"),
+                    ]),
+                ),
+                thinking: Type.Optional(Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)))),
+                private: Type.Optional(Type.Boolean()),
+                lead: Type.Optional(Type.Boolean()),
+                cwd: Type.Optional(Type.String()),
+            },
+            { additionalProperties: false },
+        ),
+        Type.Object(
+            { verb: Type.Literal("send"), surface: Type.String(), text: Type.String({ minLength: 1 }) },
+            { additionalProperties: false },
+        ),
+        Type.Object(
+            { verb: Type.Literal("send-key"), surface: Type.String(), key: Type.Union([Type.Literal("enter"), Type.Literal("escape"), Type.Literal("ctrl+c")]) },
+            { additionalProperties: false },
+        ),
+        Type.Object(
+            { verb: Type.Literal("close"), surface: Type.String(), force: Type.Optional(Type.Boolean()) },
+            { additionalProperties: false },
+        ),
+        Type.Object({ verb: Type.Literal("signal"), token: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+        Type.Object(
+            {
+                verb: Type.Literal("wait"),
+                surface: Type.String(),
+                token: Type.String({ minLength: 1 }),
+                timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 600 })),
+            },
+            { additionalProperties: false },
+        ),
+        Type.Object(
+            {
+                verb: Type.Literal("pane"),
+                command: Type.String({ minLength: 1 }),
+                reason: Type.String({ minLength: 3 }),
+                direction: Type.Optional(Type.Union([Type.Literal("right"), Type.Literal("down")])),
+            },
+            { additionalProperties: false },
+        ),
+    ],
+);
+
+/** The verb names of the current union, for refusal messages. */
+export const VERB_NAMES = ["ping", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "signal", "wait", "pane"] as const;
+
+/**
+ * The schema the model sees. Anthropic's API refuses a tool whose input_schema has
+ * anyOf/oneOf/allOf at the top (the whole request fails), so this is one flat object:
+ * `verb` plus every verb's fields as optional. It is a superset on purpose; execute
+ * checks VERB_PARAMETERS, so a field the chosen verb does not take is still refused.
+ */
+export const TOOL_PARAMETERS = Type.Object(
+    {
+        verb: Type.Union(VERB_NAMES.map((name) => Type.Literal(name)), { description: "The action; each verb takes only its own fields" }),
+        surface: Type.Optional(Type.String({ description: "Literal surface:N (read-screen, boot, send, send-key, close, wait)" })),
+        lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "read-screen" })),
+        scrollback: Type.Optional(Type.Boolean({ description: "read-screen" })),
+        direction: Type.Optional(Type.Union([Type.Literal("right"), Type.Literal("down")], { description: "split (required), pane" })),
+        anchor: Type.Optional(Type.String({ description: "split" })),
+        agent: Type.Optional(
+            Type.Union([Type.Literal("pi"), Type.Literal("claude"), Type.Literal("codex"), Type.Literal("gemini")], { description: "boot (required)" }),
+        ),
+        model: Type.Optional(Type.String({ description: "boot" })),
+        modelRole: Type.Optional(
+            Type.Union(
+                ["orchestrator", "lead", "review", "implementation", "research", "copywriter"].map((role) => Type.Literal(role)),
+                { description: "boot" },
+            ),
+        ),
+        thinking: Type.Optional(
+            Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)), { description: "boot" }),
+        ),
+        private: Type.Optional(Type.Boolean({ description: "boot" })),
+        lead: Type.Optional(Type.Boolean({ description: "boot: a handsoff lead that may spawn its own workers (pi only)" })),
+        cwd: Type.Optional(Type.String({ description: "boot" })),
+        text: Type.Optional(Type.String({ minLength: 1, description: "send (required)" })),
+        key: Type.Optional(Type.Union([Type.Literal("enter"), Type.Literal("escape"), Type.Literal("ctrl+c")], { description: "send-key (required)" })),
+        force: Type.Optional(Type.Boolean({ description: "close" })),
+        token: Type.Optional(Type.String({ minLength: 1, description: "signal, wait (required)" })),
+        timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 600, description: "wait" })),
+        command: Type.Optional(Type.String({ minLength: 1, description: "pane (required); always asks the human" })),
+        reason: Type.Optional(Type.String({ minLength: 3, description: "pane (required)" })),
+    },
+    { additionalProperties: false },
+);
+
+/** The verbs a worker session may call: signaling and connectivity only. */
+export const WORKER_VERBS = ["ping", "signal"] as const;
+
+/** The refusal reason for a worker calling a spawn or steering verb; undefined for a lead. */
+export function workerProblem(verb: string, env: NodeJS.ProcessEnv): string | undefined {
+    if (env.CMUX_PI_HOOKS_DISABLED !== "1") return undefined;
+    // A handsoff lead is booted with the worker marker too, plus the lead marker the boot verb types; it keeps the spawn verbs.
+    if (env.CMUX_PI_LEAD === "1") return undefined;
+    if (WORKER_VERBS.includes(verb as (typeof WORKER_VERBS)[number])) return undefined;
+    return (
+        `this session is a cmux worker (CMUX_PI_HOOKS_DISABLED=1), and only ping and signal are allowed here; `
+        + `spawning and steering panes is the orchestrator's job (.pi/SUBAGENT.md, "Never spawn subagents or cmux workers")`
+    );
+}
+
+/** Synchronization tokens: the wait-for -S grammar. */
+export const TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** Why a rendezvous token is refused. */
+export function tokenProblem(value: unknown): string | undefined {
+    if (typeof value !== "string" || !TOKEN_PATTERN.test(value)) {
+        return "token must start with a letter or digit and hold only letters, digits, dot, underscore, hyphen";
+    }
+    return undefined;
+}
+
+/** Whether this session runs inside a cmux pane: a surface id plus a live control socket. */
+export function insideCmux(env: NodeJS.ProcessEnv, exists: (p: string) => boolean = fs.existsSync): boolean {
+    const surface = env.CMUX_SURFACE_ID?.trim();
+    const socket = env.CMUX_SOCKET_PATH?.trim();
+    return Boolean(surface && socket && exists(socket));
+}
+
+/** The refusal reason for a surface parameter that is not a literal surface:N ref. */
+export function surfaceProblem(value: unknown, field = "surface"): string | undefined {
+    if (typeof value !== "string" || !SURFACE_REF.test(value)) {
+        return `${field} must be a literal surface:N ref (for example surface:3), never an index, UUID or variable; call the tree verb first to find refs`;
+    }
+    return undefined;
+}
+
+export type VerbParams = Record<string, unknown>;
+
+/** Model ids the boot line accepts: the model-role charset, no shell metacharacters or spaces. */
+export const MODEL_LITERAL = /^[A-Za-z0-9][A-Za-z0-9._/:-]*$/;
+
+/** Why a boot call's fields do not form a valid boot line; undefined when they do. */
+export function bootInputProblem(
+    params: VerbParams,
+    sessionCwd: string,
+    tmpdir: string,
+    existsDir: (p: string) => boolean = () => true,
+): string | undefined {
+    const agent = params.agent as string;
+    const hasModel = params.model !== undefined;
+    const hasRole = params.modelRole !== undefined;
+    if (hasModel && hasRole) return "give exactly one of model or modelRole, not both";
+    if (hasRole && params.thinking !== undefined) {
+        return "modelRole already carries the role's thinking; pass modelRole alone, or model plus thinking";
+    }
+    if (hasModel && typeof params.model === "string" && !MODEL_LITERAL.test(params.model)) {
+        return `model "${params.model}" is not a plain model id (letters, digits, . _ / : - only); shell syntax is refused`;
+    }
+    if (params.thinking !== undefined && agent !== "pi") return "thinking applies to pi only";
+    if (params.private !== undefined && agent !== "pi") return "private applies to pi only";
+    if (params.lead !== undefined && agent !== "pi") return "lead applies to pi only";
+    if (agent !== "codex" && agent !== "gemini" && !hasModel && !hasRole) {
+        return `agent ${agent} needs a model: pass model or modelRole`;
+    }
+    if ((agent === "codex" || agent === "gemini") && (hasModel || hasRole || params.thinking !== undefined || params.private !== undefined || params.lead !== undefined)) {
+        return `agent ${agent} boots with no flags; pass surface and agent only`;
+    }
+    if (params.cwd !== undefined) {
+        const resolved = resolveBootCwd(params.cwd, sessionCwd, tmpdir, existsDir);
+        if ("problem" in resolved) return resolved.problem;
+    }
+    return undefined;
+}
+
+/**
+ * Validates a boot cwd and returns the one real path that was checked. The caller types exactly this string:
+ * a second realpath after an await would let a swapped link reach the shell unchecked.
+ */
+export function resolveBootCwd(
+    cwdParam: unknown,
+    sessionCwd: string,
+    tmpdir: string,
+    existsDir: (p: string) => boolean = () => true,
+): { real: string } | { problem: string } {
+    {
+        const cwd = cwdParam as string;
+        if (typeof cwd !== "string" || !cwd.startsWith("/")) return { problem: "cwd must be an absolute folder path" };
+        // The boot line carries the path into a shell: only plain path characters pass, so no quote, substitution or space exists to break out of it.
+        if (!PLAIN_PATH.test(cwd)) return { problem: "cwd must be a plain path (letters, digits, . _ / - only)" };
+        // The shell resolves `..` on the text and follows no link first, the check below follows links first: so no `.` or `..` segment at all.
+        if (cwd.split("/").some((segment) => segment === "." || segment === "..")) return { problem: "cwd must not contain a . or .. segment" };
+        // Compare real paths: a link inside the temp folder, or a `..` segment, must not point the worker outside.
+        const realCwd = realPath(cwd);
+        if (!PLAIN_PATH.test(realCwd)) return { problem: "the real path of cwd is not a plain path (letters, digits, . _ / - only); boot from another folder" };
+        const within = (parent: string) => {
+            const real = realPath(parent);
+            return realCwd === real || realCwd.startsWith(real.endsWith("/") ? real : `${real}/`);
+        };
+        if (!within(sessionCwd) && !within(tmpdir)) {
+            return { problem: `cwd ${cwd} is outside the session folder and the temp folder; boot from one of those` };
+        }
+        if (!existsDir(realCwd)) return { problem: `cwd ${cwd} is not an existing folder` };
+        return { real: realCwd };
+    }
+}
+
+const PLAIN_PATH = /^[A-Za-z0-9._/-]+$/;
+/** Whether a thinking level is one the boot line may carry. */
+export function isThinkingLevel(value: unknown): value is string {
+    return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
+}
+
+function realPath(p: string): string {
+    try {
+        return fs.realpathSync(p);
+    } catch {
+        return p;
+    }
+}
+
+/** Why the text a human is asked to approve in the pane dialog is refused: control characters could hide part of it, and length could bury it. */
+export function paneTextProblem(command: unknown, reason: unknown): string | undefined {
+    if (typeof command !== "string" || typeof reason !== "string") return "command and reason must both be text";
+    // ASCII and C1 controls, zero-width and direction marks, line and paragraph separators: anything that can hide or reorder what the human reads.
+    const INVISIBLE = /[\x00-\x1F\x7F-\x9F\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF]/;
+    if (INVISIBLE.test(command) || INVISIBLE.test(reason)) {
+        return "the command and reason must be one line without control characters, so the dialog shows exactly what runs";
+    }
+    if (command.length > 1000) return "the command is too long for a dialog the human can read (limit 1000 characters)";
+    if (reason.length > 200) return "the reason is too long (limit 200 characters)";
+    return undefined;
+}
+
+export interface BootInput {
+    agent: "pi" | "claude" | "codex" | "gemini";
+    model: string;
+    thinking?: string;
+    private?: boolean;
+    lead?: boolean;
+    cwd?: string;
+}
+
+/** The exact line the boot verb types. No caller text reaches it: every part is validated first. */
+export function buildBootLine(input: BootInput): string {
+    // Single quotes expand nothing; PLAIN_PATH holds no quote, so the path cannot close them. `cd -P` resolves links physically.
+    if (input.cwd !== undefined && !(input.cwd.startsWith("/") && PLAIN_PATH.test(input.cwd))) throw new Error("boot cwd is not a plain path");
+    const cd = input.cwd ? `cd -P -- '${input.cwd}' && ` : "";
+    switch (input.agent) {
+        case "pi":
+            return `${cd}CMUX_PI_HOOKS_DISABLED=1${input.lead ? " CMUX_PI_LEAD=1" : ""} pi --no-session --model ${input.model}${input.thinking ? ` --thinking ${input.thinking}` : ""}${input.private ? " --private" : ""}`;
+        case "claude":
+            return `${cd}claude --permission-mode auto --model ${input.model}`;
+        case "codex":
+        case "gemini":
+            return `${cd}${input.agent}`;
+    }
+}
+
+const SAFE_SLASH_COMMANDS = ["/clear", "/compact", "/model", "/skill:"] as const;
+// Control characters minus \t, \n and \r: those three are legal prose, the rest could inject keystrokes.
+const CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/;
+const BYTE_ESCAPE = /\\x[0-9a-fA-F]{2}|\\[0-7]{1,3}/;
+
+/** Why text sent to an agent pane is refused: a `!` or non-allowlisted `/` line, or bytes the pane must not receive. */
+export function textRisk(text: string): string | undefined {
+    // Line breaks include the typed escapes `\n` and `\r`, and a leading typed `\t` or backslash is stripped, as the shell-text guard reads them.
+    for (const raw of text.split(/\r\n|\n|\r|\\n|\\r/)) {
+        const line = raw.replace(/^(?:\s|\\t|\\)+/, "");
+        if (line.startsWith("!")) {
+            return "a text line starts with `!` (a shell escape into the pane); send prose, run commands through the worker's own tools";
+        }
+        if (line.startsWith("/") && !SAFE_SLASH_COMMANDS.some((command) => line.startsWith(command))) {
+            return `a text line starts with a slash command outside ${SAFE_SLASH_COMMANDS.join(" ")}; send prose only`;
+        }
+    }
+    if (CONTROL_CHARS.test(text)) {
+        return "the text holds a control character; send printable prose only";
+    }
+    if (BYTE_ESCAPE.test(text)) {
+        return "the text holds a \\x or octal byte escape; send plain prose only";
+    }
+    return undefined;
+}
+
+/** The surface ref a CLI reply names, or undefined when it names none. */
+export function surfaceRefFromOutput(stdout: string): string | undefined {
+    const json = /"surface_ref"\s*:\s*"(surface:\d+)"/.exec(stdout);
+    if (json) return json[1];
+    return /\bsurface:\d+\b/.exec(stdout)?.[0];
+}
+
+export type ScreenStatus = "working" | "prompt" | "sandbox-stop" | "idle";
+
+// Ported 1:1 from the deleted .pi/skills/cmux-orchestration/scripts/wait-or-prompt.sh, including
+// the check order: a prompt outranks a stop on the same screen. The stop patterns stay anchored to
+// line start after the TUI's left padding: this repo's own files quote the same phrases mid-line.
+const PROMPT_PATTERN = /Allow .*\?|Do you want to proceed|Trust project folder|→ Yes/;
+const SANDBOX_STOP_PATTERNS = [/^\s*(NEEDS_UNSANDBOXED|NEEDS_DOMAIN|NEEDS_HUMAN): /, /^\s*(bash blocked: (sandbox|nono) unavailable|Refusing to run with the built-in defaults)/];
+const BUSY_PATTERN = /Working…|Thinking…/;
+
+/** What a worker screen slice shows: busy, a prompt the human must answer, a sandbox stop, or idle. */
+export function classifyScreen(screen: string): ScreenStatus {
+    const lines = screen.split("\n");
+    if (lines.some((line) => PROMPT_PATTERN.test(line))) return "prompt";
+    if (lines.some((line) => SANDBOX_STOP_PATTERNS.some((pattern) => pattern.test(line)))) return "sandbox-stop";
+    if (lines.some((line) => BUSY_PATTERN.test(line))) return "working";
+    return "idle";
+}
+
+/** The tail of a screen slice, as the deleted script printed it: the last 15 lines. */
+export function screenTail(screen: string): string {
+    return screen.split("\n").slice(-15).join("\n").trim();
+}
+
+/** The argv one single-exec verb runs, or the refusal reason. Pure: env carries the caller workspace. */
+export function argvFor(verb: string, params: VerbParams, env: NodeJS.ProcessEnv): { argv: string[] } | { refused: string } {
+    if (verb === "ping") return { argv: ["ping"] };
+    if (verb === "tree") return { argv: ["tree", "--all"] };
+    if (verb === "read-screen") {
+        const surface = surfaceProblem(params.surface);
+        if (surface) return { refused: surface };
+        const workspace = env.CMUX_WORKSPACE_ID?.trim();
+        if (!workspace) {
+            return { refused: "CMUX_WORKSPACE_ID is not set; restart the session inside a cmux pane and call again" };
+        }
+        const argv = ["read-screen", "--workspace", workspace, "--surface", params.surface as string];
+        if (params.scrollback === true) argv.push("--scrollback");
+        if (params.lines !== undefined) {
+            const lines = params.lines;
+            if (typeof lines !== "number" || !Number.isInteger(lines) || lines < 1 || lines > 2000) {
+                return { refused: "lines must be an integer between 1 and 2000" };
+            }
+            argv.push("--lines", String(lines));
+        }
+        return { argv };
+    }
+    if (verb === "split") {
+        const workspace = env.CMUX_WORKSPACE_ID?.trim();
+        if (!workspace) {
+            return { refused: "CMUX_WORKSPACE_ID is not set; restart the session inside a cmux pane and call again" };
+        }
+        if (params.anchor !== undefined) {
+            const anchor = surfaceProblem(params.anchor, "anchor");
+            if (anchor) return { refused: anchor };
+        }
+        const argv = ["new-split", "--workspace", workspace, params.direction as string];
+        if (typeof params.anchor === "string") argv.push("--surface", params.anchor);
+        argv.push("--json");
+        return { argv };
+    }
+    if (verb === "send-key") {
+        const surface = surfaceProblem(params.surface);
+        if (surface) return { refused: surface };
+        const workspace = env.CMUX_WORKSPACE_ID?.trim();
+        if (!workspace) {
+            return { refused: "CMUX_WORKSPACE_ID is not set; restart the session inside a cmux pane and call again" };
+        }
+        return { argv: ["send-key", "--workspace", workspace, "--surface", params.surface as string, "--", params.key as string] };
+    }
+    if (verb === "close") {
+        const surface = surfaceProblem(params.surface);
+        if (surface) return { refused: surface };
+        const workspace = env.CMUX_WORKSPACE_ID?.trim();
+        if (!workspace) {
+            return { refused: "CMUX_WORKSPACE_ID is not set; restart the session inside a cmux pane and call again" };
+        }
+        const argv = ["close-surface", "--workspace", workspace, "--surface", params.surface as string];
+        if (params.force === true) argv.push("--force");
+        return { argv };
+    }
+    if (verb === "send") {
+        const surface = surfaceProblem(params.surface);
+        if (surface) return { refused: surface };
+        const workspace = env.CMUX_WORKSPACE_ID?.trim();
+        if (!workspace) {
+            return { refused: "CMUX_WORKSPACE_ID is not set; restart the session inside a cmux pane and call again" };
+        }
+        return { argv: ["send", "--workspace", workspace, "--surface", params.surface as string, "--", params.text as string] };
+    }
+    if (verb === "signal") {
+        const token = tokenProblem(params.token);
+        if (token) return { refused: token };
+        return { argv: ["wait-for", "-S", params.token as string] };
+    }
+    if (verb === "pane") {
+        const workspace = env.CMUX_WORKSPACE_ID?.trim();
+        if (!workspace) {
+            return { refused: "CMUX_WORKSPACE_ID is not set; restart the session inside a cmux pane and call again" };
+        }
+        const direction = params.direction === "down" ? "down" : "right";
+        return {
+            argv: [
+                "new-pane",
+                "--workspace",
+                workspace,
+                "--type",
+                "terminal",
+                "--direction",
+                direction,
+                "--focus",
+                "false",
+                "--command",
+                params.command as string,
+            ],
+        };
+    }
+    if (verb === "boot") {
+        // The boot verb composes send and send-key itself; there is no single argv to build here.
+        return { refused: "boot is a composite verb; the extension layer types the built line" };
+    }
+    if (verb === "wait") {
+        // The wait verb loops wait-for and read-screen; there is no single argv to build here.
+        return { refused: "wait is a composite verb; the extension layer runs the polling loop" };
+    }
+    return { refused: `unknown verb "${verb}"; the verb set is closed: ${VERB_NAMES.join(", ")}` };
+}

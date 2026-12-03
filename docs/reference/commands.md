@@ -211,6 +211,7 @@ Beyond Pi's built-ins (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`):
 | `git_worktree` | `sandbox-bash.ts` | Create/remove worktrees under `.worktrees/` on `handsoff/`/`hill-climb/` branches |
 | `sandbox_grant` | `sandbox-bash.ts` | Lead-only: widen this session's bash read (or one write checkout) reach, probed and re-checked per command |
 | `run_outside_sandbox` | `run-outside-sandbox.ts` | Run ONE command outside nono after a human dialog or a matching human-owned delegation file (`~/.config/pi/delegations/*.json`); fails closed, audits every call; cmux workers get no dialog |
+| `cmux_orchestrate` | `cmux-orchestrate.ts` | Drive cmux from the pi process with a closed verb set (`ping`, `tree`, `read-screen`, `split`, `boot`, `send`, `send-key`, `close`, `signal`, `wait`, `pane`); literal `surface:N` refs, caller workspace only; `pane` asks the human; a cmux worker may only `signal` and `ping`; bash cannot reach cmux (socket denied) |
 | `set_pane_title` | `cmux-status.ts` | Set a cmux pane title (no-op outside cmux) |
 | `personal_remember` | `hindsight-personal.ts` | Store one fact in the `personal` memory bank after a confirm dialog |
 | `ask_user_question` | `@juicesharp/rpiv-ask-user-question` | Structured questions with options |

@@ -5,8 +5,8 @@ Read this when your task starts with `You are a handsoff lead.` You own one pack
 ## Contract
 
 - Inputs, all read-only: `$RUN/brief.md`, `$RUN/packages/<package>/hc/matrix.json`, the verifier next to it, the time signal in your task.
-- Outputs: commits on your branch in your worktree, `$RUN/packages/<package>/lead-report.md`, the files listed under **Stages**. Then `cmux wait-for -S <package>-done`.
-- You may spawn cmux panes (workers, one reviewer) with `$cmux-orchestration`, split from your own surface, at most 5 at once. Your workers are cmux workers: their tasks start with `You are a cmux worker.` and they never spawn.
+- Outputs: commits on your branch in your worktree, `$RUN/packages/<package>/lead-report.md`, the files listed under **Stages**. Then call `cmux_orchestrate` with `verb: "signal"` and token `<package>-done`.
+- You may spawn cmux panes (workers, one reviewer) with `$cmux-orchestration` and the `cmux_orchestrate` tool (`split`, `boot`, `send`, `wait`), split from your own surface, at most 5 at once. Your tool calls work because the orchestrator booted you with `lead: true`; the workers you boot get none and may only `signal` and `ping`. Your workers are cmux workers: their tasks start with `You are a cmux worker.` and they never spawn.
 - Never start a subagent with `isolation: worktree`: its unsandboxed `git add -A` enters a nested repo a session planted.
 - You never: push, merge into any branch but your own, edit files outside your worktree and its hill-climb worktrees, edit the matrix or verifier, ask the orchestrator or operator anything.
 - Pace to the time signal. Correctness wins over the clock, but when the orchestrator steers "budget spent", finish the current round, run review and preflight on the best state, and signal.
@@ -87,7 +87,7 @@ ai_notes:
 - <entries for the plan or spec, format of that document>
 ```
 
-Close the reviewer's pane and any finished worker pane still open; failed ones stay and go under `open_panes`, and the orchestrator closes them after reading your report. Worktrees stay; the orchestrator asks the operator. Then print `LEAD_DONE package=<package> stop=<reason>` as your last chat line and run `cmux wait-for -S <package>-done`.
+Close the reviewer's pane and any finished worker pane still open; failed ones stay and go under `open_panes`, and the orchestrator closes them after reading your report. Worktrees stay; the orchestrator asks the operator. Then print `LEAD_DONE package=<package> stop=<reason>` as your last chat line and call `cmux_orchestrate {verb: "signal", token: "<package>-done"}`.
 
 ## Gotchas
 

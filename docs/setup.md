@@ -21,7 +21,7 @@ Commands marked *unverified* could not be checked from this machine (Homebrew re
 | `glab` (optional) | GitLab CLI, read-only from Pi through the `glab` guard (macOS). | `brew install glab` (*unverified*) | `glab --version` |
 | `graphify` CLI | Code-graph tool: the `graphify` skill, the first-search guard (once the repo graph exists), and `pisync` need it. | see below | `graphify --version` |
 | `jq` | The Hindsight start script and runtime cleanup read JSON with it (step 8). | `brew install jq` (*unverified*) | `jq --version` |
-| `cmux` (optional) | Pane workers and sidebar pills ([cmux-sidebar.md](reference/cmux-sidebar.md)). Needs macOS 14 or later. | `brew install --cask cmux` | `cmux --version` |
+| `cmux` (optional) | Pane workers (agents drive cmux through the `cmux_orchestrate` tool; the nono sandbox denies its socket to bash, so run `npm run pi:sync-global` and restart after updating) and sidebar pills ([cmux-sidebar.md](reference/cmux-sidebar.md)). Needs macOS 14 or later. | `brew install --cask cmux` | `cmux --version` |
 
 Install the graphify CLI with `uv` (the Python tool runner). The uv tool is named `graphifyy`; the command it installs is `graphify`:
 

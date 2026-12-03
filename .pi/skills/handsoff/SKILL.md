@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 One approval, then no questions. The operator defines once and applies once; everything between is the agent's job. The verifier and the run folder are the only witnesses, so every decision is recorded there.
 
-Companion skills: `$explore` and `$hill-climb` for the define phase, `$cmux-orchestration` for every pane verb, `$grill-me`, `$create-plan`, `$create-spec`, `$tdd`, `$code-review`, `$preflight-checklist` inside the lead loop.
+Companion skills: `$explore` and `$hill-climb` for the define phase, `$cmux-orchestration` for the `cmux_orchestrate` tool and every pane verb, `$grill-me`, `$create-plan`, `$create-spec`, `$tdd`, `$code-review`, `$preflight-checklist` inside the lead loop.
 
 ## Roles
 
@@ -33,8 +33,8 @@ Do these never, and do the alternative:
 
 - No `git push`, no merge into the working branch. Do: merge onto `handsoff/<task>` only.
 - No edits outside the worktrees and the run folder. Do: refuse the prompt, log it with `handsoff.py issue --run "$RUN" [--package <package>] --text "refused: <action>"`.
-- No run without cmux. Do: stop at the gate with `cmux required` when `cmux ping` fails.
-- No new cmux workspace. Do: split your own workspace; the cmux guard blocks every new workspace.
+- No run without cmux. Do: stop at the gate with `cmux required` when the tool's `ping` verb fails.
+- No new cmux workspace. Do: split your own workspace; the tool has no workspace verb.
 - No worktree removal before the operator approves, and no close of a failed lead's surface. Do: close each finished lead's surface once its report is read; ask once, in the report, for the rest.
 - No criterion without a measurement command. Do: stop at the gate with the finding.
 - No grill session marked `done`. Do: `overridden <date>: handsoff, answers delegated to agent`.
@@ -46,8 +46,10 @@ Each step ends on a check. Do not start the next step before it passes.
 
 ### 1. Preflight
 
+Call `cmux_orchestrate {verb: "ping"}` first: it must succeed (bash cannot reach cmux; the sandbox denies the socket).
+
 ```bash
-cmux ping && git -C <repo> status --porcelain          # cmux reachable; tree clean
+git -C <repo> status --porcelain                        # tree clean
 SKILL_DIR=<folder of this SKILL.md>                     # ~/.pi/agent/skills/handsoff when installed globally
 HO=$SKILL_DIR/scripts/handsoff.py
 HC=$SKILL_DIR/../hill-climb/scripts/hc.py
@@ -60,7 +62,7 @@ ls -d "$(dirname "$WT")"/*/ 2>/dev/null                 # leftovers of aborted r
 
 A dirty tree: commit or stash only files you own (repo rule 11); otherwise stop with the list. Non-repo artifact: the "repo" is the artifact folder, worktrees become `cp -R` copies under `WT=$RUN/wt`, the handback is `$RUN/merged/` instead of a branch; every other step is the same.
 
-Check: `cmux ping` succeeded, the tree is clean, `$RUN` and `$WT` do not exist yet.
+Check: the tool's `ping` succeeded, the tree is clean, `$RUN` and `$WT` do not exist yet.
 
 ### 2. Define
 
@@ -98,8 +100,8 @@ cp brief.md "$RUN/"; # matrices and verifiers already live in $RUN/packages/<pac
 Per package, in the order of the package table:
 
 1. Create the worktree with the `git_worktree` tool: `action: add`, `branch: handsoff/<task>--<package>`, `path: $WT/<package>`, `base: $BASE`. No such tool (another repo): run `git worktree add -b handsoff/<task>--<package> "$WT/<package>" "$BASE"` in bash; if it fails with `Operation not permitted`, stop and ask the operator. Use `--`, not `/`: git cannot hold the handback branch `handsoff/<task>` next to refs under `handsoff/<task>/`. Then register it: `python3 -I "$HO" package --run "$RUN" --name <package> --worktree "$WT/<package>" --branch handsoff/<task>--<package>`.
-2. Split your workspace per `$cmux-orchestration` → Boot the Team, in one bash call (variables do not survive the call): `WS="$CMUX_WORKSPACE_ID"; LAST=<anchor ref>; W=$(cmux new-split --workspace "$CMUX_WORKSPACE_ID" <right|down> --surface "${LAST:?}" --json | jq -r .surface_ref); echo "$W"`. The anchor is your own surface (`$CMUX_SURFACE_ID`) for the first lead and the previous lead's surface for each next one; the direction alternates `right`, `down`, `right`, … (staircase). Boot `cd $WT/<package> && CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL` in `$W` (lead: `$(~/.pi/agent/bin/model-role -- lead)`, fallbacks in order `$(~/.pi/agent/bin/model-role -- lead --fallback 1)`, `--fallback 2`, …). There is no boot flag for grants: a lead's extra read paths come only from the human's `~/.config/nono/pi-local.json`. Answer the project MCP prompts with the loop in `$cmux-orchestration` → Boot verification (`W` = the lead's ref) and log each with `python3 -I "$HO" issue --run "$RUN" [--package <package>] --text "boot: denied project MCP <name>"`. Verify the model line.
-3. Send the lead task from [references/templates.md](references/templates.md) → Lead task, then `confirm_dispatch <lead surface ref>`.
+2. Split your workspace per `$cmux-orchestration` → Boot the Team with the tool: `cmux_orchestrate {verb: "split", direction: "<right|down>", anchor: "<ref>"}` returns the new surface ref `W`. The anchor is your own surface for the first lead (`tree` marks the caller) and the previous lead's surface for each next one; the direction alternates `right`, `down`, `right`, … (staircase). Then `cmux_orchestrate {verb: "boot", surface: "<W>", agent: "pi", modelRole: "lead", lead: true, cwd: "<literal $WT>/<package>"}`. The tool types `cd $WT/<package> && CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL` (`$WORKER_MODEL` is the lead role's model id the tool resolved) and, because of `lead: true`, adds `CMUX_PI_LEAD=1` after the marker: that is what lets the lead spawn its own workers (a plain worker may only `signal` and `ping`). On a boot failure or a backend error, respawn on the role's fallbacks in order (`~/.pi/agent/bin/model-role -- lead --fallback 1` in bash prints the id, then `--fallback 2`, …; pass it as `model`). There is no boot flag for grants: a lead's extra read paths come only from the human's `~/.config/nono/pi-local.json`. Answer the project MCP prompts with the loop in `$cmux-orchestration` → Boot verification (target = the lead's surface) and log each with `python3 -I "$HO" issue --run "$RUN" [--package <package>] --text "boot: denied project MCP <name>"`. Verify the model line.
+3. Send the lead task from [references/templates.md](references/templates.md) → Lead task with `send` plus `send-key` `enter`, then confirm the dispatch (`$cmux-orchestration` → Confirm every dispatch: `read-screen` shows `Working…` within 15 seconds, else one more Enter).
 4. `python3 -I "$HO" package --run "$RUN" --name <package> --workspace "$CMUX_WORKSPACE_ID" --surface <lead surface ref> --state running --stage boot`.
 
 Leads run in parallel. More than two packages: boot two, then boot the next when one settles, so one machine does not run ten builds at once.
@@ -110,15 +112,15 @@ Check: `handsoff.py status` lists every booted package as `running`, and each le
 
 While leads run, your own commands never touch `.git/worktrees/` or a lead's checkout: a command already running keeps its sandbox rules, so it could swap a worktree a lead creates and point that worker's git at another config.
 
-Run `bash <cmux-orchestration skill dir>/scripts/wait-or-prompt.sh <package>-done <lead surface>` for every running lead, in the background, and act on its exit code without asking the operator:
+Call `cmux_orchestrate {verb: "wait", surface: "<lead surface>", token: "<package>-done"}` for every running lead (the tool waits in 15-second slices and reads the screen between them) and act on its status without asking the operator:
 
-| Exit | Meaning | Do |
+| Status | Meaning | Do |
 | --- | --- | --- |
-| 0 | lead signalled | read `$RUN/packages/<package>/lead-report.md`; `package --state done --stop <reason> --aggregate <x>`; close every pane the report lists under `open_panes`, then the lead: `cmux close-surface --workspace "$CMUX_WORKSPACE_ID" --surface <lead surface ref> --force` (`--force`: pi still runs in it; the lead gets no follow-up) |
-| 2 | permission prompt | inside the lead's worktree or `$RUN`: approve (`send-key enter`). Anything else: pick the prompt's No, `issue --run "$RUN" [--package <package>] --text "refused: <action>"`, steer the lead with "refused, continue without it" |
-| 3 | sandbox stop | `NEEDS_UNSANDBOXED`: never; log as refused. `NEEDS_HUMAN`, `NEEDS_DOMAIN` (old srt sessions) or `bash blocked`: the one allowed interruption; relay to the operator, wait, resume |
-| 4 | idle without signal | task still in the input box: press Enter. Pane dead or no progress after two idle reports: `package --respawn` and boot the lead again on the same worktree with "resume from your last AI-Note"; a second loss: `--state failed --stop lead_lost` |
-| 1 | timed out | same as idle |
+| `signalled` | lead signalled | read `$RUN/packages/<package>/lead-report.md`; `package --state done --stop <reason> --aggregate <x>`; close every pane the report lists under `open_panes`, then the lead: `close` with `force: true` on its surface (`force`: pi still runs in it; the lead gets no follow-up) |
+| `prompt` | permission prompt | inside the lead's worktree or `$RUN`: approve (`send-key` `enter`). Anything else: pick the prompt's No, `issue --run "$RUN" [--package <package>] --text "refused: <action>"`, steer the lead with "refused, continue without it" |
+| `sandbox-stop` | sandbox stop | `NEEDS_UNSANDBOXED`: never; log as refused. `NEEDS_HUMAN`, `NEEDS_DOMAIN` (old srt sessions) or `bash blocked`: the one allowed interruption; relay to the operator, wait, resume |
+| `idle` | idle without signal | task still in the input box: `send-key` `enter`. Pane dead or no progress after two idle reports: `package --respawn` and boot the lead again on the same worktree with "resume from your last AI-Note"; a second loss: `--state failed --stop lead_lost` |
+| `timeout` | timed out | same as idle |
 
 Every 30 seconds at most: `python3 -I "$HO" status --run "$RUN"`. When `over_budget` is true, steer every running lead with "budget spent: finish the current round, run review and preflight on the best state, signal", and accept their next signal as `--stop budget`.
 
@@ -160,19 +162,19 @@ Check: the report names `git merge handsoff/<task>` (or the `cp` command) as the
 
 ### 8. Teardown (after the operator's yes only)
 
-Run `npx tsx scripts/git-pointer-check.ts <main checkout>` first (when the repo has it) and quote every `bad` line to the operator. Then remove every worktree under `$WT` with the `git_worktree` tool (`action: remove`; no tool: `git worktree remove` in bash), deepest path first (leads nest worker worktrees in their own checkout; `git -C <repo> worktree list --porcelain | sed -n "s/^worktree //p" | grep "^$WT/" | awk '{print length($0) "\t" $0}' | sort -rn | cut -f2-` gives that order), then `rmdir "$WT"`, `cmux close-surface --workspace "$CMUX_WORKSPACE_ID" --surface <ref> --force` for every lead surface still open (failed or lost leads), `cmux tree --all` shows nothing of this run. Branches and `$RUN` stay.
+Run `npx tsx scripts/git-pointer-check.ts <main checkout>` first (when the repo has it) and quote every `bad` line to the operator. Then remove every worktree under `$WT` with the `git_worktree` tool (`action: remove`; no tool: `git worktree remove` in bash), deepest path first (leads nest worker worktrees in their own checkout; `git -C <repo> worktree list --porcelain | sed -n "s/^worktree //p" | grep "^$WT/" | awk '{print length($0) "\t" $0}' | sort -rn | cut -f2-` gives that order), then `rmdir "$WT"`, `close` with `force: true` for every lead surface still open (failed or lost leads), then `tree` shows nothing of this run. Branches and `$RUN` stay.
 
 ## Gotchas
 
 - **Do not** start a lead's task with `You are a cmux worker.` That line makes it read the subagent rules, which forbid spawning panes, so the lead can never dispatch workers. **Do** use the lead task in [references/templates.md](references/templates.md), which starts with `You are a handsoff lead.` and grants the spawn.
-- **Do not** create a workspace per lead. The cmux guard blocks every new workspace. **Do** split your own workspace (step 4.2).
+- **Do not** create a workspace per lead. The tool has no workspace verb. **Do** split your own workspace (step 4.2).
 - **Do not** name package branches `handsoff/<task>/<package>`. Git then cannot create the handback branch `handsoff/<task>` (`cannot lock ref`). **Do** use `handsoff/<task>--<package>`.
-- **Do not** run `close-surface` without `--surface`. It defaults to your own surface. **Do** pass the lead's ref and `--force`.
+- **Do not** close a surface you did not spawn, and never your own. **Do** pass the lead's literal ref and `force: true`.
 - **Do not** answer a lead's grill questions. **Do** make the lead self-answer; the gate approval is the delegation, and the summary records `overridden`.
 - **Do not** let a lead fix Medium or Low review findings. **Do** list them under accepted findings; only HIGH findings (and every security finding) get one fix round.
 - **Do not** read a lead's report from the screen. **Do** read `$RUN/packages/<package>/lead-report.md`; scrollback wraps and truncates.
 - **Do not** score a package from the lead's number. **Do** run its verifier yourself on the merged state; the lead already re-scored its workers, you re-score the lead.
-- **Do not** wait blind. **Do** keep every `wait-or-prompt.sh` call in 15-second slices; a lead on a prompt never signals.
+- **Do not** wait blind. **Do** use the tool's `wait` (15-second slices inside); a lead on a prompt never signals.
 - **Do not** create a worktree under `$TMPDIR`. A pane whose cwd is there loses the guards' temp exemptions, so every run-folder write, temp read, and armed-plan write prompts. **Do** use `$WT` in the git-excluded `.worktrees/`.
 - **Do not** compare merge scores taken with different packages. Worktrees in `.worktrees/` borrow the main checkout's `node_modules`. **Do** run `npm ci` in `$WT/merged` when the merge changed `package.json` or the lockfile.
 - **Do not** boot the leads before `handsoff.py init`. **Do** record the baseline SHA first; every branch and the merge start from it.
