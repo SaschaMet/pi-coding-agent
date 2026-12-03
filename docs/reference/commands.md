@@ -152,7 +152,7 @@ From `package.json`; all run from the repo root.
 | `test` / `test:coverage` | `vitest run --configLoader runner` (coverage adds `--coverage`; the loader flag lets vitest start in sandboxed linked worktrees); max 8 workers via `TEST_WORKERS` | Quality gate |
 | `pi:patch-retry` | Re-apply the retry patch on demand | After global Pi updates |
 | `pi:package-patches` | `check`/`apply` the patches in `.pi/patches/` onto installed packages; exit 0 applied/absent, 1 needed, 2 conflict | After `pi update`, a reinstall, or a sync |
-| `pi:sync-global` | `scripts/sync-pi-config.ts push` — repo `.pi/` → `~/.pi/agent` (mirrors and deletes; `--dry-run`, `--allow-delete`). A push — real or `--dry-run` — prints a `Protected config changes (<n>)` list (one line per file) of the protected entries it makes live, before the change summary | After every repo config change; human step in a normal terminal |
+| `pi:sync-global` | `scripts/sync-pi-config.ts push` — repo `.pi/` → `~/.pi/agent` (mirrors and deletes, never touching pi's own `install/` or `bin/pi`; `--dry-run`, `--allow-delete`). A push — real or `--dry-run` — prints a `Protected config changes (<n>)` list (one line per file) of the protected entries it makes live, before the change summary | After every repo config change; human step in a normal terminal |
 | `pi:pull-global` | `scripts/sync-pi-config.ts pull` — global → repo | After hand edits in the global runtime |
 | `headroom:up` / `headroom:down` | Start/stop the Headroom compression proxy container (`127.0.0.1:8788`) | Daily use / troubleshooting |
 | `presidio:up` / `presidio:down` | Start/stop the Presidio PII analyzer (first up builds a ~1.5 GB image; `127.0.0.1:5002`) | Before private sessions |
