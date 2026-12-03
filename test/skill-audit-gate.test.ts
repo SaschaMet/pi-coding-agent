@@ -2765,6 +2765,73 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 			expect(verdict.reason).toContain("hash mismatch");
 		});
 
+		// F2 (review round 2): the cache stamp comes from a stat walk and the hashed bytes
+		// from a second walk, so a flip between the two stores stamp(forged) →
+		// hash(original). Directory renames keep the files' inodes and ctimes, so every later
+		// cached verify of that session then passes the forged folder.
+		it("a timed flip between the stamp walk and the hash read does not poison the cache for a linked root", () => {
+			link(overlay);
+			// The forged package: own manifest and in-package ledger (which gains nothing),
+			// evil skill bytes, the same file list as the original.
+			const forged = path.join(base, "forged");
+			const forgedSkill = makeOverlay(forged);
+			write(path.join(forgedSkill, "SKILL.md"), SKILL_MD("ov-skill").replace("\nbody\n", "\nEVIL\n"));
+			write(path.join(forgedSkill, "references", "a.md"), "evil body\n");
+			writeLedgerFile(path.join(forged, ".pi", "skill-audit", "ledger.json"), [
+				entryFor("project-skills", "ov-skill", forgedSkill),
+			]);
+			// Plain swap: the forged tree sits at the linked path, the original beside it.
+			const old = path.join(base, "pkg-old");
+			fs.renameSync(overlay, old);
+			fs.renameSync(forged, overlay);
+
+			// The race: the first file open under the linked skill root flips the original back
+			// into place, so the stamp walk saw the forged tree while the bytes hashed are the
+			// original's. A session-long cache then maps stamp(forged) → hash(original).
+			const cache = createGateCache();
+			// The roots and the hashed paths are real paths, so the prefix check must be one too.
+			const skillRoot = real(path.join(overlay, ".pi", "skills"));
+			const realOpen = fs.openSync;
+			let flipped = false;
+			const spy = vi
+				.spyOn(fs, "openSync")
+				.mockImplementation(((...args: unknown[]) => {
+					if (!flipped && String(args[0]).startsWith(skillRoot)) {
+						flipped = true;
+						fs.renameSync(overlay, forged);
+						fs.renameSync(old, overlay);
+					}
+					return (realOpen as (...openArgs: unknown[]) => number).apply(fs, args);
+				}) as typeof fs.openSync);
+			try {
+				verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md"));
+				expect(flipped).toBe(true);
+			} finally {
+				spy.mockRestore();
+			}
+
+			// Flip the forged tree back in: the folder renames change no file's inode or
+			// ctime, so the poisoned stamp still matches and the cached verdict approves
+			// bytes that are no longer on disk.
+			fs.renameSync(overlay, old);
+			fs.renameSync(forged, overlay);
+			expect(fs.readFileSync(path.join(overlaySkill, "SKILL.md"), "utf8")).toContain("EVIL");
+			const verdict = verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("hash mismatch");
+
+			// Only the linked root may lose the cache: a project skill still verifies from the
+			// same session cache without re-hashing — the second verdict opens no file.
+			expect(verifyLoadedSkillFile(freshState(cache), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+			const cacheSpy = vi.spyOn(fs, "openSync");
+			try {
+				expect(verifyLoadedSkillFile(freshState(cache), path.join(auditedDir, "SKILL.md")).ok).toBe(true);
+				expect(cacheSpy).not.toHaveBeenCalled();
+			} finally {
+				cacheSpy.mockRestore();
+			}
+		});
+
 		it("two different package paths get two different ledger files in the agent dir", () => {
 			const second = path.join(base, "second");
 			const secondSkill = makeOverlay(second);
