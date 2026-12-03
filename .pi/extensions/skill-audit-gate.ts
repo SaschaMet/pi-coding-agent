@@ -37,7 +37,7 @@ const SKILL_AUDIT_GATE_REGISTERED = Symbol.for("pi.extensions.skill-audit-gate.r
 const FILE_TOOLS = new Set(["read", "grep", "find", "ls", "write", "edit"]);
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const WRITE_TOOLS = new Set(["write", "edit"]);
-const SHELL_TOOLS = new Set(["bash", "powershell"]);
+const SHELL_TOOLS = new Set(["bash", "powershell", "run_outside_sandbox"]);
 // pi-subagents' own tool names (dist/agent-runner.js SUBAGENT_TOOL_NAMES): the Agent tool
 // and workflow scripts spawn through these two, so one check covers both. A human-typed
 // @mention does not (pi-subagents dispatches it directly, outside any tool call) — that

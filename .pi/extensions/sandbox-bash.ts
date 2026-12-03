@@ -54,6 +54,7 @@ import {
 	gitGuardSummary,
 	tmpDotenvDir,
 	auditSeatbeltRules,
+	seatbeltRuleLimitProblem,
 	startFolderAccess,
 	versionAtLeast,
 	type WorkdirAccess,
@@ -505,7 +506,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		label: "git worktree (trusted)",
 		executionMode: "sequential",
 		description:
-			"Create or remove a git worktree under a checkout's .worktrees/ folder on a handsoff/ or hill-climb/ branch. Use it because bash cannot write git pointer files in the sandbox.",
+			"Create or remove a git worktree under a checkout's .worktrees/ folder on a handsoff/ or hill-climb/ branch. Use it because bash cannot write git pointer files in the sandbox. add links node_modules and .pi/npm from the main checkout so typecheck and tests run there; remove unlinks those links first and links them again when git refuses the remove.",
 		parameters: Type.Object(
 			{
 				action: Type.Union([Type.Literal("add"), Type.Literal("remove")]),
@@ -521,10 +522,19 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			if (!realGit) throw new Error("git_worktree: git not found on PATH outside writable folders");
 			const result = runGitWorktree(params, { cwd: ctx.cwd, realGit });
 			if (result.refused) throw new Error(`git_worktree refused:\n${result.refused.join("\n")}`);
-			if (!result.ok) throw new Error(`git exited ${result.exitCode}\n${result.stderr}`);
+			if (!result.ok) {
+				// A refused remove puts the links back; without these lines the agent reads the worktree as broken.
+				const relinked = (result.relinked ?? []).join("\n");
+				throw new Error(`git exited ${result.exitCode}\n${result.stderr}${relinked ? `\nThe shared folder links after git's refusal:\n${relinked}\n` : ""}`);
+			}
+			const notes = [
+				...(result.linked ?? []).map((p) => `linked ${p}`),
+				...(result.skippedLinks ?? []).map((p) => `skipped link ${p}`),
+				...(result.unlinked ?? []).map((p) => `unlinked ${p}`),
+			];
 			return {
-				content: [{ type: "text", text: `exit 0\n${result.stdout}${result.stderr}` }],
-				details: { exitCode: result.exitCode, gitArgs: result.gitArgs },
+				content: [{ type: "text", text: `exit 0\n${result.stdout}${result.stderr}${notes.length ? `\n${notes.join("\n")}\n` : ""}` }],
+				details: { exitCode: result.exitCode, gitArgs: result.gitArgs, linked: result.linked, unlinked: result.unlinked, relinked: result.relinked, skippedLinks: result.skippedLinks },
 			};
 		},
 	});
@@ -650,6 +660,12 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			const rules = auditSeatbeltRules(canonicalPath(ctx.cwd), canonicalPath(getAgentDir()));
 			if (rules) auditRules = rules;
 			else warnings.push(`skill-audit seatbelt rules skipped: ${ctx.cwd} or the agent dir holds a quote or line break; the gate's token rule still guards the trust store`);
+		}
+
+		// A rule over Seatbelt's string limit would fail inside nono with "Error reading string"; say why, here.
+		if (process.platform === "darwin") {
+			const limit = seatbeltRuleLimitProblem([...gitRules, ...auditRules], { label: "start folder", path: canonicalPath(ctx.cwd) });
+			if (limit) return blocked(limit);
 		}
 
 		// Per-owner gh accounts from the human's write-allowlist file: gh may read them, session bash may not.

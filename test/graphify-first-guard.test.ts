@@ -13,7 +13,7 @@ import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
 /** Byte-exact contract: the block reason is static text and redirects to `graphify query`. */
 const BLOCK_REASON =
-    '[GRAPHIFY-FIRST] graphify-out/graph.json exists. SYSTEM.md step 1: run `graphify query "<question>"` as the first research action of the session, then re-run this search if you still need it. To search without the graph, append `# no-graphify` to the command (bash) and declare the skip in your reply.';
+    '[GRAPHIFY-FIRST] graphify-out/graph.json exists. SYSTEM.md step 1: run `graphify query "<question>"` as the first research action of the session, then re-run this search if you still need it. Defaults (BFS depth 2, ~2000-token budget) can return noisy start nodes: for a how-does-X-work question prefer `graphify explain "<symbol>"` or a query that names the symbol. To search without the graph, append `# no-graphify` to the command (bash) and declare the skip in your reply.';
 
 let tmpDir: string;
 
@@ -69,6 +69,14 @@ describe("graphify-first-guard: wiring (cases a-k)", () => {
         const verdict = await bash("grep -rn x src/");
         expect(verdict?.block).toBe(true);
         expect(verdict?.reason).toBe(BLOCK_REASON);
+    });
+
+    it("names the explain route and the traversal default in its block reason", async () => {
+        withGraph();
+        const { bash } = setup();
+        const verdict = await bash("grep -rn x src/");
+        expect(verdict?.reason).toContain('graphify explain "<symbol>"');
+        expect(verdict?.reason).toContain("~2000-token budget");
     });
 
     it("(b) lifts the guard after one real graphify query", async () => {

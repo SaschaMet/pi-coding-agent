@@ -167,7 +167,8 @@ Run from the repo root unless noted. Sync and container scripts are also reachab
 | `scripts/sync-pi-config.ts` | The bidirectional `.pi/` sync (push/pull) — see [sync-pi-config.md](../../scripts/sync-pi-config.md) | Via `npm run pi:sync-global` / `pi:pull-global`, in a normal terminal |
 | `scripts/patch-retry.ts` | Retry-backoff patch, idempotent | Via `postinstall` / `pi:patch-retry` |
 | `scripts/pi-package-patches.ts` | Package-patch check/apply CLI | Via `pi:package-patches` |
-| `scripts/smoke.ts` | Extension/resource discovery smoke check | Via `npm run smoke` |
+| `scripts/smoke.ts` | Extension/resource discovery smoke check; `--expect-drift` turns extension-copy drift into a warning | Via `npm run smoke [-- --expect-drift]` |
+| `scripts/gate.ts` | Runs typecheck, test and smoke, all of them regardless of earlier failures; prints each exit code | Via `npm run gate [-- --expect-drift]` |
 | `scripts/headroom-up.sh` | Ensure the Headroom proxy runs; `--quiet` for pre-hooks | Via npm scripts; health: `curl -fsS http://127.0.0.1:8788/health` |
 | `scripts/headroom-log-rotate.sh` | Rotate the proxy log inside the container | Automatic (weekly cron) |
 | `scripts/presidio-up.sh` | Ensure the Presidio analyzer runs (build if needed, wait for `/health`) | Via `presidio:up` / `agent:private` |

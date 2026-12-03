@@ -75,6 +75,7 @@ These are intended. Do not work around them. Full rules, decision order, and how
 | `npm run dev` | Same, with file watch (pre-hooks run too). |
 | `npm run agent:private` | Start Headroom and Presidio, then the bootstrap with `--private` (PII redaction on). |
 | `npm run smoke` | Extension and resource discovery check. |
+| `npm run gate` | Quality gate in one run: typecheck, test, smoke — all run, each exit code printed, non-zero if any failed. `-- --expect-drift` forwards to smoke. |
 | `npm run typecheck` / `npm test` / `npm run test:coverage` | Quality gate: `tsc --noEmit`, vitest, coverage. |
 | `npm run pi:sync-global` / `pi:pull-global` | Push this repo's `.pi/` to `~/.pi/agent`, or pull it back. Both mirror and delete. |
 | `npm run headroom:up/down` | Start or stop the Headroom container. |

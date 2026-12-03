@@ -45,3 +45,47 @@ export function protectedConfigEntry(resolved: string, agentDir: string): string
 	}
 	return undefined;
 }
+
+/**
+ * Case-insensitive containment, the same normalization `protectedConfigEntry` applies
+ * (split on `/`, empty segments dropped, lowercased): `target` is within `root` when
+ * its first `root.length` segments equal `root`'s. macOS disks ignore case, so a
+ * different spelling is the same file.
+ */
+export function within(target: string, root: string): boolean {
+	const targetSegments = target
+		.split("/")
+		.filter((s) => s !== "")
+		.map((s) => s.toLowerCase());
+	const rootSegments = root
+		.split("/")
+		.filter((s) => s !== "")
+		.map((s) => s.toLowerCase());
+	return (
+		targetSegments.length >= rootSegments.length &&
+		rootSegments.every((segment, i) => targetSegments[i] === segment)
+	);
+}
+
+/**
+ * The wrapper config-write-guard uses. The agent dir counts even under a temp root
+ * (tests and unusual machines keep it there), which is why it is checked first —
+ * before the temp exemption could skip it. A `.pi` shape under a system temp root is
+ * not live config unless it sits under the session's own real cwd: a scratch repo
+ * rooted there keeps today's rule, and staged copies elsewhere in temp stop matching
+ * by shape. Sandboxed bash can already write every `.pi` shape under temp (the
+ * Seatbelt deny anchors on the session cwd only), so the exemption removes no real
+ * protection. Pure: the caller resolves paths and passes the temp roots.
+ */
+export function protectedConfigEntryForSession(
+	resolved: string,
+	agentDir: string,
+	sessionRealCwd: string,
+	tempRoots: readonly string[],
+): string | undefined {
+	if (within(resolved, agentDir)) return protectedConfigEntry(resolved, agentDir);
+	if (tempRoots.some((root) => within(resolved, root)) && !within(resolved, sessionRealCwd)) {
+		return undefined;
+	}
+	return protectedConfigEntry(resolved, agentDir);
+}

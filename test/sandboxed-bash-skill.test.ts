@@ -76,6 +76,25 @@ describe("sandboxed-bash skill", () => {
         expect(text).toContain("ssh-add --apple-use-keychain <key>");
     });
 
+    // Known sandbox noise: the skill names each line up front, so an agent does not chase it (2026-12-02 retro).
+    it("documents the 2026-12-02 sandbox papercuts: push -u noise, gh body-file, hook skip, cmux cache", () => {
+        const { text } = readSkill();
+        expect(text).toContain("could not write config file .git/config");
+        expect(text).toContain("the push itself succeeded");
+        expect(text).toContain("--body-file - <<'EOF'");
+        expect(text).toContain("GRAPHIFY_SKIP_HOOK=1");
+        expect(text).toContain("~/Library/Caches/cmux");
+    });
+
+    // The reference's Write row and hook-dispatcher paragraph carry the same two profile facts as the skill.
+    it("pins the cmux cache grant and the hook skip in the gates-and-guards reference", () => {
+        const guards = fs.readFileSync(path.join(process.cwd(), "docs", "reference", "gates-and-guards.md"), "utf-8");
+        const writeRow = guards.split("\n").find((line) => line.startsWith("| Write |"));
+        const dispatcher = guards.split("\n").find((line) => line.startsWith("The git dispatcher hands each hook"));
+        expect(writeRow).toContain("~/Library/Caches/cmux");
+        expect(dispatcher).toContain("GRAPHIFY_SKIP_HOOK=1");
+    });
+
     it("names the temp folders and the one shared read rule", () => {
         const { text } = readSkill();
         expect(text).toContain("/tmp");
@@ -163,6 +182,30 @@ describe("sandboxed-bash skill", () => {
             expect(extensions).toContain("sandbox_grant");
             expect(extensions).toMatch(/no owner prompt/);
             expect(extensions).toContain("60 minutes");
+        });
+
+        it("reference documents run_outside_sandbox: schema, fail-closed rules, audit, store veto, narrow prefixes", () => {
+            const guards = read("docs", "reference", "gates-and-guards.md");
+            expect(guards).toContain("run-outside-sandbox.ts");
+            expect(guards).toContain("PI_DELEGATIONS_DIR");
+            expect(guards).toContain("PI_RUN_OUTSIDE_AUDIT");
+            expect(guards).toContain("commandPrefixes");
+            expect(guards).toContain("exactCommands");
+            expect(guards).toContain("cwdRoots");
+            expect(guards).toContain("editPaths");
+            expect(guards).toContain('"subagents": true');
+            expect(guards).toContain("chmod 600");
+            expect(guards).toContain("Allow once");
+            expect(guards).toContain("NEEDS_HUMAN");
+            expect(guards).toContain("run-outside-sandbox.jsonl");
+            expect(guards).toContain("human-owned");
+            expect(guards).toContain("Keep prefixes narrow");
+            expect(guards).toContain("process group");
+            expect(guards).toContain("deny_vars");
+            expect(read("AGENTS.md")).toContain("run_outside_sandbox");
+            const extensions = read(".pi", "extensions", "AGENTS.md");
+            expect(extensions).toContain("run-outside-sandbox.ts");
+            expect(extensions).toContain("protectedConfigEntryForSession");
         });
     });
 

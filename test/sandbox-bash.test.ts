@@ -47,7 +47,10 @@ import {
 	ghConfigDirs,
 	ghConfigRenameRisks,
 	identityAgentsFromSshG,
+	SEATBELT_SAFE_PATH_CHARS,
+	SEATBELT_STRING_MAX,
 } from "../.pi/extensions/lib/sandbox-bash.ts";
+import { PROTECTED_CONFIG_ENTRIES } from "../.pi/extensions/lib/protected-config.ts";
 import { parseAllowlist } from "../.pi/security/git-write-allowlist.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
@@ -2265,6 +2268,25 @@ describe("sandbox_grant", () => {
 			expect(s.profile().filesystem.allow.filter((p: string) => p === checkout)).toHaveLength(1);
 		});
 
+		it("a refused grant leaves the session active", async () => {
+			// A write grant near Seatbelt's rule limit is refused by the profile backstop; the running sandbox stays as it was.
+			const base = path.join(fakeHome, "Projects");
+			const dir = path.join(base, "a".repeat(270 - base.length - 1));
+			fs.mkdirSync(dir, { recursive: true });
+			// A write grant names a folder inside a git checkout, so the long folder gets one.
+			fs.mkdirSync(path.join(dir, ".git"));
+			const long = fs.realpathSync(dir);
+			expect(long.length).toBe(270);
+			const s = await lead({ flags: { "no-sandbox-runner": true } });
+			const before = fs.readFileSync(s.profileFiles()[0], "utf8");
+			await expect(s.grant({ path: long, access: "write", reason: "tests write here" })).rejects.toThrow(
+				/refused: nono probe could not run \(a Seatbelt rule is \d+ chars; macOS accepts at most 1023\./,
+			);
+			expect(fs.readFileSync(s.profileFiles()[0], "utf8")).toBe(before);
+			expect(s.lastStatus()).toBe("sandbox: nono");
+			expect(s.text(await s.run("echo ok"))).toContain("ok");
+		});
+
 		it("AC8: a worker session gets NEEDS_LEAD for write too", async () => {
 			const s = await lead();
 			process.env.WB_WORKER = "1";
@@ -3223,4 +3245,112 @@ describe("bash through the persistent sandbox runner", () => {
 			else process.env.GIT_CONFIG_COUNT = savedGitCount;
 		});
 	}, 15_000);
+});
+
+describe("Seatbelt string limit (macOS)", () => {
+	const AGENT_DIR = "/Users/me/.pi/agent";
+	// A letters-only path of exactly n chars on disk, under the test's scratch folder: every component stays under
+	// macOS's 255-char name limit, so 4 regex chars per letter is the worst case the limit check must survive.
+	function cwdOfLength(n: number): string {
+		let dir = fs.mkdtempSync(path.join(scratch, "len-"));
+		while (dir.length < n) {
+			dir = path.join(dir, "a".repeat(Math.min(n - dir.length - 1, 200)));
+			fs.mkdirSync(dir);
+		}
+		expect(dir.length).toBe(n);
+		return dir;
+	}
+	const allLetterPath = (n: number): string => {
+		const parts: string[] = [];
+		for (let left = n - 1; left > 0; left -= 201) parts.push("a".repeat(Math.min(left, 200)));
+		return `/${parts.join("/")}`;
+	};
+	const regexOf = (rule: string): RegExp => new RegExp(rule.match(/regex #"(.*)"\)\)$/)![1]!);
+	const longest = (rules: readonly string[]): number => Math.max(...rules.map((r) => regexOf(r).source.length));
+
+	it("renders every rule within 1023 chars for a 200-char all-letter cwd", () => {
+		const rules = auditSeatbeltRules(allLetterPath(200), AGENT_DIR) as string[];
+		expect(longest(rules)).toBeLessThanOrEqual(SEATBELT_STRING_MAX);
+	});
+
+	it("renders every rule within 1023 chars for a 230-char all-letter cwd", () => {
+		const rules = auditSeatbeltRules(allLetterPath(SEATBELT_SAFE_PATH_CHARS), AGENT_DIR) as string[];
+		expect(longest(rules)).toBeLessThanOrEqual(SEATBELT_STRING_MAX);
+	});
+
+	it("denies exactly what the single-alternation rule denied", () => {
+		const cwd = "/Users/me/Projects/a.b+c";
+		const rules = auditSeatbeltRules(cwd, AGENT_DIR) as string[];
+		const regexEscape = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const entries = PROTECTED_CONFIG_ENTRIES.map((e) => anyCase(e).replace(/\./g, "\\."));
+		const single = new RegExp(`^${anyCase(regexEscape(cwd))}/(.*/)?\\.[pP][iI]/(${entries.join("|")})(/.*)?$`);
+		const perOp = (op: string) => rules.filter((r) => r.startsWith(`(deny ${op} `)).map(regexOf);
+		const spellings = (entry: string) => [
+			entry,
+			entry.toUpperCase(),
+			entry.toLowerCase(),
+			entry.replace(/[A-Za-z]/g, (c: string, i: number) => (i % 2 ? c.toUpperCase() : c.toLowerCase())),
+		];
+		let compared = 0;
+		for (const entry of PROTECTED_CONFIG_ENTRIES) {
+			for (const spelled of spellings(entry)) {
+				for (const dotPi of [".pi", ".PI", ".Pi"]) {
+					for (const p of [`${cwd}/${dotPi}/${spelled}`, `${cwd}/${dotPi}/${spelled}/x`, `${cwd}/a/b/${dotPi}/${spelled}`, `${cwd}/a/b/${dotPi}/${spelled}/x/y`]) {
+						for (const op of ["file-write*", "file-link"]) {
+							expect(perOp(op).some((re) => re.test(p)), `${op} ${p}`).toBe(single.test(p));
+							compared++;
+						}
+					}
+				}
+			}
+		}
+		for (const p of [`${cwd}/.pi/settings.json.bak`, `${cwd}/.pi/extensions-notes.md`, `${cwd}/docs/x.md`]) {
+			for (const op of ["file-write*", "file-link"]) expect(perOp(op).some((re) => re.test(p)), `${op} ${p}`).toBe(false);
+		}
+		expect(compared).toBeGreaterThan(100);
+	});
+
+	it("start blocks a 260-char start folder with the length, the limit and the fix", async () => {
+		installFakeNono();
+		const s = setup({ cwd: cwdOfLength(260) });
+		await withPlatform("darwin", () => s.start());
+		await expect(s.run("echo hi")).rejects.toThrow(
+			/Seatbelt rule is \d+ chars; macOS accepts at most 1023\. The start folder .* is 260 chars\. .*230 chars always fit\..*\.worktrees\/<short-name>/,
+		);
+		expect(s.lastStatus()).toBe("bash blocked: nono unavailable");
+		expect(await s.sandboxReport()).toMatch(/is 260 chars/);
+		const calls = s.fake.exec.mock.calls as Array<[string, string[]]>;
+		expect(calls.filter(([cmd, args]) => /(^|\/)nono$/.test(cmd) || args.some((a) => a.includes("--profile")))).toEqual([]);
+	});
+
+	it("a 200-char start folder goes active with the per-entry rules", async () => {
+		installFakeNono();
+		const s = setup({ cwd: cwdOfLength(200), flags: { "no-sandbox-runner": true } });
+		await withPlatform("darwin", () => s.start());
+		expect(s.text(await s.run("echo ok"))).toContain("ok");
+		expect(s.lastStatus()).toMatch(/^sandbox: nono/);
+		const rules: string[] = s.profile().unsafe_macos_seatbelt_rules;
+		for (const entry of PROTECTED_CONFIG_ENTRIES) {
+			const tail = `${anyCase(entry).replace(/\./g, "\\.")}(/.*)?$"))`;
+			expect(rules.filter((r) => r.startsWith("(deny file-write* ") && r.endsWith(tail)), entry).toHaveLength(1);
+			expect(rules.filter((r) => r.startsWith("(deny file-link ") && r.endsWith(tail)), entry).toHaveLength(1);
+		}
+	});
+
+	it("buildSessionProfile throws the limit message on darwin and not on linux", () => {
+		// A write grant names a folder that exists, so the path starts at the real temp folder; 270 chars keeps its
+		// rule over the limit whatever random characters the temp folder's name holds.
+		const grant = cwdOfLength(270);
+		const base = { workdir: { access: "readwrite" }, filesystem: { allow: [] }, unsafe_macos_seatbelt_rules: [] };
+		const input = {
+			access: "readwrite" as const,
+			platform: "darwin" as NodeJS.Platform,
+			sockets: [],
+			extraAllow: [],
+			gitRules: [],
+			leadGrants: [{ path: grant, reason: "test", access: "write" as const }],
+		};
+		expect(() => buildSessionProfile(base, input)).toThrow(/Seatbelt rule is \d+ chars; macOS accepts at most 1023\./);
+		expect(() => buildSessionProfile(base, { ...input, platform: "linux" })).not.toThrow();
+	});
 });

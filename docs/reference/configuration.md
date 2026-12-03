@@ -103,7 +103,7 @@ The `notices` object needs Pi's newer settings schema (verified against the inst
 - **Who writes it**: you, in the repo. Edit here, then `npm run pi:sync-global`.
 - **Purpose**: which model and thinking level each agent role uses, with ordered fallbacks. `model-roles-guard.ts` blocks `Agent` calls whose model is not in this file, so it is the allowlist for delegated models.
 - **Keys**: `roles` → one entry per role: `model` (string), `thinking` (`minimal|low|medium|high|xhigh|max`), optional `fallback` (array of `{model, thinking}` in order). Required roles: `lead`, `review`, `implementation`, `research`, `copywriter`; `orchestrator` is optional. `copywriter` may be a bare array instead of an object — then it is read as its own fallback chain (first entry is the primary).
-- **Example**: this repo's file maps `implementation` to `zai/glm-5.3` medium with fallbacks `claude-bridge/claude-sonnet-5-5`, then `iqRouter/grunt`.
+- **Example**: this repo's file maps `implementation` to `zai/glm-5.3` high (pi offers only low, high and max for this model and clamps a `medium` to `high`, so the file names the level that runs) with fallbacks `claude-bridge/claude-sonnet-5-5`, then `iqRouter/grunt`.
 - **What breaks**: a broken JSON file or a bad option fails closed — `model-role` exits 1; an unknown role name also fails closed with exit 2. Either way the guard blocks non-listed models.
 
 **The `model-role` CLI** (`~/.pi/agent/bin/model-role`, synced from `.pi/bin/`):
@@ -208,7 +208,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Synced**: n/a (repo-level file, not part of `.pi/`).
 - **Who writes it**: you, per repository.
 - **Keys**: `useMemory`. **Only the exact boolean `true` opts in.** Off is: `"true"` as a string, any other value, invalid JSON, a missing file, a symlink, a file over 4 KB, a repo path containing a comma, or no git repo.
-- **Purpose**: switches this repo's Hindsight memory bank on. The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS`, `HINDSIGHT_BANK_ID`, and (when unset) `HINDSIGHT_API_URL` (`http://127.0.0.1:8888`) and `HINDSIGHT_SERVER_MODE` (`self-hosted`). Bank id: `coding-agent::<main-checkout-folder>-<first 8 hex of the SHA-256 of its absolute path>`; linked worktrees share the main checkout's bank.
+- **Purpose**: switches this repo's Hindsight memory bank on. The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS`, `HINDSIGHT_BANK_ID`, and (when unset) `HINDSIGHT_API_URL` (`http://127.0.0.1:8888`), `HINDSIGHT_SERVER_MODE` (`self-hosted`) and `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` (`10`; a human-set value wins). Bank id: `coding-agent::<main-checkout-folder>-<first 8 hex of the SHA-256 of its absolute path>`; linked worktrees share the main checkout's bank.
 - **Clone warning**: a cloned repo can carry this file and switch memory on for itself — its text then goes to its own bank on your machine. Check `piSettings.json` in repos you clone. Full behavior: [hindsight.md](hindsight.md).
 
 ### `~/.hindsight/coding-agent.json` — Hindsight server config
@@ -348,7 +348,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 | `~/.config/gh` | gh CLI config with its token — denied to the sandbox |
 | `~/.config/glab-cli` | glab CLI config with its token — readable only inside the glab command sandbox (macOS) |
 | `~/.claude/.credentials.json` | Claude Code login — denied to the sandbox |
-| `.cmux/cmux.json` | cmux workspace command presets (untracked; e.g. a "pi Team" preset that boots workers with `npm run agent -- --new-session --model zai/glm-5.3:medium`) |
+| `.cmux/cmux.json` | cmux workspace command presets (untracked; e.g. a "pi Team" preset that boots workers with `npm run agent -- --new-session --model zai/glm-5.3:high`) |
 | `graphify-out/graph.json` | The repo code graph; its presence arms the graphify-first guard (created by the `graphify` CLI) |
 | `.pi/scratch/`, `.pi/logs/`, `.claude/` | Scratch, logs, local Claude settings (gitignored) |
 | `.env` and `.env.*` | Real env files: unreadable in the sandbox (macOS seatbelt); on Linux move them under `~/.secrets/env/<project>/` via `scripts/server-env-relocate.sh`. `.example/.sample/.template/.dist/.defaults/.vault` variants are allowed |
@@ -380,8 +380,12 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `HINDSIGHT_BANK_ID` | set by `hindsight-repo.ts` | The per-repo bank id | `coding-agent::<folder>-<8 hex>` |
 | `HINDSIGHT_API_URL` | set by `hindsight-repo.ts` | Memory server URL | `http://127.0.0.1:8888` |
 | `HINDSIGHT_SERVER_MODE` | set by `hindsight-repo.ts` | Server mode | `self-hosted` |
+| `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` | set by `hindsight-repo.ts` | Turns between page roster refreshes; a human-set value wins | `10` |
 | `PI_GUARD_STDIO_MOVED` | set by `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`; read by the security CLIs | Tells the checker its stdio moved to fd 3-5 | unset |
 | `PI_GUARD_CWD` | set by `bin/gh-guard`, `bin/ssh-guard`; read by `gh-guard-cli.ts` | Hands the caller's cwd to the checker (it starts in `/`) | unset |
+| `SMOKE_EXPECT_DRIFT` | read by `scripts/smoke.ts` (`npm run smoke -- --expect-drift`) | `1` downgrades extension-copy drift to a warning; see [gates-and-guards.md](gates-and-guards.md) | unset |
+| `PI_DELEGATIONS_DIR` | read by `run-outside-sandbox.ts` | Test-only override of the delegation folder (`~/.config/pi/delegations`); never widens anything; see [gates-and-guards.md](gates-and-guards.md) | unset |
+| `PI_RUN_OUTSIDE_AUDIT` | read by `run-outside-sandbox.ts` | Test-only override of the audit file path (`~/.config/pi/audit/run-outside-sandbox.jsonl`); see [gates-and-guards.md](gates-and-guards.md) | unset |
 | `TMPDIR` | `lib/graphify-first.ts`, tool guards, write boundary | Temp-dir detection for allowed scratch writes | system temp |
 | `HOME` | `lib/extension-helpers.ts`, bin shims | Path resolution | — |
 | `PATH` | `sandbox-bash.ts` (git/nono discovery) | Binary discovery | — |

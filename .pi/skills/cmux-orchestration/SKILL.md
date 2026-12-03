@@ -29,6 +29,8 @@ cmux close-surface --surface surface:3      # stop / tear down one agent
 
 `send` with a trailing `\n` acts as Enter. Interrupt a running agent with `cmux send-key --workspace "${WS:?}" --surface <ref> ctrl+c`. Use `close-surface` only as **Fail-Safe Teardown** allows. Workers live in the caller's workspace, so never close a workspace: that closes the user's own pane.
 
+**Escape guard.** cmux is outside the sandbox, so a guard checks what cmux would run. Boot lines (`CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model …`, `claude --permission-mode auto …`, `codex`, `gemini`) pass with no dialog; prose tasks go to agent panes (a pane running `node`, `pi`, `claude`, `codex`, `gemini` or `opencode`); text typed into a plain shell asks the human, with a dialog in a session that has a screen and a block otherwise; workers never get a dialog, so in a worker every escape is blocked. `--no-sandbox` always asks. Paste literal refs: the guard cannot resolve a variable set in an earlier call.
+
 ### Boot verification (run once per worker)
 
 First answer any project MCP prompts. Pi's built-in MCP reads the project `.pi/mcp.json` only in trusted projects, so the prompt `Allow project MCP server "<name>"?` may not appear at all; the loop below is harmless then. The default `Don't allow` is the safe answer: workers and leads use the main session's tools only, and the task must name any MCP server it needs. Report every answered prompt to the user in one line. The loop waits until pi shows either a prompt or its model line, so a slow boot does not end it early.
@@ -57,7 +59,7 @@ Compare against the requested model. On mismatch: report it, do not silently acc
 
 ## Boot the Team
 
-**Worker boot command: `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model "$WORKER_MODEL"`.** It works in any repo. `CMUX_PI_HOOKS_DISABLED=1` turns off cmux's own pi hook for the worker: otherwise a worker whose last message ends in `?` shows "Needs input" in the shared workspace while the orchestrator still runs. The worker's `cmux-status` pill still shows working / needs input / agents (N) / done / failed / idle. `--no-session` keeps the worker's session unsaved, so it cannot resume the orchestrator's session. `npm run agent` and `--new-session` exist only in the pi-coding-agent repo: elsewhere npm fails with `ENOENT` and `pi` rejects `--new-session`.
+**Worker boot command: `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL`.** It works in any repo. Leave `$WORKER_MODEL` unquoted: the cmux escape check reads a quoted value as plain shell text and stops the boot. `CMUX_PI_HOOKS_DISABLED=1` turns off cmux's own pi hook for the worker: otherwise a worker whose last message ends in `?` shows "Needs input" in the shared workspace while the orchestrator still runs. The worker's `cmux-status` pill still shows working / needs input / agents (N) / done / failed / idle. `--no-session` keeps the worker's session unsaved, so it cannot resume the orchestrator's session. `npm run agent` and `--new-session` exist only in the pi-coding-agent repo: elsewhere npm fails with `ENOENT` and `pi` rejects `--new-session`.
 
 **Model default: each worker boots on its role model from **Model roles** in `SYSTEM.md`, unless the user or the repo's `AGENTS.md` names another model.** Set `WORKER_MODEL` per worker:
 
@@ -69,7 +71,7 @@ WORKER_MODEL="$(~/.pi/agent/bin/model-role -- research)"         # lookup resear
 
 **Fallback:** only when the worker fails to boot or its model backend errors (e.g. 503 busy, unknown model), respawn that worker on the role's fallbacks in order (`$(~/.pi/agent/bin/model-role -- <role> --fallback 1)`, then `--fallback 2`, and so on), one respawn per fallback, and report each respawn to the user. When the list is used up (the command exits 1 with `no fallback <n>`), stop and report. The rule itself is in **Model roles** in `SYSTEM.md`.
 
-**Private sessions:** when this session runs with `--private` (or the user says the work is private), append `--private` to every worker boot command: `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model "$WORKER_MODEL" --private`. Workers are separate processes and start with redaction off. Start the analyzer first with `npm run presidio:up`. In the pi-coding-agent repo, `CMUX_PI_HOOKS_DISABLED=1 npm run agent:private -- --new-session` is the equivalent.
+**Private sessions:** when this session runs with `--private` (or the user says the work is private), append `--private` to every worker boot command: `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL --private`. Workers are separate processes and start with redaction off. Start the analyzer first with `npm run presidio:up`. In the pi-coding-agent repo, `CMUX_PI_HOOKS_DISABLED=1 npm run agent:private -- --new-session` is the equivalent.
 
 **Every pane you open stays in the caller's workspace (`$CMUX_WORKSPACE_ID`), so it stays in the user's sidebar group.** Never create, leave, or move between workspaces or windows; a separate workspace is the user's step, on their explicit request.
 
@@ -100,11 +102,11 @@ Claude Code workers: pass `--model <role model id>` (the part after `claude-brid
 
 1. Tell the user in one line what will run unsandboxed and why, then wait for the user's yes — the same gate as an exit-2 prompt. No yes, no pane. One yes may cover a numbered list of one-shots shown together; anything not on the list needs a new yes.
 2. Write the exact commands, taken from the task you assigned, and the expected output to `$TMPDIR/pi-reports/<task>.task.md`. Open the file with the user's approval (date and their words): a worker refuses an unsandboxed task it cannot trace to a human.
-3. In a new split, run `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --no-sandbox --tools <tools> --model <worker model> --print @$TMPDIR/pi-reports/<task>.task.md | tee $TMPDIR/pi-reports/<task>.md`. `<tools>` is `bash` for checks that write nothing, because a bash-only session is read-only and its shell writes may go only to `$TMPDIR/pi-reports/`. Use `bash,edit` when the commands write files (sync, install, patch apply). `<worker model>` is `$(~/.pi/agent/bin/model-role -- implementation)`, never the research model: Haiku refused an approved one-shot. Add `--private` in private sessions.
+3. In a new split, run `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --no-sandbox --tools <tools> --model <worker model> --print @$TMPDIR/pi-reports/<task>.task.md | tee $TMPDIR/pi-reports/<task>.md`. `<tools>` is `bash` for checks that write nothing, because a bash-only session is read-only and its shell writes may go only to `$TMPDIR/pi-reports/`. Use `bash,edit` when the commands write files (sync, install, patch apply). `<worker model>` is `$(~/.pi/agent/bin/model-role -- implementation)`, never the research model: Haiku refused an approved one-shot. Add `--private` in private sessions. The sanctioned route is the `run_outside_sandbox` tool (spec `outside-sandbox-runner`); until it is active, the escape guard's dialog (`Allow once` / `No`) is the interim yes.
 4. Read the screen once: it must show `sandbox OFF` (printed on stderr, so it is on screen only, never in `<task>.md`). On `Unknown options: --no-sandbox` or `bash blocked`, report and stop.
 5. Wait for the process to exit (bounded marker poll), then report `<task>.md`. Close the pane per **Fail-Safe Teardown**.
 
-Interactive exception: a named multi-step case (e.g. `gh auth login`) boots `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --no-sandbox --model <worker model>` behind the same yes; say so in the announcement. A worker that prints `NEEDS_UNSANDBOXED:` is respawned as a one-shot after that yes, never retried. Never type commands into a bare shell.
+Interactive exception: a named multi-step case (e.g. `gh auth login`) boots `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --no-sandbox --model <worker model>` behind the same yes; say so in the announcement. It also needs the escape guard's dialog or, once active, `run_outside_sandbox`. A worker that prints `NEEDS_UNSANDBOXED:` is respawned as a one-shot after that yes, never retried. Never type commands into a bare shell.
 
 ## Orchestration Recipes
 
@@ -120,8 +122,10 @@ ts() { local e=$(( $(date +%s) - T0 )); if [ -n "${BUDGET:-}" ]; then echo "[tim
 **Broadcast (fan-out):**
 
 ```bash
-for S in $S1 $S2; do cmux send --surface "${S:?}" "You are a cmux worker. $TASK $(ts)"; cmux send-key --surface "${S:?}" enter; done
+for S in surface:41 surface:42; do cmux send --surface "${S:?}" "You are a cmux worker. $TASK $(ts)"; cmux send-key --surface "${S:?}" enter; done
 ```
+
+Every target is a literal ref: each bash call is a fresh shell, and the escape guard can probe only a literal `surface:N` (an unresolvable variable counts as a plain shell and is blocked).
 
 **Confirm every dispatch (mandatory).** A task typed into a pane whose terminal is still starting, or whose pi is still loading, can lose its Enter: the text sits in the input box and the worker never starts (verified: a grill worker idled 25 minutes while the orchestrator waited on its token). Boot first and wait until the pane footer shows the model line; then send the task; then, within 15 seconds, read the screen and confirm the worker is busy (`Working…` or `Thinking…`). If it is not, press Enter once and check again; still idle → report to the user. Never start `wait-or-prompt.sh` before this check passes.
 
@@ -220,6 +224,7 @@ Composition is a per-task decision. State it at boot and at every dynamic spawn 
 ```bash
 # new-split takes the direction as a bare word (`cmux new-split right`); only new-pane takes --direction.
 cmux new-pane --workspace "$CMUX_WORKSPACE_ID" --type terminal --direction right --focus false                      # generic helper
+# Logs pane: --command runs outside the sandbox, so the escape guard asks the user (it blocks in a worker or without a screen).
 cmux new-pane --workspace "$CMUX_WORKSPACE_ID" --type terminal --direction right --command "touch <logfile> && tail -F <logfile>"   # Logs pane (-F retries; pre-create the file)
 cmux new-pane --workspace "$CMUX_WORKSPACE_ID" --type browser --url <url> --focus false                            # Browser pane
 ```

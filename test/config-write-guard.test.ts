@@ -10,13 +10,13 @@ import {
 	type FakePi,
 } from "./helpers/fake-pi.ts";
 
-// All fixtures live under os.tmpdir(): the guard has no temp exemption (a .pi folder in
-// a scratch repo is still live config for a session rooted there), and the sandbox
-// denies creating .pi folders inside the repo itself.
+// All fixtures live under os.tmpdir(): the sandbox denies creating .pi folders inside
+// the repo itself. A .pi folder under the session's own cwd is still live config, the
+// agent dir counts even under temp, and a .pi shape under temp outside the cwd is a
+// staging copy the guard lets pass.
 let base: string;
 let cwd: string;
 let agentDir: string;
-let otherRepo: string;
 let previousAgentDir: string | undefined;
 
 type Ctx = Record<string, unknown>;
@@ -73,20 +73,18 @@ function selectCalls(ui: { select: unknown }) {
 
 const projectProtected = () => path.join(cwd, ".pi", "extensions", "a.ts");
 const agentProtected = () => path.join(agentDir, "nono", "pi-bash.json");
+// A .pi shape outside the temp roots, never created: the guard resolves the tail.
 const otherRepoProtected = () =>
-	path.join(otherRepo, ".pi", "settings.json");
+	path.join(os.homedir(), "cfg-write-guard-other-repo", ".pi", "settings.json");
 
 beforeEach(() => {
 	base = fs.mkdtempSync(path.join(os.tmpdir(), "cfg-write-guard-"));
 	cwd = path.join(base, "repo");
 	agentDir = path.join(base, "agent");
-	otherRepo = path.join(base, "other-repo");
 	fs.mkdirSync(path.join(cwd, ".pi", "extensions"), { recursive: true });
 	fs.writeFileSync(projectProtected(), "// ext\n");
 	fs.mkdirSync(path.join(agentDir, "nono"), { recursive: true });
 	fs.writeFileSync(agentProtected(), "{}\n");
-	fs.mkdirSync(path.join(otherRepo, ".pi"), { recursive: true });
-	fs.writeFileSync(otherRepoProtected(), "{}\n");
 	// The guard must key its agent-dir rule off the configured agent dir, never the
 	// developer's real one.
 	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -199,6 +197,45 @@ describe("config write guard extension", () => {
 		expect(ui.select).toHaveBeenCalledTimes(1);
 		expect(result?.block).toBe(true);
 		expect(result?.reason).toContain("other-repo/.pi/settings.json");
+	});
+
+	it("passes a .pi shape under a temp root outside the session cwd without a dialog", async () => {
+		const pi = guard();
+		// An empty answer queue: a dialog the test did not plan for would block the call.
+		const ui = answeringUi();
+		const staged = path.join(base, "stage", ".pi", "extensions", "x.ts");
+		fs.mkdirSync(path.dirname(staged), { recursive: true });
+		fs.writeFileSync(staged, "// staged\n");
+
+		// A staging copy under the session's temp root, outside the cwd: not live config.
+		expect(
+			await toolCall(pi, "write", { path: staged }, makeCtx({ hasUI: true, ui })),
+		).toBeUndefined();
+		// The exact file passes an applied ast_grep_replace too: pinned to a plain file.
+		expect(
+			await toolCall(
+				pi,
+				"ast_grep_replace",
+				{ pattern: "a", rewrite: "b", lang: "typescript", paths: [staged], apply: true },
+				makeCtx({ hasUI: true, ui }),
+			),
+		).toBeUndefined();
+		expect(ui.select).not.toHaveBeenCalled();
+	});
+
+	it("keeps the dialog for the cwd repo's .pi and blocks the agent dir under temp", async () => {
+		const pi = guard();
+		const ui = answeringUi("No");
+
+		// The session cwd's own .pi is live config even though it sits under a temp root.
+		const result = await toolCall(pi, "write", { path: projectProtected() }, makeCtx({ hasUI: true, ui }));
+		expect(ui.select).toHaveBeenCalledTimes(1);
+		expect(result?.block).toBe(true);
+
+		// The agent dir counts even under temp: without a UI it blocks outright.
+		const blocked = await toolCall(pi, "write", { path: agentProtected() }, makeCtx({ hasUI: false, ui }));
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("NEEDS_HUMAN");
 	});
 
 	it("asks again after an allow-once", async () => {
