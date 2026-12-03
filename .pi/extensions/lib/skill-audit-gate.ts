@@ -9,6 +9,7 @@ import {
 	resolvePathWithRealAncestor,
 	toPosix,
 } from "./extension-helpers.ts";
+import { agentWritableRoots } from "./delegations.ts";
 import {
 	DS_STORE_FILE,
 	isError,
@@ -97,6 +98,8 @@ export type GateState = {
 	cache: GateCache;
 	/** Root snapshot, built once per event so package versions cannot shift mid-event. */
 	roots?: SkillRoot[];
+	/** Folders the session can write; a linked package inside one adds no root. Unset means the real list. */
+	writableRoots?: readonly string[];
 };
 
 export function createGateCache(): GateCache {
@@ -556,18 +559,93 @@ function packageSkillRoots(npmModulesDir: string, ledgerPath: string): SkillRoot
 	return roots;
 }
 
-export function skillRoots(repoRoot: string, agentDir: string, home = os.homedir()): SkillRoot[] {
+/**
+ * A source in `<agentDir>/settings.json` `packages` that names a local path: absolute,
+ * `~`-relative or starting with `./` or `../`. Pi also takes bare names and `file:` URLs as
+ * local; the gate does not, because a trust root it cannot read off the spelling is not
+ * one it should grow. Relative paths resolve from the settings file's folder, like Pi's.
+ */
+function localPackagePath(entry: unknown, agentDir: string, home: string): string | undefined {
+	if (entry === null || Array.isArray(entry)) return undefined;
+	const source = typeof entry === "string" ? entry : (entry as { source?: unknown }).source;
+	if (typeof source !== "string") return undefined;
+	const trimmed = source.trim();
+	if (trimmed === "~" || trimmed.startsWith("~/")) return path.join(home, trimmed.slice(1));
+	if (path.isAbsolute(trimmed)) return trimmed;
+	if (trimmed.startsWith("./") || trimmed.startsWith("../")) return path.resolve(agentDir, trimmed);
+	return undefined;
+}
+
+/**
+ * Real paths of the local package folders the human linked in `<agentDir>/settings.json`
+ * (`pi install <folder>` writes them there). Only that file counts: a project settings
+ * file, an env var or a flag never adds one. A folder inside a path the session can write
+ * (temp folders, the sandbox home) is refused, because its ledger would be forgeable from
+ * sandboxed bash. Any read or parse problem, a non-local source, a file, or a missing
+ * folder contributes nothing; nothing here throws.
+ */
+export function linkedLocalPackages(
+	agentDir: string,
+	home = os.homedir(),
+	writableRoots: readonly string[] = agentWritableRoots(),
+): string[] {
+	let packages: unknown;
+	try {
+		packages = (JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8")) as { packages?: unknown } | null)?.packages;
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(packages)) return [];
+	const writable = writableRoots.map((root) => resolvePathWithRealAncestor(root));
+	const linked: string[] = [];
+	for (const entry of packages) {
+		const candidate = localPackagePath(entry, agentDir, home);
+		if (candidate === undefined) continue;
+		const real = realPathOrNull(candidate);
+		if (real === undefined || !isDirectory(real)) continue;
+		if (writable.some((root) => isWithinRoot(real, root))) continue;
+		if (!linked.includes(real)) linked.push(real);
+	}
+	return linked;
+}
+
+export function skillRoots(
+	repoRoot: string,
+	agentDir: string,
+	home = os.homedir(),
+	writableRoots?: readonly string[],
+): SkillRoot[] {
 	const projectLedger = projectLedgerFor(repoRoot, agentDir);
 	const globalLedger = globalLedgerPath(agentDir);
 	const roots: SkillRoot[] = [];
 	roots.push(...packageSkillRoots(path.join(repoRoot, ".pi", "npm", "node_modules"), projectLedger));
 	roots.push(...packageSkillRoots(path.join(agentDir, "npm", "node_modules"), globalLedger));
-	roots.push({
-		root: resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skills")),
-		kind: "project-skills",
-		scanned: true,
-		ledgerPath: projectLedger,
-	});
+	// A linked package's skills are audited from a session inside it, which writes its own
+	// `project-skills` entries, so the root keeps that kind and verifies against the package's
+	// ledger from any cwd. It goes ahead of the cwd root: a session inside the package would
+	// otherwise fall back to the global ledger, which holds none of these entries.
+	const linkedRoots = new Set<string>();
+	for (const pkgDir of linkedLocalPackages(agentDir, home, writableRoots)) {
+		for (const dir of packageSkillRootDirs(pkgDir)) {
+			if (linkedRoots.has(dir) || roots.some((existing) => existing.root === dir)) continue;
+			linkedRoots.add(dir);
+			roots.push({
+				root: dir,
+				kind: "project-skills",
+				scanned: true,
+				ledgerPath: projectLedgerPath(pkgDir),
+			});
+		}
+	}
+	const cwdSkills = resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skills"));
+	if (!linkedRoots.has(cwdSkills)) {
+		roots.push({
+			root: cwdSkills,
+			kind: "project-skills",
+			scanned: true,
+			ledgerPath: projectLedger,
+		});
+	}
 	roots.push({
 		root: resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skill-library")),
 		kind: "library",
@@ -605,7 +683,7 @@ export function skillRoots(repoRoot: string, agentDir: string, home = os.homedir
 
 function rootsOf(state: GateState): SkillRoot[] {
 	if (state.roots === undefined) {
-		state.roots = skillRoots(state.repoRoot, state.agentDir, state.home);
+		state.roots = skillRoots(state.repoRoot, state.agentDir, state.home, state.writableRoots);
 	}
 	return state.roots;
 }
@@ -615,8 +693,9 @@ export function loadGateState(
 	agentDir: string,
 	home = os.homedir(),
 	cache = createGateCache(),
+	writableRoots?: readonly string[],
 ): GateState {
-	return { repoRoot: path.resolve(repoRoot), agentDir: path.resolve(agentDir), home: path.resolve(home), cache };
+	return { repoRoot: path.resolve(repoRoot), agentDir: path.resolve(agentDir), home: path.resolve(home), cache, writableRoots };
 }
 
 function isDirectory(p: string): boolean {
