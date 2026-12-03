@@ -6,6 +6,7 @@ import skillPermissionsExtension, { judgeActivation } from "../.pi/extensions/sk
 import { createGateCache, hashSkillFolder, projectLedgerPath } from "../.pi/extensions/lib/skill-audit-gate.ts";
 import { SUBAGENT_TAG } from "../.pi/extensions/lib/sandbox-bash.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
+import * as delegations from "../.pi/extensions/lib/delegations.ts";
 import {
 	PERMISSIONS_FILE,
 	expandForSkill,
@@ -607,5 +608,129 @@ describe("activation", () => {
 		await e.emit("tool_result", { toolName: "read", isError: false, input: { path: path.join(skillDir, "SKILL.md") } });
 		expect(String(e.notify.mock.calls[0][0])).toContain("/skill-import --reaudit demo-skill");
 		expect(activeGrant(e.ctx.sessionManager, "demo-skill")).toBeUndefined();
+	});
+});
+
+// Inside a linked package bash can rename the package folder itself and move a forged one
+// into its place, so its skills may load there but never unlock unsandboxed commands.
+describe("activation for a skill of a linked local package", () => {
+	const PERMS = { version: 1, outside: [{ exact: "jq --version" }] };
+	let base: string;
+	let agentDir: string;
+	let pkg: string;
+	let pkgSkill: string;
+	let repo: string;
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const savedWorker = process.env.CMUX_PI_HOOKS_DISABLED;
+
+	function auditedSkill(dir: string, ledgerRoot: string, name: string): void {
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Demo skill for tests.\n---\n# Demo\n`);
+		fs.writeFileSync(path.join(dir, PERMISSIONS_FILE), JSON.stringify(PERMS));
+		const hashed = hashSkillFolder(dir);
+		const parsed = parsePermissionsFile(dir, os.homedir());
+		if ("error" in hashed || !parsed?.ok) throw new Error("fixture does not hash or parse");
+		const file = projectLedgerPath(ledgerRoot);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				schema: 1,
+				entries: [
+					{
+						key: `project-skills:${name}`,
+						name,
+						locationKind: "project-skills",
+						treeSha256: hashed.treeSha256,
+						verdict: "PASS",
+						auditedAt: "2026-12-03T00:00:00.000Z",
+						source: "test",
+						commit: null,
+						approvedBy: "human-dialog",
+						permissionsSha256: parsed.sha256,
+					},
+				],
+			}),
+		);
+	}
+
+	const judgeFrom = (cwd: string, skill = pkgSkill) =>
+		judgeActivation({ filePath: path.join(skill, "SKILL.md"), cwd, agentDir, home: os.homedir(), cache: createGateCache() });
+
+	beforeEach(() => {
+		// The fixtures live under the temp folder, which the gate refuses as a link target.
+		vi.spyOn(delegations, "agentWritableRoots").mockReturnValue([]);
+		base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "skill-perms-linked-")));
+		agentDir = path.join(base, "agent");
+		pkg = path.join(base, "overlay");
+		repo = path.join(base, "repo");
+		pkgSkill = path.join(pkg, ".pi", "skills", "demo-skill");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.mkdirSync(repo, { recursive: true });
+		fs.mkdirSync(pkg, { recursive: true });
+		fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "overlay", pi: { skills: ["./.pi/skills"] } }));
+		auditedSkill(pkgSkill, pkg, "demo-skill");
+		fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: [pkg] }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		delete process.env.CMUX_PI_HOOKS_DISABLED;
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		fs.rmSync(base, { recursive: true, force: true });
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		if (savedWorker === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
+		else process.env.CMUX_PI_HOOKS_DISABLED = savedWorker;
+	});
+
+	it("gives no grant when the session's cwd is the package, and says to start pi elsewhere", () => {
+		const verdict = judgeFrom(pkg);
+		expect(verdict).toMatchObject({ kind: "refused", name: "demo-skill" });
+		const reason = verdict.kind === "refused" ? verdict.reason : "";
+		expect(reason).toContain(pkg);
+		expect(reason).toMatch(/inside the package folder/);
+		expect(reason).toMatch(/start pi in another folder/);
+	});
+
+	it("gives no grant when the session's cwd is below the package", () => {
+		const sub = path.join(pkg, "docs");
+		fs.mkdirSync(sub);
+		expect(judgeFrom(sub).kind).toBe("refused");
+	});
+
+	it("judges the real cwd: an alias of the package gets no grant either", () => {
+		const alias = path.join(base, "alias");
+		fs.symlinkSync(pkg, alias);
+		expect(judgeFrom(alias).kind).toBe("refused");
+	});
+
+	it("tells the user, through the extension, to start pi in another folder instead of re-auditing", async () => {
+		const pi = createFakePi();
+		skillPermissionsExtension(pi as any);
+		const notify = vi.fn();
+		const ctx = { cwd: pkg, hasUI: true, mode: "tui", sessionManager: {}, ui: { notify }, getSystemPrompt: () => "You are the lead session prompt." };
+		for (const handler of pi.handlers.get("tool_result") ?? []) {
+			await handler({ toolName: "read", isError: false, input: { path: path.join(pkgSkill, "SKILL.md") } }, ctx);
+		}
+		const message = String(notify.mock.calls[0]?.[0]);
+		expect(message).toMatch(/permissions off for demo-skill/);
+		expect(message).toMatch(/start pi in another folder/);
+		expect(message).not.toContain("--reaudit");
+		expect(activeGrant(ctx.sessionManager, "demo-skill")).toBeUndefined();
+	});
+
+	it("still grants from an unrelated cwd", () => {
+		const verdict = judgeFrom(repo);
+		expect(verdict.kind).toBe("active");
+		if (verdict.kind === "active") expect(verdict.grant.recheck()).toBe(true);
+	});
+
+	it("leaves an ordinary project skill of the cwd repo unaffected while a package is linked", () => {
+		fs.writeFileSync(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: repo }));
+		const own = path.join(repo, ".pi", "skills", "own-skill");
+		auditedSkill(own, repo, "own-skill");
+		const verdict = judgeFrom(repo, own);
+		expect(verdict.kind).toBe("active");
+		if (verdict.kind === "active") expect(verdict.grant.recheck()).toBe(true);
 	});
 });
