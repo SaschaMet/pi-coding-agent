@@ -484,7 +484,7 @@ Details: [gates-and-guards.md](reference/gates-and-guards.md) (Skill audit gate)
 
 ```bash
 cd ~/Projects/pi-coding-agent
-npm run typecheck && npm test && npm run smoke
+npm run gate
 ```
 
 Then in a project directory (not `$HOME`), start `pi` and check:

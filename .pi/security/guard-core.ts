@@ -14,7 +14,7 @@ export interface ToolCall {
 export type Decision = { decision: "allow" } | { decision: "deny"; reason: string };
 
 export const PATH_KEYS = ["path", "file_path", "filePath", "notebook_path"] as const;
-const SHELL_TOOLS = new Set(["bash", "powershell"]);
+const SHELL_TOOLS = new Set(["bash", "powershell", "run_outside_sandbox"]);
 // Glob-valued inputs only get the .env check: listing *.pem is not reading it.
 const GLOB_KEYS: Record<string, string[]> = { grep: ["glob"], find: ["pattern"], glob: ["pattern"] };
 // Bridges serve tools as mcp__<server>__<tool> (claude-bridge: mcp__custom-tools__bash); the rules follow the tool.
@@ -141,17 +141,49 @@ const isUnquoted = (word: ShellWord, i: number): boolean => word.unquoted[i] ===
  * obfuscated commands such as `$(printf ...)` pass.
  */
 export function splitShellCommands(command: string): string[][] {
-	return splitShellWords(command).map((words) => words.map((word) => word.text));
+	return splitShellWords(command).commands.map((words) => words.map((word) => word.text));
+}
+
+interface SplitResult {
+	commands: ShellWord[][];
+	/** The quote still open at the end of input, and where it opened. */
+	openQuote?: { quote: string; at: number };
+	/** PowerShell `<#` outside a quote: not skippable safely. */
+	blockComment: boolean;
+	/** A `#` right after `)` on a line that holds a quote: bash may read a comment there, the splitter cannot tell. */
+	parenHashQuote: boolean;
+}
+
+// `\` + newline (PowerShell: backtick + LF or CRLF) outside single quotes is a line continuation:
+// the shell drops the pair and the word goes on. Returns the index of the last dropped char, or -1.
+function continuationEnd(command: string, i: number, tool: string, quote?: string): number {
+	if (tool === "powershell")
+		return quote ? -1 : command.startsWith("\r\n", i + 1) ? i + 2 : command[i + 1] === "\n" ? i + 1 : -1;
+	return command[i + 1] === "\n" ? i + 1 : -1;
+}
+
+// A `#` starts a comment only at a word start, after a separator the shell itself splits on.
+// Not the whole of \s: bash splits no word on CR, VT, FF or U+00A0, so `true\r#;` must not open a comment.
+function commentStartsBefore(tool: string): RegExp {
+	return tool === "powershell" ? /[ \t\r\n;&|({]/ : /[ \t\n;&|(]/;
 }
 
 // PowerShell escapes with a backtick; a backslash there is the path separator.
-function splitShellWords(command: string, tool = "bash"): ShellWord[][] {
+function splitShellWords(command: string, tool = "bash"): SplitResult {
 	const escape = tool === "powershell" ? "`" : "\\";
+	const commentBefore = commentStartsBefore(tool);
+	// Only for a command that holds `)` (a dropped continuation may sit before the `#`): whether each line holds a quote.
+	const lineHasQuote = command.includes(")") ? command.split("\n").map((line) => /['"]/.test(line)) : undefined;
+	let parenHashQuote = false;
+	let line = 0;
+	let prev = " ";
 	const commands: ShellWord[][] = [];
 	let words: ShellWord[] = [];
 	let word: ShellWord = { text: "", unquoted: "" };
 	let inWord = false;
 	let quote: "'" | '"' | undefined;
+	let quoteAt = 0;
+	let blockComment = false;
 	const add = (char: string, unquoted: boolean) => {
 		word.text += char;
 		word.unquoted += unquoted ? "1" : "0";
@@ -168,18 +200,38 @@ function splitShellWords(command: string, tool = "bash"): ShellWord[][] {
 		words = [];
 	};
 	for (let i = 0; i < command.length; i++) {
+		let from = i;
+		let dropped = false;
 		const char = command[i];
 		if (quote) {
 			if (char === quote) quote = undefined;
-			// Inside double quotes bash drops the backslash only before these characters.
-			else if (char === escape && quote === '"' && (escape === "`" || /[$`"\\\n]/.test(command[i + 1] ?? "")))
-				add(command[++i] ?? "", false);
-			else add(char, false);
+			else if (char === escape && quote === '"') {
+				// `\` + newline inside double quotes is dropped as well; in single quotes it stays literal.
+				const continuation = continuationEnd(command, i, tool, quote);
+				// Inside double quotes bash drops the backslash only before these characters.
+				if (continuation !== -1) i = continuation, dropped = true;
+				else if (escape === "`" || /[$`"\\\n]/.test(command[i + 1] ?? "")) add(command[++i] ?? "", false);
+				else add(char, false);
+			} else add(char, false);
 		} else if (char === "'" || char === '"') {
 			quote = char;
+			quoteAt = i;
 			inWord = true;
 		} else if (char === escape && i + 1 < command.length) {
-			add(command[++i], false);
+			const continuation = continuationEnd(command, i, tool);
+			if (continuation !== -1) i = continuation, dropped = true; // the word is not ended
+			else add(command[++i], false);
+		} else if (char === "#" && !inWord && commentBefore.test(prev)) {
+			// Comment to the newline (the newline still ends the command). Not after `)`: `$(x)#a` is one word.
+			while (i + 1 < command.length && command[i + 1] !== "\n") i++;
+		} else if (char === "#" && !inWord && prev === ")") {
+			// Bash reads a comment here after a subshell or a case pattern, but a word after `$(x)`. Text is the
+			// safe reading, unless a quote on this line then swallows the next line: that fails closed.
+			if (lineHasQuote?.[line]) parenHashQuote = true;
+			add(char, true);
+		} else if (char === "<" && tool === "powershell" && command[i + 1] === "#") {
+			blockComment = true;
+			add(char, true);
 		} else if (/[;&|()\n]/.test(char)) {
 			endCommand();
 		} else if (/\s/.test(char)) {
@@ -187,9 +239,14 @@ function splitShellWords(command: string, tool = "bash"): ShellWord[][] {
 		} else {
 			add(char, true);
 		}
+		// The character before this one; a dropped continuation does not change it, so `#` still follows the `)`.
+		if (!dropped) prev = command[i];
+		// Every branch: count the line breaks this step passed, skipped or consumed.
+		for (; from <= i; from++) if (command[from] === "\n") line++;
 	}
 	endCommand();
-	return commands;
+	// The offset is 1-based: the column an editor shows.
+	return { commands, openQuote: quote ? { quote, at: quoteAt + 1 } : undefined, blockComment, parenHashQuote };
 }
 
 const baseName = (word: string): string => word.slice(word.lastIndexOf("/") + 1);
@@ -216,9 +273,24 @@ interface GitInvocation {
 	args: string[];
 }
 
-function findGit(words: string[]): GitInvocation | undefined {
-	const start = words.findIndex((word) => baseName(word) === "git");
-	if (start === -1) return undefined;
+const MAX_GIT_WORDS = 16; // each invocation reads its own args: an unbounded count is quadratic
+// The rule is code without a setting; a human who wants it changed starts here.
+const SPLITTER_RULE_HOME = "Rule: shell splitter in .pi/security/guard-core.ts (no setting; see docs/reference/gates-and-guards.md).";
+// `git` as a word (`git push`, a line break, then `git push`), not inside `digital`, `github`, `.git` or `git-commit`.
+const MENTIONS_GIT_RE = /(?:^|[^\w./-])git(?![\w-])/;
+
+/** One invocation per word named `git` (`sudo -u git git push` has two); `tooMany` past MAX_GIT_WORDS. */
+function findGits(words: string[]): { invocations: GitInvocation[]; tooMany: boolean } {
+	const starts: number[] = [];
+	for (let i = 0; i < words.length; i++) {
+		if (baseName(words[i]) !== "git") continue;
+		if (starts.length === MAX_GIT_WORDS) return { invocations: [], tooMany: true };
+		starts.push(i);
+	}
+	return { invocations: starts.flatMap((start) => parseGit(words, start) ?? []), tooMany: false };
+}
+
+function parseGit(words: string[], start: number): GitInvocation | undefined {
 	let i = start + 1;
 	while (i < words.length && words[i].startsWith("-")) {
 		const option = words[i];
@@ -226,6 +298,81 @@ function findGit(words: string[]): GitInvocation | undefined {
 	}
 	if (i >= words.length) return undefined;
 	return { subcommand: words[i], args: words.slice(i + 1) };
+}
+
+// These stash verbs consume a stash. Bare, each takes stash@{0}, the newest —
+// after a failed `git stash` that is the user's own work, so a ref is required.
+const STASH_REF_VERBS = new Set(["pop", "apply", "drop"]);
+// The no-value options of pop, apply and drop (`git stash <verb> -h`); `--conflict` takes one.
+const STASH_FLAGS = new Set(["-q", "--quiet", "--no-quiet", "--index", "--no-index", "-p", "--patch", "--no-patch", "--"]);
+const STASH_OPTIONS_WITH_VALUE = new Set(["--conflict"]);
+// The two spellings that name one stash; a number alone, `HEAD`, a comment or a find `\;` do not.
+const STASH_REF = /^(?:refs\/)?stash@\{\d+\}$|^[0-9a-fA-F]{4,40}$/;
+// The rule is code without a setting; a human who wants it changed starts here.
+const STASH_RULE_HOME = "Rule: security guard in .pi/security/guard-core.ts (no setting; see docs/reference/gates-and-guards.md).";
+
+// `2>&1` reaches the guard as the word `2>`, `> file` as `>` then `file`, `ref>file` as one word.
+// Only an unquoted `<` or `>` redirects: a quoted one is text (`--author="A <a@b.c>"`), and dropping
+// it would hide `-n` from the commit rule or `push` from the push rule. A number before the operator
+// is the file descriptor; an operator that ends the word takes the next word as its target.
+function withoutRedirects(words: ShellWord[]): string[] {
+	const kept: string[] = [];
+	for (let i = 0; i < words.length; i++) {
+		const word = words[i];
+		let operator = -1;
+		for (let j = 0; j < word.text.length && operator === -1; j++) {
+			if (isUnquoted(word, j) && "<>".includes(word.text[j])) operator = j;
+		}
+		if (operator === -1) {
+			kept.push(word.text);
+			continue;
+		}
+		const argument = word.text.slice(0, operator);
+		if (argument !== "" && !/^\d+$/.test(argument)) kept.push(argument);
+		const last = word.text.length - 1;
+		if (isUnquoted(word, last) && "<>".includes(word.text[last])) i++;
+	}
+	return kept;
+}
+
+function stashDecision(args: string[]): Decision {
+	if (args.length === 0) return ALLOW;
+	const [verb, ...rest] = args;
+	if (verb === "clear")
+		return deny(`git stash clear drops every stash. Run git stash list and delete one by ref: git stash drop stash@{N} with the N that list shows. ${STASH_RULE_HOME}`);
+	// A verb or ref built at run time can expand to a bare verb, or to nothing, which is the bare form again.
+	if (/[$`]/.test(verb))
+		return deny(`The git stash verb is built at run time, so it may expand to pop, apply or drop. Type the verb, run git stash list, and name the stash: git stash pop stash@{N}. ${STASH_RULE_HOME}`);
+	if (!STASH_REF_VERBS.has(verb)) return ALLOW;
+	let ref: string | undefined;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i];
+		if (STASH_OPTIONS_WITH_VALUE.has(arg)) i++;
+		else if (STASH_FLAGS.has(arg) || arg.startsWith("--conflict=")) continue;
+		else if (arg.startsWith("-"))
+			return deny(
+				`Unknown option '${arg}' on git stash ${verb}: it may take the next word as its value, which then only looks like a stash ref. Drop it or spell it out, run git stash list, then name the ref: git stash ${verb} stash@{N}. ${STASH_RULE_HOME}`,
+			);
+		else if (arg !== "") {
+			ref = arg;
+			break;
+		}
+	}
+	if (ref === undefined)
+		return deny(
+			`Bare 'git stash ${verb}' takes the newest stash (stash@{0}), which may be the user's own work. Run git stash list, then ${verb} the ref you created: git stash ${verb} stash@{N} with the N that list shows. ${STASH_RULE_HOME}`,
+		);
+	if (/[$`]/.test(ref))
+		return deny(`The git stash ${verb} ref is built at run time and may expand to nothing, which is the bare form. Run git stash list, then type the ref: git stash ${verb} stash@{N}. ${STASH_RULE_HOME}`);
+	// Git looks a bare name up in .git/<name> first, so `stash` and `refs/stash` are the whole stack: pop takes stash@{0} from it.
+	if (/^(refs\/)?stash$/.test(ref))
+		return deny(`'${ref}' is the whole stash stack, not one stash: git takes stash@{0} from it. Run git stash list and give the number: git stash ${verb} stash@{N}. ${STASH_RULE_HOME}`);
+	// Anything else may be a word the shell keeps from git (a comment, find's `\;`), which hides the bare verb.
+	if (!STASH_REF.test(ref))
+		return deny(
+			`'${ref}' is not a stash ref: only stash@{N} or a commit id names one stash. Run git stash list and use the number it shows: git stash ${verb} stash@{N}. ${STASH_RULE_HOME}`,
+		);
+	return ALLOW;
 }
 
 function pushDecision(args: string[], call: ToolCall, policy: Policy): Decision {
@@ -305,23 +452,36 @@ function commitSkipsHooks(args: string[]): boolean {
 	return false;
 }
 
-function gitDecision(words: string[], call: ToolCall, policy: Policy): Decision {
-	const setsHooksEnv = words.some((word) => /^GIT_CONFIG_/.test(word) && HOOKS_PATH_RE.test(word));
-	const git = findGit(words);
-	if (!git) return setsHooksEnv ? deny("Overriding core.hooksPath skips the security git hook.") : ALLOW;
+function gitDecision(words: ShellWord[], call: ToolCall, policy: Policy): Decision {
+	const texts = words.map((word) => word.text);
+	const setsHooksEnv = texts.some((word) => /^GIT_CONFIG_/.test(word) && HOOKS_PATH_RE.test(word));
+	// A redirect before the verb (`git 2>/dev/null stash pop`) would otherwise be read as the subcommand.
+	const { invocations, tooMany } = findGits(withoutRedirects(words));
+	if (tooMany)
+		return deny(
+			`This command names git more than ${MAX_GIT_WORDS} times, and the guard checks at most ${MAX_GIT_WORDS}. Split it into separate commands. ${SPLITTER_RULE_HOME}`,
+		);
+	if (invocations.length === 0) return setsHooksEnv ? deny("Overriding core.hooksPath skips the security git hook.") : ALLOW;
 
-	if (words.includes("--no-verify")) return deny("--no-verify skips git hooks and is blocked.");
-	if (words.some((word) => HOOKS_PATH_RE.test(word))) {
+	if (texts.includes("--no-verify")) return deny("--no-verify skips git hooks and is blocked. Remove it and fix what the hook reports.");
+	if (texts.some((word) => HOOKS_PATH_RE.test(word))) {
+		// The read-only exception holds when every config invocation only reads.
+		const configs = invocations.filter((git) => git.subcommand === "config");
 		const readOnly =
-			git.subcommand === "config" &&
-			git.args.some((arg) => CONFIG_READ_FLAGS.has(arg)) &&
-			!git.args.some((arg) => CONFIG_WRITE_FLAGS.has(arg));
+			configs.length > 0 &&
+			configs.every((git) => git.args.some((arg) => CONFIG_READ_FLAGS.has(arg)) && !git.args.some((arg) => CONFIG_WRITE_FLAGS.has(arg)));
 		if (!readOnly || setsHooksEnv) return deny("Changing core.hooksPath skips the security git hook.");
 	}
-	if (git.subcommand === "commit" && commitSkipsHooks(git.args)) return deny("git commit -n skips git hooks and is blocked.");
-	if (git.subcommand === "config" && changesHookConfig(git.args))
-		return deny("Changing core or include settings can drop the security git hook.");
-	if (git.subcommand === "push") return pushDecision(git.args, call, policy);
+	// Every invocation is checked: an allowed push must not hide a later `git commit -n`.
+	for (const git of invocations) {
+		let verdict: Decision = ALLOW;
+		if (git.subcommand === "commit" && commitSkipsHooks(git.args))
+			verdict = deny("git commit -n skips git hooks and is blocked. Remove -n and fix what the hook reports.");
+		else if (git.subcommand === "config" && changesHookConfig(git.args)) verdict = deny("Changing core or include settings can drop the security git hook.");
+		else if (git.subcommand === "push") verdict = pushDecision(git.args, call, policy);
+		else if (git.subcommand === "stash") verdict = stashDecision(git.args);
+		if (verdict.decision === "deny") return verdict;
+	}
 	return ALLOW;
 }
 
@@ -354,7 +514,8 @@ function shellDashC(words: string[]): string | undefined {
 
 function invokesGit(commands: string[][], depth: number): boolean {
 	return commands.some((words) => {
-		if (findGit(words)) return true;
+		const { invocations, tooMany } = findGits(words);
+		if (invocations.length > 0 || tooMany) return true;
 		const inner = shellDashC(words);
 		return inner !== undefined && depth < MAX_SHELL_DEPTH && invokesGit(splitShellCommands(inner), depth + 1);
 	});
@@ -792,7 +953,19 @@ function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, d
 		rule.regex.lastIndex = 0;
 		if (rule.regex.test(command)) return deny(`Blocked: ${rule.name}.`);
 	}
-	const parsed = splitShellWords(command, tool);
+	const split = splitShellWords(command, tool);
+	// Input the splitter cannot read fails closed, and each reason names the fix.
+	if (split.blockComment) return deny(`A PowerShell block comment (<# ... #>) cannot be checked. Use # line comments. ${SPLITTER_RULE_HOME}`);
+	if (split.parenHashQuote)
+		return deny(
+			`A # right after ) starts a comment in bash only after a subshell or a case pattern, and this line holds a quote. Move the comment to its own line. ${SPLITTER_RULE_HOME}`,
+		);
+	// Backslashes and quotes are dropped first: \g\i\t, g''it and g"i"t all spell git.
+	if (split.openQuote && MENTIONS_GIT_RE.test(command.slice(split.openQuote.at - 1).replace(/['"\\]/g, "")))
+		return deny(
+			`Unclosed ${split.openQuote.quote} quote at character ${split.openQuote.at}: the text after it mentions git and cannot be checked. Close the quote (an apostrophe inside a # comment is fine), or write the text to a file with the write tool. ${SPLITTER_RULE_HOME}`,
+		);
+	const parsed = split.commands;
 	const commands = parsed.map((words) => words.map((word) => word.text));
 	if (commands.some((words) => words.some((word) => /^GIT_CONFIG_GLOBAL=/.test(word))))
 		return deny("Hiding the global git config skips the security git hook. To search for it, drop the '='.");
@@ -812,10 +985,11 @@ function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, d
 			const decision = evaluateShellCommand(inner, call, policy, depth + 1);
 			if (decision.decision === "deny") return decision;
 		}
-		for (const check of [gitDecision, rmDecision]) {
-			const decision = check(words, call, policy);
-			if (decision.decision === "deny") return decision;
-		}
+		// The git rules read the quote mask too, so a quoted `<` is not mistaken for a redirect.
+		const git = gitDecision(parsed[index], call, policy);
+		if (git.decision === "deny") return git;
+		const rm = rmDecision(words, call, policy);
+		if (rm.decision === "deny") return rm;
 	}
 	return ALLOW;
 }
@@ -879,6 +1053,22 @@ export function checkPolicy(policy: Policy): void {
 	new RegExp(policy.rmDangerousTarget);
 	const probe = evaluateToolCall({ tool: "read", input: { path: ".env" }, cwd: "/", home: "/nonexistent" }, policy);
 	if (probe.decision !== "deny") throw new Error("policy check failed: reading .env is not denied");
+	for (const command of ["git stash pop", "git stash apply", "git stash drop", "git stash clear", "git stash pop 2>&1", "git stash pop # note"]) {
+		const stashProbe = evaluateToolCall({ tool: "bash", input: { command }, cwd: "/", home: "/nonexistent" }, policy);
+		if (stashProbe.decision !== "deny")
+			throw new Error(`policy check failed: bare git stash pop is not denied, nor a bare stash verb like it (${command})`);
+	}
+	for (const command of [
+		"# it's\ngit push --force origin main",
+		"git push \\\n--force origin feature/x",
+		"sudo -u git git push --force origin main",
+		"(true)#'\ngit push --force origin main #'",
+		"true\r#;git push --force origin main",
+		"echo $(true)\\\n#'\n' ; git push --force origin main #'",
+	]) {
+		const shapeProbe = evaluateToolCall({ tool: "bash", input: { command }, cwd: "/", home: "/nonexistent" }, policy);
+		if (shapeProbe.decision !== "deny") throw new Error("policy check failed: a comment, a line continuation or a second git word hides a force push");
+	}
 }
 
 export function evaluateToolCall(original: ToolCall, policy: Policy): Decision {

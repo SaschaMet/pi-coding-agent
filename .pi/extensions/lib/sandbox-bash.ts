@@ -161,6 +161,22 @@ export function anyCase(pattern: string): string {
 	return pattern.replace(/[A-Za-z]/g, (char) => `[${char.toLowerCase()}${char.toUpperCase()}]`);
 }
 
+/** Seatbelt refuses any string or regex text longer than this ("Error reading string"; measured 2026-12-02). */
+export const SEATBELT_STRING_MAX = 1023;
+/** A path this long always fits, whatever its letters (4 chars each): the longest rule is the subagent-schedules deny. */
+export const SEATBELT_SAFE_PATH_CHARS = 230;
+
+/** Why the rules cannot be loaded, or undefined. `subject` names the path that made them long. */
+export function seatbeltRuleLimitProblem(rules: readonly string[], subject?: { label: string; path: string }): string | undefined {
+	let longest = 0;
+	for (const rule of rules) {
+		for (const m of rule.matchAll(/#"([^"]*)"|\(\s*(?:literal|subpath|prefix)\s+"([^"]*)"/g)) longest = Math.max(longest, (m[1] ?? m[2] ?? "").length);
+	}
+	if (longest <= SEATBELT_STRING_MAX) return undefined;
+	const where = subject ? `The ${subject.label} ${subject.path} is ${subject.path.length} chars. ` : "";
+	return `a Seatbelt rule is ${longest} chars; macOS accepts at most ${SEATBELT_STRING_MAX}. ${where}Rules match every letter case, so each letter costs 4 chars. Paths up to ${SEATBELT_SAFE_PATH_CHARS} chars always fit. Start pi from a shorter path, for example a worktree at .worktrees/<short-name>.`;
+}
+
 function isRealDirectory(target: string): boolean {
 	try {
 		return fs.lstatSync(target).isDirectory();
@@ -557,12 +573,13 @@ const agent = pathRegex(agentDir);
 	const cwdSchedule = `^${cwd}/(.*/)?${dotPi}/${scheduleDir}(/.*)?$`;
 	// Dots are regex metacharacters, so each entry's `.` is escaped like every other rule
 	// escapes it: a single backslash, which the Seatbelt `#"..."` literal passes through raw.
-	const configEntries = PROTECTED_CONFIG_ENTRIES.map((e) => anyCase(e).replace(/\./g, "\\.")).join("|");
-	const cwdConfig = `^${cwd}/(.*/)?${dotPi}/(${configEntries})(/.*)?$`;
+	// One rule per entry: a single alternation of all entries adds ~585 chars to the cwd regex and
+	// hits Seatbelt's 1023-char string limit at ~110-140 chars of cwd.
+	const cwdConfigs = PROTECTED_CONFIG_ENTRIES.map((e) => `^${cwd}/(.*/)?${dotPi}/${anyCase(e).replace(/\./g, "\\.")}(/.*)?$`);
 	const agentAudit = `^${agent}/${auditDir}(/.*)?$`;
 	const agentConfig = `^${agent}/${anyCase("skill-import.json")}$`;
 	const rules = [`(deny file-write* (regex #"${cwdEntry}"))`];
-	for (const regex of [cwdAudit, cwdSchedule, cwdConfig, agentAudit, agentConfig]) {
+	for (const regex of [cwdAudit, cwdSchedule, ...cwdConfigs, agentAudit, agentConfig]) {
 		for (const op of ["file-write*", "file-link"]) rules.push(`(deny ${op} (regex #"${regex}"))`);
 	}
 	return rules;
@@ -806,6 +823,14 @@ function addSshPublicKeys(profile: Json, keys: readonly string[]): void {
 	appendList(session.sandbox, "fs_read_file", keys);
 }
 
+/** Every Seatbelt rule of the profile: the top-level list and the macOS override. */
+function allSeatbeltRules(profile: Json): string[] {
+	const overrides = isPlainObject(profile.platform_overrides) && isPlainObject(profile.platform_overrides.macos) ? profile.platform_overrides.macos : {};
+	const top = Array.isArray(profile.unsafe_macos_seatbelt_rules) ? profile.unsafe_macos_seatbelt_rules : [];
+	const mac = Array.isArray(overrides.unsafe_macos_seatbelt_rules) ? overrides.unsafe_macos_seatbelt_rules : [];
+	return [...top, ...mac].filter((r): r is string => typeof r === "string");
+}
+
 /** The profile one session runs with: pi-bash.json plus this session's grants. Returns a new object. */
 export function buildSessionProfile(base: Json, input: SessionProfileInput): Json {
 	const profile = structuredClone(base);
@@ -828,6 +853,11 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	if (input.platform === "darwin" && input.ghConfigDirs?.length) addGhConfigDirs(profile, filesystem, input.ghConfigDirs);
 	if (input.platform === "darwin") addSeatbeltRules(profile, input);
 	addLeadGrants(profile, filesystem, input.leadGrants ?? [], input.platform);
+	// Backstop for every re-render (new worktree pointer, lead grant): a rule nono cannot load must not be written.
+	if (input.platform === "darwin") {
+		const tooLong = seatbeltRuleLimitProblem(allSeatbeltRules(profile));
+		if (tooLong) throw new Error(tooLong);
+	}
 	if (input.platform === "linux" && input.access === "readwrite" && input.secretsEnvDir) {
 		const sandbox = child(child(child(child(child(child(child(child(profile, "platform_overrides"), "linux"), "command_policies"), "commands"), "docker"), "from"), "session"), "sandbox");
 		appendList(sandbox, "fs_read", [input.secretsEnvDir]);

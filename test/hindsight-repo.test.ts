@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -33,7 +33,7 @@ export default function (pi) {
 }
 `;
 
-const ENV_KEYS = ["HINDSIGHT_OPT_IN_ONLY", "HINDSIGHT_OPT_IN_PATHS", "HINDSIGHT_BANK_ID", "HINDSIGHT_API_URL", "HINDSIGHT_SERVER_MODE"];
+const ENV_KEYS = ["HINDSIGHT_OPT_IN_ONLY", "HINDSIGHT_OPT_IN_PATHS", "HINDSIGHT_BANK_ID", "HINDSIGHT_API_URL", "HINDSIGHT_SERVER_MODE", "HINDSIGHT_PAGE_REFRESH_EVERY_TURNS"];
 
 const hindsightEnv = () => Object.keys(process.env).filter((key) => key.startsWith("HINDSIGHT_"));
 const expectedBank = (mainRoot: string) =>
@@ -258,6 +258,15 @@ describe("hindsight repo wrapper", () => {
         expect(process.env.HINDSIGHT_SERVER_MODE).toBe("custom");
     });
 
+    it("sets the page-refresh interval to 10 turns only when it is unset", async () => {
+        await load(repo("proj", ON));
+        expect(process.env.HINDSIGHT_PAGE_REFRESH_EVERY_TURNS).toBe("10");
+
+        process.env.HINDSIGHT_PAGE_REFRESH_EVERY_TURNS = "3";
+        await load(repo("proj2", ON));
+        expect(process.env.HINDSIGHT_PAGE_REFRESH_EVERY_TURNS).toBe("3");
+    });
+
     it("loads nothing when piSettings.json is a symlink, not a regular file, or larger than 4 KB", async () => {
         const target = join(scratch, "elsewhere.json");
         writeFileSync(target, ON);
@@ -287,5 +296,22 @@ describe("hindsight repo wrapper", () => {
         await load(repo("proj", ON));
 
         expect(hindsightEnv().sort()).toEqual([...ENV_KEYS].sort());
+    });
+
+    // One documented location per setting: the wrapper's variables and the test-only overrides.
+    it("documents HINDSIGHT_PAGE_REFRESH_EVERY_TURNS and the test-only overrides in the reference docs", () => {
+        const docs = join(process.cwd(), "docs", "reference");
+        const configuration = readFileSync(join(docs, "configuration.md"), "utf8");
+        const hindsight = readFileSync(join(docs, "hindsight.md"), "utf8");
+
+        expect(hindsight).toContain("HINDSIGHT_PAGE_REFRESH_EVERY_TURNS");
+        expect(configuration).toMatch(
+            /\| `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` \| set by `hindsight-repo\.ts` \|[^|]*\| `10` \|/,
+        );
+        for (const name of ["SMOKE_EXPECT_DRIFT", "PI_DELEGATIONS_DIR", "PI_RUN_OUTSIDE_AUDIT"]) {
+            const rows = configuration.split("\n").filter((line) => line.startsWith(`| \`${name}\``));
+            expect(rows, name).toHaveLength(1);
+            expect(rows[0], name).toContain("gates-and-guards.md");
+        }
     });
 });

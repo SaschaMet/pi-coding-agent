@@ -113,6 +113,10 @@ export function createHindsightRepo(runtimePath = RUNTIME, cwd = () => process.c
         // Without a config file the runtime defaults to the vendor cloud.
         process.env.HINDSIGHT_API_URL ??= "http://127.0.0.1:8888";
         process.env.HINDSIGHT_SERVER_MODE ??= "self-hosted";
+        // The runtime re-injects the page roster + tool guide every user turn by default
+        // (pageRefreshEveryTurns = 1); 10 keeps the roster fresh without per-turn tokens.
+        // A value in ~/.hindsight/coding-agent.json still wins: env is the fallback layer.
+        process.env.HINDSIGHT_PAGE_REFRESH_EVERY_TURNS ??= "10";
         try {
             const runtime = (await import(pathToFileURL(runtimePath).href)) as { default: (api: ExtensionAPI) => unknown };
             await runtime.default(gatedApi(pi));

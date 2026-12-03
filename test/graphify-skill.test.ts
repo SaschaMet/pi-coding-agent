@@ -51,6 +51,12 @@ describe("graphify skill", () => {
         expect(text.split("\n").length).toBeLessThanOrEqual(MAX_SKILL_LINES);
     });
 
+    it("routes how-does-X-work questions to explain or a narrower query", () => {
+        const { text } = readSkill();
+        expect(text).toContain("BFS depth 2");
+        expect(text).toContain('graphify explain "<symbol>"');
+    });
+
     it("links only references that exist", () => {
         const { text } = readSkill();
         const refs = [...new Set(text.match(/references\/[\w-]+\.md/g) ?? [])];

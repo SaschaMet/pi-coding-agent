@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import securityGuardExtension from "../.pi/extensions/security-guard.ts";
-import { canonicalToolName, evaluateToolCall } from "../.pi/security/guard-core.ts";
+import { canonicalToolName, checkPolicy, evaluateToolCall } from "../.pi/security/guard-core.ts";
 import { policy } from "../.pi/security/policy.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 import { fakeSecrets, promptCases, scanCostCases, toolCases, type ToolCase } from "./fixtures/security/cases.ts";
@@ -239,6 +239,30 @@ describe("security policy", () => {
 			expect(() => new RegExp(entry.source, (entry as { flags?: string }).flags)).not.toThrow();
 		}
 	});
+
+	it("run_outside_sandbox: rm -rf ~ is denied and git status passes", () => {
+		const cwd = repos.feature;
+		const home = os.homedir();
+		const denied = evaluateToolCall({ tool: "run_outside_sandbox", input: { command: "rm -rf ~" }, cwd, home }, policy);
+		expect(denied.decision).toBe("deny");
+		if (denied.decision === "deny") expect(denied.reason).not.toBe("");
+		const allowed = evaluateToolCall({ tool: "run_outside_sandbox", input: { command: "git status" }, cwd, home }, policy);
+		expect(allowed.decision).toBe("allow");
+	});
+
+	// A guard set that loses the tool regresses only in production, so the wiring is pinned here.
+	it("wires run_outside_sandbox into the three guard files exactly once each", () => {
+		for (const file of [
+			".pi/extensions/skill-audit-gate.ts",
+			".pi/security/guard-core.ts",
+			".pi/extensions/tool-guards.ts",
+		]) {
+			const text = fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
+			expect(text.split("run_outside_sandbox").length - 1, file).toBe(1);
+		}
+		const protectedConfig = fs.readFileSync(path.join(REPO_ROOT, ".pi/extensions/lib/protected-config.ts"), "utf8");
+		expect(protectedConfig.match(/export function protectedConfigEntry\(/g)).toHaveLength(1);
+	});
 });
 
 describe("MCP tool names", () => {
@@ -270,5 +294,216 @@ describe("MCP tool names", () => {
 	it("denies a shell call without a command string", () => {
 		expect(decide("bash", {})).toBe("deny");
 		expect(decide("mcp__custom-tools__bash", { command: ["cat", ".env"] })).toBe("deny");
+	});
+});
+
+describe("git stash rules", () => {
+	const decide = (command: string) =>
+		evaluateToolCall({ tool: "bash", input: { command }, cwd: repos.feature, home: os.homedir() }, policy);
+	const reasonOf = (command: string): string => {
+		const verdict = decide(command);
+		return verdict.decision === "deny" ? verdict.reason : "";
+	};
+
+	// Every shape that reaches git as a bare verb gets the same reason.
+	const bareShapes = [
+		"git stash pop",
+		"git stash apply",
+		"git stash drop",
+		"git stash pop --index",
+		"git stash drop -q",
+		"git -C . stash pop",
+		"sudo git stash pop",
+		"bash -c 'git stash pop'",
+		"git stash pop 2>&1",
+		"git stash pop 2>/dev/null",
+		"git stash pop >/dev/null",
+		"git stash pop > /tmp/pop.log",
+		"git stash 2>/dev/null pop",
+		"git stash pop --conflict merge",
+		"git stash pop ''",
+	];
+
+	it("names the fix when a bare verb is denied", () => {
+		for (const command of bareShapes) {
+			const reason = reasonOf(command);
+			expect(reason, command).toMatch(/git stash list/);
+			expect(reason, command).toMatch(/the ref you created/);
+		}
+		expect(reasonOf("git stash pop")).toMatch(/Bare 'git stash pop'/);
+		expect(reasonOf("git stash apply")).toMatch(/Bare 'git stash apply'/);
+		expect(reasonOf("git stash drop")).toMatch(/Bare 'git stash drop'/);
+	});
+
+	it("does not read a redirect as the stash ref", () => {
+		for (const command of ["git stash drop 2>&1 | tail -5", "git stash apply < /dev/null"]) {
+			expect(decide(command).decision, command).toBe("deny");
+			expect(reasonOf(command), command).toMatch(/Bare 'git stash (drop|apply)'/);
+		}
+		// A named ref stays allowed next to a redirect.
+		for (const command of [
+			"git stash pop stash@{0} 2>&1",
+			"git stash pop > /tmp/pop.log stash@{0}",
+			"git stash pop 2>/dev/null stash@{0}",
+		])
+			expect(decide(command).decision, command).toBe("allow");
+	});
+
+	it("denies an option that may take the next word as its value", () => {
+		const abbreviated = reasonOf("git stash pop --conf diff3");
+		expect(abbreviated).toMatch(/--conf/);
+		expect(abbreviated).toMatch(/git stash list/);
+		expect(decide("git stash pop --conflict merge stash@{1}").decision).toBe("allow");
+		expect(decide("git stash apply --conflict=diff3 stash@{0}").decision).toBe("allow");
+	});
+
+	it("denies the whole stack named without a number", () => {
+		for (const command of ["git stash pop stash", "git stash drop refs/stash"]) {
+			const reason = reasonOf(command);
+			expect(reason, command).toMatch(/whole stash stack/);
+			expect(reason, command).toMatch(/git stash list/);
+		}
+	});
+
+	it("denies a verb built at run time", () => {
+		const reason = reasonOf("git stash $VERB");
+		expect(reason).toMatch(/built at run time/);
+		expect(reason).toMatch(/git stash list/);
+	});
+
+	it("takes only a stash number or a commit id as the ref", () => {
+		// A `#` comment is skipped now, so these two reach git as the bare verb.
+		for (const command of ["git stash pop # note", "git stash pop #note"]) expect(reasonOf(command), command).toMatch(/^Bare 'git stash pop'/);
+		for (const command of ["find . -execdir git stash pop \\;", "git stash pop 1", "git stash pop HEAD"]) {
+			const reason = reasonOf(command);
+			expect(reason, command).toMatch(/not a stash ref/);
+			expect(reason, command).toMatch(/git stash list/);
+		}
+		for (const command of [
+			"find . -execdir git stash pop stash@{1} \\;",
+			"git stash pop stash@{0} # restore",
+			"git stash pop stash@{1}>/dev/null",
+			"git stash pop abc1234",
+		])
+			expect(decide(command).decision, command).toBe("allow");
+	});
+
+	it("names the rule's home and never suggests stash@{0}", () => {
+		for (const command of [
+			...bareShapes,
+			"git stash clear",
+			"git stash pop $STASH",
+			"git stash pop stash",
+			"git stash pop --conf diff3",
+			"git stash pop # note",
+			"git stash pop 1",
+		]) {
+			const reason = reasonOf(command);
+			expect(reason, command).toContain(".pi/security/guard-core.ts");
+			expect(reason, command).not.toMatch(/stash (pop|apply|drop) stash@\{0\}/);
+		}
+	});
+
+	it("always denies clear, which has no ref form", () => {
+		const clear = "git stash clear";
+		expect(decide(clear).decision).toBe("deny");
+		expect(reasonOf(clear)).toMatch(/drops every stash/);
+		expect(reasonOf(clear)).toMatch(/git stash list/);
+	});
+
+	it("denies a ref built at run time", () => {
+		const built = "git stash pop $STASH";
+		expect(decide(built).decision).toBe("deny");
+		expect(reasonOf(built)).toMatch(/built at run time/);
+	});
+
+	it("denies the failed-stash incident chain", () => {
+		expect(decide("git stash 2>&1|tail -2 && git merge --ff-only origin/main ; git stash pop").decision).toBe("deny");
+	});
+
+	it("allows creating, listing, and naming a stash", () => {
+		expect(decide("git stash pop stash@{0}").decision).toBe("allow");
+		expect(decide("git stash").decision).toBe("allow");
+	});
+
+	it("keeps the policy self-check passing", () => {
+		expect(() => checkPolicy(policy)).not.toThrow();
+	});
+});
+
+describe("shell splitter shapes", () => {
+	const decide = (command: string, tool = "bash") =>
+		evaluateToolCall({ tool, input: { command }, cwd: repos.feature, home: os.homedir() }, policy);
+	const reasonOf = (command: string, tool = "bash"): string => {
+		const verdict = decide(command, tool);
+		return verdict.decision === "deny" ? verdict.reason : "";
+	};
+
+	it("names the fix when an unclosed quote hides text that mentions git", () => {
+		const reason = reasonOf("git status 'unclosed\ngit push --force origin main");
+		expect(reason).toMatch(/Unclosed ' quote at character \d+/);
+		expect(reason).toMatch(/Close the quote/);
+		expect(reason).toMatch(/guard-core\.ts/);
+		// No command text is echoed back: only the quote character and its offset.
+		expect(reason).not.toContain("force");
+	});
+
+	it("blocks more than 16 git words and says to split the command", () => {
+		expect(reasonOf("git ".repeat(17) + "status")).toMatch(/names git more than 16 times.*Split it into separate commands/);
+		expect(decide("git ".repeat(16) + "status").decision).toBe("allow");
+	});
+
+	it("blocks a PowerShell block comment and names line comments", () => {
+		expect(reasonOf("<# note #> git status", "powershell")).toMatch(/# line comments/);
+	});
+
+	it("tells the user to remove --no-verify and -n", () => {
+		expect(reasonOf("git commit --no-verify -m x")).toMatch(/Remove it and fix what the hook reports\.$/);
+		expect(reasonOf("git commit -n -m x")).toMatch(/Remove -n and fix what the hook reports\.$/);
+	});
+
+	it("keeps a heredoc body with an apostrophe allowed", () => {
+		expect(decide("cat > f <<'EOF'\nit's fine\nEOF").decision).toBe("allow");
+	});
+
+	it("denies the stash shapes behind a comment, a continuation and a second git word", () => {
+		for (const command of ["# restore the user's changes\ngit stash pop", "git stash \\\npop", "git -C /long/path \\\n stash pop", "sudo -u git git stash pop"]) {
+			expect(reasonOf(command), command).toMatch(/^Bare 'git stash pop'/);
+		}
+		// find's `\;` is a word after the verb, so this shape gets the not-a-stash-ref reason.
+		expect(reasonOf(String.raw`find git -execdir git stash pop \;`)).toMatch(/not a stash ref/);
+		expect(decide("git stash pop stash@{1} # note").decision).toBe("allow");
+		expect(decide("git stash pop \\\nstash@{1}").decision).toBe("allow");
+	});
+
+	it("checks every git word, so an allowed push does not end the check", () => {
+		expect(decide("sudo -u git git push origin feature/x git commit -n -m x").decision).toBe("deny");
+	});
+
+	it("policy probes cover the comment, continuation and second-git shapes", () => {
+		expect(() => checkPolicy(policy)).not.toThrow();
+	});
+
+	it("no single-result findGit call remains", () => {
+		const core = fs.readFileSync(path.join(REPO_ROOT, ".pi/security/guard-core.ts"), "utf8");
+		expect(core).not.toMatch(/\bfindGit\(/);
+	});
+
+	it("fails closed on a # right after ) when that line holds a quote", () => {
+		for (const command of ["(true)#'\ngit push --force origin main #'", "case x in x)#'git stash pop #'\n;; esac", "(Get-Date)#'\ngit push --force origin feature/x #'"]) {
+			expect(reasonOf(command, command.startsWith("(Get-Date)") ? "powershell" : "bash"), command).toMatch(/Move the comment to its own line/);
+		}
+		expect(decide("(true)# note\ngit status").decision).toBe("allow");
+	});
+
+	it("reads an escaped git word behind an open quote as git", () => {
+		expect(reasonOf("echo 'x\n\\g\\i\\t push --force origin main")).toMatch(/Unclosed ' quote/);
+		expect(reasonOf("echo \"x\n\\g\\i\\t stash pop")).toMatch(/Unclosed " quote/);
+	});
+
+	it("pins the policy probes: each probe command is denied on its own", () => {
+		for (const command of ["# it's\ngit push --force origin main", "git push \\\n--force origin feature/x", "sudo -u git git push --force origin main", "(true)#'\ngit push --force origin main #'", "true\r#;git push --force origin main", "echo $(true)\\\n#'\n' ; git push --force origin main #'"]) {
+			expect(decide(command).decision, command).toBe("deny");
+		}
 	});
 });

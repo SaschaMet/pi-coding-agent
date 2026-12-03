@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { SEATBELT_SAFE_PATH_CHARS } from "./sandbox-bash.ts";
 
 // A dot-led segment is excluded so ".." can never pass as a name.
 export const WORKTREE_BRANCH = /^(handsoff|hill-climb)(\/(?!\.)[A-Za-z0-9._-]+)+$/;
@@ -26,6 +27,11 @@ export interface WorktreeResult {
 	stdout?: string;
 	stderr?: string;
 	gitArgs?: string[];
+	linked?: string[];
+	unlinked?: string[];
+	/** One outcome line per link after git refused a remove: `relinked <path>` or `could not relink <path>: <why>`. */
+	relinked?: string[];
+	skippedLinks?: string[];
 }
 
 export interface WorktreeOptions {
@@ -109,7 +115,7 @@ function inspect(mainCheckout: string, problems: string[]): void {
 		problems.push(bad(records, "not a real directory"));
 	} else if (recordsStat) {
 		for (const id of fs.readdirSync(records)) {
-			const worktree = checkRecord(path.join(records, id), commonReal, problems);
+			const worktree = checkRecord(path.join(records, id), main, commonReal, problems);
 			if (worktree) {
 				registered.add(worktree);
 				roots.push(worktree);
@@ -119,7 +125,7 @@ function inspect(mainCheckout: string, problems: string[]): void {
 	for (const root of roots) walk(root, root, registered, problems);
 }
 
-function checkRecord(record: string, commonReal: string, problems: string[]): string | undefined {
+function checkRecord(record: string, main: string, commonReal: string, problems: string[]): string | undefined {
 	if (!lstatOrNone(record)?.isDirectory()) {
 		problems.push(bad(record, "not a real directory"));
 		return undefined;
@@ -142,7 +148,14 @@ function checkRecord(record: string, commonReal: string, problems: string[]): st
 	}
 	const worktree = path.dirname(pointerTarget);
 	if (!lstatOrNone(worktree)?.isDirectory()) {
-		problems.push(bad(gitdirFile, `worktree folder gone: ${worktree}`));
+		// The prune is denied inside the sandbox, so the refusal names the fix and where it runs.
+		problems.push(
+			bad(
+				gitdirFile,
+				`worktree folder gone: ${worktree}; stale worktree record: run \`git -C ${main} worktree prune\` outside the sandbox `
+					+ "(terminal, or the run_outside_sandbox tool), then retry",
+			),
+		);
 		return undefined;
 	}
 	const pointer = path.join(worktree, ".git");
@@ -233,6 +246,100 @@ function refuse(...lines: string[]): WorktreeResult {
 	return { ok: false, refused: lines };
 }
 
+// Build folders a new worktree links from its main checkout; remove unlinks them first.
+// Both stay ignored in .gitignore only without a trailing slash: a slash-terminated
+// pattern never matches the symlink.
+export const SHARED_DIRS = ["node_modules", path.join(".pi", "npm")] as const;
+
+// A link problem never fails the add: the worktree exists, so the skip names the path and the reason.
+// The link's parent must be a real folder of the worktree: a branch can track `.pi` as a
+// symlink to anywhere, and following it would write or unlink outside the worktree.
+function linkParentIsRealFolder(link: string, target: string): boolean {
+	const parent = path.dirname(link);
+	return parent === target || lstatOrNone(parent)?.isDirectory() === true;
+}
+
+/** A link that was not created: the link path and the reason, so each caller words its own line. */
+interface SkippedLink {
+	link: string;
+	why: string;
+}
+
+function linkSharedDirs(
+	main: string,
+	target: string,
+	names: readonly string[] = SHARED_DIRS,
+): { linked: string[]; skipped: SkippedLink[] } {
+	const linked: string[] = [];
+	const skipped: SkippedLink[] = [];
+	for (const name of names) {
+		const source = path.join(main, name);
+		const link = path.join(target, name);
+		if (!linkParentIsRealFolder(link, target)) {
+			skipped.push({ link, why: `${path.dirname(link)} is not a real folder` });
+			continue;
+		}
+		if (lstatOrNone(link)) {
+			skipped.push({ link, why: "already exists" });
+			continue;
+		}
+		if (!lstatOrNone(source)?.isDirectory()) {
+			skipped.push({ link, why: `${source} is missing or not a directory` });
+			continue;
+		}
+		try {
+			fs.symlinkSync(source, link, "dir");
+		} catch (error) {
+			skipped.push({ link, why: errorMessage(error) });
+			continue;
+		}
+		const stat = lstatOrNone(link);
+		if (stat?.isSymbolicLink() && samePath(link, source)) {
+			linked.push(link);
+			continue;
+		}
+		// A parallel process swapped the fresh link: only a link is removed, never what replaced it.
+		if (stat?.isSymbolicLink()) {
+			try {
+				fs.unlinkSync(link);
+			} catch {
+				// git's own remove reports a stuck link later.
+			}
+		}
+		skipped.push({ link, why: "changed while the tool ran" });
+	}
+	return { linked, skipped };
+}
+
+// The shared links are untracked, so git refuses a clean remove while they exist.
+// Only links at the two shared names go; a real folder is left for git's own clean-or-dirty verdict.
+function unlinkSharedDirs(target: string): string[] {
+	const unlinked: string[] = [];
+	for (const name of SHARED_DIRS) {
+		const link = path.join(target, name);
+		if (!linkParentIsRealFolder(link, target)) continue;
+		if (!lstatOrNone(link)?.isSymbolicLink()) continue;
+		try {
+			fs.unlinkSync(link);
+			unlinked.push(link);
+		} catch {
+			// git's own remove reports the failure; a stuck link is left for it to name.
+		}
+	}
+	return unlinked;
+}
+
+// git refuses the common case, a dirty worktree: without its links that worktree could no
+// longer run tests and typecheck, and nothing would say why. One outcome line per link.
+function relinkSharedDirs(main: string, target: string, unlinked: readonly string[]): string[] {
+	const names = unlinked.map((link) => path.relative(target, link));
+	const { skipped } = linkSharedDirs(main, target, names);
+	// Same order as `unlinked`, so each outcome reads next to the line that removed the link.
+	// Every name yields exactly one entry, linked or skipped, so a link not skipped was linked.
+	const failed = new Map(skipped.map(({ link, why }) => [link, why] as const));
+	return unlinked.map((link) => (failed.has(link) ? `could not relink ${link}: ${failed.get(link)}` : `relinked ${link}`));
+}
+
 export function runGitWorktree(params: unknown, options: WorktreeOptions): WorktreeResult {
 	try {
 		return execute(params, options);
@@ -305,7 +412,11 @@ function execute(rawParams: unknown, { cwd, realGit, env }: WorktreeOptions): Wo
 		}
 		const here = realpath(cwd);
 		if (here === target || isInside(here, target)) return refuse("cannot remove the worktree this session runs in");
-		return finish(["worktree", "remove", "--", target]);
+		const unlinked = unlinkSharedDirs(target);
+		const result = finish(["worktree", "remove", "--", target]);
+		// The links go back only when git refused: a clean remove has no worktree left to link into.
+		const relinked = result.ok ? [] : relinkSharedDirs(main, target, unlinked);
+		return { ...result, unlinked, relinked };
 	}
 
 	const branch = params.branch;
@@ -329,6 +440,12 @@ function execute(rawParams: unknown, { cwd, realGit, env }: WorktreeOptions): Wo
 	if (!container || !owners.includes(container)) return refuse(`${target} is inside another worktree`);
 	const root = path.join(container, ".worktrees");
 	if (!isInside(target, root)) return refuse(`${target} must be inside ${root}`);
+	// A session in a longer path could not load its own Seatbelt rules, so the worktree would sit unused.
+	if (target.length > SEATBELT_SAFE_PATH_CHARS) {
+		return refuse(
+			`${target} is ${target.length} chars; a sandboxed session cannot start in a path over ${SEATBELT_SAFE_PATH_CHARS} chars (Seatbelt rule limit). Use a shorter name, for example .worktrees/<short-name>.`,
+		);
+	}
 
 	const chain = [root];
 	for (const part of path.relative(root, path.dirname(target)).split(path.sep).filter(Boolean)) {
@@ -356,5 +473,11 @@ function execute(rawParams: unknown, { cwd, realGit, env }: WorktreeOptions): Wo
 		landed = undefined;
 	}
 	if (landed !== target) return { ...added, ok: false, refused: [`${target} moved while git ran`] };
-	return added;
+	// Tests and typecheck run in the new worktree through the main checkout's installed folders.
+	const links = linkSharedDirs(main, target);
+	return {
+		...added,
+		linked: links.linked,
+		skippedLinks: links.skipped.map(({ link, why }) => `${link}: ${why}`),
+	};
 }

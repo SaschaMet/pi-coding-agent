@@ -14,8 +14,10 @@ import {
 	isWithinRoot,
 	resolveInputPath,
 	resolvePathWithRealAncestor,
+	systemTempRoots,
 } from "./lib/extension-helpers.ts";
-import { protectedConfigEntry } from "./lib/protected-config.ts";
+import { coveredByDelegationEditPaths, delegationsDir, isSubagentContext } from "./lib/delegations.ts";
+import { protectedConfigEntryForSession } from "./lib/protected-config.ts";
 
 const CONFIG_WRITE_GUARD_REGISTERED = Symbol.for(
 	"pi.extensions.config-write-guard.registered",
@@ -52,9 +54,11 @@ function statKind(resolved: string): "file" | "directory" | "missing" {
  * named paths: a miss here is a pass, because the call names exactly one file each.
  */
 function exactHits(targets: string[], cwd: string, agentDir: string): Hit[] {
+	const sessionRoot = resolvePathWithRealAncestor(cwd);
+	const tempRoots = systemTempRoots();
 	return [...new Set(targets)]
 		.map((target) => resolveInputPath(target, cwd))
-		.filter((resolved) => protectedConfigEntry(resolved, agentDir) !== undefined)
+		.filter((resolved) => protectedConfigEntryForSession(resolved, agentDir, sessionRoot, tempRoots) !== undefined)
 		.map((resolved) => ({ path: resolved, exact: true }));
 }
 
@@ -66,10 +70,12 @@ function exactHits(targets: string[], cwd: string, agentDir: string): Hit[] {
  * (fail closed).
  */
 function astGrepHits(targets: string[], cwd: string, agentDir: string): Hit[] {
+	const sessionRoot = resolvePathWithRealAncestor(cwd);
+	const tempRoots = systemTempRoots();
 	const hits: Hit[] = [];
 	for (const target of [...new Set(targets)]) {
 		const resolved = resolveInputPath(target, cwd);
-		if (protectedConfigEntry(resolved, agentDir) !== undefined) {
+		if (protectedConfigEntryForSession(resolved, agentDir, sessionRoot, tempRoots) !== undefined) {
 			hits.push({ path: resolved, exact: true });
 		} else if (GLOB_CHARS.test(resolved) || statKind(resolved) !== "file") {
 			hits.push({ path: resolved, exact: false });
@@ -289,6 +295,21 @@ export default function configWriteGuard(pi: ExtensionAPI): void {
 				}
 				const hits = guarded.hits;
 				if (hits.length === 0) return undefined;
+
+				// A human-authored delegation pre-approves exact hits under its edit
+				// paths; a subagent caller is covered only when the entry says so.
+				// Fail closed: a missing, corrupt, expired, unsafe or agent-dir-reaching
+				// file covers nothing, and scope hits are never covered.
+				if (
+					coveredByDelegationEditPaths(hits, {
+						dir: delegationsDir(),
+						agentDir,
+						realCwd: resolvePathWithRealAncestor(ctx.cwd),
+						subagent: isSubagentContext(ctx),
+					})
+				) {
+					return undefined;
+				}
 
 				// No human to ask: block before any allow is even consulted, so a session
 				// without UI can never ride on a grant made elsewhere.

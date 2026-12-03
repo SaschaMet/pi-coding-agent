@@ -1118,24 +1118,391 @@ const SKILL_ROOT_MARKERS = [
 // marker still fails closed for globs; skill-dir markers keep the escape refusal, and
 // review 2 L2 carves the audit-folder marker out for the read-only git/cat allowlist.
 
-/** Splits on whitespace and strips quote pairs, so quoted paths still surface as tokens. */
+/** Splits on whitespace and strips quotes and backticks, so quoted paths still surface as tokens. */
 export function tokenizeCommand(command: string): string[] {
 	return command
 		.split(/\s+/)
-		.map((token) => token.replace(/^["']+|["']+$/g, ""))
+		.map((token) => token.replace(/^["'`]+|["'`]+$/g, ""))
 		.filter((token) => token !== "");
 }
 
 function stripShellNoise(token: string): string {
+	// Quotes, parentheses and separators glued to a path (`"x";`, `x)`) must not hide it.
 	return token
 		.replace(/^(?:\d*>{1,2}|<)+/, "")
 		.replace(/^[A-Za-z_][A-Za-z0-9_]*=/, "")
-		.replace(/[;,|&]+$/, "");
+		.replace(/^["'`(]+/, "")
+		.replace(/["'`;,|&)\\]+$/, "");
 }
 
 /** Any shell metacharacter disqualifies the read-only allowlist: only a single,
- * plain command may name the ledger folder (review 2 L2). */
-const SHELL_METACHARS = /[;&|<>`]|\$\(/;
+ * plain command may name the ledger folder (review 2 L2). A newline separates
+ * commands like `;` does. */
+const SHELL_METACHARS = /[;&|<>`\r\n]|\$\(/;
+
+// --- Heredocs ---------------------------------------------------------------------
+
+export interface HeredocBody {
+	/** First word after the last `|` or `;` of the start line — the command that reads the body. */
+	consumer: string;
+	text: string;
+}
+
+const HEREDOC_START = /(?<!<)<<-?[ \t]*(["']?)([A-Za-z_][\w-]*)\1/g;
+
+/**
+ * Splits heredoc bodies from the shell text. A body stays code for the veto (an interpreter
+ * such as `python3 -` runs it, and the gate cannot tell prose from code); it is only
+ * labelled so the reason can say where a token came from. An unterminated heredoc takes
+ * every following line (fail closed). Here-strings (`<<<`) are not heredocs.
+ */
+export function splitHeredocs(command: string): { shell: string; bodies: HeredocBody[] } {
+	const lines = command.split("\n");
+	const shellLines: string[] = [];
+	const bodies: HeredocBody[] = [];
+	let i = 0;
+	while (i < lines.length) {
+		const line = lines[i] ?? "";
+		i += 1;
+		const starts = [...line.matchAll(HEREDOC_START)];
+		if (starts.length === 0) {
+			shellLines.push(line);
+			continue;
+		}
+		const shellPart = line.replace(HEREDOC_START, "");
+		shellLines.push(shellPart);
+		// The consumer sits after the last `|` or `;` of the start line: `ls | python3 -`
+		// feeds the body to python3, not to ls.
+		const tailPart = shellPart.slice(Math.max(shellPart.lastIndexOf("|"), shellPart.lastIndexOf(";")) + 1);
+		const consumer =
+			tailPart
+				.split(/\s+/)
+				.find((word) => word !== "" && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) ?? "stdin";
+		for (const start of starts) {
+			const delimiter = start[2] ?? "";
+			const stripTabs = start[0].startsWith("<<-");
+			const text: string[] = [];
+			while (i < lines.length) {
+				const bodyLine = lines[i] ?? "";
+				i += 1;
+				if ((stripTabs ? bodyLine.replace(/^\t+/, "") : bodyLine) === delimiter) break;
+				text.push(bodyLine);
+			}
+			bodies.push({ consumer, text: text.join("\n") });
+		}
+	}
+	return { shell: shellLines.join("\n"), bodies };
+}
+
+// --- Read-only pipelines ---------------------------------------------------------
+
+/** A verb's flag rule: true when the verb may take this `-`-prefixed token. */
+type FlagRule = (token: string) => boolean;
+
+/** Every flag passes: the verb has no known write or exec mode; only the global refusals apply. */
+const allowsAnyFlag: FlagRule = () => true;
+
+/** `tail` follows the file (`-f`/`-F`, also inside a cluster, and any `--follow*` spelling). */
+const TAIL_FOLLOW = /^-[A-Za-z]*[fF][A-Za-z]*$|^--follow/;
+const tailFlagAllowed: FlagRule = (token) => !TAIL_FOLLOW.test(token);
+
+/** Fixed read-flag allowlist for one verb: `--`, the listed long names with or without
+ * `=value`, a bare short cluster, and short flags bare or glued to their value. Every
+ * other `-`-token fails closed: it writes a file or runs a program. */
+function readFlagAllowlist(longNames: string[], cluster: RegExp, glued: RegExp): FlagRule {
+	return (token) => {
+		if (token === "--") return true;
+		if (token.startsWith("--")) {
+			const name = token.split("=")[0]?.slice(2);
+			return name !== undefined && longNames.includes(name);
+		}
+		return cluster.test(token) || glued.test(token);
+	};
+}
+
+/** `sort` read flags; `-o`, `-T`, `-C`, `--comp=`, `--compress-program=` write or run a program. */
+const sortFlagAllowed: FlagRule = readFlagAllowlist(
+	[
+		"stable",
+		"numeric-sort",
+		"reverse",
+		"unique",
+		"ignore-leading-blanks",
+		"dictionary-order",
+		"ignore-case",
+		"ignore-nonprinting",
+		"general-numeric-sort",
+		"human-numeric-sort",
+		"month-sort",
+		"version-sort",
+		"random-sort",
+		"random-source",
+		"check",
+		"zero-terminated",
+		"key",
+		"field-separator",
+		"buffer-size",
+		"parallel",
+		"debug",
+	],
+	/^-[nrufbdighMVRcsz]+$/,
+	/^-(k|t|S)(.*)$/,
+);
+
+/** `file` read flags; `-C`/`--comp` write the compiled magic file. */
+const fileFlagAllowed: FlagRule = readFlagAllowlist(
+	[
+		"brief",
+		"no-dereference",
+		"mime",
+		"mime-type",
+		"mime-encoding",
+		"keep-going",
+		"no-buffer",
+		"no-pad",
+		"raw",
+		"debug",
+		"magic-files",
+		"files0-from",
+		"files-from",
+		"exclude",
+		"separator",
+		"print0",
+	],
+	/^-[bhiknNrd0]+$/,
+	/^-(m|L|f|e|F)(.*)$/,
+);
+
+const READ_VERBS: Record<string, FlagRule> = {
+	ls: allowsAnyFlag,
+	stat: allowsAnyFlag,
+	cat: allowsAnyFlag,
+	head: allowsAnyFlag,
+	wc: allowsAnyFlag,
+	tail: tailFlagAllowed,
+	file: fileFlagAllowed,
+};
+const GIT_READ_SUBCOMMANDS = new Set(["diff", "show", "log", "status", "hash-object", "rev-parse", "ls-files", "cat-file"]);
+const FILTER_VERBS: Record<string, FlagRule> = {
+	head: allowsAnyFlag,
+	wc: allowsAnyFlag,
+	cut: allowsAnyFlag,
+	grep: allowsAnyFlag,
+	tail: tailFlagAllowed,
+	sort: sortFlagAllowed,
+};
+/** Flags that write a file or run a configured external program, for git readers. */
+const WRITE_OR_EXEC_FLAG = /^--output|^-o$|^--ext-diff$|^--textconv$|^--filters$/;
+const GIT_HASH_OBJECT_WRITE = /^-[A-Za-z]*w[A-Za-z]*$|^--write$/;
+/** A `%G` pretty format runs the configured signature program (gpg), which is not a read. */
+const GIT_SIGNATURE_FORMAT = /%G[A-Za-z?*!]/;
+
+/** Leading `NAME=value;` statement: a literal value (no `$`, no spaces) that later `$NAME` becomes. */
+const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=(["']?)([A-Za-z0-9_.\/~@:+,%=-]*)\2$/;
+const VARIABLE_REFERENCE = /^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})/;
+const IO_REDIRECT_NOISE = /^2>(?:&1|\/dev\/null)(?=[\s|]|$)/;
+const MAX_ASSIGNMENTS = 4;
+const MAX_STAGES = 4;
+
+/** Every `$NAME` or `${NAME}` occurrence in one token, for the literal expansion below. */
+const VARIABLE_OCCURRENCE = /\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})/g;
+
+/**
+ * Quote-aware scan: splits into `;` statements and `|` stages and substitutes `$NAME` from
+ * earlier literal assignments. Fails (undefined) on every shell construct it does not
+ * model: `& < > \ ` ( ) { }`, newlines, `$` that is not a known variable, an unterminated quote.
+ * Only the literal redirections `2>&1` and `2>/dev/null` are dropped. Quotes are syntax,
+ * not text: an opening quote starts a span and its matching close ends it, neither
+ * joining the scanned text — a quote of the other kind inside a span stays literal, so
+ * `--out''put` scans as the `--output` the tool receives.
+ */
+function scanStatements(command: string): { assignments: number; last: string[] } | undefined {
+	const vars = new Map<string, string>();
+	let assignments = 0;
+	let stages: string[] = [];
+	let current = "";
+	let quote = "";
+	const finishStatement = (final: boolean): boolean => {
+		stages.push(current.trim());
+		current = "";
+		if (stages.some((stage) => stage === "")) return false;
+		if (final) return true;
+		const only = stages[0] ?? "";
+		const match = ASSIGNMENT.exec(only);
+		if (stages.length !== 1 || match === null || assignments >= MAX_ASSIGNMENTS) return false;
+		vars.set(match[1] ?? "", match[3] ?? "");
+		assignments += 1;
+		stages = [];
+		return true;
+	};
+	for (let i = 0; i < command.length; i += 1) {
+		const ch = command[i] ?? "";
+		if (quote === "'") {
+			// The closing quote is syntax, not text (the opening one never joined either).
+			if (ch === "'") {
+				quote = "";
+				continue;
+			}
+			current += ch;
+			continue;
+		}
+		if (ch === "$") {
+			const ref = VARIABLE_REFERENCE.exec(command.slice(i));
+			const value = ref === null ? undefined : vars.get(ref[1] ?? ref[2] ?? "");
+			if (ref === null || value === undefined) return undefined;
+			current += value;
+			i += ref[0].length - 1;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === "\\" || ch === "`") return undefined;
+			if (ch === '"') {
+				quote = "";
+				continue;
+			}
+			current += ch;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			continue;
+		}
+		if (ch === "2" && /\s/.test(command[i - 1] ?? "")) {
+			const noise = IO_REDIRECT_NOISE.exec(command.slice(i));
+			if (noise !== null) {
+				i += noise[0].length - 1;
+				continue;
+			}
+		}
+		if (ch === "|") {
+			stages.push(current.trim());
+			current = "";
+			continue;
+		}
+		if (ch === ";") {
+			if (!finishStatement(false)) return undefined;
+			continue;
+		}
+		if (/[&<>\\`(){}\r\n]/.test(ch)) return undefined;
+		current += ch;
+	}
+	if (quote !== "" || !finishStatement(true)) return undefined;
+	return { assignments, last: stages };
+}
+
+function hasFlag(tokens: string[], ...patterns: (RegExp | null | undefined)[]): boolean {
+	return tokens.some((token) => patterns.some((pattern) => pattern?.test(token)));
+}
+
+/** Leading `NAME=literal;` statements of a raw command, also when the command as a whole
+ * is not scannable: their values expand `$NAME` for the path checks below. */
+function leadingAssignments(command: string): Map<string, string> {
+	const vars = new Map<string, string>();
+	for (const statement of command.split(";")) {
+		if (vars.size >= MAX_ASSIGNMENTS) break;
+		const match = ASSIGNMENT.exec(statement.trim());
+		if (match === null) break;
+		vars.set(match[1] ?? "", match[3] ?? "");
+	}
+	return vars;
+}
+
+/** One extra token per shell token that mentions a known `$NAME` or `${NAME}`, with the
+ * occurrences replaced by their literal value; the original token is kept, and tokens
+ * without a known name add nothing. */
+function expandVariables(tokens: string[], vars: Map<string, string>): string[] {
+	if (vars.size === 0) return [];
+	return tokens.flatMap((token) => {
+		if (!token.includes("$")) return [];
+		const expanded = token.replace(VARIABLE_OCCURRENCE, (whole: string, name?: string, braced?: string) =>
+			vars.get(name ?? braced ?? "") ?? whole,
+		);
+		return expanded === token ? [] : [expanded];
+	});
+}
+
+/** Long options are refused in every spelling a tool accepts: exact, any unambiguous prefix, glued value. */
+function refusesLongOption(token: string, ...options: string[]): boolean {
+	if (!token.startsWith("--")) return false;
+	const name = token.split("=")[0] ?? token;
+	return name.length >= 3 && options.some((option) => option.startsWith(name));
+}
+
+/** Denied long options per verb, each in every spelling: the git readers' write and
+ * external-program flags, and `tail`'s follow. The other verbs have no write long
+ * options of their own — `ls`, `cat`, `grep` and friends have no `-o` write mode. */
+function refusesLongOptionFor(verb: string, token: string): boolean {
+	if (verb === "git") {
+		return refusesLongOption(token, "--output", "--ext-diff", "--textconv", "--filters", "--show-signature");
+	}
+	if (verb === "tail") return refusesLongOption(token, "--follow");
+	return false;
+}
+
+/** One pipeline stage after the quote-aware scan. `null`: a clean reader or filter.
+ * `{ notReader: true }`: the verb is not a reader or filter at all. `{ token }`: the
+ * first flag token that writes a file or runs a program (fail closed). */
+function stageRefusal(stage: string, index: number): { token: string } | { notReader: true } | null {
+	const tokens = tokenizeCommand(stage);
+	const verb = tokens[0];
+	if (verb === undefined) return { notReader: true };
+	const gitReader = index === 0 && verb === "git";
+	const verbRules = index === 0 ? READ_VERBS : FILTER_VERBS;
+	let flagRule: FlagRule | undefined;
+	if (gitReader) {
+		if (!GIT_READ_SUBCOMMANDS.has(tokens[1] ?? "")) return { notReader: true };
+	} else if (!Object.hasOwn(verbRules, verb)) {
+		return { notReader: true };
+	} else {
+		flagRule = verbRules[verb];
+	}
+	for (const token of tokens.slice(gitReader ? 2 : 1)) {
+		const writes =
+			(gitReader && (WRITE_OR_EXEC_FLAG.test(token) || GIT_SIGNATURE_FORMAT.test(token))) ||
+			refusesLongOptionFor(verb, token) ||
+			(token.startsWith("-") && flagRule !== undefined && !flagRule(token));
+		if (writes) return { token };
+	}
+	if (gitReader && tokens[1] === "hash-object" && hasFlag(tokens.slice(2), GIT_HASH_OBJECT_WRITE)) {
+		const write = tokens.slice(2).find((token) => GIT_HASH_OBJECT_WRITE.test(token));
+		if (write !== undefined) return { token: write };
+	}
+	return null;
+}
+
+/** The first flag token that makes the command's one pipeline not read-only. Runs on
+ * the shell text of every command, before the read-only allowlists: a refused flag
+ * disarms both of them, and the path veto alone decides — the command shape itself
+ * is never vetoed (review 2 M5). A glued value (`--outpu=<path>`) names no token the
+ * path veto could catch on its own, so the caller path-checks it as an extra token.
+ * Unscannable commands and commands whose verb is not a reader return undefined —
+ * the other rules decide those. */
+function pipelineFlagRefusal(command: string): { token: string } | undefined {
+	const scanned = scanStatements(command);
+	if (scanned === undefined || scanned.last.length > MAX_STAGES) return undefined;
+	for (const [index, stage] of scanned.last.entries()) {
+		const refusal = stageRefusal(stage, index);
+		if (refusal === null) continue;
+		if ("notReader" in refusal) return undefined;
+		return { token: refusal.token };
+	}
+	return undefined;
+}
+
+/**
+ * A command that can only read: optional literal assignments, then one pipeline whose first
+ * stage is a reader (`ls cat git diff ...`) and whose later stages are pure filters. Returns
+ * the command text with variables substituted, so the caller path-checks what actually runs.
+ * Every doubt returns undefined (fail closed).
+ */
+function readOnlyPipeline(command: string): { expanded: string } | undefined {
+	const scanned = scanStatements(command);
+	if (scanned === undefined || scanned.last.length > MAX_STAGES) return undefined;
+	for (const [index, stage] of scanned.last.entries()) {
+		if (stageRefusal(stage, index) !== null) return undefined;
+	}
+	return { expanded: scanned.last.join(" | ") };
+}
 
 /**
  * L2 (review 2): `git add|diff|status|log|show` and `cat` need to name the ledger
@@ -1166,18 +1533,54 @@ function readOnlyLedgerCommand(command: string): boolean {
  * residual; the grep tool keeps the content rule.
  */
 export function bashCommandReason(state: GateState, command: string): string | undefined {
-	const ledgerReadable = readOnlyLedgerCommand(command);
-	for (const rawToken of tokenizeCommand(command)) {
+	const { shell, bodies } = splitHeredocs(command);
+	// A refused flag disarms both read-only allowances, so the path veto alone decides —
+	// the command shape itself is never vetoed (review 2 M5).
+	const flagRefusal = pipelineFlagRefusal(shell);
+	let ledgerReadable = flagRefusal === undefined && bodies.length === 0 && readOnlyLedgerCommand(command);
+	let shellText = shell;
+	if (flagRefusal === undefined && !ledgerReadable && bodies.length === 0) {
+		// A read-only pipeline may name protected paths; path checks run on the text that
+		// executes (variables substituted).
+		const pipeline = readOnlyPipeline(command);
+		if (pipeline !== undefined) {
+			ledgerReadable = true;
+			shellText = pipeline.expanded;
+		}
+	}
+	// A value glued to a flag token (`--output=.git/HEAD`) is the one path shape the path
+	// veto cannot see on its own: the token cleans to itself and resolves to no protected
+	// path. Every shell token that starts with `-` and carries `=` therefore contributes
+	// its value part as an extra path token — scannable and unscannable commands alike
+	// (`;`, `&&`, `>`), whether or not a flag was refused. A path split across a variable
+	// (`x=.pi; … --output=$x/skill-audit/…`) is the other shape: the leading literal
+	// assignments expand every known `$NAME` into one extra token (the original stays).
+	const shellTokens = tokenizeCommand(shellText);
+	const expandedTokens = expandVariables(shellTokens, leadingAssignments(command));
+	const gluedValues = [...shellTokens, ...expandedTokens]
+		.map((rawToken) => stripShellNoise(toPosix(rawToken)))
+		.filter((cleaned) => cleaned.startsWith("-") && cleaned.includes("="))
+		.map((cleaned) => stripShellNoise(cleaned.slice(cleaned.indexOf("=") + 1)))
+		.filter((value) => value !== "");
+	const tokens = [
+		...gluedValues.map((rawToken) => ({ rawToken, where: "" })),
+		...shellTokens.map((rawToken) => ({ rawToken, where: "" })),
+		...expandedTokens.map((rawToken) => ({ rawToken, where: "" })),
+		...bodies.flatMap((body) =>
+			tokenizeCommand(body.text).map((rawToken) => ({ rawToken, where: ` in a heredoc body (read by '${body.consumer}')` })),
+		),
+	];
+	for (const { rawToken, where } of tokens) {
 		const token = toPosix(rawToken);
 		const hasMarker = SKILL_ROOT_MARKERS.some((marker) => token.includes(marker));
 		if (hasMarker && /[*?[]/.test(token)) {
-			return `bash token '${rawToken}' matches a skill root but is a glob; unresolved globs fail closed; run ${STANDALONE_PLACES[0]}`;
+			return `bash token '${rawToken}'${where} matches a skill root but is a glob; unresolved globs fail closed; run ${STANDALONE_PLACES[0]}`;
 		}
 		const cleaned = stripShellNoise(token);
 		if (cleaned === "") continue;
 		const resolved = resolveInputPath(cleaned, state.repoRoot);
 		if (!ledgerReadable && isProtectedAuditPath(state, resolved)) {
-			return `bash token '${rawToken}' reaches the skill-audit trust folder; it is written by ${STANDALONE_PLACES[0]} only`;
+			return `bash token '${rawToken}'${where} reaches the skill-audit trust folder; it is written by ${STANDALONE_PLACES[0]} only`;
 		}
 		const cls = classifyInState(state, resolved);
 		if (cls.kind === "skill-folder") {
@@ -1198,7 +1601,7 @@ export function bashCommandReason(state: GateState, command: string): string | u
 			const escaped = markers.filter((marker) => marker !== "npm/node_modules");
 			const ledgerOnly = escaped.length > 0 && escaped.every((marker) => marker === ".pi/skill-audit");
 			if (escaped.length > 0 && !(ledgerReadable && ledgerOnly)) {
-				return `bash token '${rawToken}' names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
+				return `bash token '${rawToken}'${where} names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
 			}
 		}
 		// root-level-file: metadata only, not blocked (AC7).

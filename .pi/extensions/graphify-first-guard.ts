@@ -15,7 +15,7 @@ export const GRAPHIFY_USED_TYPE = "graphify-first-used";
 // Static on purpose: commands, paths, and file content only feed boolean decisions,
 // so none of them can leak into the reason.
 const BLOCK_REASON =
-    "[GRAPHIFY-FIRST] graphify-out/graph.json exists. SYSTEM.md step 1: run `graphify query \"<question>\"` as the first research action of the session, then re-run this search if you still need it. To search without the graph, append `# no-graphify` to the command (bash) and declare the skip in your reply.";
+    "[GRAPHIFY-FIRST] graphify-out/graph.json exists. SYSTEM.md step 1: run `graphify query \"<question>\"` as the first research action of the session, then re-run this search if you still need it. Defaults (BFS depth 2, ~2000-token budget) can return noisy start nodes: for a how-does-X-work question prefer `graphify explain \"<symbol>\"` or a query that names the symbol. To search without the graph, append `# no-graphify` to the command (bash) and declare the skip in your reply.";
 
 export default function graphifyFirstGuard(pi: ExtensionAPI): void {
     if (isShadowedProjectCopy(import.meta.url)) return;

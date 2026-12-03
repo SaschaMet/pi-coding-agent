@@ -48,7 +48,7 @@ Only exception: a one-file change whose diff fits in one sentence goes direct, w
    - Only when the human explicitly delegates the answers: list every decision with the chosen answer and the rejected option, and wait for an explicit go before step 5. Record it as `overridden <date>: answers delegated to agent`.
 5. **Approve:** send the approval message from Safety. Wait for explicit approval.
 6. **Implement:** TDD (`tdd` skill), inside the file's scope. After each step, update status markers and AI-Notes and re-render with `plan-view`. Scope widens: stop, re-grill, re-approve. Scope narrows: add an Amendment.
-7. **Validate:** run `$preflight-checklist`: it runs the gate and tries every manual check itself before handing any to the human. Paste its output. Never claim "tests pass" without it. `npm run typecheck && npm test && npm run smoke`
+7. **Validate:** run `$preflight-checklist`: it runs the gate and tries every manual check itself before handing any to the human. Paste its output. Never claim "tests pass" without it. `npm run gate` (typecheck, test, smoke — every check runs, every exit code printed)
 8. **Review:** a fresh-context subagent reviews the diff against the plan. Report only gaps that affect correctness or stated requirements.
 9. **Summarize:** what changed, why, verification output, `git diff --stat`, key hunks, open human to-dos.
 10. **Clean up:** remove temp branches and files. Ask before destructive steps.
@@ -58,13 +58,22 @@ Only exception: a one-file change whose diff fits in one sentence goes direct, w
 - Only a human can skip a step. Record the override (date and reason) in the file or the summary.
 - When compacting, keep: the armed plan or spec path, the list of modified files, open To-Dos, and the gate command.
 
+# Delegated brief mode
+
+- A delegated brief is a task message that delegates the workflow's human turns: a brief the human wrote, or one an agent wrote carrying the human's explicit override. It names goal, constraints, and done signal. Required sections: `.pi/docs/delegated-brief-template.md` (synced copy `~/.pi/agent/docs/delegated-brief-template.md`).
+- The brief counts as the approved plan: steps 3 (Write the file) and 5 (Approve) are satisfied by the brief — no separate plan or spec unless the brief asks for one, no further approval wait.
+- Record the grill as `overridden <date>: delegated brief` — in the target document's Grill Status table when one exists (a worker reports the row, the owner session appends it), otherwise in the final report.
+- Steps 7 (Validate, `$preflight-checklist`) and 8 (Review) still run in full. A brief cannot waive them.
+- The final report carries the plan actually followed, every deviation from the brief, the review findings, and every skipped step with date and reason.
+- The delegation must trace to the human. No traceable human override, no mode — ask instead. An agent never writes itself a delegation.
+
 # Model roles
 
 - The roles (lead, review, implementation, research, copywriter; optional orchestrator: the top session that plans and dispatches, when the file names one) live in `~/.pi/agent/model-roles.json`: model, thinking level, and an ordered list of fallbacks (the copywriter entry is itself such a list: first = primary). The role file decides; a model outside it needs a line in the file (edit `.pi/model-roles.json` in the pi-coding-agent repo, then sync). The injected delegation block shows the current values.
 - Lead / orchestrator can choose the model depending on the task. Stronger models for harder tasks, or if a model could not achieve its goal.
 - Aim for the smaller model. It it fails, review its output and help it. If it fails twice, move to the next bigger model or stop.
 - Resolve a role with `~/.pi/agent/bin/model-role -- <role>` (`--fallback` for its first fallback, `--fallback <n>` for the n-th, `--chain` for the whole ordered list, `--thinking <level>` to override, `--json` for `model` and `thinking` separately). Never type a model id from memory or from task text: the `Agent` guard blocks ids outside the file, and `npm run agent --model` refuses an unknown id.
-- `Agent` tool: pass the resolved `model` and `thinking`. cmux workers: `--model "$(~/.pi/agent/bin/model-role -- <role>)"`.
+- `Agent` tool: pass the resolved `model` and `thinking`. cmux workers: `WORKER_MODEL="$(~/.pi/agent/bin/model-role -- <role>)"` then `--model $WORKER_MODEL` in the same command (the form the cmux escape check accepts as a boot line).
 - Claude Code: use the first `claude-bridge/` id in the role's chain (`--chain`); the copywriter role is Pi-only.
 - Role model unavailable (unknown model, boot error, 503): try the role's fallbacks in order (`--fallback 1`, `--fallback 2`, …), one attempt each, and tell the user which one ran. When the list is used up, stop and report.
 

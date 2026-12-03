@@ -1,10 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import sandboxBashExtension from "../.pi/extensions/sandbox-bash.ts";
-import { SAFE_GIT_ARGS, WORKTREE_BRANCH, runGitWorktree } from "../.pi/extensions/lib/git-worktree.ts";
+import { SAFE_GIT_ARGS, WORKTREE_BRANCH, checkGitPointers, runGitWorktree } from "../.pi/extensions/lib/git-worktree.ts";
 import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
 const realGit = execFileSync("/usr/bin/which", ["git"], { encoding: "utf8" }).trim();
@@ -104,6 +105,18 @@ describe("runGitWorktree add", () => {
 		expect(removed.refused).toBeUndefined();
 		expect(removed.ok).toBe(true);
 		expect(fs.existsSync(nested)).toBe(false);
+	});
+
+	it("add refuses a target path over 230 chars before calling git", () => {
+		const target = path.join(main, ".worktrees", "h", "a".repeat(200));
+		expect(target.length).toBeGreaterThan(230);
+		const before = branches();
+		const result = add(target, "handsoff/t/long");
+		expect(result.ok).toBe(false);
+		expect(result.refused?.join(" ")).toContain(`${target.length} chars`);
+		expect(result.refused?.join(" ")).toContain(".worktrees/<short-name>");
+		expect(fs.existsSync(target)).toBe(false);
+		expect(branches()).toBe(before);
 	});
 
 	describe("refusals", () => {
@@ -262,12 +275,229 @@ describe("runGitWorktree remove", () => {
 		expect(fs.existsSync(target)).toBe(true);
 	});
 
+	// git refuses the common case, a dirty worktree: the links must go back, or that worktree
+	// can no longer run tests and typecheck, and nothing would say why.
+	it("links the shared folders again when git refuses a dirty worktree, and names them", () => {
+		seedSharedDirs();
+		const target = path.join(main, ".worktrees", "h", "dirty");
+		expect(add(target, "handsoff/t/dirty").ok).toBe(true);
+		fs.writeFileSync(path.join(target, "f.txt"), "changed\n");
+
+		const result = run({ action: "remove", path: target });
+		expect(result.ok).toBe(false);
+		expect(result.unlinked).toHaveLength(2);
+		expect(result.relinked).toEqual([`relinked ${path.join(target, "node_modules")}`, `relinked ${path.join(target, ".pi", "npm")}`]);
+		for (const name of ["node_modules", path.join(".pi", "npm")]) {
+			expect(fs.lstatSync(path.join(target, name)).isSymbolicLink(), name).toBe(true);
+			expect(fs.realpathSync(path.join(target, name)), name).toBe(fs.realpathSync(path.join(main, name)));
+		}
+	});
+
+	it("says could not relink for a shared folder the main checkout lost, and relinks the other", () => {
+		seedSharedDirs();
+		const target = path.join(main, ".worktrees", "h", "gone");
+		expect(add(target, "handsoff/t/gone").ok).toBe(true);
+		fs.rmSync(path.join(main, "node_modules"), { recursive: true, force: true });
+		fs.writeFileSync(path.join(target, "f.txt"), "changed\n");
+
+		const result = run({ action: "remove", path: target });
+		expect(result.ok).toBe(false);
+		expect(result.relinked).toEqual([
+			`could not relink ${path.join(target, "node_modules")}: ${path.join(main, "node_modules")} is missing or not a directory`,
+			`relinked ${path.join(target, ".pi", "npm")}`,
+		]);
+		expect(fs.existsSync(path.join(target, "node_modules"))).toBe(false);
+		expect(fs.lstatSync(path.join(target, ".pi", "npm")).isSymbolicLink()).toBe(true);
+	});
+
+	it("relinks nothing after a clean remove", () => {
+		seedSharedDirs();
+		const target = path.join(main, ".worktrees", "h", "clean");
+		expect(add(target, "handsoff/t/clean").ok).toBe(true);
+		const result = run({ action: "remove", path: target });
+		expect(result.ok).toBe(true);
+		expect(result.relinked).toEqual([]);
+		expect(fs.existsSync(target)).toBe(false);
+	});
+
 	it("rejects unknown fields", () => {
 		const target = path.join(main, ".worktrees", "h", "p");
 		expect(add(target, "handsoff/t/p").ok).toBe(true);
 		const result = run({ action: "remove", path: target, force: true });
 		expect(result.refused?.length).toBeGreaterThan(0);
 		expect(fs.existsSync(target)).toBe(true);
+	});
+});
+
+function seedSharedDirs(which: string[] = ["node_modules", path.join(".pi", "npm")]): void {
+	// The .pi/npm link needs its parent in the worktree, so the scratch repo tracks a placeholder there.
+	fs.mkdirSync(path.join(main, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(main, ".pi", ".keep"), "");
+	if (git(main, "ls-files", ".pi/.keep") === "") {
+		git(main, "add", "-f", ".pi/.keep");
+		git(main, "commit", "-q", "-m", "keep");
+	}
+	for (const name of which) {
+		fs.mkdirSync(path.join(main, name), { recursive: true });
+		fs.writeFileSync(path.join(main, name, "marker.txt"), `${name}\n`);
+	}
+}
+
+describe("shared folder links", () => {
+	const names = ["node_modules", path.join(".pi", "npm")];
+
+	it("links node_modules and .pi/npm from the main checkout on add", () => {
+		seedSharedDirs();
+		const target = path.join(main, ".worktrees", "h", "p");
+		const result = add(target, "handsoff/t/p");
+		expect(result.refused).toBeUndefined();
+		expect(result.ok).toBe(true);
+		expect(result.linked).toHaveLength(2);
+		for (const name of names) {
+			const link = path.join(target, name);
+			expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+			expect(fs.realpathSync(link)).toBe(fs.realpathSync(path.join(main, name)));
+			expect(fs.readFileSync(path.join(link, "marker.txt"), "utf8")).toBe(`${name}\n`);
+			expect(result.linked).toContain(link);
+		}
+	});
+
+	it("still adds and names the skipped link when the main checkout lacks a folder", () => {
+		seedSharedDirs(["node_modules"]);
+		const target = path.join(main, ".worktrees", "h", "p");
+		const result = add(target, "handsoff/t/p");
+		expect(result.ok).toBe(true);
+		expect(result.linked).toEqual([path.join(target, "node_modules")]);
+		expect(result.skippedLinks).toHaveLength(1);
+		expect(result.skippedLinks![0]).toContain(path.join(".pi", "npm"));
+		expect(fs.existsSync(path.join(target, ".pi", "npm"))).toBe(false);
+	});
+
+	it("skips a link whose name already exists in the new worktree", () => {
+		seedSharedDirs();
+		// A tracked node_modules folder checks out with the worktree and must stay untouched.
+		fs.rmSync(path.join(main, "node_modules"), { recursive: true });
+		fs.mkdirSync(path.join(main, "node_modules"));
+		fs.writeFileSync(path.join(main, "node_modules", "tracked.txt"), "t\n");
+		git(main, "add", "-f", "node_modules/tracked.txt");
+		git(main, "commit", "-q", "-m", "track");
+		const target = path.join(main, ".worktrees", "h", "p");
+		const result = add(target, "handsoff/t/p");
+		expect(result.ok).toBe(true);
+		expect(fs.lstatSync(path.join(target, "node_modules")).isSymbolicLink()).toBe(false);
+		expect(result.skippedLinks).toEqual([`${path.join(target, "node_modules")}: already exists`]);
+	});
+
+	it("unlinks both links on remove so git accepts a clean remove", () => {
+		seedSharedDirs();
+		const target = path.join(main, ".worktrees", "h", "p");
+		expect(add(target, "handsoff/t/p").ok).toBe(true);
+		const result = run({ action: "remove", path: target });
+		expect(result.refused).toBeUndefined();
+		expect(result.ok).toBe(true);
+		expect(result.unlinked).toHaveLength(2);
+		expect(fs.existsSync(target)).toBe(false);
+		// Removing a link never touches what it pointed at.
+		expect(fs.existsSync(path.join(main, "node_modules", "marker.txt"))).toBe(true);
+		expect(fs.existsSync(path.join(main, ".pi", "npm", "marker.txt"))).toBe(true);
+	});
+
+	it("unlinks a broken link on remove", () => {
+		seedSharedDirs();
+		const target = path.join(main, ".worktrees", "h", "p");
+		expect(add(target, "handsoff/t/p").ok).toBe(true);
+		fs.unlinkSync(path.join(target, "node_modules"));
+		fs.symlinkSync(path.join(scratch, "gone"), path.join(target, "node_modules"), "dir");
+		const result = run({ action: "remove", path: target });
+		expect(result.ok).toBe(true);
+		expect(fs.existsSync(target)).toBe(false);
+	});
+
+	it("never unlinks a real folder on remove", () => {
+		fs.writeFileSync(path.join(main, ".gitignore"), "node_modules\n.pi/npm\n");
+		git(main, "add", ".gitignore");
+		git(main, "commit", "-q", "-m", "ignore");
+		seedSharedDirs();
+		const target = path.join(main, ".worktrees", "h", "p");
+		expect(add(target, "handsoff/t/p").ok).toBe(true);
+		fs.unlinkSync(path.join(target, "node_modules"));
+		fs.mkdirSync(path.join(target, "node_modules"));
+		fs.writeFileSync(path.join(target, "node_modules", "real.txt"), "r\n");
+		const result = run({ action: "remove", path: target });
+		expect(result.refused).toBeUndefined();
+		expect(result.unlinked).toEqual([path.join(target, ".pi", "npm")]);
+	});
+
+	it("keeps a linked worktree out of the pointer pre-check problems", () => {
+		seedSharedDirs();
+		const target = path.join(main, ".worktrees", "h", "p");
+		expect(add(target, "handsoff/t/p").ok).toBe(true);
+		expect(checkGitPointers(main)).toEqual([]);
+	});
+
+	it("never links or unlinks through a .pi that is a symlink", () => {
+		// A branch can track .pi as a symlink to any folder, and git checks that out into the worktree.
+		const outside = tmpDir("outside-");
+		for (const name of names) {
+			fs.mkdirSync(path.join(main, name), { recursive: true });
+			fs.writeFileSync(path.join(main, name, "marker.txt"), `${name}\n`);
+		}
+		const linkTarget = path.join(scratch, "pi-link-target.txt");
+		fs.writeFileSync(linkTarget, outside);
+		const blob = git(main, "hash-object", "-w", linkTarget);
+		git(main, "update-index", "--add", "--cacheinfo", `120000,${blob},.pi`);
+		git(main, "commit", "-q", "-m", "pi link");
+		const target = path.join(main, ".worktrees", "h", "p");
+		const added = add(target, "handsoff/t/p");
+		expect(added.ok).toBe(true);
+		expect(fs.lstatSync(path.join(target, ".pi")).isSymbolicLink()).toBe(true);
+		expect(fs.existsSync(path.join(outside, "npm"))).toBe(false);
+		expect(added.skippedLinks?.some((line) => line.includes(path.join(".pi", "npm")))).toBe(true);
+
+		fs.symlinkSync(path.join(scratch, "gone"), path.join(outside, "npm"), "dir");
+		const removed = run({ action: "remove", path: target });
+		expect(removed.ok).toBe(true);
+		expect(fs.lstatSync(path.join(outside, "npm")).isSymbolicLink()).toBe(true);
+	});
+
+	it("still adds and removes when .pi is a file in the branch", () => {
+		fs.mkdirSync(path.join(main, "node_modules"));
+		fs.writeFileSync(path.join(main, ".pi"), "not a folder\n");
+		git(main, "add", ".pi");
+		git(main, "commit", "-q", "-m", "pi file");
+		const target = path.join(main, ".worktrees", "h", "p");
+		const added = add(target, "handsoff/t/p");
+		expect(added.refused).toBeUndefined();
+		expect(added.ok).toBe(true);
+		expect(added.linked).toEqual([path.join(target, "node_modules")]);
+		expect(run({ action: "remove", path: target }).ok).toBe(true);
+	});
+
+	it("lets a typecheck inside the new worktree resolve imports through both links", () => {
+		seedSharedDirs();
+		// The two import shapes the worktree tests use: a bare package name and a relative
+		// path under .pi/npm, from a file one folder below the worktree root like the test files.
+		for (const dir of [path.join(main, "node_modules", "fake-pkg"), path.join(main, ".pi", "npm", "node_modules", "fake-sub")]) {
+			fs.mkdirSync(dir, { recursive: true });
+			fs.writeFileSync(path.join(dir, "index.d.ts"), "export const value: number;\n");
+			fs.writeFileSync(path.join(dir, "index.js"), "exports.value = 1;\n");
+		}
+		const target = path.join(main, ".worktrees", "h", "p");
+		expect(add(target, "handsoff/t/p").ok).toBe(true);
+		fs.mkdirSync(path.join(target, "test"));
+		const probe = path.join("test", "probe.ts");
+		fs.writeFileSync(
+			path.join(target, probe),
+			'import { value as throughNodeModules } from "fake-pkg";\nimport { value as throughPiNpm } from "../.pi/npm/node_modules/fake-sub/index.js";\nvoid throughNodeModules; void throughPiNpm;\n',
+		);
+		const tsc = path.join(path.dirname(createRequire(import.meta.url).resolve("typescript/package.json")), "bin", "tsc");
+		const checked = spawnSync(
+			process.execPath,
+			[tsc, "--noEmit", "--strict", "--skipLibCheck", "--module", "nodenext", "--target", "es2022", probe],
+			{ cwd: target, encoding: "utf8" },
+		);
+		expect(checked.status).toBe(0);
+		expect(checked.stdout).not.toMatch(/TS2307/);
 	});
 });
 
@@ -342,5 +572,43 @@ describe("extension registration", () => {
 		const action = schema.properties.action;
 		const values: unknown[] = action.enum ?? (action.anyOf ?? action.oneOf ?? []).map((v: any) => v.const);
 		expect([...values].sort()).toEqual(["add", "remove"]);
+	});
+
+	it("names the created and removed links in its result", async () => {
+		seedSharedDirs();
+		const fake = createFakePi();
+		sandboxBashExtension(asExtensionAPI(fake));
+		const tool: any = fake.tools.get("git_worktree");
+		const target = path.join(main, ".worktrees", "h", "p");
+		const added = await tool.execute("t1", { action: "add", path: target, branch: "handsoff/t/p", base: "HEAD" }, undefined, undefined, { cwd: main });
+		expect(added.details.linked).toEqual([path.join(target, "node_modules"), path.join(target, ".pi", "npm")]);
+		expect(added.content[0].text).toContain(`linked ${path.join(target, "node_modules")}\n`);
+		expect(added.content[0].text).toContain(`linked ${path.join(target, ".pi", "npm")}\n`);
+
+		const removed = await tool.execute("t2", { action: "remove", path: target }, undefined, undefined, { cwd: main });
+		expect(removed.details.unlinked).toHaveLength(2);
+		expect(removed.content[0].text).toContain(`unlinked ${path.join(target, ".pi", "npm")}\n`);
+		expect(fs.existsSync(target)).toBe(false);
+	});
+
+	it("names the relinked folders in its error when git refuses the remove", async () => {
+		seedSharedDirs();
+		const fake = createFakePi();
+		sandboxBashExtension(asExtensionAPI(fake));
+		const tool: any = fake.tools.get("git_worktree");
+		const target = path.join(main, ".worktrees", "h", "dirty");
+		await tool.execute("t1", { action: "add", path: target, branch: "handsoff/t/dirty", base: "HEAD" }, undefined, undefined, { cwd: main });
+		fs.writeFileSync(path.join(target, "f.txt"), "changed\n");
+
+		const error = await tool.execute("t2", { action: "remove", path: target }, undefined, undefined, { cwd: main }).then(
+			() => undefined,
+			(e: Error) => e as Error,
+		);
+		expect(error?.message).toMatch(/^git exited \d+/);
+		for (const name of ["node_modules", path.join(".pi", "npm")]) {
+			const link = path.join(target, name);
+			expect(fs.lstatSync(link).isSymbolicLink(), name).toBe(true);
+			expect(error?.message, name).toContain(`relinked ${link}`);
+		}
 	});
 });

@@ -27,6 +27,7 @@ Release notes: read GitHub release pages through the fetch MCP. PyPI's robots.tx
    - Step B2 dispatches with the `Agent` tool and `subagent_type="general-purpose"`. Upstream's pi skill targets `npm:pi-subagents` (`delegate` agent), which this repo does not run.
    - The interpreter guard lives in `references/interpreter-guard.md`, and the update, add/watch, and hook pointers are one "Other subcommands" list. Both keep SKILL.md under the 580-line cap in `test/graphify-skill.test.ts`.
    - `references/hooks.md` keeps the `GIT_CONFIG_GLOBAL` prefix; `test/guard-check-skill-text.test.ts` requires it.
+   - The Query discipline `Narrow noisy queries` bullet ends with a local sentence naming the BFS depth-2 / ~2000-token default and `graphify explain` for how-does-X-work questions.
    - Our frontmatter `description`.
    - No "Graphify Cloud (hosted)" section (added upstream in 0.9.112): it only advertises the hosted product.
 5. Set `.graphify_version` to the new version (no trailing newline) and run `npx vitest run test/graphify-skill.test.ts`.

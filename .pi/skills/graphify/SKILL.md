@@ -548,7 +548,7 @@ Before traversal, expand the question against the graph's own vocabulary so a wo
 ### Query discipline
 
 - **A stale graph lies silently.** The graph does not know files added, renamed, or moved since the last build — query answers on the changed area miss the new code or point to old locations. After a large diff, run `graphify <repo-root> --update` (incremental; re-extracts only new/changed files) before trusting query answers on the changed area, or read the changed files directly.
-- **Narrow noisy queries.** Broad questions return truncated node lists — the CLI prints `TRUNCATED` with suggestions. Take the suggestions on the spot (`--budget` cap, `context_filter=['call']`, a narrower question) instead of re-reading full output; a noisy answer among mostly-irrelevant nodes is a query-shape problem, not a graph problem.
+- **Narrow noisy queries.** Broad questions return truncated node lists — the CLI prints `TRUNCATED` with suggestions. Take the suggestions on the spot (`--budget` cap, `context_filter=['call']`, a narrower question) instead of re-reading full output; a noisy answer among mostly-irrelevant nodes is a query-shape problem, not a graph problem. The default traversal is BFS depth 2 with a ~2000-token budget; for a how-does-X-work question about one symbol or file, `graphify explain "<symbol>"` or a query that names the symbol returns a focused answer instead of a noisy start-node list.
 
 ---
 

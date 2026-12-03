@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { checkCmuxSurface } from "../.pi/extensions/lib/cmux-guard.ts";
+import { findEscapes, type SurfaceKind } from "../.pi/extensions/lib/cmux-escape.ts";
 
 const skillDir = path.join(process.cwd(), ".pi", "skills", "cmux-orchestration");
 const skillPath = path.join(skillDir, "SKILL.md");
@@ -215,8 +216,7 @@ describe("cmux-orchestration skill", () => {
         expect(text).toMatch(/new workspace.{0,120}only on the user's explicit request/is);
     });
 
-    // The skill must never teach a form the cmux guard blocks.
-    it("writes every cmux send target in a form the cmux guard accepts", () => {
+    function recipeSnippets(): string[] {
         const { text } = readSkill();
         const snippets: string[] = [];
         let inFence = false;
@@ -230,8 +230,77 @@ describe("cmux-orchestration skill", () => {
             // A bare `cmux send` in prose names the verb; only commands with flags are recipes.
             else for (const m of line.matchAll(/`([^`]*cmux (?:send|paste|new-split|new-pane)[^`]*--[^`]*)`/g)) snippets.push(m[1]);
         }
+        return snippets;
+    }
+
+    // The skill must never teach a form the cmux guard blocks.
+    it("writes every cmux send target in a form the cmux guard accepts", () => {
+        const snippets = recipeSnippets();
         expect(snippets.length).toBeGreaterThan(5);
         for (const snippet of snippets) expect(checkCmuxSurface(snippet), snippet).toBeUndefined();
+    });
+
+    // The escape guard asks or blocks anything cmux would run outside the sandbox; a recipe may only need that on purpose.
+    it("writes every fenced cmux recipe in a form the escape guard accepts", () => {
+        // The Logs pane is the one documented dialog case: its --command runs outside the sandbox.
+        const dialogCases = recipeSnippets().filter((snippet) => snippet.includes("--command"));
+        expect(dialogCases).toHaveLength(1);
+        expect(findEscapes(dialogCases[0], new Map()).map((finding) => finding.kind)).toEqual(["exec"]);
+
+        for (const snippet of recipeSnippets().filter((candidate) => !candidate.includes("--command"))) {
+            // The recipe's literal surfaces run agents; the boot model is assigned beside the send, as the skill says.
+            const kinds = new Map<string, SurfaceKind>([...snippet.matchAll(/surface:\d+/g)].map((m) => [m[0], "agent"]));
+            const command = `WORKER_MODEL="$(~/.pi/agent/bin/model-role -- implementation)"; ${snippet}`;
+            expect(findEscapes(command, kinds), snippet).toEqual([]);
+        }
+    });
+
+    it("teaches the escape guard's rules", () => {
+        const { text } = readSkill();
+        expect(text).toContain("**Escape guard.**");
+        expect(text).toContain("run_outside_sandbox");
+        expect(text).toContain("for S in surface:41 surface:42");
+        expect(text).not.toContain("for S in $S1 $S2");
+    });
+
+    // Pins for the escape-guard rules the skill must teach. Boolean-only assertions:
+    // a failing matcher would print the unaudited skill text.
+    it("marks the Logs pane recipe as a dialog case", () => {
+        const { text } = readSkill();
+        const lines = text.split("\n");
+        const idx = lines.findIndex((l) => l.includes(`--command "touch <logfile>`));
+        expect(idx > -1).toBe(true);
+        const around = lines.slice(Math.max(0, idx - 2), idx + 1).join("\n");
+        expect(/guard/i.test(around)).toBe(true);
+        expect(/(ask|dialog)/i.test(around)).toBe(true);
+    });
+
+    it("says why the broadcast loop uses literal refs", () => {
+        const { text } = readSkill();
+        const at = text.indexOf("for S in surface:41 surface:42");
+        expect(at > -1).toBe(true);
+        expect(/literal/i.test(text.slice(at, at + 400))).toBe(true);
+    });
+
+    it("names the sanctioned route in the one-shot steps and the interactive exception", () => {
+        const { text } = readSkill();
+        const start = text.indexOf("**Unsandboxed one-shot:**");
+        expect(start > -1).toBe(true);
+        const end = text.indexOf("\n## ", start);
+        const body = text.slice(start, end > -1 ? end : undefined);
+        expect(/run_outside_sandbox[\s\S]*Interactive exception:[\s\S]*run_outside_sandbox/.test(body)).toBe(true);
+        expect(/(dialog|ask)/i.test(body)).toBe(true);
+    });
+
+    it("teaches the escape guard paragraph", () => {
+        const { text } = readSkill();
+        const at = text.indexOf("**Escape guard.**");
+        expect(at > -1).toBe(true);
+        const body = text.slice(at, at + 800);
+        expect(/boot/i.test(body)).toBe(true);
+        expect(/(prose|task)/i.test(body)).toBe(true);
+        expect(/shell/i.test(body)).toBe(true);
+        expect(/(worker[\s\S]{0,80}dialog|dialog[\s\S]{0,80}worker)/i.test(body)).toBe(true);
     });
 
     it("auto-approves a grill worker's start prompt and closes its pane afterwards", () => {
