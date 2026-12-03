@@ -149,7 +149,7 @@ From `package.json`; all run from the repo root.
 | `smoke` | `scripts/smoke.ts` — extension and resource discovery check; collects every failure; `-- --expect-drift` (or `SMOKE_EXPECT_DRIFT=1`) turns global-copy drift into a warning | After sync or extension changes |
 | `gate` | `scripts/gate.ts` — typecheck, test and smoke in one run; every check runs even after a failure, each exit code is printed, non-zero if any failed; `-- --expect-drift` goes to smoke only | Quality gate (one command) |
 | `typecheck` | `tsc --noEmit` | Quality gate |
-| `test` / `test:coverage` | `vitest run --configLoader runner` (coverage adds `--coverage`; the loader flag lets vitest start in sandboxed linked worktrees); max 2 workers via `TEST_WORKERS` | Quality gate |
+| `test` / `test:coverage` | `vitest run --configLoader runner` (coverage adds `--coverage`; the loader flag lets vitest start in sandboxed linked worktrees); max 8 workers via `TEST_WORKERS` | Quality gate |
 | `pi:patch-retry` | Re-apply the retry patch on demand | After global Pi updates |
 | `pi:package-patches` | `check`/`apply` the patches in `.pi/patches/` onto installed packages; exit 0 applied/absent, 1 needed, 2 conflict | After `pi update`, a reinstall, or a sync |
 | `pi:sync-global` | `scripts/sync-pi-config.ts push` — repo `.pi/` → `~/.pi/agent` (mirrors and deletes; `--dry-run`, `--allow-delete`). A push — real or `--dry-run` — prints a `Protected config changes (<n>)` list (one line per file) of the protected entries it makes live, before the change summary | After every repo config change; human step in a normal terminal |

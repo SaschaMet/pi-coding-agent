@@ -54,7 +54,7 @@ Only exception: a one-file change whose diff fits in one sentence goes direct, w
 10. **Clean up:** remove temp branches and files. Ask before destructive steps.
 
 - Comments: why, not what. Never reference other files or tickets.
-- Test runners: at most 2 workers (`vitest --maxWorkers=2`, `jest --maxWorkers=2`, `pytest -n 2`, `go test -p 2`) unless the repo's `AGENTS.md` says otherwise. Pi sets `TEST_WORKERS=2` for every session; repo test scripts read it, so run the repo's own test command and do not override it. Why: several agents run tests at once, and one worker per core starves the machine.
+- Test runners: at most 8 workers (`vitest --maxWorkers=8`, `jest --maxWorkers=8`, `pytest -n 8`, `go test -p 8`) unless the repo's `AGENTS.md` says otherwise. Pi sets `TEST_WORKERS=8` for every session; repo test scripts read it, so run the repo's own test command and do not override it. Why: several agents may run tests at once; 8 of 16 cores leaves room for the rest. While coding, run only the touched test files; the full suite runs once in the gate.
 - Only a human can skip a step. Record the override (date and reason) in the file or the summary.
 - When compacting, keep: the armed plan or spec path, the list of modified files, open To-Dos, and the gate command.
 

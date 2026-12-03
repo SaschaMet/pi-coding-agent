@@ -1,7 +1,7 @@
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, describe, it } from "vitest";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const TSX = path.join(REPO_ROOT, "node_modules/.bin/tsx");
@@ -17,7 +17,8 @@ const COMPAT_AGGREGATE_PREFIX = "1 extension(s) incompatible with pi SDK ";
 
 const tmpRoots: string[] = [];
 
-afterEach(() => {
+// The cases run at once, so cleanup waits until all of them are done.
+afterAll(() => {
     for (const root of tmpRoots) {
         fs.rmSync(root, { recursive: true, force: true });
     }
@@ -74,28 +75,48 @@ function addIncompatiblePackage(agentDir: string): void {
     );
 }
 
+interface SmokeResult {
+    status: number | null;
+    stdout: string;
+    stderr: string;
+}
+
+// Async so the cases can overlap: each smoke run is ~3 s of its own subprocess, and the
+// cases share nothing (each has its own agent dir and env; smoke.ts writes no files).
 function runSmoke(
     agentDir: string,
     args: string[] = [],
     extraEnv: Record<string, string> = {},
-) {
+): Promise<SmokeResult> {
     // The parent's drift flag would turn the strict cases red: each case sets its own.
     const { SMOKE_EXPECT_DRIFT: _drop, ...base } = process.env;
-    return spawnSync(TSX, [SMOKE_SCRIPT, ...args], {
-        cwd: REPO_ROOT,
-        env: { ...base, PI_CODING_AGENT_DIR: agentDir, ...extraEnv },
-        encoding: "utf8",
-        timeout: 120_000,
+    return new Promise((resolve) => {
+        const child = spawn(TSX, [SMOKE_SCRIPT, ...args], {
+            cwd: REPO_ROOT,
+            env: { ...base, PI_CODING_AGENT_DIR: agentDir, ...extraEnv },
+            timeout: 120_000,
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+            stdout += chunk;
+        });
+        child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+            stderr += chunk;
+        });
+        child.on("error", (error) => resolve({ status: null, stdout, stderr: `${stderr}${error.message}` }));
+        child.on("close", (status) => resolve({ status, stdout, stderr }));
     });
 }
 
-describe("scripts/smoke.ts", () => {
+describe.concurrent("scripts/smoke.ts", () => {
     it(
         "strict drift: exit 1, drift lines and aggregate message, and later checks still print",
         { timeout: SMOKE_TEST_TIMEOUT },
-        () => {
+        async ({ expect }) => {
             const agentDir = makeStaleAgentDir();
-            const result = runSmoke(agentDir);
+            const result = await runSmoke(agentDir);
 
             expect(result.status).toBe(1);
             expect(result.stderr).toContain(
@@ -111,10 +132,10 @@ describe("scripts/smoke.ts", () => {
     it(
         "strict drift plus an incompatible package: both aggregate messages in one run",
         { timeout: SMOKE_TEST_TIMEOUT },
-        () => {
+        async ({ expect }) => {
             const agentDir = makeStaleAgentDir();
             addIncompatiblePackage(agentDir);
-            const result = runSmoke(agentDir);
+            const result = await runSmoke(agentDir);
 
             expect(result.status).toBe(1);
             expect(result.stderr).toContain(COMPAT_AGGREGATE_PREFIX);
@@ -125,9 +146,9 @@ describe("scripts/smoke.ts", () => {
     it(
         "--expect-drift: exit 0 with a warning and Smoke check passed",
         { timeout: SMOKE_TEST_TIMEOUT },
-        () => {
+        async ({ expect }) => {
             const agentDir = makeStaleAgentDir();
-            const result = runSmoke(agentDir, ["--expect-drift"]);
+            const result = await runSmoke(agentDir, ["--expect-drift"]);
 
             expect(result.status).toBe(0);
             expect(result.stderr).toContain(
@@ -140,9 +161,9 @@ describe("scripts/smoke.ts", () => {
     it(
         "SMOKE_EXPECT_DRIFT=1: exit 0, same output shape as --expect-drift",
         { timeout: SMOKE_TEST_TIMEOUT },
-        () => {
+        async ({ expect }) => {
             const agentDir = makeStaleAgentDir();
-            const result = runSmoke(agentDir, [], {
+            const result = await runSmoke(agentDir, [], {
                 SMOKE_EXPECT_DRIFT: "1",
             });
 
@@ -157,10 +178,10 @@ describe("scripts/smoke.ts", () => {
     it(
         "--expect-drift with an incompatible package: exit 1, only drift is softened",
         { timeout: SMOKE_TEST_TIMEOUT },
-        () => {
+        async ({ expect }) => {
             const agentDir = makeStaleAgentDir();
             addIncompatiblePackage(agentDir);
-            const result = runSmoke(agentDir, ["--expect-drift"]);
+            const result = await runSmoke(agentDir, ["--expect-drift"]);
 
             expect(result.status).toBe(1);
             expect(result.stderr).toContain("Warning (expected drift):");
@@ -171,9 +192,9 @@ describe("scripts/smoke.ts", () => {
     it(
         "--bogus: unknown-argument error before any check result is claimed",
         { timeout: SMOKE_TEST_TIMEOUT },
-        () => {
+        async ({ expect }) => {
             const agentDir = makeAgentDir("smoke-sync-");
-            const result = runSmoke(agentDir, ["--bogus"]);
+            const result = await runSmoke(agentDir, ["--bogus"]);
 
             // Fail closed: a typo must not look like a passing strict run.
             expect(result.status).toBe(1);
@@ -187,9 +208,9 @@ describe("scripts/smoke.ts", () => {
     it(
         "in sync: exit 0, Smoke check passed and no warning",
         { timeout: SMOKE_TEST_TIMEOUT },
-        () => {
+        async ({ expect }) => {
             const agentDir = makeAgentDir("smoke-sync-");
-            const result = runSmoke(agentDir);
+            const result = await runSmoke(agentDir);
 
             expect(result.status).toBe(0);
             expect(result.stdout).toContain("Smoke check passed.");

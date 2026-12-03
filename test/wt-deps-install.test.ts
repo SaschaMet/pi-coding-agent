@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import wtDepsExtension from "../.pi/extensions/wt-deps.ts";
+import wtDepsExtension, { HOOK_TIMEOUT_MS, hookTimeoutMs } from "../.pi/extensions/wt-deps.ts";
 import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
 const INSTALL = path.join(process.cwd(), "scripts", "wt-deps-install.sh");
@@ -82,6 +82,7 @@ describe("wt-deps Pi extension", () => {
     afterEach(() => {
         delete process.env.WT_DEPS_BIN;
         delete process.env.WT_DEPS_DISABLE;
+        delete process.env.WT_DEPS_HOOK_TIMEOUT_MS;
         fs.rmSync(root, { recursive: true, force: true });
     });
 
@@ -138,12 +139,30 @@ describe("wt-deps Pi extension", () => {
     });
 
     it("kills a tool that runs past the timeout and stays quiet", async () => {
+        // The test-only knob shortens the real 20 s wait; the kill path is the same.
+        process.env.WT_DEPS_HOOK_TIMEOUT_MS = "300";
         fakeBin("sleep 30");
         const started = Date.now();
         const pi = await start();
         expect(pi.sentMessages).toHaveLength(0);
-        expect(Date.now() - started).toBeLessThan(25_000);
-    }, 30_000);
+        expect(Date.now() - started).toBeLessThan(5_000);
+    }, 10_000);
+
+    it("waits 20 s for the tool by default", () => {
+        expect(HOOK_TIMEOUT_MS).toBe(20_000);
+        delete process.env.WT_DEPS_HOOK_TIMEOUT_MS;
+        expect(hookTimeoutMs()).toBe(20_000);
+    });
+
+    it("lets WT_DEPS_HOOK_TIMEOUT_MS only shorten the timeout", () => {
+        process.env.WT_DEPS_HOOK_TIMEOUT_MS = "300";
+        expect(hookTimeoutMs()).toBe(300);
+        // Fail-safe: a longer, zero, negative or garbled value keeps the production default.
+        for (const value of ["60000", "20001", "0", "-5", "abc", "1.5", "", " 300"]) {
+            process.env.WT_DEPS_HOOK_TIMEOUT_MS = value;
+            expect(hookTimeoutMs(), value).toBe(20_000);
+        }
+    });
 
     it("does nothing when WT_DEPS_DISABLE=1", async () => {
         fakeBin('echo hi');

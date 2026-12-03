@@ -363,7 +363,7 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `PI_NONO_PROFILE` | `lib/extension-helpers.ts` | Override the nono profile path | `.pi/nono/pi-bash.json` (repo or synced copy) |
 | `PI_NONO_LOCAL` | `lib/extension-helpers.ts` | Override the human grants file path | `~/.config/nono/pi-local.json` |
 | `PI_NICE` | `lower-priority.ts` | `0` disables the nice-10 priority lowering | unset (lowering on) |
-| `TEST_WORKERS` | `lower-priority.ts` (set) | Set to `2` every session; the repo's test scripts use it | `2` |
+| `TEST_WORKERS` | `lower-priority.ts` (set) | Set to `8` every session (8 of 16 cores, so several agents can test at once); the repo's test scripts use it | `8` |
 | `PI_CACHE_RETENTION` | `lib/cache-clock.ts` | `long` selects the 60-minute Anthropic cache rule | unset (15/60 min per provider) |
 | `SANDBOX_GRANTS` | `sandbox-bash.ts` (deleted at start) | Legacy hand-off from the removed srt tool; deleted so a child session can never inherit grants | — |
 | `WB_WORKER` | `sandbox-bash.ts` | `1` marks the session as a worker (different socket set than a lead) | unset |
@@ -376,6 +376,7 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `CMUX_PI_HOOKS_DISABLED` | `notify.ts`, `tool-guards.ts`, `run-outside-sandbox.ts`, `lib/sandbox-bash.ts`, `lib/cmux-escape.ts` | `1` marks a cmux worker: silences desktop notifications, and the guards treat the session as unwatched (no `run_outside_sandbox` dialog, only a delegation entry with `"subagents": true` covers it; `[CMUX-ESCAPE]` findings block instead of asking; `sandbox_grant` refuses) | unset |
 | `WT_DEPS_DISABLE` | `wt-deps.ts` | `1` disables worktree node_modules linking | unset |
 | `WT_DEPS_BIN` | `wt-deps.ts` | Override the wt-deps binary path | `~/.local/bin/wt-deps` |
+| `WT_DEPS_HOOK_TIMEOUT_MS` | read by `wt-deps.ts` | Test-only: shortens the hook's kill timeout so the timeout test runs in under a second; a value that is not an integer in 1..20000 keeps the default, so it can never lengthen the wait | unset (20000) |
 | `HINDSIGHT_OPT_IN_ONLY` | set by `hindsight-repo.ts` | Scopes the runtime to opted-in repos | `true` in an opted-in repo |
 | `HINDSIGHT_OPT_IN_PATHS` | set by `hindsight-repo.ts` | The repo root the runtime may touch | the repo root |
 | `HINDSIGHT_BANK_ID` | set by `hindsight-repo.ts` | The per-repo bank id | `coding-agent::<folder>-<8 hex>` |
