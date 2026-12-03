@@ -2,7 +2,7 @@
 
 A personal overlay is a small private repo that holds the skills and agents only you use. The public `pi-coding-agent` repo ships to colleagues; the overlay never does. Pi loads it in place as a local package, so nothing is copied into the public repo or into `~/.pi/agent`.
 
-Copy this folder to a new location outside the public repo (for example `~/Projects/pi-personal`), run `git init`, and push it to a **private** remote. Keep it out of the temp folders and `~/.pi-sandbox`: the skill-audit gate refuses a linked folder the session can write, because its ledger would be forgeable.
+Copy this folder to a new location outside the public repo (for example `~/Projects/pi-personal`), run `git init`, and push it to a **private** remote. Keep it out of the temp folders and `~/.pi-sandbox`: the skill-audit gate refuses a linked folder the session can write, because its skill files could be swapped after the gate verifies them.
 
 ## Layout
 
