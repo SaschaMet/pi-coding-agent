@@ -436,7 +436,7 @@ gh auth login
 
 Pi's sandbox reaches the token only inside the `gh` command sandbox, so the login stays a human step.
 
-**Remotes: SSH only.** A push to an `https://` remote has no credentials in the sandbox and stays a human step (`gh auth git-credential` is refused); fetch works over both. Give each GitHub account its own key and `Host` block in `~/.ssh/config` — example: [examples/machine-config/ssh/config.snippet](../examples/machine-config/ssh/config.snippet). ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com`; the `IdentityFile` the config picks decides the GitHub account. `ssh-add` each key and keep its `.pub` as a regular file directly in `~/.ssh` (no subfolder, no symlink), or the per-host key is never offered.
+**Remotes: SSH only.** A push to an `https://` remote has no credentials in the sandbox and stays a human step (`gh auth git-credential` is refused); fetch works over both. Give each GitHub account its own key and `Host` block in `~/.ssh/config` — example: [examples/machine-config/ssh/config.snippet](../examples/machine-config/ssh/config.snippet). ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com` or a host listed under `sshHosts` (10.2.1); the `IdentityFile` the config picks decides the account. `ssh-add` each key and keep its `.pub` as a regular file directly in `~/.ssh` (no subfolder, no symlink), or the per-host key is never offered.
 
 **Writes: the allowlist.** `~/.config/nono/pi-git-write.json` lists the repos agents may push to (example: `examples/machine-config/nono/pi-git-write.json`). Missing or invalid: no writes anywhere; reads and fetch keep working. Create the file before you start Pi, or restart Pi afterwards — nono drops a missing path from the grant.
 
@@ -455,6 +455,32 @@ Check: `/sandbox` shows `write allowlist: <n> repos` in its `Git guards:` line. 
 ```bash
 bash scripts/git-guards-e2e.sh
 ```
+
+### 10.2.1 Other git hosts over SSH (Forgejo, Gitea)
+
+ssh-guard refuses every host but GitHub unless `~/.config/nono/pi-git-write.json` lists it under `sshHosts`, keyed by its `ssh -G` hostname (lower case, no port):
+
+```json
+{
+  "write": ["your-github-user/pi-coding-agent"],
+  "sshHosts": { "git.example.com": ["alice/some-repo"] }
+}
+```
+
+- A listed host allows fetch from any repo there and push only to the repos in its list (`[]`: fetch only). Entries are exact `owner/repo`; there are no wildcards.
+- The cost of listing a host: an agent can read every repo your key can read there, private ones included. List only hosts where that is acceptable.
+- Paths have exactly two parts. GitLab subgroups (`group/sub/repo`) and one-part names do not work, and listing one makes the whole file invalid, which also stops GitHub pushes.
+- The login must be the user `git`: `git@<host>` in the remote URL or `User git` in the ssh config. Any other user (`root@<host>`, your own account) is refused, because your key may open a shell account on the same machine.
+- A port in the remote URL must equal the `Port` of the host's ssh config block; set the port there and leave it out of the URL.
+- The remote URL names the repo in lower case as `owner/repo` or `owner/repo.git` (a leading `/`, as `ssh://` URLs send it, is fine). `Alice/Repo` or a trailing slash is refused, so the path the server gets is the path the guard checked.
+- `github.com` and `ssh.github.com` are not allowed as keys: GitHub runs through `write` only. Do not list GitHub IP addresses or GitHub Enterprise hosts either.
+- `sshHosts` is for forges (Forgejo, Gitea) that treat `alice/repo`, `alice/repo.git`, `/alice/repo` and `/alice/repo.git` as one repo: the guard accepts those four spellings. Do not list a plain OpenSSH server with `git-shell`, where those are different directories.
+- Each hostname may appear once; a second key that differs only in case makes the file invalid.
+- Give the host its own `Host` block in `~/.ssh/config` (`HostName`, `User git`, `Port`, `IdentityFile`), then run `ssh -T <alias>` once in a normal terminal so `~/.ssh/known_hosts` holds its key; the sandbox only reads that file.
+- Missing or invalid file: every host but GitHub is refused, fetch included. A bad `sshHosts` entry makes the whole file invalid: no pushes anywhere.
+- PRs and issues on such hosts stay human steps: gh-guard covers GitHub only. On Linux there is no ssh-guard, so this key has no effect there.
+
+Check: `/sandbox` shows `ssh hosts: <host> (<n> repos)` in its `Git guards:` line.
 
 ### 10.3 GitLab (read-only)
 

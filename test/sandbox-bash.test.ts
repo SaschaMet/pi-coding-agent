@@ -563,6 +563,13 @@ describe("gitGuardSummary", () => {
 		expect(gitGuardSummary("darwin", undefined, parseAllowlist('{"write": ["a/b"]}'))).toMatch(/write allowlist: 1 repo$/);
 	});
 
+	it("names each sshHosts entry with its repo count", () => {
+		const list = parseAllowlist(JSON.stringify({ write: ["a/b"], sshHosts: { "git.example.com": ["alice/one", "alice/two"], "git.example.org": [] } }));
+		expect(gitGuardSummary("darwin", undefined, list)).toBe(
+			"Git guards: ssh (no agent socket), gh; write allowlist: 1 repo; ssh hosts: git.example.com (2 repos), git.example.org (0 repos)",
+		);
+	});
+
 	it("says there are none on Linux", () => {
 		expect(gitGuardSummary("linux", undefined, parseAllowlist(undefined))).toBe("Git guards: none (gh and git push stay human steps on Linux)");
 	});

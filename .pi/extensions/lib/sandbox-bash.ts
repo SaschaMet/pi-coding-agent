@@ -497,8 +497,12 @@ export function sshPublicKeys(home: string, io: SshKeyIo = defaultSshKeyIo): str
 export function gitGuardSummary(platform: NodeJS.Platform, agent: SshAgentAccess | undefined, list: WriteAllowlist): string {
 	if (platform !== "darwin") return "Git guards: none (gh and git push stay human steps on Linux)";
 	const socket = agent?.socket ? `agent socket ${agent.socket}` : "no agent socket";
+	const count = (n: number) => `${n} ${n === 1 ? "repo" : "repos"}`;
 	let state = /is missing$/.test(list.ok ? "" : list.reason) ? "missing" : "invalid";
-	if (list.ok) state = `${list.repos.size} ${list.repos.size === 1 ? "repo" : "repos"}`;
+	if (list.ok) {
+		const hosts = [...list.sshHosts].map(([host, repos]) => `${host} (${count(repos.size)})`);
+		state = count(list.repos.size) + (hosts.length ? `; ssh hosts: ${hosts.join(", ")}` : "");
+	}
 	return `Git guards: ssh (${socket}), gh; write allowlist: ${state}`;
 }
 

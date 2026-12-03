@@ -1,6 +1,7 @@
 // ssh-guard: nono's exec intercept runs this (through .pi/bin/ssh-guard) inside the ssh command sandbox,
 // the only place that can reach the SSH agent socket and read the ssh config. It lets through git fetch
-// and push to github.com (push only for repos in the write allowlist), then runs /usr/bin/ssh; anything
+// and push to github.com or a host listed under sshHosts (push only for repos the write allowlist names
+// for that host), then runs /usr/bin/ssh; anything
 // else prints `ssh refused: <reason>` and exits 126. Every error refuses (fail closed).
 import { type StdioOptions, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -67,7 +68,8 @@ function main(policy: typeof Policy, allowlist: typeof Allowlist): number {
 	const env = childEnv(process.env);
 	const probe = spawnSync(REAL_SSH, ["-G", "--", call.host], { env, encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] });
 	if (probe.error || probe.status !== 0) return refuse(`cannot resolve host ${call.host} (ssh -G failed)`);
-	const decision = policy.checkGitSsh(call, policy.hostnameFromSshG(probe.stdout), () => allowlist.readAllowlist(allowlistHome()));
+	const login = { user: policy.userFromSshG(probe.stdout), port: policy.portFromSshG(probe.stdout) };
+	const decision = policy.checkGitSsh(call, policy.hostnameFromSshG(probe.stdout), () => allowlist.readAllowlist(allowlistHome()), login);
 	if (!decision.allow) return refuse(decision.reason);
 
 	markDecided();

@@ -1,8 +1,8 @@
 # ~/.ssh/config — two GitHub accounts, one key each.
 # Append this block to your existing ~/.ssh/config; do not replace the file.
 #
-# Pi's ssh-guard accepts any host whose `ssh -G` hostname is github.com, so the
-# alias below counts as GitHub. The IdentityFile the config picks decides which
+# Pi's ssh-guard accepts any host whose `ssh -G` hostname is github.com (or a
+# host listed under sshHosts in pi-git-write.json), so the alias below counts as GitHub. The IdentityFile the config picks decides which
 # GitHub account git talks to — the guard never chooses a key. Private key
 # files are unreadable everywhere in Pi's sandbox, the SSH agent signs: load
 # each key with `ssh-add` and keep its .pub as a regular file directly in
