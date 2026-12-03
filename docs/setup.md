@@ -507,7 +507,6 @@ Layout:
   .pi/
     skills/<name>/SKILL.md  one folder per skill
     agents/<name>.md        one file per agent
-    skill-audit/ledger.json written by /skill-import; the overlay's approval list
 ```
 
 `package.json` (the `pi` object names the folders; for skills only `./.pi/skills` loads):
@@ -533,7 +532,7 @@ $(npm prefix -g)/bin/pi install /Users/<you>/Projects/Private/pi-personal
 
 Only the global settings file links an overlay. A `packages` entry in a project's `.pi/settings.json` adds nothing — a folder the agent can write must never become a trust root. Restart pi after linking or unlinking.
 
-Audit: pi hides every skill a human has not approved. Start pi **inside the overlay folder** and run `/skill-import --reaudit <name>` once per skill, or `/skill-import --audit-all` for all of them; the approval lands in the overlay's `.pi/skill-audit/ledger.json` and the skill then loads from every project. That in-place audit needs no `skill-import.json` entry (step 6.4) and no `.pi/skill-library` folder. From any other folder a re-audit of an overlay skill is refused and the message names the overlay folder; `--audit-all` elsewhere skips the overlay's skills. Any edit to a skill folder un-trusts it until you re-audit.
+Audit: pi hides every skill a human has not approved. Start pi **inside the overlay folder** and run `/skill-import --reaudit <name>` once per skill, or `/skill-import --audit-all` for all of them; the approval lands in `~/.pi/agent/skill-audit/linked/<sha256-of-the-overlay's-real-path>.json` — the agent dir, not the overlay — and the skill then loads from every project. That in-place audit needs no `skill-import.json` entry (step 6.4) and no `.pi/skill-library` folder. From any other folder a re-audit of an overlay skill is refused and the message names the overlay folder; `--audit-all` elsewhere skips the overlay's skills. Any edit to a skill folder un-trusts it until you re-audit.
 
 A skill's `pi-permissions.json` grants stay off while the session runs inside the overlay folder: bash there could swap the package, so the refusal says to start pi in another folder, and a re-audit does not help. From other projects the grants work as usual.
 
