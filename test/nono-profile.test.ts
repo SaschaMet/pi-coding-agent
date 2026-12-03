@@ -279,6 +279,14 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(profileGrants(profile, "linux").filter((p) => /Library\/Caches/i.test(p))).toEqual([]);
 	});
 
+	// The cmux CLI ignores the app's "Send anonymous telemetry" switch; only these vars stop
+	// its Sentry reports, and the sandbox has network, so they must be set here.
+	it("turns off the cmux CLI's Sentry reports in the sandbox", () => {
+		const vars = loadProfile().environment?.set_vars;
+		expect(vars?.CMUX_CLI_SENTRY_DISABLED).toBe("1");
+		expect(vars?.CMUX_CLAUDE_HOOK_SENTRY_DISABLED).toBe("1");
+	});
+
 	it("silences the graphify git hooks in the sandbox (GRAPHIFY_SKIP_HOOK=1)", () => {
 		expect(loadProfile().environment?.set_vars?.GRAPHIFY_SKIP_HOOK).toBe("1");
 	});

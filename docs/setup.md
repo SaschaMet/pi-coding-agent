@@ -127,7 +127,7 @@ Check: `ls ~/.pi/agent/extensions` lists `sandbox-bash.ts` and the other guards.
 
 ## 6. Per-machine files
 
-Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for seven of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10, 6.11) live in [examples/machine-config/](../examples/machine-config/README.md) — copy, replace the placeholders, done.
+Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for seven of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10, 6.11); step 6.12 is two shell lines live in [examples/machine-config/](../examples/machine-config/README.md) — copy, replace the placeholders, done.
 
 A dialog guards protected config — the entries of any `.pi` folder (and of `~/.pi/agent`) that later sessions load, execute, or route: `extensions/`, `nono/`, `security/`, `bin/`, `npm/`, `local-packages/`, `settings.json`, `agents/`, `subagents.json`, `mcp.json`, `mcp-adapter.json`, `models.json`, `model-roles.json`, `patches/`, `headroom/`. When a Pi session edits one, the dialog asks: "Allow once", "Allow config edits for this session", or "No" (no answer within 120 s blocks the edit with `NEEDS_HUMAN`). Subagents and print-mode runs get no dialog: without a matching human-owned delegation file (`~/.config/pi/delegations/*.json`, whose `editPaths` pre-approve exact hits; step 6.11) they are blocked with `NEEDS_HUMAN`, so approve such edits in an interactive session or grant them by delegation file. Sandboxed bash cannot write them at all. The entry list and every rule: [configuration.md](reference/configuration.md) (Protected config).
 
@@ -305,6 +305,18 @@ chmod 600 ~/.config/pi/delegations/worktree-prune.json
 ```
 
 Edit `expires` (a real ISO-8601 date, a few hours or days ahead) and `cwdRoots`. Missing, expired, unsafe (group- or world-writable, not yours) or invalid files grant nothing. Never delegate `bash`, `npm`, `npx`, `node` or `make` commands: they run files an agent can edit. As shipped (`"subagents": false`) the file covers print-mode runs only; set `"subagents": true` to cover subagents and cmux workers too. Check: `pi -p "use run_outside_sandbox to run: git worktree list"` from the checkout in `cwdRoots` runs without a dialog, and a line appears in `~/.config/pi/audit/run-outside-sandbox.jsonl`. Without the file nothing breaks; you answer the dialog instead. Schema and rules: [gates-and-guards.md](reference/gates-and-guards.md) ("Run outside sandbox").
+
+### 6.12 cmux privacy — `~/.zshenv`
+
+The cmux CLI sends error reports to cmux's Sentry even when the app setting "Send anonymous telemetry" is off; that switch covers only the app. Two variables turn the CLI's reports off. Pi's sandbox sets them already; add them for your own shells, Pi, and Claude Code hooks:
+
+```bash
+printf 'export CMUX_CLI_SENTRY_DISABLED=1\nexport CMUX_CLAUDE_HOOK_SENTRY_DISABLED=1\n' >> ~/.zshenv
+launchctl setenv CMUX_CLI_SENTRY_DISABLED 1
+launchctl setenv CMUX_CLAUDE_HOOK_SENTRY_DISABLED 1
+```
+
+`launchctl setenv` covers apps started from the Dock until logout. Also turn off "Send anonymous telemetry" in the cmux settings. Check: in a new terminal tab, `echo $CMUX_CLI_SENTRY_DISABLED` prints `1`.
 
 ## 7. Claude models (optional)
 
