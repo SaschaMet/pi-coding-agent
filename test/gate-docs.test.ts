@@ -1,0 +1,93 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+const REPO_ROOT = process.cwd();
+
+// The chained gate command must disappear from every durable doc; the single
+// `npm run gate` replaces it. Skipping the artifact folders (local spec/plan
+// copies, gitignored) because they quote the old command on purpose.
+const SKIP_DIRS = new Set(["specs", "plans", "research"]);
+
+function collectFiles(root: string, relative: string): string[] {
+    const abs = path.join(root, relative);
+    if (!fs.existsSync(abs)) return [];
+    const stat = fs.statSync(abs);
+    if (stat.isFile()) return [relative];
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(abs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const rel = path.join(relative, entry.name);
+        if (entry.isDirectory()) {
+            if (SKIP_DIRS.has(entry.name)) continue;
+            out.push(...collectFiles(root, rel));
+        } else {
+            out.push(rel);
+        }
+    }
+    return out;
+}
+
+const CHAIN = "npm run typecheck && npm test && npm run smoke";
+
+const checkedFiles = [
+    "AGENTS.md",
+    ".pi/SYSTEM.md",
+    ".pi/AGENTS.md",
+    ".pi/extensions/AGENTS.md",
+    "README.md",
+    ...collectFiles(REPO_ROOT, "scripts"),
+    ...collectFiles(REPO_ROOT, "docs"),
+];
+
+describe("quality gate docs", () => {
+    it("no doc quotes the chained typecheck && test && smoke command", () => {
+        const offenders: string[] = [];
+        for (const file of checkedFiles) {
+            const text = fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
+            if (!text.includes(CHAIN)) continue;
+            const idx = text.indexOf(CHAIN);
+            const line = text.slice(0, idx).split("\n").length;
+            offenders.push(`${file}:${line}`);
+        }
+        expect(
+            offenders,
+            `These files still quote "${CHAIN}" (file:line):\n${offenders.join("\n")}`,
+        ).toEqual([]);
+    });
+
+    it("npm run gate is documented in README, commands.md, scripts/AGENTS.md, AGENTS.md and SYSTEM.md step 7", () => {
+        for (const file of ["README.md", "docs/reference/commands.md", "scripts/AGENTS.md", "AGENTS.md"]) {
+            const text = fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
+            expect(text, `${file} must document npm run gate`).toContain("npm run gate");
+        }
+        const systemMd = fs.readFileSync(path.join(REPO_ROOT, ".pi/SYSTEM.md"), "utf8");
+        const step7 = systemMd.match(/^7\. \*\*Validate:\*\*.*$/m)?.[0] ?? "";
+        expect(step7, ".pi/SYSTEM.md step 7 must name npm run gate").toContain("npm run gate");
+    });
+
+    it("SYSTEM.md documents the worker boot form the cmux escape check accepts", () => {
+        const systemMd = fs.readFileSync(path.join(REPO_ROOT, ".pi/SYSTEM.md"), "utf8");
+        expect(systemMd).toContain("WORKER_MODEL=\"$(~/.pi/agent/bin/model-role -- <role>)\"");
+        expect(systemMd).toContain("--model $WORKER_MODEL");
+        expect(systemMd).not.toContain('--model "$(~/.pi/agent/bin/model-role -- <role>)"');
+    });
+
+    it("gates-and-guards.md documents the skill-permission hard limits and approval", () => {
+        const guards = fs.readFileSync(path.join(REPO_ROOT, "docs/reference/gates-and-guards.md"), "utf8");
+        expect(guards).toContain("## Skill permissions (`skill-permissions.ts`)");
+        expect(guards).toContain("Hard limits — no skill can lift these, and one broken entry makes the whole file grant nothing");
+        expect(guards).toContain("A pinned script prefix is as strong as that script; a `pi` entry is as strong as its tool list.");
+        for (const file of ["docs/reference/gates-and-guards.md", "docs/reference/configuration.md", "examples/skill-permissions/README.md"]) {
+            expect(fs.readFileSync(path.join(REPO_ROOT, file), "utf8"), file).toContain("pi-permissions.json");
+        }
+    });
+
+    it("gates-and-guards.md says a prefix that runs project code is as strong as arbitrary code", () => {
+        const guards = fs.readFileSync(path.join(REPO_ROOT, "docs/reference/gates-and-guards.md"), "utf8");
+        expect(guards).toContain("is as strong as arbitrary code");
+        // The example delegation limits one checkout and expires within hours of its note.
+        const example = guards.match(/```json\n([\s\S]*?)```/)?.[1] ?? "";
+        expect(example).toContain('"expires": "2026-12-02T20:00:00Z"');
+        expect(example).toContain('"cwdRoots"');
+    });
+});

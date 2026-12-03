@@ -34,7 +34,7 @@
         },
         "implementation": {
             "model": "zai/glm-5.3",
-            "thinking": "medium",
+            "thinking": "high",
             "fallback": [
                 {
                     "model": "claude-bridge/claude-sonnet-5-5",

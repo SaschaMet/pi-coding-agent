@@ -20,14 +20,11 @@ vi.mock("../.pi/extensions/lib/extension-helpers.ts", async (importOriginal) => 
  * only the unset fallback nests under `~/.pi`. Fixtures below must agree with
  * whatever agent dir is active for the test run, real or isolated.
  */
-// Temp and the bash read reach (~/Projects on the Mac) now pass without a prompt, so the
-// outside-cwd fixtures live in a gitignored folder under the repo and run without a nono
-// profile (no extra read reach). The read-reach suite at the end sets the real profile.
-const FIXTURES = (() => {
-	const dir = path.join(process.cwd(), "test", ".fixtures");
-	fs.mkdirSync(dir, { recursive: true });
-	return fs.realpathSync(fs.mkdtempSync(path.join(dir, "pi-rbg-run-")));
-})();
+// The outside-cwd fixtures live in temp with the temp exemption switched off (a missing nono
+// profile adds no read reach): under the repo they would sit inside the main checkout whenever
+// the repo itself is a worktree, and isWithinMainCheckout then exempts them. The read-reach
+// suite at the end sets the real profile.
+const FIXTURES = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-rbg-run-")));
 const savedNono = { profile: process.env.PI_NONO_PROFILE, local: process.env.PI_NONO_LOCAL };
 beforeAll(() => {
 	process.env.PI_NONO_PROFILE = path.join(FIXTURES, "no-profile.json");
@@ -47,6 +44,15 @@ function globalAgentDirForTest(): string {
 }
 
 describe("read boundary guard", () => {
+	// Fixtures are in temp: the temp exemption stays off for this suite so the outside-cwd
+	// reads keep their prompt (mirroring the main-checkout suite below).
+	beforeEach(() => {
+		tempSwitch.off = true;
+	});
+	afterEach(() => {
+		tempSwitch.off = false;
+	});
+
 	it("registers guard only once", () => {
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);

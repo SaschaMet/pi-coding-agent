@@ -103,7 +103,7 @@ The `notices` object needs Pi's newer settings schema (verified against the inst
 - **Who writes it**: you, in the repo. Edit here, then `npm run pi:sync-global`.
 - **Purpose**: which model and thinking level each agent role uses, with ordered fallbacks. `model-roles-guard.ts` blocks `Agent` calls whose model is not in this file, so it is the allowlist for delegated models.
 - **Keys**: `roles` → one entry per role: `model` (string), `thinking` (`minimal|low|medium|high|xhigh|max`), optional `fallback` (array of `{model, thinking}` in order). Required roles: `lead`, `review`, `implementation`, `research`, `copywriter`; `orchestrator` is optional. `copywriter` may be a bare array instead of an object — then it is read as its own fallback chain (first entry is the primary).
-- **Example**: this repo's file maps `implementation` to `zai/glm-5.3` medium with fallbacks `claude-bridge/claude-sonnet-5-5`, then `iqRouter/grunt`.
+- **Example**: this repo's file maps `implementation` to `zai/glm-5.3` high (pi offers only low, high and max for this model and clamps a `medium` to `high`, so the file names the level that runs) with fallbacks `claude-bridge/claude-sonnet-5-5`, then `iqRouter/grunt`.
 - **What breaks**: a broken JSON file or a bad option fails closed — `model-role` exits 1; an unknown role name also fails closed with exit 2. Either way the guard blocks non-listed models.
 
 **The `model-role` CLI** (`~/.pi/agent/bin/model-role`, synced from `.pi/bin/`):
@@ -183,9 +183,18 @@ This file configured the removed `pi-mcp-adapter` package, which replaced Pi's b
 | `source` | Where it came from (e.g. `global`) |
 | `commit` | Commit sha or `null` |
 | `approvedBy` | `human-dialog` (the dialog is the trust anchor) |
+| `permissionsSha256` | Optional. Fingerprint of the skill's approved `pi-permissions.json`; absent (all entries written before skill permissions existed, and every "Skip permissions") = the skill's permissions are off |
 
 - **Mirror rule**: a `global-skills:<name>` folder is the sync-push mirror of the repo's `.pi/skills/<name>`, and the push copies the project ledger to the global one — so the mirror verifies against either `global-skills:<name>` or `project-skills:<name>`; one name, hash decides. Every other kind keeps its single key. `/skill-import --reaudit <name>` treats a byte-identical `~/.pi/agent/skills/<name>` copy the same way: it is the project skill, not a rival — one audit, one dialog, one ledger entry under the project key; a copy whose bytes differ still refuses as ambiguous. Every approved re-audit writes a fresh `auditedAt`, with the key and hash unchanged when the bytes are.
 - **What breaks**: a missing, unreadable, non-regular, symlinked, or extra-hard-linked ledger blocks **every** skill (fail closed; there is no flag or env-var bypass). A folder that changed after its audit fails with `hash mismatch` — fix with `/skill-import --reaudit <name>`.
+
+### `pi-permissions.json` — a skill's outside-sandbox commands
+
+- **Path**: `<skill folder>/pi-permissions.json`, inside the audited folder (the tree hash covers it).
+- **Who writes it**: the skill author. It does nothing until a human approves it in `/skill-import` (separate dialog; the ledger stores `permissionsSha256`).
+- **Purpose**: lists the commands `run_outside_sandbox` may run without a dialog while the skill is loaded in an interactive lead session.
+- **Schema**: `{"version": 1, "note"?: string, "outside": [{"exact" | "prefix": string, "cwdRoots"?: [paths]}]}`, closed; `{skillDir}` stands for the skill folder. Example: `examples/skill-permissions/pi-permissions.json`; hard limits: [gates-and-guards.md](gates-and-guards.md) ("Skill permissions").
+- **What breaks**: an invalid file grants nothing (the import dialog says why). Editing it un-trusts the skill until `/skill-import --reaudit <name>`.
 
 ### `trust.json` — three different things
 
@@ -208,7 +217,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Synced**: n/a (repo-level file, not part of `.pi/`).
 - **Who writes it**: you, per repository.
 - **Keys**: `useMemory`. **Only the exact boolean `true` opts in.** Off is: `"true"` as a string, any other value, invalid JSON, a missing file, a symlink, a file over 4 KB, a repo path containing a comma, or no git repo.
-- **Purpose**: switches this repo's Hindsight memory bank on. The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS`, `HINDSIGHT_BANK_ID`, and (when unset) `HINDSIGHT_API_URL` (`http://127.0.0.1:8888`) and `HINDSIGHT_SERVER_MODE` (`self-hosted`). Bank id: `coding-agent::<main-checkout-folder>-<first 8 hex of the SHA-256 of its absolute path>`; linked worktrees share the main checkout's bank.
+- **Purpose**: switches this repo's Hindsight memory bank on. The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS`, `HINDSIGHT_BANK_ID`, and (when unset) `HINDSIGHT_API_URL` (`http://127.0.0.1:8888`), `HINDSIGHT_SERVER_MODE` (`self-hosted`) and `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` (`10`; a human-set value wins). Bank id: `coding-agent::<main-checkout-folder>-<first 8 hex of the SHA-256 of its absolute path>`; linked worktrees share the main checkout's bank.
 - **Clone warning**: a cloned repo can carry this file and switch memory on for itself — its text then goes to its own bank on your machine. Check `piSettings.json` in repos you clone. Full behavior: [hindsight.md](hindsight.md).
 
 ### `~/.hindsight/coding-agent.json` — Hindsight server config
@@ -223,7 +232,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Paths**: `.pi/nono/pi-bash.json` (tracked) → `~/.pi/agent/nono/pi-bash.json`; each session renders it into `~/.pi/agent/sandbox-run/<pid>-<hex>.json`.
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. The human-side extensions go in `~/.config/nono/pi-local.json` instead.
-- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs and `~/.pi-sandbox`; reads limited to agent dirs plus macOS `~/Projects`, `~/Documents/Documents`, `~/Library/Preferences`; denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`, `bin/glab-guard` (the last three on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
+- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs, `~/.pi-sandbox`, and (macOS) cmux's cache `~/Library/Caches/cmux`; reads limited to agent dirs plus macOS `~/Projects`, `~/Documents/Documents`, `~/Library/Preferences`; denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`, `bin/glab-guard` (the last three on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
 - **What breaks**: an invalid profile blocks bash entirely (fail closed), as does a missing `nono` binary (>= 0.82.0). `nono why --self --path <p> --op read` explains any denial.
 
 ### `~/.config/nono/pi-local.json` — human-owned sandbox grants
@@ -348,7 +357,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 | `~/.config/gh` | gh CLI config with its token — denied to the sandbox |
 | `~/.config/glab-cli` | glab CLI config with its token — readable only inside the glab command sandbox (macOS) |
 | `~/.claude/.credentials.json` | Claude Code login — denied to the sandbox |
-| `.cmux/cmux.json` | cmux workspace command presets (untracked; e.g. a "pi Team" preset that boots workers with `npm run agent -- --new-session --model zai/glm-5.3:medium`) |
+| `.cmux/cmux.json` | cmux workspace command presets (tracked in git, never synced to `~/.pi/agent`; example copy in `examples/machine-config/repo/.cmux/cmux.json`; e.g. a "pi Team" preset that boots workers with `npm run agent -- --new-session --model zai/glm-5.3:high`) |
 | `graphify-out/graph.json` | The repo code graph; its presence arms the graphify-first guard (created by the `graphify` CLI) |
 | `.pi/scratch/`, `.pi/logs/`, `.claude/` | Scratch, logs, local Claude settings (gitignored) |
 | `.env` and `.env.*` | Real env files: unreadable in the sandbox (macOS seatbelt); on Linux move them under `~/.secrets/env/<project>/` via `scripts/server-env-relocate.sh`. `.example/.sample/.template/.dist/.defaults/.vault` variants are allowed |
@@ -363,25 +372,32 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `PI_NONO_PROFILE` | `lib/extension-helpers.ts` | Override the nono profile path | `.pi/nono/pi-bash.json` (repo or synced copy) |
 | `PI_NONO_LOCAL` | `lib/extension-helpers.ts` | Override the human grants file path | `~/.config/nono/pi-local.json` |
 | `PI_NICE` | `lower-priority.ts` | `0` disables the nice-10 priority lowering | unset (lowering on) |
-| `TEST_WORKERS` | `lower-priority.ts` (set) | Set to `2` every session; the repo's test scripts use it | `2` |
+| `TEST_WORKERS` | `lower-priority.ts` (set) | Set to `8` every session (8 of 16 cores, so several agents can test at once); the repo's test scripts use it | `8` |
 | `PI_CACHE_RETENTION` | `lib/cache-clock.ts` | `long` selects the 60-minute Anthropic cache rule | unset (15/60 min per provider) |
 | `SANDBOX_GRANTS` | `sandbox-bash.ts` (deleted at start) | Legacy hand-off from the removed srt tool; deleted so a child session can never inherit grants | — |
 | `WB_WORKER` | `sandbox-bash.ts` | `1` marks the session as a worker (different socket set than a lead) | unset |
 | `AGENT_USAGE_BAR_SNAPSHOT` | `lib/usage-bar.ts` | Override the usage-bar snapshot path | `<CLAUDE_CONFIG_DIR>/usage-bar/usage.json` |
 | `CLAUDE_CONFIG_DIR` | `lib/usage-bar.ts` | Base dir for usage-bar snapshots | `~/.claude` |
 | `CMUX_SURFACE_ID` | `cmux-status.ts`, `lib/extension-helpers.ts` | Marks a cmux pane; sidebar pill state key | unset (not in cmux) |
+| `CMUX_CLI_SENTRY_DISABLED`, `CMUX_CLAUDE_HOOK_SENTRY_DISABLED` | read by the cmux CLI; set by `.pi/nono/pi-bash.json` (`set_vars`) and per machine in `~/.zshenv` | `1` stops the cmux CLI's Sentry error reports, which the app's telemetry switch does not cover | `1` in the sandbox; unset elsewhere until setup step 6.12 |
 | `CMUX_SOCKET_PATH` | `lib/extension-helpers.ts` | Live cmux socket; part of the in-cmux check | unset |
 | `CMUX_WORKSPACE_ID` | `cmux-status.ts`, `lib/cache-clock.ts` | Workspace tab pill; cache-clock pill mirror | unset |
-| `CMUX_PI_HOOKS_DISABLED` | `notify.ts` | `1` silences desktop notifications | unset |
+| `CMUX_PI_HOOKS_DISABLED` | `notify.ts`, `tool-guards.ts`, `run-outside-sandbox.ts`, `cmux-orchestrate.ts`, `lib/sandbox-bash.ts`, `lib/cmux-escape.ts` | `1` marks a cmux worker: silences desktop notifications, and the guards treat the session as unwatched (no `run_outside_sandbox` dialog, only a delegation entry with `"subagents": true` covers it; `[CMUX-ESCAPE]` findings block instead of asking; `sandbox_grant` refuses; `cmux_orchestrate` allows only `signal` and `ping`) | unset |
+| `CMUX_PI_LEAD` | `cmux-orchestrate.ts` | `1` marks a handsoff lead: set by the `boot` verb with `lead: true` next to `CMUX_PI_HOOKS_DISABLED=1`, it keeps the spawn verbs of `cmux_orchestrate` for that session; the workers the lead boots do not carry it | unset |
 | `WT_DEPS_DISABLE` | `wt-deps.ts` | `1` disables worktree node_modules linking | unset |
 | `WT_DEPS_BIN` | `wt-deps.ts` | Override the wt-deps binary path | `~/.local/bin/wt-deps` |
+| `WT_DEPS_HOOK_TIMEOUT_MS` | read by `wt-deps.ts` | Test-only: shortens the hook's kill timeout so the timeout test runs in under a second; a value that is not an integer in 1..20000 keeps the default, so it can never lengthen the wait | unset (20000) |
 | `HINDSIGHT_OPT_IN_ONLY` | set by `hindsight-repo.ts` | Scopes the runtime to opted-in repos | `true` in an opted-in repo |
 | `HINDSIGHT_OPT_IN_PATHS` | set by `hindsight-repo.ts` | The repo root the runtime may touch | the repo root |
 | `HINDSIGHT_BANK_ID` | set by `hindsight-repo.ts` | The per-repo bank id | `coding-agent::<folder>-<8 hex>` |
 | `HINDSIGHT_API_URL` | set by `hindsight-repo.ts` | Memory server URL | `http://127.0.0.1:8888` |
 | `HINDSIGHT_SERVER_MODE` | set by `hindsight-repo.ts` | Server mode | `self-hosted` |
+| `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` | set by `hindsight-repo.ts` | Turns between page roster refreshes; a human-set value wins | `10` |
 | `PI_GUARD_STDIO_MOVED` | set by `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`; read by the security CLIs | Tells the checker its stdio moved to fd 3-5 | unset |
 | `PI_GUARD_CWD` | set by `bin/gh-guard`, `bin/ssh-guard`; read by `gh-guard-cli.ts` | Hands the caller's cwd to the checker (it starts in `/`) | unset |
+| `SMOKE_EXPECT_DRIFT` | read by `scripts/smoke.ts` (`npm run smoke -- --expect-drift`) | `1` downgrades extension-copy drift to a warning; see [gates-and-guards.md](gates-and-guards.md) | unset |
+| `PI_DELEGATIONS_DIR` | read by `run-outside-sandbox.ts` | Test-only override of the delegation folder (`~/.config/pi/delegations`); never widens anything; see [gates-and-guards.md](gates-and-guards.md) | unset |
+| `PI_RUN_OUTSIDE_AUDIT` | read by `run-outside-sandbox.ts` | Test-only override of the audit file path (`~/.config/pi/audit/run-outside-sandbox.jsonl`); see [gates-and-guards.md](gates-and-guards.md) | unset |
 | `TMPDIR` | `lib/graphify-first.ts`, tool guards, write boundary | Temp-dir detection for allowed scratch writes | system temp |
 | `HOME` | `lib/extension-helpers.ts`, bin shims | Path resolution | — |
 | `PATH` | `sandbox-bash.ts` (git/nono discovery) | Binary discovery | — |

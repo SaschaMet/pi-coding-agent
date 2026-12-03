@@ -9,7 +9,7 @@ Vitest unit + integration suites for guards, sync, delegation policy, spec scope
 ## Ownership
 
 - `helpers/fake-pi.ts` — `createFakePi()`: the fake PI runtime (`exec`, event bus) for extension tests. Canonical test double.
-- One file per feature: `gates`, `read-boundary-guard`, `write-boundary-guard`, `spec-scope`, `subagent-delegation-policy`, `sync-pi-config`, `agent-config`, `package-scripts`, `add-coding-standard-quality-guard`.
+- One file per feature: `gates`, `read-boundary-guard`, `write-boundary-guard`, `spec-scope`, `subagent-delegation-policy`, `sync-pi-config`, `agent-config`, `package-scripts`, `add-coding-standard-quality-guard`, `run-outside-sandbox`, `delegations`, `config-write-guard-delegations`, `cmux-escape`, `gate`, `gate-docs`, `delegated-brief-mode`, `git-worktree-tool`, `worktree-readiness`, `seatbelt-rule-limit`.
 
 ## Local Contracts
 
@@ -22,6 +22,25 @@ Vitest unit + integration suites for guards, sync, delegation policy, spec scope
 
 - Canonical harness patterns: `test/sync-pi-config.test.ts` (`setupRoots` + `writeJson`) and `test/gates.test.ts` (`withGit` + `runAgent`).
 - When you change a guard/extension, update its test in the same change (TDD per the root workflow).
+- Inner loop: while coding, run only the touched test files (`npx vitest run <files> --configLoader runner`) or the tests that import the changed sources (`npx vitest related <changed source files> --run --configLoader runner`). The full suite (`npm test`) runs once, in the gate. Why: the full suite takes about 45 s at 8 workers and over 2 minutes at 2 (measured 2026-12-03).
+
+## Test speed
+
+- Slowest files, measured 2026-12-03 at 2 workers before the speed-up: `security-parity` 65 s, `sandbox-bash` 33 s, `wt-deps` 25 s, `git-worktree-tool` 23 s, `smoke` 22 s, `wt-deps-install` 21 s, `stick-animation` 17 s. Almost all of it is test bodies waiting on child processes or real timers.
+- Spawn-heavy tests: spawn asynchronously and let independent cases overlap. Each case still runs its own real process and asserts on its own result; nothing is sampled or shared.
+  - Few cases (`smoke.test.ts`, `stick-animation.test.ts`): async `spawn` in a promise, `describe.concurrent`, and `({ expect })` from the test context. `vitest.config.ts` sets `maxConcurrency: 8`. Cleanup that an `afterEach` did moves to `afterAll`, because an `afterEach` would delete fixtures another case still uses.
+  - Hundreds of table cases (`security-parity.test.ts`): queue every spawn in `beforeAll` through a pool of 8, in case order; each `it` awaits its own result. This avoids hundreds of concurrent tasks and keeps the per-case report.
+  - Concurrent cases must not share a mutable fixture (a scratch repo they change, `process.env`, a record folder). A suite that does (`wt-deps`, `git-worktree-tool`, `sandbox-bash`) stays serial.
+- Real timeouts: never wait out a production timeout. Add a test-only env override that can only shorten it, read per call, and documented as test-only in `docs/reference/configuration.md`. Pin the production default with its own test. Example: `WT_DEPS_HOOK_TIMEOUT_MS` in `.pi/extensions/wt-deps.ts`.
+
+## Worktrees
+
+- The git_worktree tool links `node_modules/` and `.pi/npm/` from the main checkout into every worktree it adds, so `npm run typecheck` and `npm test` run there; remove unlinks both links first. Sandbox bash cannot create the `.pi/npm` link itself (writes under `.pi` are denied) — use the tool.
+- `.gitignore` spells both without a trailing slash (`.pi/npm`, not `.pi/npm/`): a slash-terminated pattern matches directories only, never a link, and the link then shows untracked and blocks `git worktree remove`.
+- Outside-cwd fixtures in `read-boundary-guard.test.ts` live in `os.tmpdir()` with the temp exemption mocked off. Never move them under the repo: when the repo is itself a linked worktree, `isWithinMainCheckout` exempts every repo path from the prompt, and the outside-cwd tests stop testing what they claim.
+- `npm test` works in a sandboxed worktree: the package script already passes `--configLoader runner`. For a subset, run `npx vitest run <files> --configLoader runner --maxWorkers=8` and keep the flag: vite's default loader writes its bundled config to `node_modules/.vite-temp` through the link, which the sandbox denies (`Startup Error … EPERM`); the runner loader skips that write.
+- A sandboxed vitest run in a worktree prints an `fsModuleCache … EPERM` warning: the cache write follows the link into the main checkout, outside the worktree session's write roots. The warning is cosmetic; the run still passes.
+- A worktree created before the links existed may hold a real `node_modules` folder from a vitest cache run. From an unsandboxed shell: remove it and let a fresh `git_worktree add` create the links, or link both folders by hand.
 
 ## Verification
 

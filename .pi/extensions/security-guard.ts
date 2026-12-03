@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -16,6 +18,17 @@ const SECURITY_GUARD_REGISTERED = Symbol.for(
 	"pi.extensions.security-guard.registered",
 );
 const SCANNED_SOURCES = new Set(["interactive", "rpc"]);
+// Only calls served through the bridge also pass the Claude Code PreToolUse
+// hook; every other provider's calls never reach it, so no record is written.
+const BRIDGE_PROVIDER = "claude-bridge";
+// A record's whole life is one tool call, so anything minutes old is a leftover
+// from a crashed or restarted session; the sweep below removes those.
+const STALE_RECORD_MS = 10 * 60 * 1000;
+// Tool call ids become file names in the record dir. This shape allows only safe
+// filename characters at a bounded length, and excludes pi's nested codemode ids
+// (<parent>/<n>): the Claude Code hook never sees those ids, so they must never
+// be recorded and later match a hook poll.
+const SAFE_TOOL_CALL_ID = /^[A-Za-z0-9_-]{1,200}$/;
 
 type LoadedGuard =
 	| { ok: true; core: typeof GuardCore; policy: PolicyModule.Policy }
@@ -36,6 +49,56 @@ async function loadGuard(): Promise<LoadedGuard> {
 		return { ok: true, core, policy: policyModule.policy };
 	} catch (error) {
 		return { ok: false, error: errorMessage(error) };
+	}
+}
+
+// The same agent-dir override pi's own config honors; the Claude Code hook
+// (the record reader) resolves it the same way, so both sides always agree on
+// where records live, in production and in the test dirs.
+function agentDir(): string {
+	const dir = process.env.PI_CODING_AGENT_DIR;
+	if (!dir) return path.join(os.homedir(), ".pi", "agent");
+	// pi expands a leading ~ itself; a raw "~/x" would resolve inside the cwd.
+	return path.resolve(dir === "~" || dir.startsWith("~/") ? path.join(os.homedir(), dir.slice(1)) : dir);
+}
+
+// Tells the Claude Code PreToolUse hook that pi's guard already judged this
+// exact call, so the hook can skip its duplicate check. Both verdicts are
+// recorded: pi's decision — allow or deny — is the one the model should see
+// (pi's deny is a tool error it can react to, while the hook's deny ends the
+// bridge's whole turn), and the hook cannot know which one applies without the
+// record. Single use: the hook unlinks the record when it skips. Every error is
+// swallowed — a missing record only makes the hook run its own check, which is
+// the safe fallback.
+function recordJudged(id: string, tool: string): void {
+	if (!SAFE_TOOL_CALL_ID.test(id)) return;
+	try {
+		const dir = path.join(agentDir(), "state", "guard-judged");
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		fs.writeFileSync(path.join(dir, id), JSON.stringify({ tool }), { mode: 0o600 });
+	} catch {
+		// Fall back: the hook checks the call itself.
+	}
+}
+
+// Records are per-call and single-use; only a crash can strand them, so one
+// sweep at load (no timer to keep alive) bounds the dir. Errors are swallowed
+// here so they can never throw out of the extension factory and unregister the
+// handlers below.
+function pruneStaleRecords(): void {
+	try {
+		const dir = path.join(agentDir(), "state", "guard-judged");
+		const cutoff = Date.now() - STALE_RECORD_MS;
+		for (const name of fs.readdirSync(dir)) {
+			try {
+				const stats = fs.statSync(path.join(dir, name));
+				if (stats.isFile() && stats.mtimeMs < cutoff) fs.unlinkSync(path.join(dir, name));
+			} catch {
+				// An entry the hook consumed mid-sweep; keep sweeping the rest.
+			}
+		}
+	} catch {
+		// A missing dir (fresh install).
 	}
 }
 
@@ -67,6 +130,7 @@ export default function securityGuardExtension(pi: ExtensionAPI): void {
 	const guardPi = pi as ExtensionAPI & Record<PropertyKey, unknown>;
 	if (guardPi[SECURITY_GUARD_REGISTERED]) return;
 	guardPi[SECURITY_GUARD_REGISTERED] = true;
+	pruneStaleRecords();
 	const loaded = loadGuard();
 
 	pi.on(
@@ -85,6 +149,11 @@ export default function securityGuardExtension(pi: ExtensionAPI): void {
 					},
 					guard.policy,
 				);
+				// Bridged calls reach the Claude Code hook as well; the record lets the
+				// hook skip its duplicate check of this exact call. It must not change the
+				// decision above, and it is skipped when the id is unsafe or anything
+				// fails — the hook then checks the call itself.
+				if (ctx.model?.provider === BRIDGE_PROVIDER) recordJudged(event.toolCallId, event.toolName);
 				return result.decision === "deny" ? { block: true, reason: result.reason } : undefined;
 			} catch (error) {
 				return { block: true, reason: `Security guard error: ${errorMessage(error)}` };

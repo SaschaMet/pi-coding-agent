@@ -1,7 +1,7 @@
 node_modules
 .env
 .pi/logs/token-efficiency.jsonl
-.pi/npm/
+.pi/npm
 .pi/scratch/
 .claude
 coverage

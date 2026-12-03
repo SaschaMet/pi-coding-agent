@@ -146,9 +146,10 @@ From `package.json`; all run from the repo root.
 | `dev` | `tsx watch src/main.ts` — local bootstrap with file watch | Developing the stack |
 | `agent` | `tsx src/main.ts` — local bootstrap session | Running this stack from the repo (also the cmux worker command) |
 | `agent:private` | Headroom + Presidio, then the bootstrap with `--private` | Private (redacted) sessions |
-| `smoke` | `scripts/smoke.ts` — extension and resource discovery check | After sync or extension changes |
+| `smoke` | `scripts/smoke.ts` — extension and resource discovery check; collects every failure; `-- --expect-drift` (or `SMOKE_EXPECT_DRIFT=1`) turns global-copy drift into a warning | After sync or extension changes |
+| `gate` | `scripts/gate.ts` — typecheck, test and smoke in one run; every check runs even after a failure, each exit code is printed, non-zero if any failed; `-- --expect-drift` goes to smoke only | Quality gate (one command) |
 | `typecheck` | `tsc --noEmit` | Quality gate |
-| `test` / `test:coverage` | `vitest run` (with v8 coverage); max 2 workers via `TEST_WORKERS` | Quality gate |
+| `test` / `test:coverage` | `vitest run --configLoader runner` (coverage adds `--coverage`; the loader flag lets vitest start in sandboxed linked worktrees); max 8 workers via `TEST_WORKERS` | Quality gate |
 | `pi:patch-retry` | Re-apply the retry patch on demand | After global Pi updates |
 | `pi:package-patches` | `check`/`apply` the patches in `.pi/patches/` onto installed packages; exit 0 applied/absent, 1 needed, 2 conflict | After `pi update`, a reinstall, or a sync |
 | `pi:sync-global` | `scripts/sync-pi-config.ts push` — repo `.pi/` → `~/.pi/agent` (mirrors and deletes; `--dry-run`, `--allow-delete`). A push — real or `--dry-run` — prints a `Protected config changes (<n>)` list (one line per file) of the protected entries it makes live, before the change summary | After every repo config change; human step in a normal terminal |
@@ -167,7 +168,8 @@ Run from the repo root unless noted. Sync and container scripts are also reachab
 | `scripts/sync-pi-config.ts` | The bidirectional `.pi/` sync (push/pull) — see [sync-pi-config.md](../../scripts/sync-pi-config.md) | Via `npm run pi:sync-global` / `pi:pull-global`, in a normal terminal |
 | `scripts/patch-retry.ts` | Retry-backoff patch, idempotent | Via `postinstall` / `pi:patch-retry` |
 | `scripts/pi-package-patches.ts` | Package-patch check/apply CLI | Via `pi:package-patches` |
-| `scripts/smoke.ts` | Extension/resource discovery smoke check | Via `npm run smoke` |
+| `scripts/smoke.ts` | Extension/resource discovery smoke check; `--expect-drift` turns extension-copy drift into a warning | Via `npm run smoke [-- --expect-drift]` |
+| `scripts/gate.ts` | Runs typecheck, test and smoke, all of them regardless of earlier failures; prints each exit code | Via `npm run gate [-- --expect-drift]` |
 | `scripts/headroom-up.sh` | Ensure the Headroom proxy runs; `--quiet` for pre-hooks | Via npm scripts; health: `curl -fsS http://127.0.0.1:8788/health` |
 | `scripts/headroom-log-rotate.sh` | Rotate the proxy log inside the container | Automatic (weekly cron) |
 | `scripts/presidio-up.sh` | Ensure the Presidio analyzer runs (build if needed, wait for `/health`) | Via `presidio:up` / `agent:private` |
@@ -208,6 +210,8 @@ Beyond Pi's built-ins (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`):
 | `bash` (replaced) | `sandbox-bash.ts` | Every bash call and `!` command runs inside the nono sandbox |
 | `git_worktree` | `sandbox-bash.ts` | Create/remove worktrees under `.worktrees/` on `handsoff/`/`hill-climb/` branches |
 | `sandbox_grant` | `sandbox-bash.ts` | Lead-only: widen this session's bash read (or one write checkout) reach, probed and re-checked per command |
+| `run_outside_sandbox` | `run-outside-sandbox.ts` | Run ONE command outside nono after a human dialog or a matching human-owned delegation file (`~/.config/pi/delegations/*.json`); fails closed, audits every call; cmux workers get no dialog |
+| `cmux_orchestrate` | `cmux-orchestrate.ts` | Drive cmux from the pi process with a closed verb set (`ping`, `tree`, `read-screen`, `split`, `boot`, `send`, `send-key`, `close`, `signal`, `wait`, `pane`); literal `surface:N` refs, caller workspace only; `pane` asks the human; a cmux worker may only `signal` and `ping`; bash cannot reach cmux (socket denied) |
 | `set_pane_title` | `cmux-status.ts` | Set a cmux pane title (no-op outside cmux) |
 | `personal_remember` | `hindsight-personal.ts` | Store one fact in the `personal` memory bank after a confirm dialog |
 | `ask_user_question` | `@juicesharp/rpiv-ask-user-question` | Structured questions with options |

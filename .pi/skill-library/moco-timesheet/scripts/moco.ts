@@ -3,10 +3,29 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { access, readdir, readFile, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { access, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, relative } from "node:path";
 import { parseArgs } from "node:util";
-import { type ActivityEvent, buildDays, type DayReport, type Meeting, parseClaudeSession, parseConfig, parseGitLog, parseMeetings, parsePiSession, type ProjectMap } from "./activity.ts";
+import {
+	type ActivityEvent,
+	applyEstimates,
+	buildDays,
+	type DayReport,
+	type DayRow,
+	type EstimateResult,
+	type Meeting,
+	parseClaudeSession,
+	parseConfig,
+	parseEstimates,
+	parseGitLog,
+	parseMeetings,
+	parsePiSession,
+	type ProjectMap,
+	ticketKeys,
+	ticketsByDay,
+	type TicketEstimate,
+} from "./activity.ts";
 
 export interface Deps {
 	fetch: (input: string, init?: RequestInit) => Promise<Response>;
@@ -20,6 +39,10 @@ export interface Deps {
 	// Repo roots (directories holding .git) at or under dir, at most maxDepth levels down.
 	findRepos: (dir: string, maxDepth: number) => Promise<string[]>;
 	home: string;
+	// The only folder file arguments may name: an approved skill permission runs this
+	// script outside the sandbox, so it must never read or write files elsewhere for a caller.
+	tmpdir: string;
+	realpath: (path: string) => Promise<string>;
 	now: () => Date;
 	out: (text: string) => void;
 	err: (text: string) => void;
@@ -324,6 +347,7 @@ function formatActivity(a: Partial<Activity>): string {
 
 const COMMANDS = {
 	projects: {},
+	tickets: { from: { type: "string" }, to: { type: "string" }, project: { type: "string" } },
 	list: { from: { type: "string" }, to: { type: "string" }, project: { type: "string" } },
 	sum: {
 		from: { type: "string" },
@@ -333,7 +357,7 @@ const COMMANDS = {
 		billable: { type: "boolean" },
 	},
 	add: { file: { type: "string" }, confirm: { type: "string" } },
-	suggest: { from: { type: "string" }, to: { type: "string" }, out: { type: "string" }, meetings: { type: "string" } },
+	suggest: { from: { type: "string" }, to: { type: "string" }, out: { type: "string" }, meetings: { type: "string" }, estimates: { type: "string" } },
 	delete: { from: { type: "string" }, to: { type: "string" }, confirm: { type: "string" } },
 	update: { file: { type: "string" }, confirm: { type: "string" } },
 } as const;
@@ -350,6 +374,7 @@ interface Values {
 	confirm?: string;
 	out?: string;
 	meetings?: string;
+	estimates?: string;
 }
 
 async function connect(deps: Deps): Promise<{ moco: Moco; key: string }> {
@@ -627,15 +652,64 @@ async function readEvents(deps: Deps, from: string): Promise<{ events: ActivityE
 	return { events, skipped };
 }
 
-function suggestReport(report: DayReport, from: string, to: string, skipped: number, booked: string[]): string[] {
+// What the estimate rule did to one run: the rows it held back, and, with an estimates file, what it did with them.
+interface EstimateView {
+	held: DayRow[];
+	result?: EstimateResult;
+}
+
+const DAY_MINUTES_MARK = 8 * 60;
+
+const rowKeys = (r: DayRow) => (r.items ?? []).map((i) => i.key).filter((k) => k !== "");
+
+function suggestReport(report: DayReport, from: string, to: string, skipped: number, booked: string[], view: EstimateView): string[] {
 	const lines = [`Range: ${from} to ${to}`];
 	const mins = (m: number) => Math.round(m);
 	const section = (title: string, items: string[]) => {
 		if (items.length > 0) lines.push("", title, ...items.map((i) => `  ${i}`));
 	};
 	const who = (r: DayReport["rows"][number]) => `${r.date}  ${r.entry.project} / ${r.task}`;
+	const result = view.result;
 	section("Work:", report.rows.map((r) => `${who(r)}  raw ${mins(r.rawMinutes)} min  booked ${hm(r.bookedMinutes * 60)}`));
 	section("Skipped, MOCO already has an own entry that day:", booked);
+	section(
+		"Held back (estimate rule, no --estimates yet):",
+		result ? [] : view.held.map((r) => `${r.date}  ${r.entry.project}  ${rowKeys(r).join(", ") || "no ticket keys"}`),
+	);
+	section(
+		"Estimate rule applied (replaces measured time):",
+		(result?.applied ?? []).map((a) => {
+			const tickets = a.shares.map((s) => `${s.ticket} ${hm(s.minutes * 60)} of ${hm(s.estimateMinutes * 60)} over ${s.days} day${s.days === 1 ? "" : "s"}`).join(", ");
+			const revived = result?.revived.some((r) => r.date === a.row.date && r.entry === a.row.entry) ? "  revived (measured time rounds to 0)" : "";
+			return `${a.row.date}  ${a.row.entry.project}  booked ${hm(a.row.bookedMinutes * 60)}  ${tickets}  measured replaced ${a.measuredMinutes} min${a.over ? "  over measured" : ""}${revived}`;
+		}),
+	);
+	section(
+		"No estimate (measured time):",
+		(result?.noEstimate ?? []).map((n) => `${n.ticket}  ${n.reason}`),
+	);
+	section(
+		"Previously booked (no new share):",
+		(result?.previous ?? []).map((p) => `${p.ticket}  estimate ${hm(p.seconds)}  booked on ${p.dates.join(", ")}`),
+	);
+	section(
+		"Unticketed time (not booked):",
+		(result?.unticketed ?? []).map((u) => `${u.row.date}  ${u.row.entry.project}  ${mins(u.minutes)} min`),
+	);
+	section(
+		"Estimates unused (ticket not in logs):",
+		(result?.unused ?? []).map((e) => `${e.ticket}  ${e.seconds === null ? `no estimate (${e.reason})` : hm(e.seconds)}`),
+	);
+	const perDay = new Map<string, number>();
+	for (const r of report.rows) perDay.set(r.date, (perDay.get(r.date) ?? 0) + r.bookedMinutes);
+	section(
+		"Days over 8:00 (not capped):",
+		[...perDay].filter(([, m]) => m > DAY_MINUTES_MARK).map(([day, m]) => `${day}  ${hm(m * 60)}  day over 8:00`),
+	);
+	section(
+		"Tickets (from commits and session titles):",
+		report.rows.filter((r) => r.kind === "work" && rowKeys(r).length > 0).map((r) => `${r.date}  ${r.entry.project}  ${rowKeys(r).join(", ")}`),
+	);
 	section("Left out (rounds to 0):", report.dropped.map((r) => `${who(r)}  raw ${mins(r.rawMinutes)} min  dropped`));
 	section(
 		"Meeting time removed from log time:",
@@ -670,7 +744,18 @@ async function loadMeetings(deps: Deps, path: string): Promise<Meeting[]> {
 	}
 }
 
+async function loadEstimates(deps: Deps, path: string): Promise<TicketEstimate[]> {
+	try {
+		return parseEstimates(await deps.readFile(path));
+	} catch (error) {
+		const why = error instanceof Error ? error.message : "unreadable";
+		throw new UsageError(`cannot use estimates file ${path}: ${why}`);
+	}
+}
+
 const LOOKBACK_DAYS = 31;
+// A ticket is billed once, ever: an own entry naming it within this window means its estimate is spent.
+const EARLIER_BOOKING_DAYS = 365;
 
 function isoDay(d: Date): string {
 	return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -729,12 +814,129 @@ function skipBooked(report: DayReport, own: Activity[], ids: Map<ProjectMap["pro
 	);
 }
 
+const isHeldWork = (r: DayRow) => r.kind === "work" && r.entry.estimateRule === true;
+const byDay = (a: DayRow, b: DayRow) => a.date.localeCompare(b.date) || a.entry.project.localeCompare(b.entry.project) || a.kind.localeCompare(b.kind);
+
+// Dates of the user's own entries that name a ticket, per ticket.
+async function earlierBookings(moco: Moco, projectIds: number[], userId: number, today: string): Promise<Map<string, string[]>> {
+	const found = new Map<string, Set<string>>();
+	for (const id of projectIds) {
+		const entries = await moco.getAll<Activity>("/activities", {
+			from: addDays(today, -EARLIER_BOOKING_DAYS),
+			to: today,
+			user_id: String(userId),
+			project_id: String(id),
+		});
+		// The project filter is asked of MOCO and checked again here: another project's entry must never spend an estimate.
+		for (const a of entries.filter((x) => x.project.id === id)) {
+			for (const key of ticketKeys(a.description ?? "")) found.set(key, (found.get(key) ?? new Set()).add(a.date));
+		}
+	}
+	return new Map([...found].map(([key, dates]) => [key, [...dates].sort()]));
+}
+
+// Work rows of estimateRule projects are never booked from measured time: without an estimates file they are held back,
+// with one the estimates replace them. Rows on a project-day MOCO already has were removed by skipBooked and stay out.
+async function estimateRule(
+	moco: Moco,
+	report: DayReport,
+	own: Activity[],
+	ids: Map<ProjectMap["projects"][number], number>,
+	estimates: TicketEstimate[] | undefined,
+	today: string,
+	userId: number,
+): Promise<EstimateView> {
+	const bookedDays = new Set(own.map((a) => `${a.project.id}|${a.date}`));
+	const heldRows = report.rows.filter(isHeldWork);
+	// A dropped row still carries tickets that must be billed; one on an already booked day would double-book.
+	const heldDropped = report.dropped.filter((r) => isHeldWork(r) && rowKeys(r).length > 0 && !bookedDays.has(`${ids.get(r.entry)}|${r.date}`));
+	const held = [...heldRows, ...heldDropped].sort(byDay);
+	const others = report.rows.filter((r) => !isHeldWork(r));
+	if (estimates === undefined) {
+		report.rows = others;
+		report.dropped = report.dropped.filter((r) => !heldDropped.includes(r));
+		return { held };
+	}
+	const covered = new Set(estimates.map((e) => e.ticket));
+	const missing = [...new Set(held.flatMap(rowKeys))].filter((k) => !covered.has(k));
+	if (missing.length > 0) throw new UsageError(`no estimate for ${missing.join(", ")}. Every ticket key on a held row needs an entry in the estimates file.`);
+	const earlier = held.length === 0 ? new Map<string, string[]>() : await earlierBookings(moco, [...new Set(held.map((r) => ids.get(r.entry)!))], userId, today);
+	const result = applyEstimates(heldRows, heldDropped, estimates, earlier);
+	report.rows = [...others, ...result.rows].sort(byDay);
+	report.dropped = report.dropped.filter((r) => !result.revived.includes(r));
+	return { held, result };
+}
+
+// Local only: reads the session logs, never MOCO or the Keychain, and prints ticket keys, never log text.
+async function ticketsCommand(deps: Deps, values: Values): Promise<number> {
+	if (typeof values.project !== "string" || values.project.trim() === "") {
+		throw new UsageError("tickets needs --project <name from ~/.config/moco/projects.json>");
+	}
+	if (values.from === undefined) throw new UsageError("tickets needs --from YYYY-MM-DD");
+	const from = parseDate(values.from, "--from");
+	const to = values.to === undefined ? isoDay(deps.now()) : parseDate(values.to, "--to");
+	if (from > to) throw new UsageError("--from must not be after --to");
+	const map = await loadConfig(deps);
+	const project = map.projects.find((p) => p.project === values.project);
+	if (project === undefined) {
+		const names = map.projects.map((p) => p.project).join(", ");
+		throw new UsageError(`unknown project "${values.project}"; configured: ${names}. Use a project name from ~/.config/moco/projects.json`);
+	}
+	const logs = await readEvents(deps, from);
+	const days = ticketsByDay(logs.events, project, map, from, to);
+	deps.out(`Tickets for ${project.project}, ${from} to ${to}:`);
+	if (days.length === 0) deps.out("No ticket keys in session titles.");
+	for (const [day, keys] of days) deps.out(`${day}  ${keys.join(", ")}`);
+	return 0;
+}
+
+const FILE_FLAGS = { file: "read", meetings: "read", estimates: "read", out: "write" } as const;
+
+async function requireTempPaths(deps: Deps, values: Values): Promise<void> {
+	let root: string;
+	try {
+		root = await deps.realpath(deps.tmpdir);
+	} catch {
+		throw new UsageError(`cannot resolve the temp folder ${deps.tmpdir}`);
+	}
+	for (const [flag, kind] of Object.entries(FILE_FLAGS)) {
+		const given = values[flag as keyof typeof FILE_FLAGS];
+		if (typeof given !== "string") continue;
+		const refuse = () => new UsageError(`--${flag} must name a file inside the temp folder ${root} (an absolute path, no link out of it); got ${given}`);
+		if (!isAbsolute(given)) throw refuse();
+		let real: string;
+		try {
+			// A read follows the file itself; a write creates a new file, so its folder decides.
+			real = kind === "read" ? await deps.realpath(given) : `${await deps.realpath(dirname(given))}/${basename(given)}`;
+		} catch {
+			throw refuse();
+		}
+		const rel = relative(root, real);
+		if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw refuse();
+		// Later steps use the checked real path, so a link swapped in afterwards is not followed.
+		values[flag as keyof typeof FILE_FLAGS] = real;
+	}
+}
+
+// Right before a write: the folder must still be the real folder that was checked.
+async function requireUnchangedFolder(deps: Deps, path: string): Promise<void> {
+	let now: string | undefined;
+	try {
+		now = await deps.realpath(dirname(path));
+	} catch {
+		now = undefined;
+	}
+	if (now !== dirname(path)) throw new UsageError(`the folder of ${path} changed after the check; nothing more was written. Run suggest again with a new --out`);
+}
+
 async function suggestCommand(deps: Deps, values: Values, connectToMoco: () => Promise<Moco>): Promise<number> {
 	if (values.out === undefined) throw new UsageError("suggest needs --out <path prefix>");
 	const given = {
 		from: values.from === undefined ? undefined : parseDate(values.from, "--from"),
 		to: values.to === undefined ? undefined : parseDate(values.to, "--to"),
 	};
+	// A bad estimates file stops the run before any request.
+	const estimates = values.estimates === undefined ? undefined : await loadEstimates(deps, values.estimates);
 	const map = await loadConfig(deps);
 	const meetings = values.meetings === undefined ? [] : await loadMeetings(deps, values.meetings);
 	const moco = await connectToMoco();
@@ -764,6 +966,7 @@ async function suggestCommand(deps: Deps, values: Values, connectToMoco: () => P
 	const report = buildDays({ events, map, from, to, meetings });
 
 	const booked = skipBooked(report, own, ids);
+	const view = await estimateRule(moco, report, own, ids, estimates, today, profile.id);
 
 	const rows = report.rows.map((r) => ({
 		date: r.date,
@@ -779,10 +982,11 @@ async function suggestCommand(deps: Deps, values: Values, connectToMoco: () => P
 		if (await deps.exists(path)) throw new UsageError(`${path} already exists. Pick another --out or remove it.`);
 	}
 	for (const [i, path] of targets.entries()) {
+		await requireUnchangedFolder(deps, path);
 		await deps.writeFile(path, `${JSON.stringify(rows.slice(i * MAX_ROWS, (i + 1) * MAX_ROWS), null, 2)}\n`);
 		written.push(path);
 	}
-	for (const line of suggestReport(report, from, to, skipped, booked)) deps.out(line);
+	for (const line of suggestReport(report, from, to, skipped, booked, view)) deps.out(line);
 	deps.out("");
 	deps.out(written.length > 0 ? `Wrote ${rows.length} rows: ${written.join(", ")}` : "No rows to write.");
 	return 0;
@@ -796,10 +1000,11 @@ export async function run(argv: string[], unsafeDeps: Deps): Promise<number> {
 	try {
 		const [command, ...rest] = argv;
 		if (!command || !Object.hasOwn(COMMANDS, command)) {
-			throw new UsageError(`unknown command "${command ?? ""}". Use: projects | list | sum | add | suggest | delete | update`);
+			throw new UsageError(`unknown command "${command ?? ""}". Use: projects | list | sum | add | suggest | delete | update | tickets`);
 		}
 		const options = COMMANDS[command as Command];
 		const values = parseArgs({ args: rest, options, strict: true, allowPositionals: false }).values as Values;
+		await requireTempPaths(deps, values);
 		let rows: Row[] = [];
 		if (command === "add") {
 			if (typeof values.file !== "string") throw new UsageError("add needs --file <json>");
@@ -811,6 +1016,7 @@ export async function run(argv: string[], unsafeDeps: Deps): Promise<number> {
 			if (typeof values.file !== "string") throw new UsageError("update needs --file <json>");
 			updates = parseUpdates(await deps.readFile(values.file));
 		}
+		if (command === "tickets") return await ticketsCommand(deps, values);
 		if (command === "suggest") {
 			return await suggestCommand(deps, values, async () => {
 				const connection = await connect(deps);
@@ -902,6 +1108,8 @@ if (import.meta.main) {
 		),
 		findRepos: findGitRepos,
 		home: homedir(),
+		tmpdir: tmpdir(),
+		realpath: (path) => realpath(path),
 		now: () => new Date(),
 		out: (text) => console.log(text),
 		err: (text) => console.error(text),

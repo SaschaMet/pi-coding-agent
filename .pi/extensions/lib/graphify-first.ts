@@ -44,6 +44,8 @@ const GLOB = /[*?[]/;
 interface Segment {
     words: string[];
     afterPipe: boolean;
+    /** Runs in a subshell (a pipe stage, a background job, a `( … )`/`$( … )` body): its assignments never reach later commands. */
+    subshell?: boolean;
 }
 
 interface ParseResult {
@@ -177,10 +179,10 @@ function parseSegments(text: string): ParseResult {
         inWord = false;
     };
 
-    const flushSegment = (nextAfterPipe: boolean) => {
+    const flushSegment = (nextAfterPipe: boolean, subshell = false) => {
         flushWord();
         if (words.length > 0) {
-            segments.push({ words, afterPipe });
+            segments.push({ words, afterPipe, subshell: subshell || afterPipe });
             words = [];
         }
         afterPipe = nextAfterPipe;
@@ -190,7 +192,7 @@ function parseSegments(text: string): ParseResult {
     const mergeNested = (body: string): boolean => {
         const nested = parseSegments(body);
         if (!nested.ok) return false;
-        segments.push(...nested.segments);
+        segments.push(...nested.segments.map(segment => ({ ...segment, subshell: true })));
         if (nested.shellHeredocSearch) shellHeredocSearch = true;
         return true;
     };
@@ -350,7 +352,8 @@ function parseSegments(text: string): ParseResult {
                 continue;
             }
             flushWord();
-            flushSegment(false);
+            // A single `&` backgrounds the command into a subshell; `&&` does not.
+            flushSegment(false, text[i + 1] !== "&");
             i++;
             if (text[i] === "&") i++;
             continue;
@@ -362,7 +365,7 @@ function parseSegments(text: string): ParseResult {
                 flushSegment(false);
                 i += 2;
             } else {
-                flushSegment(true);
+                flushSegment(true, true);
                 i++;
             }
             continue;
@@ -444,8 +447,90 @@ function isShellOwner(ownerWords: string[]): boolean {
 /** Resolves `~`, `$HOME`, `$TMPDIR`, and `${TMPDIR}`; anything else with a `$` stays unexpanded. */
 function expandVar(name: string): string {
     if (name === "HOME") return os.homedir();
+    // Bash inherits pi's environment: with no TMPDIR here, `$TMPDIR` is empty in the shell too.
     if (name === "TMPDIR" && process.env.TMPDIR !== undefined) return process.env.TMPDIR;
     return "$";
+}
+
+const VAR_REF = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g;
+
+/** Builtins whose `NAME=value` arguments assign like a bare assignment. */
+const DECLARE_BUILTINS = new Set(["export", "readonly", "declare", "local", "typeset"]);
+
+/** Replaces only the variables this command line assigned; `$HOME`/`$TMPDIR` stay for `expandVar`. */
+function substituteAssigned(word: string, vars: ReadonlyMap<string, string>): string {
+    return word.replace(VAR_REF, (match, braced: string | undefined, bare: string | undefined) => {
+        const value = vars.get((braced ?? bare)!);
+        return value === undefined ? match : value;
+    });
+}
+
+/** What the command line has assigned so far, and whether any value can still be trusted. */
+interface AssignedVars {
+    vars: Map<string, string>;
+    seen: Set<string>;
+    /** Set by `eval`, `source`, `.`, or an `IFS` change: no recorded value is reliable after that. */
+    distrustAll: boolean;
+}
+
+const NAME_WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Records the variables a command line assigns before it searches, so a poll like
+ * `F=$TMPDIR/run.log; until grep -q DONE "$F"; do sleep 2; done` resolves `$F` to
+ * the temp file instead of failing closed. Only a standalone assignment in the
+ * current shell counts: a `VAR=x cmd` prefix is expanded after the arguments, and a
+ * pipe stage, background job, or `( … )`/`$( … )` body runs in a subshell. Any other
+ * write to a name (a second assignment, `+=`, `for`, `read`, `unset`, `printf -v`)
+ * poisons it to `$`, which resolves inside the cwd; so does a value with whitespace,
+ * which the unquoted shell would split into several paths. `eval`, `source`, `.`,
+ * and an `IFS` change poison everything. Control flow is not tracked; the declared
+ * `# no-graphify` marker already covers anyone set on skipping the graph.
+ */
+function collectAssignment(words: string[], subshell: boolean, state: AssignedVars): void {
+    const poison = (name: string) => {
+        state.vars.set(name, "$");
+        state.seen.add(name);
+    };
+    const poisonAll = () => {
+        state.distrustAll = true;
+        for (const name of state.vars.keys()) state.vars.set(name, "$");
+    };
+    const first = words[0] ?? "";
+    if (first === "eval" || first === "source" || first === ".") {
+        poisonAll();
+        return;
+    }
+    for (let i = 0; i < words.length; i++) {
+        const target = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=/.exec(words[i]);
+        if (target?.[1] === "IFS") poisonAll();
+        if (target?.[2] === "+") poison(target[1]);
+        if ((words[i] === "for" || words[i] === "select") && i + 1 < words.length) poison(words[i + 1]);
+        if (words[i] === "-v" && i + 1 < words.length && NAME_WORD.test(words[i + 1])) poison(words[i + 1]);
+    }
+    if (["read", "mapfile", "readarray", "getopts", "unset"].includes(first)) {
+        for (const word of words.slice(1)) if (NAME_WORD.test(word)) poison(word);
+        return;
+    }
+    let start = 0;
+    if (DECLARE_BUILTINS.has(first)) {
+        start = 1;
+        while (start < words.length && words[start].startsWith("-")) start++;
+    }
+    const assignments = words.slice(start);
+    const standalone = assignments.length > 0 && assignments.every(word => ASSIGNMENT.test(word));
+    for (const word of assignments) {
+        if (!ASSIGNMENT.test(word)) continue;
+        const eq = word.indexOf("=");
+        const name = word.slice(0, eq);
+        const value = substituteAssigned(word.slice(eq + 1), state.vars);
+        if (!standalone || subshell || state.distrustAll || state.seen.has(name) || /\s/.test(value)) {
+            poison(name);
+            continue;
+        }
+        state.seen.add(name);
+        state.vars.set(name, value);
+    }
 }
 
 /**
@@ -572,7 +657,8 @@ function resolveProgram(args: string[]): ResolvedProgram {
             while (i < args.length && args[i].startsWith("-")) i++;
             continue;
         }
-        if (arg === "do" || arg === "then" || arg === "else" || arg === "!") {
+        // Control keywords: the command behind them is what runs, and still gets checked.
+        if (arg === "do" || arg === "then" || arg === "else" || arg === "!" || arg === "if" || arg === "elif" || arg === "while" || arg === "until") {
             i++;
             continue;
         }
@@ -612,7 +698,13 @@ export function isTextSearchCommand(command: string, cwd: string): boolean {
     const parsed = parseSegments(command);
     if (!parsed.ok) return TEXT_SEARCH.test(command);
     if (parsed.shellHeredocSearch) return true;
-    return parsed.segments.some(segment => isSearchSegment(segment.words, segment.afterPipe, cwd));
+    const state: AssignedVars = { vars: new Map(), seen: new Set(), distrustAll: false };
+    for (const segment of parsed.segments) {
+        const words = segment.words.map(word => substituteAssigned(word, state.vars));
+        if (isSearchSegment(words, segment.afterPipe, cwd)) return true;
+        collectAssignment(dropRedirections(words), segment.subshell === true, state);
+    }
+    return false;
 }
 
 /** True for real graphify usage; false for version/help probes and `which graphify`. */

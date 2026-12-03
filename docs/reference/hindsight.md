@@ -58,7 +58,7 @@ Docker, the installer and the sync are human steps. Sandboxed bash runs Docker o
 | A project you refused to trust | No per-turn memory and no tools. The runtime's start-up call still runs: it may seed commit messages into the bank and shows its banner | No |
 | `--private` sessions (PII redaction) | Yes; the official package stores the transcript unredacted | No |
 
-The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS` and `HINDSIGHT_BANK_ID`. When they are unset it also sets `HINDSIGHT_API_URL` and `HINDSIGHT_SERVER_MODE`. Programs pi starts, such as the bash tool, inherit these variables.
+The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS` and `HINDSIGHT_BANK_ID`. When they are unset it also sets `HINDSIGHT_API_URL` and `HINDSIGHT_SERVER_MODE`. It also sets `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` when unset (`10`; a human-set value wins). Programs pi starts, such as the bash tool, inherit these variables.
 
 ## Personal bank
 

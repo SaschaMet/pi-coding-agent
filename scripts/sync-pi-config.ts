@@ -49,6 +49,9 @@ const EXCLUDED_TOP_LEVEL_PATHS = new Set([
 	// pi-subagents per-machine runtime settings (e.g. showModel display flags),
 	// written by the extension at runtime — never mirrored in either direction.
 	"subagents.json",
+	// Security-guard judged-call records — per-machine runtime state written by
+	// pi's guard and deleted by the Claude Code hook; never mirrored in either direction.
+	"state",
 ]);
 // Extension directories containing this marker file are considered
 // system-managed and will be pruned from local during sync.

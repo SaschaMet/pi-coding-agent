@@ -252,6 +252,10 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 	];
 	const SANDBOX_ONLY = `${HOME}/.pi-sandbox`;
 	const WRITE_FIELDS = ["allow", "write", "allow_file", "write_file"];
+	// The one sanctioned host-cache write (2026-12-02 retro): cmux's own cache folder. Sentry cannot create
+	// its base dir there and errors on every sandboxed cmux call; the folder holds envelopes and launch-profile
+	// configs, never executables. Pinned by exact expanded path, so no other grant can use the exemption.
+	const HOST_CACHE_WRITE_EXCEPTIONS = [`${HOME}/Library/Caches/cmux`];
 
 	it("never grants write access over code that runs outside the sandbox", () => {
 		const profile = loadProfile();
@@ -259,9 +263,32 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 			WRITE_FIELDS.flatMap((f) => (b[f] ?? []).map((e) => expand(entryPath(e)))),
 		);
 		const offending = writable.flatMap((w) =>
-			OUTSIDE_CODE.filter((c) => isParentOrSame(w, c) || isParentOrSame(c, w)).map((c) => `${w} -> ${c}`),
+			HOST_CACHE_WRITE_EXCEPTIONS.includes(w)
+				? []
+				: OUTSIDE_CODE.filter((c) => isParentOrSame(w, c) || isParentOrSame(c, w)).map((c) => `${w} -> ${c}`),
 		);
 		expect(offending).toEqual([]);
+	});
+
+	it("grants exactly one host-cache write: cmux's own cache folder, macOS only", () => {
+		const profile = loadProfile();
+		const writes = [profile.filesystem ?? {}, ...Object.values(profile.platform_overrides ?? {}).map((o) => o.filesystem ?? {})]
+			.flatMap((b) => WRITE_FIELDS.flatMap((f) => b[f] ?? []));
+		const underCaches = writes.filter((e) => /Library\/Caches/i.test(entryPath(e)));
+		expect(underCaches).toEqual([{ path: "$HOME/Library/Caches/cmux", when: "macos" }]);
+		expect(profileGrants(profile, "linux").filter((p) => /Library\/Caches/i.test(p))).toEqual([]);
+	});
+
+	// The cmux CLI ignores the app's "Send anonymous telemetry" switch; only these vars stop
+	// its Sentry reports, and the sandbox has network, so they must be set here.
+	it("turns off the cmux CLI's Sentry reports in the sandbox", () => {
+		const vars = loadProfile().environment?.set_vars;
+		expect(vars?.CMUX_CLI_SENTRY_DISABLED).toBe("1");
+		expect(vars?.CMUX_CLAUDE_HOOK_SENTRY_DISABLED).toBe("1");
+	});
+
+	it("silences the graphify git hooks in the sandbox (GRAPHIFY_SKIP_HOOK=1)", () => {
+		expect(loadProfile().environment?.set_vars?.GRAPHIFY_SKIP_HOOK).toBe("1");
 	});
 
 	// An inherited upper-case NPM_CONFIG_CACHE beats a lower-case-only set_vars entry, so pin both.

@@ -37,6 +37,7 @@ All files under `.pi/` except:
 | `sandbox.json` | Legacy srt policy override, per machine; ignored by nono; remove it by hand once the legacy srt sandbox has been retired on both machines |
 | `subagents.json` | pi-subagents scheduling policy, per machine. The repo copy pins `"schedulingEnabled": false` (project-local policy, applies to this repo only); the global `~/.pi/agent/subagents.json` needs the same key set once per machine, or the skill-audit gate blocks every `Agent`/`SubagentWorkflow` call in any other repo (fail closed) |
 | `skill-import.json` | `/skill-import` config: holds the per-machine absolute repo path that `/skill-import` installs into; a push must not delete it, a pull must not copy it into the project |
+| `state` | Security-guard judged-call records: per-machine runtime state written by Pi's guard and deleted by the Claude Code hook |
 
 Sync leaves `sandbox-run/` files of crashed sessions behind. Files whose pid no longer runs are safe to delete by hand; never delete the file of a running session.
 

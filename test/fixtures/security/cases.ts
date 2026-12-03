@@ -202,12 +202,93 @@ export const gitConfigCases: ToolCase[] = [
 	bash("grep -rn GIT_CONFIG_GLOBAL docs", "allow"),
 ];
 
+// A bare stash verb consumes stash@{0}, the newest — after a failed `git stash`
+// that is the user's own work, so the ref must be named. `branch` and aliases
+// stay known gaps (docs/reference/gates-and-guards.md, Not covered here).
+export const stashCases: ToolCase[] = [
+	bash("git stash pop", "deny"),
+	bash("git stash apply", "deny"),
+	bash("git stash drop", "deny"),
+	bash("git stash clear", "deny"),
+	bash("git stash pop --index", "deny"),
+	bash("git stash drop -q", "deny"),
+	bash("git -C . stash pop", "deny"),
+	bash("sudo git stash pop", "deny"),
+	bash("bash -c 'git stash pop'", "deny"),
+	bash("git stash 2>&1|tail -2 && git merge --ff-only origin/main ; git stash pop", "deny"),
+	bash("git merge --ff-only origin/main || git stash pop", "deny"),
+	bash("git stash pop $STASH", "deny"),
+	bash("git stash pop stash@{$N}", "deny"),
+	// A redirect (`2>&1`, `> file`) or an option's value is not a stash ref: both hide the bare form.
+	bash("git stash pop 2>&1", "deny"),
+	bash("git stash pop 2>/dev/null", "deny"),
+	bash("git stash pop >/dev/null", "deny"),
+	bash("git stash pop > /tmp/pop.log", "deny"),
+	bash("git stash drop 2>&1 | tail -5", "deny"),
+	bash("git stash apply < /dev/null", "deny"),
+	bash("git stash 2>/dev/null pop", "deny"),
+	bash("git stash pop --conflict merge", "deny"),
+	bash("git stash pop --conf diff3", "deny"),
+	bash("git stash pop ''", "deny"),
+	bash("git stash $VERB", "deny"),
+	bash("git stash pop stash", "deny"),
+	bash("git stash pop refs/stash", "deny"),
+	// A comment or a find terminator is a word to the splitter but never reaches git.
+	bash("git stash pop # note", "deny"),
+	bash("git stash pop #note", "deny"),
+	bash("find . -execdir git stash pop \\;", "deny"),
+	// Only stash@{N} (under refs/ too) or a commit id names one stash.
+	bash("git stash pop 1", "deny"),
+	bash("git stash pop HEAD", "deny"),
+	bash("git stash", "allow"),
+	bash("git stash push", "allow"),
+	bash("git stash push -m wip", "allow"),
+	bash("git stash list", "allow"),
+	bash("git stash show", "allow"),
+	bash("git stash show -p stash@{0}", "allow"),
+	bash("git stash pop stash@{0}", "allow"),
+	bash("git stash pop 'stash@{1}'", "allow"),
+	bash("git stash apply stash@{2}", "allow"),
+	bash("git stash apply --index stash@{0}", "allow"),
+	bash("git stash drop stash@{1}", "allow"),
+	bash("git stash apply 1a2b3c4", "allow"),
+	bash("git -C /tmp/x stash apply stash@{1}", "allow"),
+	bash("git merge --ff-only origin/main ; git stash pop stash@{1}", "allow"),
+	bash("git stash pop stash@{0} 2>&1", "allow"),
+	bash("git stash pop > /tmp/pop.log stash@{0}", "allow"),
+	bash("git stash pop --conflict merge stash@{1}", "allow"),
+	bash("git stash apply --conflict=diff3 stash@{0}", "allow"),
+	bash("git stash pop 2>/dev/null stash@{0}", "allow"),
+	bash("find . -execdir git stash pop stash@{1} \\;", "allow"),
+	bash("git stash pop stash@{0} # restore", "allow"),
+	bash("git stash pop stash@{1}>/dev/null", "allow"),
+	bash("git stash branch fix-wip", "allow"),
+];
+
 const powershell = (command: string, expect: Expectation): ToolCase => ({
 	name: `powershell: ${command}`,
 	tool: "powershell",
 	input: { command },
 	expect,
 });
+
+// The stash rule reads the powershell tool too: same splitter, backtick escapes.
+const stashPowerShellCases: ToolCase[] = [
+	powershell("git stash pop", "deny"),
+	powershell("git stash pop 2>&1", "deny"),
+	powershell("git stash pop stash@{0}", "allow"),
+];
+
+// Redirects are dropped by the unquoted `<` or `>` only: a quoted bracket is text, and dropping it
+// would hide `-n` from the commit rule or `push` from the push rule.
+export const quotedRedirectCases: ToolCase[] = [
+	bash('git commit -m "map a -> b" -n', "deny"),
+	bash('git commit --author="Bot <bot@x.de>" -n -m wip', "deny"),
+	bash('git -c "user.name=Bot <b@x>" push --force origin main', "deny"),
+	bash("git 2>/dev/null push --force origin main", "deny"),
+	bash('git commit -m "map a -> b"', "allow"),
+	bash('git stash push -m "wip -> later"', "allow"),
+];
 
 export const envShellCases: ToolCase[] = [
 	// Regex searches name the text, not the file.
@@ -395,6 +476,116 @@ export const scanCostCases: ToolCase[] = [
 	filled("deny", "env -", "i", "Z"),
 	filled("allow", "sh -", "c", "1"),
 	filled("allow", "rm -", "r", "1 /"),
+	// Splitter shapes near the limit: a comment skip, a dropped continuation and the git-word cap stay linear.
+	{ ...filled("allow", "", "# a\n"), name: "shape cost: 990 KB of comment lines" },
+	{ ...filled("allow", "", "x \\\n"), name: "shape cost: 990 KB of continued words" },
+	{ ...filled("deny", "", "git "), name: "shape cost: 990 KB of git words hits the cap" },
+];
+
+// Shell shapes the splitter must read the way bash does: comments, line continuation and every
+// word named git. One table, so the Pi adapter and the Claude hook parity test run the same rows.
+const shape = (label: string, command: string, expect: Expectation, tool = "bash"): ToolCase => ({
+	name: `shape: ${label}`,
+	tool,
+	input: { command },
+	expect,
+});
+
+export const splitterShapeCases: ToolCase[] = [
+	// A `#` at a word start runs to the newline; quotes inside it are inert.
+	shape("comment apostrophe before force push", "# it's fine\ngit push --force origin main", "deny"),
+	shape("comment apostrophe before commit -n", "# don't\ngit commit -n -m x", "deny"),
+	shape("comment apostrophe before commit --no-verify", "# it's\ngit commit --no-verify -m x", "deny"),
+	shape("comment quote before force push with a trailing comment", "# user's\ngit push --force origin main\n# it's done", "deny"),
+	shape("comment after a forced feature push", "git push -f origin feature/x # ok", "deny"),
+	// `$(x)#a` is one word in bash: a `#` after `)` is text, so a false comment cannot hide the next command.
+	shape("hash after a closing paren is not a comment", "echo $(x)#a; git push --force origin main", "deny"),
+	shape("comment after a feature push", "git push origin feature/x # then main", "allow"),
+	shape("comment holds -n", "git commit -m x # -n", "allow"),
+	shape("comment apostrophe before a feature push", "# it's fine\ngit push origin feature/x", "allow"),
+	shape("comment with apostrophe after status", "git status # don't", "allow"),
+	shape("comment right after a semicolon", "echo hi;#c\ngit status", "allow"),
+	shape("hash inside double quotes", 'git commit -m "a#b"', "allow"),
+	// `\` + newline is dropped outside single quotes: the word goes on.
+	shape("continuation before --force", "git push \\\n--force origin feature/x", "deny"),
+	shape("continuation before -n", "git commit \\\n-n -m x", "deny"),
+	shape("continuation inside commit", "git comm\\\nit -n -m x", "deny"),
+	shape("continuation inside --force", "git push --for\\\nce origin feature/x", "deny"),
+	shape("continuation after git", "git \\\npush --force origin feature/x", "deny"),
+	shape("continuation before main", "git push origin \\\nmain", "deny"),
+	shape("continuation inside --no-verify", "git commit --no\\\n-verify -m x", "deny"),
+	shape("continuation after -C path", "git -C /long/path \\\n push --force origin feature/x", "deny"),
+	shape("continuation before --force-with-lease", "git push origin feature/x \\\n  --force-with-lease", "allow"),
+	shape("continuation stays literal in single quotes", "git commit -m 'a \\\n-n'", "allow"),
+	shape("continuation is dropped in double quotes", 'git commit -m "skip \\\n-n"', "allow"),
+	shape("continuation before a feature ref", "git push origin \\\nfeature/x", "allow"),
+	// Every word named git is an invocation of its own.
+	shape("second git pushes with force", "sudo -u git git push --force origin main", "deny"),
+	shape("second git commits with -n", "sudo -u git git commit -n -m x", "deny"),
+	shape("second git commits with --no-verify", "sudo -u git git commit --no-verify -m x", "deny"),
+	shape("find execdir git push -f", String.raw`find git -execdir git push -f \;`, "deny"),
+	shape("xargs git push with force", "xargs -n1 git push --force", "deny"),
+	shape("env assignment before a forced push", "env X=1 git push --force origin main", "deny"),
+	shape("three git words before a forced push", "git git git push --force origin main", "deny"),
+	shape("seventeen git words", "git ".repeat(17) + "status", "deny"),
+	shape("positional git does not hide --force", "git push origin git --force", "deny"),
+	shape("-C value git does not hide --force", "git -C git push --force origin main", "deny"),
+	shape("second git status", "sudo -u git git status", "allow"),
+	shape("second git pushes a feature branch", "sudo -u git git push origin feature/x", "allow"),
+	shape("echo of two git words", "echo git git", "allow"),
+	shape("positional git in log", "git log --oneline git", "allow"),
+	shape("sixteen git words", "git ".repeat(16) + "status", "allow"),
+	shape("positional git after a feature push", "git push origin feature/x git", "allow"),
+	// Input the splitter cannot read fails closed; a heredoc body with an apostrophe stays usable.
+	shape("unclosed quote hides a force push", "git status 'unclosed\ngit push --force origin main", "deny"),
+	shape("unclosed double quote hides git", 'git status "unclosed\ngit status', "deny"),
+	// The inner shell rejects an unclosed quote whose tail never mentions git, so nothing runs.
+	shape("nested unclosed quote without git in its tail", 'bash -c \'git status "x\'', "allow"),
+	shape("powershell block comment", "<# note #> git status", "deny", "powershell"),
+	shape("powershell backtick continuation LF", "git push `\n--force origin feature/x", "deny", "powershell"),
+	shape("powershell backtick continuation CRLF", "git push `\r\n--force origin feature/x", "deny", "powershell"),
+	shape("heredoc body with an apostrophe", "cat > f <<'EOF'\nit's fine\nEOF", "allow"),
+	shape("apostrophe in echo", "echo it's", "allow"),
+	shape("powershell comment with apostrophe", "git status # it's fine", "allow", "powershell"),
+	// The stash rule behind the same shapes.
+	shape("comment before stash pop", "# restore the user's changes\ngit stash pop", "deny"),
+	shape("stash continuation pop", "git stash \\\npop", "deny"),
+	shape("stash continuation after -C path", "git -C /long/path \\\n stash pop", "deny"),
+	shape("second git stash pop", "sudo -u git git stash pop", "deny"),
+	shape("find execdir git stash pop", String.raw`find git -execdir git stash pop \;`, "deny"),
+	shape("stash pop with a trailing comment", "git stash pop # note", "deny"),
+	shape("stash drop continuation", "git stash drop \\\n", "deny"),
+	shape("stash pop with ref and comment", "git stash pop stash@{1} # note", "allow"),
+	shape("stash pop continuation with ref", "git stash pop \\\nstash@{1}", "allow"),
+	shape("stash list", "git stash list", "allow"),
+
+	// `#` right after `)` opens a comment in bash after a subshell or a case pattern; a quote on that line fails closed.
+	shape("paren hash with a quote hides a force push", "(true)#'\ngit push --force origin main #'", "deny"),
+	shape("paren hash with a quote hides commit -n", "(true)#'\ngit commit -n -m x #'", "deny"),
+	shape("paren hash with a quote hides stash pop", "(true)#'\ngit stash pop #'", "deny"),
+	shape("case pattern hash with a quote hides a force push", "case x in x)#'\ngit push --force origin main #'\n;; esac", "deny"),
+	shape("paren hash with a quote hides a forced feature push", "(true)#'\ngit push --force origin feature/x #'", "deny"),
+	shape("paren hash without a quote is read as text", "(true)# note\ngit status", "allow"),
+	shape("powershell paren hash with a quote hides a force push", "(Get-Date)#'\ngit push --force origin main #'", "deny", "powershell"),
+	shape("paren hash with a quote hides an escaped git push", "(true)#'\n\\g\\i\\t push --force origin main", "deny"),
+	// Only the shell's own separators let `#` start a comment: bash splits no word on CR, VT, FF or U+00A0.
+	shape("carriage return before a hash is not a comment", "true\r#;git push --force origin main", "deny"),
+	shape("carriage return before a hash hides no --no-verify", "true\r#;git commit --no-verify -m x", "deny"),
+	shape("carriage return before a hash hides no stash pop", "true\r#;git stash pop", "deny"),
+	shape("no-break space before a hash is not a comment", "true\u00a0#;git push --force origin main", "deny"),
+	shape("vertical tab before a hash is not a comment", "true\v#;git stash drop", "deny"),
+	shape("form feed before a hash is not a comment", "true\f#;git commit -n -m x", "deny"),
+
+	// A dropped backslash-newline leaves no separator: `#` still follows the word or the `)` before it.
+	shape("continuation before a hash after a substitution hides a force push", "echo $(true)\\\n#'\n' ; git push --force origin main #'", "deny"),
+	shape("continuation before a hash after a substitution hides commit -n", "echo $(true)\\\n#'\n' ; git commit -n -m x #'", "deny"),
+	shape("continuation before a hash after a substitution hides stash pop", "echo $(true)\\\n#'\n' ; git stash pop #'", "deny"),
+	shape("continuation inside a word keeps the hash mid-word", "echo a\\\n#b; git push --force origin main", "deny"),
+	shape("continuation after a paren hash with a quote fails closed", "(true)\\\n#'\ngit push --force origin main #'", "deny"),
+	shape("continuation after a space keeps the comment", "echo a \\\n# note\ngit status", "allow"),
+	// The open-quote check reads git through backslashes and quotes.
+	shape("open quote hides an escaped git push", "echo 'x\n\\g\\i\\t push --force origin main", "deny"),
+	shape("open double quote hides an escaped git stash pop", "echo \"x\n\\g\\i\\t stash pop", "deny"),
 ];
 
 export const toolCases: ToolCase[] = [
@@ -406,8 +597,11 @@ export const toolCases: ToolCase[] = [
 	...pushCases,
 	...dangerousCommandCases,
 	...gitConfigCases,
+	...stashCases,
+	...stashPowerShellCases,
+	...quotedRedirectCases,
+	...splitterShapeCases,
 ];
-
 export interface PromptCase {
 	name: string;
 	text: string;

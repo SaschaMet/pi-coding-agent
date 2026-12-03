@@ -161,6 +161,22 @@ export function anyCase(pattern: string): string {
 	return pattern.replace(/[A-Za-z]/g, (char) => `[${char.toLowerCase()}${char.toUpperCase()}]`);
 }
 
+/** Seatbelt refuses any string or regex text longer than this ("Error reading string"; measured 2026-12-02). */
+export const SEATBELT_STRING_MAX = 1023;
+/** A path this long always fits, whatever its letters (4 chars each): the longest rule is the subagent-schedules deny. */
+export const SEATBELT_SAFE_PATH_CHARS = 230;
+
+/** Why the rules cannot be loaded, or undefined. `subject` names the path that made them long. */
+export function seatbeltRuleLimitProblem(rules: readonly string[], subject?: { label: string; path: string }): string | undefined {
+	let longest = 0;
+	for (const rule of rules) {
+		for (const m of rule.matchAll(/#"([^"]*)"|\(\s*(?:literal|subpath|prefix)\s+"([^"]*)"/g)) longest = Math.max(longest, (m[1] ?? m[2] ?? "").length);
+	}
+	if (longest <= SEATBELT_STRING_MAX) return undefined;
+	const where = subject ? `The ${subject.label} ${subject.path} is ${subject.path.length} chars. ` : "";
+	return `a Seatbelt rule is ${longest} chars; macOS accepts at most ${SEATBELT_STRING_MAX}. ${where}Rules match every letter case, so each letter costs 4 chars. Paths up to ${SEATBELT_SAFE_PATH_CHARS} chars always fit. Start pi from a shorter path, for example a worktree at .worktrees/<short-name>.`;
+}
+
 function isRealDirectory(target: string): boolean {
 	try {
 		return fs.lstatSync(target).isDirectory();
@@ -295,20 +311,35 @@ export function startFolderAccess(cwd: string, home: string): { access: WorkdirA
 	return reason ? { access: "none", reason } : { access: "readwrite" };
 }
 
-export type SessionRole = "lead" | "worker";
-
 /**
- * Sockets the session's bash may connect to. One switch for a lead and a worker (WB_WORKER=1);
- * This spec grants only cmux's socket, which both roles need to signal.
- * Never the SSH agent: only the ssh command sandbox reaches it (sshAgentAccess).
+ * The cmux control socket, denied to the session's bash: cmux runs whatever a socket client asks
+ * (new-split --command, typed shell lines), so bash must never reach it. Orchestration goes through
+ * the cmux_orchestrate tool, which runs in the pi process, outside nono.
+ * macOS: one deny blocks connect at both the filesystem and network layers (nono profile guide,
+ * "Blocking container access"); Linux: pathname sockets are default-deny under af_unix_mediation,
+ * so dropping the old grant is what closes it there. A realpath failure falls back to the literal
+ * path — never to no deny at all.
  */
-export function sessionSockets(
-	_role: SessionRole,
+export function cmuxSocketDeny(
 	env: NodeJS.ProcessEnv,
-	exists: (p: string) => boolean = fs.existsSync,
+	realpath: (p: string) => string = (p) => {
+		try {
+			return fs.realpathSync(p);
+		} catch {
+			return p;
+		}
+	},
 ): string[] {
-	const cmux = env.CMUX_SOCKET_PATH;
-	return cmux && path.isAbsolute(cmux) && exists(cmux) ? [cmux] : [];
+	const canonical = path.join(os.userInfo().homedir, ".local", "state", "cmux");
+	// The literal path and its real path: a symlinked ~/.local must not let the socket through.
+	const deny = new Set([canonical, realpath(canonical)]);
+	const fromEnv = env.CMUX_SOCKET_PATH;
+	// Both the written and the real path, as for the canonical folder.
+	if (fromEnv && path.isAbsolute(fromEnv)) {
+		deny.add(fromEnv);
+		deny.add(realpath(fromEnv));
+	}
+	return [...deny];
 }
 
 export interface SshAgentAccess {
@@ -544,6 +575,11 @@ export function tmpDotenvRule(realTmpdir: string): string {
  * (PROTECTED_CONFIG_ENTRIES — code and rules that later sessions load, execute or route;
  * a sandboxed rewrite of them would reach live config at the next sync) or its content at
  * any depth under cwd, and `<agentDir>/skill-audit` plus `<agentDir>/skill-import.json`.
+ * Skill roots (`.pi/skills`, `.pi/skill-library`, `.agents/skills` at any depth under cwd,
+ * `<agentDir>/skills`, `<agentDir>/skill-library`) are write-denied too: a skill's approved
+ * permissions run its scripts outside the sandbox after a hash check, and bash must not
+ * swap a script between that check and the spawn. Skills change through the file tools
+ * and a re-audit, never through bash.
  * Bracket classes, no inline flags, after the cwd. Null when
  * a path holds a character a Seatbelt string cannot carry: no rule beats a broken profile.
  */
@@ -561,12 +597,17 @@ const agent = pathRegex(agentDir);
 	const cwdSchedule = `^${cwd}/(.*/)?${dotPi}/${scheduleDir}(/.*)?$`;
 	// Dots are regex metacharacters, so each entry's `.` is escaped like every other rule
 	// escapes it: a single backslash, which the Seatbelt `#"..."` literal passes through raw.
-	const configEntries = PROTECTED_CONFIG_ENTRIES.map((e) => anyCase(e).replace(/\./g, "\\.")).join("|");
-	const cwdConfig = `^${cwd}/(.*/)?${dotPi}/(${configEntries})(/.*)?$`;
+	// One rule per entry: a single alternation of all entries adds ~585 chars to the cwd regex and
+	// hits Seatbelt's 1023-char string limit at ~110-140 chars of cwd.
+	const cwdConfigs = PROTECTED_CONFIG_ENTRIES.map((e) => `^${cwd}/(.*/)?${dotPi}/${anyCase(e).replace(/\./g, "\\.")}(/.*)?$`);
+	const cwdSkills = ["skills", "skill-library"].map((e) => `^${cwd}/(.*/)?${dotPi}/${anyCase(e)}(/.*)?$`);
+	const cwdAgentsSkills = `^${cwd}/(.*/)?\\.${anyCase("agents")}/${anyCase("skills")}(/.*)?$`;
+	const agentSkills = ["skills", "skill-library"].map((e) => `^${agent}/${anyCase(e)}(/.*)?$`);
 	const agentAudit = `^${agent}/${auditDir}(/.*)?$`;
 	const agentConfig = `^${agent}/${anyCase("skill-import.json")}$`;
-	const rules = [`(deny file-write* (regex #"${cwdEntry}"))`];
-	for (const regex of [cwdAudit, cwdSchedule, cwdConfig, agentAudit, agentConfig]) {
+	const cwdAgentsEntry = `^${cwd}/(.*/)?\\.${anyCase("agents")}$`;
+	const rules = [`(deny file-write* (regex #"${cwdEntry}"))`, `(deny file-write* (regex #"${cwdAgentsEntry}"))`];
+	for (const regex of [cwdAudit, cwdSchedule, ...cwdConfigs, ...cwdSkills, cwdAgentsSkills, agentAudit, agentConfig, ...agentSkills]) {
 		for (const op of ["file-write*", "file-link"]) rules.push(`(deny ${op} (regex #"${regex}"))`);
 	}
 	return rules;
@@ -607,7 +648,8 @@ export function gitWriteDenyRules(input: { top: string; common: string; main: bo
 export interface SessionProfileInput {
 	access: WorkdirAccess;
 	platform: NodeJS.Platform;
-	sockets: readonly string[];
+	/** Paths denied to session bash: the cmux control socket (cmuxSocketDeny). */
+	cmuxDeny: readonly string[];
 	local?: PiLocalGrants;
 	/** Canonical git paths a linked worktree needs (its index and branch tips live in the main repo). */
 	extraAllow: readonly string[];
@@ -810,6 +852,14 @@ function addSshPublicKeys(profile: Json, keys: readonly string[]): void {
 	appendList(session.sandbox, "fs_read_file", keys);
 }
 
+/** Every Seatbelt rule of the profile: the top-level list and the macOS override. */
+function allSeatbeltRules(profile: Json): string[] {
+	const overrides = isPlainObject(profile.platform_overrides) && isPlainObject(profile.platform_overrides.macos) ? profile.platform_overrides.macos : {};
+	const top = Array.isArray(profile.unsafe_macos_seatbelt_rules) ? profile.unsafe_macos_seatbelt_rules : [];
+	const mac = Array.isArray(overrides.unsafe_macos_seatbelt_rules) ? overrides.unsafe_macos_seatbelt_rules : [];
+	return [...top, ...mac].filter((r): r is string => typeof r === "string");
+}
+
 /** The profile one session runs with: pi-bash.json plus this session's grants. Returns a new object. */
 export function buildSessionProfile(base: Json, input: SessionProfileInput): Json {
 	const profile = structuredClone(base);
@@ -825,13 +875,18 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	const filesystem = child(profile, "filesystem");
 	for (const [field, entries] of Object.entries(input.local?.filesystem ?? {})) appendList(filesystem, field, entries ?? []);
 	appendList(filesystem, "allow", input.extraAllow);
-	appendList(filesystem, "unix_socket", input.sockets);
+	appendList(filesystem, "deny", input.cmuxDeny);
 	if (input.platform === "darwin") addGuardHome(profile);
 	if (input.platform === "darwin" && input.sshAgent) addSshAgent(profile, filesystem, input.sshAgent);
 	if (input.platform === "darwin" && input.sshPublicKeys?.length) addSshPublicKeys(profile, input.sshPublicKeys);
 	if (input.platform === "darwin" && input.ghConfigDirs?.length) addGhConfigDirs(profile, filesystem, input.ghConfigDirs);
 	if (input.platform === "darwin") addSeatbeltRules(profile, input);
 	addLeadGrants(profile, filesystem, input.leadGrants ?? [], input.platform);
+	// Backstop for every re-render (new worktree pointer, lead grant): a rule nono cannot load must not be written.
+	if (input.platform === "darwin") {
+		const tooLong = seatbeltRuleLimitProblem(allSeatbeltRules(profile));
+		if (tooLong) throw new Error(tooLong);
+	}
 	if (input.platform === "linux" && input.access === "readwrite" && input.secretsEnvDir) {
 		const sandbox = child(child(child(child(child(child(child(child(profile, "platform_overrides"), "linux"), "command_policies"), "commands"), "docker"), "from"), "session"), "sandbox");
 		appendList(sandbox, "fs_read", [input.secretsEnvDir]);

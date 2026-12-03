@@ -1,0 +1,232 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { systemTempRoots } from "../.pi/extensions/lib/extension-helpers.ts";
+import * as delegations from "../.pi/extensions/lib/delegations.ts";
+import configWriteGuard from "../.pi/extensions/config-write-guard.ts";
+import {
+    asExtensionAPI,
+    createFakePi,
+    createFakeUi,
+    type FakePi,
+} from "./helpers/fake-pi.ts";
+
+// A human-authored delegation pre-approves exact hits under its edit paths. All
+// fixtures live under ~/.pi-sandbox/<random>/ (0700 dirs, 0600 files): outside the
+// temp roots, so a .pi shape there is live protected config, and outside the
+// session cwd. The library ignores files under ~/.pi-sandbox by design, so
+// agentWritableRoots is spied down to the temp roots: the fixture folder then
+// counts as human-owned and the dir, uid and mode checks still apply.
+let base: string;
+let cwd: string;
+let agentDir: string;
+let delegationsDirPath: string;
+let target: string;
+let previousAgentDir: string | undefined;
+let previousDelegationsDir: string | undefined;
+
+type Ctx = Record<string, unknown>;
+
+function makeCtx(overrides: Ctx = {}): Ctx {
+    return {
+        cwd,
+        hasUI: false,
+        sessionManager: { getBranch: () => [] },
+        // The delegation coverage check reads the system prompt and treats an
+        // unreadable or missing one as a subagent (fail closed); these fixtures
+        // are lead sessions, so they carry a readable lead prompt.
+        getSystemPrompt: () => "You are the lead session prompt.",
+        ...overrides,
+    };
+}
+
+function guard() {
+    const pi = createFakePi();
+    configWriteGuard(asExtensionAPI(pi));
+    return pi;
+}
+
+async function toolCall(
+    pi: FakePi & Record<string, any>,
+    toolName: string,
+    input: Record<string, unknown>,
+    ctx: Ctx = makeCtx(),
+    event: Record<string, unknown> = {},
+) {
+    for (const handler of pi.handlers.get("tool_call") ?? []) {
+        const result = await handler({ toolName, input, ...event }, ctx);
+        if (result) return result;
+    }
+    return undefined;
+}
+
+/**
+ * A UI whose select answers from a queue; once the queue runs dry it answers
+ * undefined, so a dialog the test did not plan for fails the call instead of
+ * silently passing.
+ */
+function answeringUi(...answers: Array<string | undefined>) {
+    const queue = [...answers];
+    const select = vi.fn(async () => queue.shift());
+    return { ...createFakeUi(), select };
+}
+
+function selectCalls(ui: { select: unknown }) {
+    return (ui.select as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+}
+
+// chmod, not the mode option: creation modes are filtered by the umask, and the
+// delegation loader checks the exact bits.
+function writeEntry(name: string, raw: unknown): void {
+    fs.writeFileSync(path.join(delegationsDirPath, name), `${JSON.stringify(raw)}\n`, { mode: 0o600 });
+    fs.chmodSync(path.join(delegationsDirPath, name), 0o600);
+}
+
+const validEntry = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    id: "wt-edits",
+    expires: new Date(Date.now() + 86_400_000).toISOString(),
+    editPaths: [path.join(base, "wt", ".pi", "extensions")],
+    ...overrides,
+});
+
+const projectProtected = () => path.join(cwd, ".pi", "extensions", "a.ts");
+
+beforeEach(() => {
+    base = fs.mkdtempSync(path.join(os.homedir(), ".pi-sandbox", "cfg-write-guard-deleg-"));
+    fs.chmodSync(base, 0o700);
+    // mkdirSync without recursive returns undefined, so paths are joined explicitly.
+    cwd = path.join(base, "repo");
+    agentDir = path.join(base, "agent");
+    delegationsDirPath = path.join(base, "delegations");
+    fs.mkdirSync(cwd, { mode: 0o700 });
+    fs.mkdirSync(agentDir, { mode: 0o700 });
+    fs.mkdirSync(delegationsDirPath, { mode: 0o700 });
+    target = path.join(base, "wt", ".pi", "extensions", "x.ts");
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, "// worktree ext\n", { mode: 0o600 });
+    fs.mkdirSync(path.join(cwd, ".pi", "extensions"), { recursive: true });
+    fs.writeFileSync(projectProtected(), "// ext\n", { mode: 0o600 });
+
+    // The guard must key its agent-dir rule off the configured agent dir, never the
+    // developer's real one, and read the delegation dir from the env override, never
+    // the real ~/.config.
+    previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    previousDelegationsDir = process.env.PI_DELEGATIONS_DIR;
+    process.env.PI_DELEGATIONS_DIR = delegationsDirPath;
+
+    vi.spyOn(delegations, "agentWritableRoots").mockReturnValue([...systemTempRoots()]);
+});
+
+afterEach(() => {
+    vi.restoreAllMocks();
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    if (previousDelegationsDir === undefined) delete process.env.PI_DELEGATIONS_DIR;
+    else process.env.PI_DELEGATIONS_DIR = previousDelegationsDir;
+    fs.rmSync(base, { recursive: true, force: true });
+});
+
+describe("config write guard with a delegation file", () => {
+    it("a valid entry covering the exact hit lets write pass with no dialog and no UI", async () => {
+        writeEntry("wt-edits.json", validEntry());
+        const pi = guard();
+
+        // No UI: a delegation is a pre-approval, so nothing needs asking.
+        expect(await toolCall(pi, "write", { path: target }, makeCtx({ hasUI: false }))).toBeUndefined();
+
+        // With a UI the delegation still wins over the dialog: select is never called.
+        const ui = answeringUi("No");
+        expect(
+            await toolCall(pi, "edit", { path: target, edits: [{ oldText: "a", newText: "b" }] }, makeCtx({ hasUI: true, ui })),
+        ).toBeUndefined();
+        expect(ui.select).not.toHaveBeenCalled();
+    });
+
+    it("an expired entry blocks with NEEDS_HUMAN", async () => {
+        writeEntry("wt-edits.json", validEntry({ expires: new Date(Date.now() - 86_400_000).toISOString() }));
+        const pi = guard();
+
+        const result = await toolCall(pi, "write", { path: target }, makeCtx({ hasUI: false }));
+
+        expect(result?.block).toBe(true);
+        expect(result?.reason).toContain("NEEDS_HUMAN");
+    });
+
+    it("a scope hit from ast_grep_replace is never covered", async () => {
+        writeEntry("wt-edits.json", validEntry());
+        const pi = guard();
+
+        // A directory that contains protected config: the replace rewrites across
+        // it, so the hit is a scope, not an exact file, and a delegation (which
+        // covers only exact hits) can never cover it.
+        const result = await toolCall(
+            pi,
+            "ast_grep_replace",
+            { pattern: "a", rewrite: "b", lang: "typescript", paths: [path.join(base, "wt")], apply: true },
+            makeCtx({ hasUI: false }),
+        );
+
+        expect(result?.block).toBe(true);
+    });
+
+    it("an entry whose editPaths cover the agent dir is ignored and the write is blocked", async () => {
+        writeEntry(
+            "wt-edits.json",
+            validEntry({ editPaths: [agentDir, path.join(base, "wt", ".pi", "extensions")] }),
+        );
+        const pi = guard();
+
+        const result = await toolCall(pi, "write", { path: target }, makeCtx({ hasUI: false }));
+
+        expect(result?.block).toBe(true);
+    });
+
+    it("no delegation dir blocks", async () => {
+        process.env.PI_DELEGATIONS_DIR = path.join(base, "missing");
+        const pi = guard();
+
+        const result = await toolCall(pi, "write", { path: target }, makeCtx({ hasUI: false }));
+
+        expect(result?.block).toBe(true);
+    });
+
+    it("the repo's own .pi still asks", async () => {
+        writeEntry("wt-edits.json", validEntry());
+        const pi = guard();
+        const ui = answeringUi("No");
+
+        // Not under the entry's edit paths: the dialog is the only path to a pass.
+        const result = await toolCall(pi, "write", { path: projectProtected() }, makeCtx({ hasUI: true, ui }));
+        expect(ui.select).toHaveBeenCalledTimes(1);
+        expect(result?.block).toBe(true);
+        expect(result?.reason).toContain("declined");
+
+        // And without a UI the same write blocks outright.
+        const blocked = await toolCall(pi, "write", { path: projectProtected() }, makeCtx({ hasUI: false, ui }));
+        expect(blocked?.block).toBe(true);
+        expect(blocked?.reason).toContain("NEEDS_HUMAN");
+        expect(selectCalls(ui)).toHaveLength(1);
+    });
+
+    it("editPaths never cover a subagent caller unless the entry says subagents true", async () => {
+        writeEntry("lead-only.json", validEntry());
+        const pi = guard();
+        // The shape of a pi-subagents session prompt: the tag marks the caller a subagent.
+        const subagentCtx = makeCtx({
+            hasUI: false,
+            getSystemPrompt: () => 'You are a worker. <active_agent name="x"> subagent mode.',
+        });
+
+        // A lead-only entry covers nothing for a subagent caller: the write blocks.
+        const blocked = await toolCall(pi, "write", { path: target }, subagentCtx);
+        expect(blocked?.block).toBe(true);
+        expect(blocked?.reason).toContain("NEEDS_HUMAN");
+
+        // The same caller is covered again once an entry opts in with subagents true.
+        writeEntry("sub-ok.json", validEntry({ id: "sub-ok", subagents: true }));
+        const allowed = await toolCall(pi, "write", { path: target }, subagentCtx);
+        expect(allowed).toBeUndefined();
+    });
+});

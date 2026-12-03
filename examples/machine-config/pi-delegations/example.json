@@ -1,0 +1,8 @@
+{
+  "id": "worktree-prune-pi-coding-agent",
+  "expires": "<YYYY-MM-DDTHH:MM:SSZ, a few hours or days ahead>",
+  "note": "stale worktree records in one checkout; git only, no project code",
+  "subagents": false,
+  "exactCommands": ["git worktree prune", "git worktree list"],
+  "cwdRoots": ["/Users/<you>/Projects/Private/pi-coding-agent"]
+}

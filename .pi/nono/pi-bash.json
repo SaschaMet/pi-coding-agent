@@ -20,7 +20,10 @@
     ]
   },
   "filesystem": {
-    "allow": ["$TMPDIR", "/tmp", "/var/tmp", "$HOME/.pi-sandbox"],
+    "allow": [
+      "$TMPDIR", "/tmp", "/var/tmp", "$HOME/.pi-sandbox",
+      { "path": "$HOME/Library/Caches/cmux", "when": "macos" }
+    ],
     "read": [
       "$HOME/.pi/agent/bin",
       "$HOME/.pi/agent/skills",
@@ -55,7 +58,10 @@
     "set_vars": {
       "npm_config_cache": "$HOME/.pi-sandbox/npm-cache",
       "NPM_CONFIG_CACHE": "$HOME/.pi-sandbox/npm-cache",
-      "PLAYWRIGHT_BROWSERS_PATH": "$HOME/.pi-sandbox/ms-playwright"
+      "PLAYWRIGHT_BROWSERS_PATH": "$HOME/.pi-sandbox/ms-playwright",
+      "GRAPHIFY_SKIP_HOOK": "1",
+      "CMUX_CLI_SENTRY_DISABLED": "1",
+      "CMUX_CLAUDE_HOOK_SENTRY_DISABLED": "1"
     }
   },
   "network": { "block": false },

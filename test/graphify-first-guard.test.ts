@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import graphifyFirstGuard from "../.pi/extensions/graphify-first-guard.ts";
+import graphifyFirstGuard, { GRAPHIFY_USED_TYPE } from "../.pi/extensions/graphify-first-guard.ts";
 import {
     graphExists,
     hasBypassMarker,
@@ -13,7 +13,7 @@ import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
 /** Byte-exact contract: the block reason is static text and redirects to `graphify query`. */
 const BLOCK_REASON =
-    '[GRAPHIFY-FIRST] graphify-out/graph.json exists. SYSTEM.md step 1: run `graphify query "<question>"` as the first research action of the session, then re-run this search if you still need it. To search without the graph, append `# no-graphify` to the command (bash) and declare the skip in your reply.';
+    '[GRAPHIFY-FIRST] graphify-out/graph.json exists. SYSTEM.md step 1: run `graphify query "<question>"` as the first research action of the session, then re-run this search if you still need it. Defaults (BFS depth 2, ~2000-token budget) can return noisy start nodes: for a how-does-X-work question prefer `graphify explain "<symbol>"` or a query that names the symbol. To search without the graph, append `# no-graphify` to the command (bash) and declare the skip in your reply.';
 
 let tmpDir: string;
 
@@ -69,6 +69,14 @@ describe("graphify-first-guard: wiring (cases a-k)", () => {
         const verdict = await bash("grep -rn x src/");
         expect(verdict?.block).toBe(true);
         expect(verdict?.reason).toBe(BLOCK_REASON);
+    });
+
+    it("names the explain route and the traversal default in its block reason", async () => {
+        withGraph();
+        const { bash } = setup();
+        const verdict = await bash("grep -rn x src/");
+        expect(verdict?.reason).toContain('graphify explain "<symbol>"');
+        expect(verdict?.reason).toContain("~2000-token budget");
     });
 
     it("(b) lifts the guard after one real graphify query", async () => {
@@ -387,5 +395,120 @@ describe("lib/graphify-first: review findings", () => {
         ["cat x | grep -e foo"],
     ] as Array<[string]>)("still allows outside paths and pure filters with a bound pattern: %j", command => {
         expect(isTextSearchCommand(command, tmpDir)).toBe(false);
+    });
+});
+
+describe("graphify-first-guard: the lifted state lives in the session", () => {
+    /** One session file shared by every guard instance, like a reloaded pi reading the same session. */
+    function sessionWith(branch: Array<{ type: string; customType?: string; data?: unknown }>) {
+        return { cwd: tmpDir, hasUI: false, sessionManager: { getBranch: () => branch } };
+    }
+
+    function guardOn(ctx: unknown) {
+        const pi = createFakePi();
+        graphifyFirstGuard(asExtensionAPI(pi));
+        async function fire(event: string, payload: unknown) {
+            for (const handler of pi.handlers.get(event) ?? []) {
+                const result = await handler(payload, ctx);
+                if (result) return result;
+            }
+            return undefined;
+        }
+        const bash = (command: string) => fire("tool_call", { toolCallId: "c", toolName: "bash", input: { command } });
+        return { pi, fire, bash };
+    }
+
+    it("records one session entry for the first real graphify use", async () => {
+        withGraph();
+        const { pi, bash } = guardOn(sessionWith([]));
+        await bash('graphify query "x"');
+        await bash('graphify query "y"');
+        expect(pi.entries).toEqual([{ type: "custom", customType: GRAPHIFY_USED_TYPE, data: { used: true } }]);
+    });
+
+    it("stays lifted after a reload re-runs session_start on the same session", async () => {
+        withGraph();
+        const branch: Array<{ type: string; customType?: string; data?: unknown }> = [];
+        const first = guardOn(sessionWith(branch));
+        await first.bash('graphify query "x"');
+        branch.push(...first.pi.entries);
+
+        await first.fire("session_start", { type: "session_start", reason: "reload" });
+        expect(await first.bash("grep -rn x src/")).toBeUndefined();
+
+        // A fresh extension instance (a reload re-imports extensions) reads the same session.
+        const reloaded = guardOn(sessionWith(branch));
+        await reloaded.fire("session_start", { type: "session_start", reason: "reload" });
+        expect(await reloaded.bash("grep -rn x src/")).toBeUndefined();
+        expect(await reloaded.bash("sleep 2; grep -aq SENTINEL src/report.md")).toBeUndefined();
+        expect(reloaded.pi.entries).toEqual([]);
+    });
+
+    it("re-arms for a new session whose branch carries no entry", async () => {
+        withGraph();
+        const first = guardOn(sessionWith([]));
+        await first.bash('graphify query "x"');
+        const fresh = guardOn(sessionWith([]));
+        await fresh.fire("session_start", { type: "session_start", reason: "new" });
+        expect((await fresh.bash("grep -rn x src/"))?.block).toBe(true);
+    });
+
+    it("fails closed when the session cannot be read", async () => {
+        withGraph();
+        const broken = { cwd: tmpDir, hasUI: false, sessionManager: { getBranch: () => { throw new Error("gone"); } } };
+        const { bash } = guardOn(broken);
+        expect((await bash("grep -rn x src/"))?.block).toBe(true);
+    });
+});
+
+describe("lib/graphify-first: temp-file polls inside compound commands", () => {
+    it.each([
+        ['F=$TMPDIR/run.log; sleep 5; grep -aq SENTINEL "$F"'],
+        ['F="$TMPDIR/run.log"; until grep -aq DONE "$F"; do sleep 2; done'],
+        ["export F=$TMPDIR/run.log; grep -q DONE $F"],
+        ['D=$TMPDIR; F=$D/run.log; grep -q DONE "$F"'],
+        ["F=/tmp/run.log 2>/dev/null; grep -q DONE ${F}"],
+        ['while ! grep -q DONE "$TMPDIR/run.log"; do sleep 1; done'],
+        ['if grep -q DONE "$TMPDIR/run.log"; then echo ok; fi'],
+    ] as Array<[string]>)("allows a poll of a temp file: %j", command => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(false);
+    });
+
+    it.each([
+        ["F=src; grep -rn foo $F"],
+        ["F=$TMPDIR/x; F=src; grep -rn foo $F"],
+        ["F=$TMPDIR/x; for F in src; do grep -rn foo $F; done"],
+        ["F=$TMPDIR/x grep -rn foo $F"],
+        ["echo hi | F=/tmp/y; grep -rn foo $F"],
+        ["F=$TMPDIR/x; read F; grep -q DONE $F"],
+        ["F=$TMPDIR/x; F+=/../src; grep -q DONE $F"],
+        ["F=$(mktemp); grep -q DONE $F"],
+        ["sleep 2; grep -aq SENTINEL report.md"],
+        ["until grep -q DONE src/run.log; do sleep 1; done"],
+        ["grep -q DONE $UNSET"],
+        // The shell splits an unquoted value with whitespace into several paths.
+        ['F="$TMPDIR/x ."; rg foo $F'],
+        // Subshells: a `( … )` body, a pipe head, and a background job never set F for later commands.
+        ["(F=$TMPDIR/x); rg foo $F"],
+        ["F=$TMPDIR/x | cat; rg foo $F"],
+        ["F=$TMPDIR/x & rg foo $F"],
+        ["echo $(F=$TMPDIR/x); rg foo $F"],
+        // Writes the assignment tracker cannot follow.
+        ["F=$TMPDIR/x; unset F; rg foo $F"],
+        ["F=$TMPDIR/x; eval F=.; rg foo $F"],
+        ["F=$TMPDIR/x; printf -v F %s .; rg foo $F"],
+        ["F=$TMPDIR/x; source ./env.sh; rg foo $F"],
+        ["IFS=/; F=$TMPDIR/x; rg foo $F"],
+    ] as Array<[string]>)("still blocks a repo search or an unresolvable path: %j", command => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(true);
+    });
+
+    it("keeps $TMPDIR unresolved when the pi process has no TMPDIR, like the shell it spawns", () => {
+        delete process.env.TMPDIR;
+        expect(isTextSearchCommand("rg foo $TMPDIR", tmpDir)).toBe(true);
+    });
+
+    it("still trusts an assignment joined by && in the current shell", () => {
+        expect(isTextSearchCommand('F=$TMPDIR/run.log && grep -q DONE "$F"', tmpDir)).toBe(false);
     });
 });

@@ -1037,6 +1037,24 @@ describe("sync-pi-config", () => {
 		).toBe(true);
 	});
 
+	it("does not delete target-only security-guard records during push", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-guard-state-");
+		writeJson(path.join(globalAgentDir, "state", "guard-judged", "toolu_abc"), {
+			tool: "bash",
+		});
+		fs.writeFileSync(path.join(localPiDir, "settings.json"), "{}\n", "utf-8");
+
+		const push = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(push.deleted).toEqual([]);
+		expect(
+			fs.existsSync(path.join(globalAgentDir, "state", "guard-judged", "toolu_abc")),
+		).toBe(true);
+
+		const pull = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+		expect(pull.updated).not.toContain("state/guard-judged/toolu_abc");
+		expect(fs.existsSync(path.join(localPiDir, "state"))).toBe(false);
+	});
+
 	it("does not delete target-only claude-bridge sessions and the MCP upgrade marker during push", () => {
 		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-runtime-state-");
 		fs.mkdirSync(path.join(globalAgentDir, "claude-bridge", "sessions"), { recursive: true });
@@ -1517,7 +1535,9 @@ describe("sync-pi-config", () => {
 			}
 		});
 	});
-	describe("dry run", () => {
+	// Each case spawns the sync script through tsx several times (~2 s each when idle); under
+	// 8 test workers plus other agents one case took 8.5 s and hit vitest's 5 s default.
+	describe("dry run", { timeout: 30_000 }, () => {
 		function treeSnapshot(root: string): string[] {
 			if (!fs.existsSync(root)) return [];
 			return listFiles(root)

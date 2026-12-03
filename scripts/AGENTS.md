@@ -15,9 +15,11 @@ Dev utilities outside the runtime: bidirectional config sync (`.pi/` ↔ `~/.pi/
 - `wt-deps-install.sh` — installs the tool and Pi extension; `--claude-hook` adds the Claude Code SessionStart hook; backs up what it overwrites to `$TMPDIR/wt-deps-backup/`; `--dry-run`, `--uninstall`. Own installer: it never runs `pi:sync-global`.
 - `worktree-gc.sh` — conservative cleanup of stale linked git worktrees under the scan roots (default `$HOME/Projects`); dry run unless `--apply`. Removes only clean, unlocked, merged-or-pushed, idle worktrees via `git worktree remove` without `--force`; never deletes branches, never fetches. See `docs/reference/worktree-gc.md`, `test/worktree-gc.test.ts`.
 - `worktree-gc-install.sh` — copies `worktree-gc.sh` to `~/.local/bin/worktree-gc` and installs the launchd agent `com.pi.worktree-gc` (daily 09:30, log in `~/Library/Logs/pi-worktree-gc/`); `--dry-run`, `--no-load`, `--uninstall`. The job runs the installed copy, not the repo file.
-- `smoke.ts` — extension/resource discovery smoke check.
+- `smoke.ts` — extension/resource discovery smoke check; collects every failure and throws once at the end. `--expect-drift` (or `SMOKE_EXPECT_DRIFT=1`) downgrades extension-copy drift to a warning; all other checks still fail.
+- `gate.ts` — runs `npm run typecheck`, `npm test`, `npm run smoke` in order, all of them regardless of earlier failures; prints each exit code; exits non-zero if any failed. `--expect-drift` forwards to smoke only.
 - `headroom-up.sh` — brings up the Docker headroom service (`headroom-compose.yml`).
 - `hindsight-up.sh` — start the Hindsight memory server without waiting for health; exits 0 when Docker, the iqRouter key, or the API token is missing.
+- `presidio-up.sh` — ensures the Presidio PII analyzer for pii-redaction runs (`presidio-compose.yml`); idempotent, returns at once when `/health` answers, always exits 0; `--quiet` for the `agent:private` hook.
 - `mcp-gateway-run.sh` / `mcp-gateways-install.sh` — launchd-run shared Docker MCP gateways (one per profile) that `.pi/mcp.json` points at; see `docs/reference/mcp-gateways.md` and `test/mcp-gateways.test.ts`.
 - `headroom-log-rotate.sh` — rotates the proxy log inside the headroom container (weekly cron); accepts a local directory argument for deterministic tests (`test/headroom-log-rotate.test.ts`).
 - `nono-probe.sh` — proves the nono bash profile: secrets stay unreadable, everyday dev work still runs; `--time` start-up speed, `--docker` docker-guard rules, `--audit-env <root>` relocated dot-env check, `--git-creds`. See `docs/reference/server-procedures.md`.
@@ -47,6 +49,7 @@ Dev utilities outside the runtime: bidirectional config sync (`.pi/` ↔ `~/.pi/
 - `npm run pi:package-patches -- check` — report patch state for `<agentDir>/patches` (`apply` applies clean ones).
 - `npm test` — `test/sync-pi-config.test.ts`, `test/package-scripts.test.ts`, `test/patch-retry.test.ts`.
 - `npm run smoke` — runs `smoke.ts`.
+- `npm run gate` — runs all three checks; see `gate.ts` above.
 - `npm run headroom:up` / `headroom:down` — Docker headroom lifecycle.
 
 ## Child DOX Index

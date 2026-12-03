@@ -2,13 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { checkCmuxSurface } from "../.pi/extensions/lib/cmux-guard.ts";
 
 const skillDir = path.join(process.cwd(), ".pi", "skills", "cmux-orchestration");
 const skillPath = path.join(skillDir, "SKILL.md");
 const refDir = path.join(skillDir, "references");
 const scriptsDir = path.join(skillDir, "scripts");
-const waitScriptPath = path.join(scriptsDir, "wait-or-prompt.sh");
 
 function readSkill(): { text: string; name: string; description: string } {
     expect(fs.existsSync(skillPath), `${skillPath} is missing`).toBe(true);
@@ -31,11 +29,6 @@ function readReferences(): { file: string; text: string }[] {
 function readScripts(): { file: string; text: string }[] {
     if (!fs.existsSync(scriptsDir)) return [];
     return fs.readdirSync(scriptsDir).map((file) => ({ file, text: fs.readFileSync(path.join(scriptsDir, file), "utf-8") }));
-}
-
-function readWaitScript(): string {
-    expect(fs.existsSync(waitScriptPath), `${waitScriptPath} is missing`).toBe(true);
-    return fs.readFileSync(waitScriptPath, "utf-8");
 }
 
 function listMarkdown(dir: string): string[] {
@@ -176,30 +169,37 @@ describe("cmux-orchestration skill", () => {
         });
     });
 
-    // A worker whose bash is blocked cannot signal; the watcher must see it, but only from the
-    // worker's last line, or a file it displays (this repo's sandbox code) looks like a stop.
-    it("watches the worker's last line for sandbox stops, not the whole screen", () => {
+    function fencedBlocks(): { lang: string; body: string }[] {
         const { text } = readSkill();
-        const script = readWaitScript();
-        for (const body of [text, script]) expect(body).not.toContain("NEEDS_UNSANDBOXED:|NEEDS_DOMAIN:|bash blocked:|Refusing");
-        // The pi TUI left-pads every rendered line, so a bare `^` would never match.
-        expect(script).toContain("'^[[:space:]]*(NEEDS_UNSANDBOXED|NEEDS_DOMAIN|NEEDS_HUMAN): '");
-        expect(script).toContain("'^[[:space:]]*(bash blocked: (sandbox|nono) unavailable|Refusing to run with the built-in defaults)'");
+        return [...text.matchAll(/^```(\w*)\n([\s\S]*?)^```/gm)].map((m) => ({ lang: m[1], body: m[2] }));
+    }
+
+    function toolCalls(): string[] {
+        return fencedBlocks().flatMap((block) => block.body.split("\n").filter((line) => line.startsWith("cmux_orchestrate {")));
+    }
+
+    // The wait tool classifies the screen; the skill must tell the orchestrator what each status means.
+    it("teaches the wait statuses the tool returns", () => {
+        const { text } = readSkill();
+        for (const status of ["signalled", "timeout", "prompt", "sandbox-stop", "idle"]) expect(text, status).toContain(`\`${status}\``);
+        expect(text).toContain("NEEDS_UNSANDBOXED:");
+        expect(text).toContain("NEEDS_HUMAN:");
     });
 
-    it("states the cmux target rule and the fresh-shell cause", () => {
+    it("states the literal surface rule and that bash cannot reach the socket", () => {
         const { text } = readSkill();
-        expect(text).toMatch(/fresh shell/i);
-        expect(text).toContain("a literal ref, a `$CMUX_*` variable, or `${VAR:?}`");
-        expect(text).toMatch(/new-split takes the direction as a bare word/);
-        expect(readWaitScript()).toContain("under the bash tool timeout");
+        expect(text).toMatch(/literal `surface:N`/);
+        expect(text).toContain("**The socket is closed to bash.**");
+        expect(text).toMatch(/`cmux ping`[^\n]*fails/);
     });
 
-    it("waits through the shipped script, never an inline loop", () => {
+    it("waits through the tool, never an inline loop, and ships no wait script", () => {
         const { text } = readSkill();
-        expect(text).toContain("scripts/wait-or-prompt.sh");
-        expect(text).toContain("never with your own `sleep` loop");
-        expect(text).not.toContain("wait_or_prompt");
+        expect(text).toContain('verb: "wait"');
+        expect(text).toContain("Never wait with your own `sleep` loop");
+        expect(text).not.toContain("wait-or-prompt");
+        expect(fs.existsSync(path.join(skillDir, "scripts", "wait-or-prompt.sh"))).toBe(false);
+        expect(fs.existsSync(path.join(process.cwd(), "test", "cmux-wait-or-prompt.test.ts"))).toBe(false);
     });
 
     it("leaves no wait_or_prompt reference in any skill", () => {
@@ -211,27 +211,52 @@ describe("cmux-orchestration skill", () => {
     it("spawns every pane in the caller's workspace, never a new workspace", () => {
         const { text } = readSkill();
         expect(text).not.toMatch(/create a workspace, then/);
-        expect(text).toContain("Every pane you open stays in the caller's workspace (`$CMUX_WORKSPACE_ID`)");
+        expect(text).toContain("Every pane you open stays in the caller's workspace");
         expect(text).toMatch(/new workspace.{0,120}only on the user's explicit request/is);
     });
 
-    // The skill must never teach a form the cmux guard blocks.
-    it("writes every cmux send target in a form the cmux guard accepts", () => {
-        const { text } = readSkill();
-        const snippets: string[] = [];
-        let inFence = false;
-        for (const line of text.split("\n")) {
-            if (line.startsWith("```")) {
-                inFence = !inFence;
-                continue;
-            }
-            if (!/cmux (send|paste|new-split|new-pane)/.test(line)) continue;
-            if (inFence) snippets.push(line);
-            // A bare `cmux send` in prose names the verb; only commands with flags are recipes.
-            else for (const m of line.matchAll(/`([^`]*cmux (?:send|paste|new-split|new-pane)[^`]*--[^`]*)`/g)) snippets.push(m[1]);
+    // The skill must never invoke the cmux CLI in a fenced bash block (the socket is denied to bash) and must teach only the closed verb set.
+    it("invokes the cmux CLI in no fenced bash block of the skill or its references", () => {
+        const files = [readSkill().text, ...readReferences().map((r) => r.text)];
+        for (const body of files) {
+            for (const m of body.matchAll(/^```(?:bash|sh|zsh)\n([\s\S]*?)^```/gm)) expect(m[1]).not.toMatch(/\bcmux\s/);
         }
-        expect(snippets.length).toBeGreaterThan(5);
-        for (const snippet of snippets) expect(checkCmuxSurface(snippet), snippet).toBeUndefined();
+    });
+
+    it("writes every tool call with a known verb and literal surface refs", () => {
+        const verbs = ["ping", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "signal", "wait", "pane"];
+        const calls = toolCalls();
+        expect(calls.length).toBeGreaterThan(12);
+        for (const call of calls) {
+            const verb = call.match(/verb: "([a-z-]+)"/)?.[1];
+            expect(verbs, call).toContain(verb);
+            for (const m of call.matchAll(/(?:surface|anchor): "([^"]*)"/g)) expect(m[1], call).toMatch(/^surface:\d+$/);
+        }
+    });
+
+    it("teaches the boot fields and that lead workers keep the spawn verbs", () => {
+        const { text } = readSkill();
+        expect(text).toContain("`CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL`");
+        expect(text).toContain("`CMUX_PI_HOOKS_DISABLED=1 CMUX_PI_LEAD=1 pi --no-session --model $WORKER_MODEL`");
+        expect(text).toContain("`lead: true`");
+        expect(text).toMatch(/modelRole/);
+    });
+
+    it("keeps the confirm-dispatch rule and the worker signal contract", () => {
+        const { text } = readSkill();
+        expect(text).toContain("**Confirm every dispatch (mandatory).**");
+        expect(text).toContain('`verb: "signal"`');
+        expect(text).not.toMatch(/cmux wait-for/);
+    });
+
+    it("names the sanctioned route in the one-shot steps and the interactive exception", () => {
+        const { text } = readSkill();
+        const start = text.indexOf("**Unsandboxed one-shot:**");
+        expect(start > -1).toBe(true);
+        const end = text.indexOf("\n## ", start);
+        const body = text.slice(start, end > -1 ? end : undefined);
+        expect(/run_outside_sandbox[\s\S]*Interactive exception:[\s\S]*run_outside_sandbox/.test(body)).toBe(true);
+        expect(/(dialog|ask)/i.test(body)).toBe(true);
     });
 
     it("auto-approves a grill worker's start prompt and closes its pane afterwards", () => {
@@ -250,7 +275,7 @@ describe("cmux-orchestration skill", () => {
     it("boots workers on their role model from Model roles", () => {
         const { text } = readSkill();
         expect(text).toContain("**Model roles**");
-        expect(text).toContain('WORKER_MODEL="$(~/.pi/agent/bin/model-role -- implementation)"');
+        expect(text).toContain('modelRole: "implementation"');
         expect(text).toContain("respawn that worker on the role's fallbacks in order");
         expect(text).toContain("--fallback 2");
         expect(text).not.toContain("once on the role's fallback");

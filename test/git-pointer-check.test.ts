@@ -50,6 +50,15 @@ describe("checkGitPointers", () => {
 		expect(checkGitPointers(main)).toEqual([]);
 	});
 
+	it("ignores shared folder links inside a worktree", () => {
+		for (const name of ["node_modules", path.join(".pi", "npm")]) {
+			fs.mkdirSync(path.join(main, name), { recursive: true });
+			fs.mkdirSync(path.dirname(path.join(main, ".worktrees", "a", name)), { recursive: true });
+			fs.symlinkSync(path.join(main, name), path.join(main, ".worktrees", "a", name), "dir");
+		}
+		expect(checkGitPointers(main)).toEqual([]);
+	});
+
 	it("flags a commondir pointing at another folder", () => {
 		const other = fs.mkdtempSync(path.join(scratch, "other-"));
 		fs.writeFileSync(path.join(common, "worktrees", "a", "commondir"), `${other}\n`);
@@ -123,6 +132,16 @@ describe("checkGitPointers", () => {
 	it("flags a worktree folder that was removed while its record stays", () => {
 		fs.rmSync(path.join(main, ".worktrees", "b"), { recursive: true, force: true });
 		expectProblem(".worktrees/b");
+	});
+
+	// The prune is denied inside the sandbox, so the refusal itself must name the fix and where to run it.
+	it("names the fix for a stale worktree record: git worktree prune in the main checkout, outside the sandbox", () => {
+		fs.rmSync(path.join(main, ".worktrees", "b"), { recursive: true, force: true });
+		const stale = checkGitPointers(main).find((line) => line.includes("worktree folder gone"));
+		expect(stale).toBeDefined();
+		expect(stale).toContain(`git -C ${main} worktree prune`);
+		expect(stale).toContain("outside the sandbox");
+		expect(stale).toContain("run_outside_sandbox");
 	});
 
 	it("flags a nested repository", () => {

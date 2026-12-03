@@ -6,6 +6,7 @@ import {
     getAgentDir,
     SettingsManager,
     type ExtensionAPI,
+    type Skill,
 } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { checkExtensionCompat, compareExtensionTrees } from "./check-extension-compat.ts";
@@ -16,6 +17,27 @@ const REQUIRED_EXTENSIONS = [
     ".pi/extensions/gates.ts",
     ".pi/extensions/tools.ts",
 ];
+
+function parseSmokeArgs(
+    argv: string[],
+    env: NodeJS.ProcessEnv,
+): { expectDrift: boolean } {
+    // npm's `--` separator can reach argv; it separates flags, it is not one.
+    const args = argv.slice(2).filter((arg) => arg !== "--");
+    const unknown = args.filter((arg) => arg !== "--expect-drift");
+    if (unknown.length > 0) {
+        // Fail closed: a typo must not look like a passing strict run.
+        throw new Error(
+            `Unknown smoke argument(s): ${unknown.join(", ")} — only --expect-drift is supported, or set SMOKE_EXPECT_DRIFT=1.`,
+        );
+    }
+    const envValue = env.SMOKE_EXPECT_DRIFT;
+    // Only 1/true soften drift; any other value keeps the strict default.
+    const envDrift =
+        envValue !== undefined &&
+        ["1", "true"].includes(envValue.toLowerCase());
+    return { expectDrift: args.includes("--expect-drift") || envDrift };
+}
 
 function listExtensionFiles(root: string): string[] {
     const out: string[] = [];
@@ -89,10 +111,21 @@ function createFakePi(): ExtensionAPI {
 
 async function main(): Promise<void> {
     const cwd = process.cwd();
+    // Parsed before any check: an unknown argument must fail before any
+    // result is claimed.
+    const { expectDrift } = parseSmokeArgs(process.argv, process.env);
+
+    // Collect every failure instead of throwing at the first one: a failing
+    // branch still needs the results of the checks that come later.
+    const failures: string[] = [];
+    const fail = (message: string): void => {
+        console.error(message);
+        failures.push(message);
+    };
 
     for (const required of REQUIRED_EXTENSIONS) {
         if (!fs.existsSync(path.join(cwd, required))) {
-            throw new Error(`Missing required extension: ${required}`);
+            fail(`Missing required extension: ${required}`);
         }
     }
 
@@ -101,9 +134,15 @@ async function main(): Promise<void> {
     const fakePi = createFakePi();
 
     for (const extensionFile of extensionFiles) {
-        const mod = await import(extensionFile);
-        if (typeof mod.default === "function") {
-            mod.default(fakePi);
+        try {
+            const mod = await import(extensionFile);
+            if (typeof mod.default === "function") {
+                mod.default(fakePi);
+            }
+        } catch (error) {
+            fail(
+                `Failed to load extension ${extensionFile}: ${(error as Error).message}`,
+            );
         }
     }
 
@@ -117,7 +156,14 @@ async function main(): Promise<void> {
         agentDir,
         settingsManager,
     });
-    await loader.reload();
+    // Skills need a working loader; the remaining checks run either way.
+    let skills: Skill[] | undefined;
+    try {
+        await loader.reload();
+        skills = loader.getSkills().skills;
+    } catch (error) {
+        fail(`Resource loader failed: ${(error as Error).message}`);
+    }
 
     // Verify the required package is actually installed in the project-local npm root
     // (the real runtime state), so the local .pi/settings.json does not need to mirror
@@ -131,14 +177,12 @@ async function main(): Promise<void> {
         "pi-subagents",
     );
     if (!fs.existsSync(requiredPackageDir)) {
-        throw new Error(
+        fail(
             "Missing required package: npm:@tintinweb/pi-subagents is not installed under .pi/npm/node_modules.",
         );
     }
 
-    const skills = loader.getSkills().skills;
-
-    // A5 drift guard: every extension/package declaring a peer dependency on the
+    // Compat guard: every extension/package declaring a peer dependency on the
     // pi host must be compatible with the installed SDK version. Host-range only.
     // The SDK's exports map hides ./package.json, so read it from the install path directly.
     const hostPkgPath = path.join(
@@ -148,35 +192,40 @@ async function main(): Promise<void> {
         "pi-coding-agent",
         "package.json",
     );
-    let hostPackage: { version: string };
+    let hostVersion: string | undefined;
     try {
         // SAFETY: own install tree's package.json — always present when the SDK is imported
-        hostPackage = JSON.parse(fs.readFileSync(hostPkgPath, "utf8")) as {
-            version: string;
-        };
+        const hostPackage = JSON.parse(
+            fs.readFileSync(hostPkgPath, "utf8"),
+        ) as { version: string };
+        hostVersion = hostPackage.version;
     } catch (error) {
-        throw new Error(
+        fail(
             `Cannot read installed pi SDK version from ${hostPkgPath}: ${(error as Error).message}`,
         );
     }
-    const violations = checkExtensionCompat({
-        dirs: [
-            path.join(agentDir, "npm", "node_modules"),
-            path.join(agentDir, "extensions"),
-            path.join(cwd, ".pi", "extensions"),
-            path.join(cwd, ".pi", "npm", "node_modules"),
-        ],
-        installedVersion: hostPackage.version,
-    });
-    if (violations.length > 0) {
-        for (const v of violations) {
-            console.error(
-                `Extension compat violation: ${v.name} at ${v.location} requires @earendil-works/pi-coding-agent ${v.range}, installed ${v.installedVersion}`,
+    // Without the installed version there is no range to compare against;
+    // only this check is skipped, the drift guard below still runs.
+    if (hostVersion !== undefined) {
+        const violations = checkExtensionCompat({
+            dirs: [
+                path.join(agentDir, "npm", "node_modules"),
+                path.join(agentDir, "extensions"),
+                path.join(cwd, ".pi", "extensions"),
+                path.join(cwd, ".pi", "npm", "node_modules"),
+            ],
+            installedVersion: hostVersion,
+        });
+        if (violations.length > 0) {
+            for (const v of violations) {
+                console.error(
+                    `Extension compat violation: ${v.name} at ${v.location} requires @earendil-works/pi-coding-agent ${v.range}, installed ${v.installedVersion}`,
+                );
+            }
+            fail(
+                `${violations.length} extension(s) incompatible with pi SDK ${hostVersion} — align the SDK or update the extension(s).`,
             );
         }
-        throw new Error(
-            `${violations.length} extension(s) incompatible with pi SDK ${hostPackage.version} — align the SDK or update the extension(s).`,
-        );
     }
 
     // Extension-copy drift guard: the project tree is the source of truth and the
@@ -192,21 +241,32 @@ async function main(): Promise<void> {
                 `Extension copy drift: ${d.path} ${d.status === "differ" ? "differs from" : "is missing in"} the global copy at ${path.join(agentDir, "extensions")}`,
             );
         }
-        throw new Error(
-            `${drift.length} extension file(s) out of sync with the global copy — run npm run pi:sync-global.`,
-        );
+        const summary = `${drift.length} extension file(s) out of sync with the global copy — run npm run pi:sync-global.`;
+        if (expectDrift) {
+            // Opt-in softening: a branch that has not synced yet still gets
+            // all other results.
+            console.error(`Warning (expected drift): ${summary}`);
+        } else {
+            fail(summary);
+        }
     }
 
-    const codexSkills = skills.filter((skill) =>
-        skill.filePath.includes(
-            `${path.sep}.codex${path.sep}skills${path.sep}`,
-        ),
-    );
-
-    console.log(`Smoke check passed.`);
     console.log(`Extensions loaded: ${extensionFiles.length}`);
-    console.log(`Skills discovered: ${skills.length}`);
-    console.log(`Codex skills discovered: ${codexSkills.length}`);
+    if (skills !== undefined) {
+        const codexSkills = skills.filter((skill) =>
+            skill.filePath.includes(
+                `${path.sep}.codex${path.sep}skills${path.sep}`,
+            ),
+        );
+        console.log(`Skills discovered: ${skills.length}`);
+        console.log(`Codex skills discovered: ${codexSkills.length}`);
+    }
+    if (failures.length > 0) {
+        throw new Error(
+            `Smoke check failed with ${failures.length} problem(s):\n${failures.map((f) => `- ${f}`).join("\n")}`,
+        );
+    }
+    console.log(`Smoke check passed.`);
 }
 
 main().catch((error) => {

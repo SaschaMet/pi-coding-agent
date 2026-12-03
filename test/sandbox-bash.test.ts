@@ -21,7 +21,7 @@ import {
 	parseNonoVersion,
 	plainEnvFiles,
 	profileWritableRoots,
-	sessionSockets,
+	cmuxSocketDeny,
 	startFolderAccess,
 	tmpDotenvRule,
 	tmpDotenvDir,
@@ -47,7 +47,10 @@ import {
 	ghConfigDirs,
 	ghConfigRenameRisks,
 	identityAgentsFromSshG,
+	SEATBELT_SAFE_PATH_CHARS,
+	SEATBELT_STRING_MAX,
 } from "../.pi/extensions/lib/sandbox-bash.ts";
+import { PROTECTED_CONFIG_ENTRIES } from "../.pi/extensions/lib/protected-config.ts";
 import { parseAllowlist } from "../.pi/security/git-write-allowlist.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
@@ -139,17 +142,27 @@ describe("startFolderAccess (AC17b)", () => {
 	});
 });
 
-describe("sessionSockets", () => {
-	const exists = (p: string) => p === "/tmp/cmux.sock";
-	it("grants only the cmux socket, for a lead and a worker alike", () => {
-		for (const role of ["lead", "worker"] as const) {
-			expect(sessionSockets(role, { CMUX_SOCKET_PATH: "/tmp/cmux.sock", SSH_AUTH_SOCK: "/tmp/ssh.sock" }, exists), role).toEqual(["/tmp/cmux.sock"]);
-		}
+describe("cmuxSocketDeny", () => {
+	const home = os.userInfo().homedir;
+	const canonical = path.join(home, ".local", "state", "cmux");
+	it("denies the canonical cmux dir plus the live env path, whatever the session role", () => {
+		expect(cmuxSocketDeny({ CMUX_SOCKET_PATH: "/tmp/cmux.sock" }, (p: string) => p)).toEqual([canonical, "/tmp/cmux.sock"]);
 	});
 
-	it("grants nothing outside cmux or when the socket is gone", () => {
-		expect(sessionSockets("lead", {}, exists)).toEqual([]);
-		expect(sessionSockets("worker", { CMUX_SOCKET_PATH: "/tmp/gone.sock" }, exists)).toEqual([]);
+	it("denies the canonical dir alone when the env path is unset, relative or empty", () => {
+		expect(cmuxSocketDeny({}, (p: string) => p)).toEqual([canonical]);
+		expect(cmuxSocketDeny({ CMUX_SOCKET_PATH: "relative/cmux.sock" }, (p: string) => p)).toEqual([canonical]);
+		expect(cmuxSocketDeny({ CMUX_SOCKET_PATH: "" }, (p: string) => p)).toEqual([canonical]);
+	});
+
+	it("denies the real path of a symlinked canonical dir as well as the literal one", () => {
+		expect(cmuxSocketDeny({}, (p: string) => (p === canonical ? "/real/state/cmux" : p))).toEqual([canonical, "/real/state/cmux"]);
+	});
+
+	it("resolves a symlinked env path so a link cannot dodge the deny", () => {
+		expect(cmuxSocketDeny({ CMUX_SOCKET_PATH: "/tmp/link.sock" }, (p: string) => (p === "/tmp/link.sock" ? "/real/cmux.sock" : p))).toEqual([canonical, "/tmp/link.sock", "/real/cmux.sock"]);
+		// A realpath that fails falls back to the literal path, never to no deny at all.
+		expect(cmuxSocketDeny({ CMUX_SOCKET_PATH: "/tmp/gone.sock" }, (p: string) => p)).toEqual([canonical, "/tmp/gone.sock"]);
 	});
 });
 
@@ -241,7 +254,7 @@ describe("buildSessionProfile", () => {
 		command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["$WORKDIR"] } } } } } },
 		platform_overrides: { linux: { command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["/usr/lib/docker"] } } } } } } } },
 	};
-	const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [] };
+	const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, cmuxDeny: [], extraAllow: [], gitRules: [] };
 
 	it("keeps the base, names the session profile and never mutates the base", () => {
 		const before = JSON.stringify(base);
@@ -269,16 +282,17 @@ describe("buildSessionProfile", () => {
 		expect(rw.command_policies.commands.docker.from.session.sandbox.fs_write).toContain("$WORKDIR");
 	});
 
-	it("appends pi-local grants, the cmux socket and linked-worktree git paths", () => {
+	it("appends pi-local grants, the cmux deny and linked-worktree git paths", () => {
 		const out = buildSessionProfile(base, {
 			...input,
 			local: { filesystem: { read: ["/data"], allow: ["/srv/c"] } },
-			sockets: ["/tmp/cmux.sock"],
+			cmuxDeny: ["/tmp/cmux.sock"],
 			extraAllow: ["/repo/.git/worktrees/w"],
 		}) as any;
 		expect(out.filesystem.read).toEqual(["$HOME/x", "/data"]);
 		expect(out.filesystem.allow).toEqual(["$TMPDIR", "/srv/c", "/repo/.git/worktrees/w"]);
-		expect(out.filesystem.unix_socket).toEqual(["/tmp/cmux.sock"]);
+		expect(out.filesystem.deny).toEqual(["/tmp/cmux.sock"]);
+		expect(out.filesystem.unix_socket).toBeUndefined();
 	});
 
 	it("adds the git write-deny rules after the base rules on macOS only", () => {
@@ -344,7 +358,7 @@ describe("buildSessionProfile", () => {
 				"/private/tmp/repo/.pi",
 				"/Users/me/Projects/axbyc/.pi",
 				`${cwd}/.pix`,
-				`${cwd}/.pi/skills/a/SKILL.md`,
+				`${cwd}/.pi/notes/a.md`,
 			]) expect(denied("file-write*", p), p).toBe(false);
 		});
 
@@ -429,6 +443,34 @@ describe("buildSessionProfile", () => {
 			]) expect(denied("file-write*", p), p).toBe(false);
 		});
 
+		it("denies writes into skill roots under cwd and the agent dir, so a granted skill script cannot be swapped", () => {
+			// Skill-declared permissions run {skillDir} scripts outside the sandbox; the tree
+			// hash is checked before the spawn, so bash must not rewrite the folder in between.
+			for (const op of ["file-write*", "file-link"]) {
+				for (const p of [
+					`${cwd}/.pi/skills`,
+					`${cwd}/.pi/skills/a/SKILL.md`,
+					`${cwd}/.pi/skill-library/moco-timesheet/scripts/moco.ts`,
+					`${cwd}/.PI/Skill-Library/x`,
+					`${cwd}/.worktrees/x/.pi/skill-library/y/z.ts`,
+					`${cwd}/.agents/skills/a/SKILL.md`,
+					`${cwd}/sub/.agents/skills`,
+					`${agentDir}/skills/a/SKILL.md`,
+					`${agentDir}/skill-library/moco-timesheet/scripts/moco.ts`,
+				]) expect(denied(op, p), `${op} ${p}`).toBe(true);
+			}
+			// The .agents entry itself (rename or replace with a link), like the .pi entry.
+			for (const p of [`${cwd}/.agents`, `${cwd}/sub/.AGENTS`]) expect(denied("file-write*", p), p).toBe(true);
+			expect(denied("file-write*", `${cwd}/.agentsx`)).toBe(false);
+			for (const p of [
+				"/private/var/T/repo/.pi/skill-library/x/SKILL.md",
+				`${cwd}/.pi/skillsx/a.md`,
+				`${cwd}/.pi/skill-library-notes.md`,
+				`${cwd}/.agents/other/a.md`,
+				`${agentDir}/sessions/x.jsonl`,
+			]) expect(denied("file-write*", p), p).toBe(false);
+		});
+
 		it("returns null when the cwd or agent dir cannot be carried in a Seatbelt string", () => {
 			for (const bad of ['/tmp/a"b', "/tmp/a\nb", "/tmp/a\rb"]) {
 				expect(auditSeatbeltRules(bad, agentDir)).toBeNull();
@@ -468,7 +510,7 @@ describe("buildSessionProfile", () => {
 	});
 
 	it("adds no SSH agent socket and no domain rules without an agent", () => {
-		const text = JSON.stringify(buildSessionProfile(base, { ...input, sockets: ["/tmp/cmux.sock"] }));
+		const text = JSON.stringify(buildSessionProfile(base, { ...input, cmuxDeny: ["/tmp/cmux.sock"] }));
 		expect(text).not.toMatch(/SSH_AUTH_SOCK|allow_domain|deny_domain/);
 	});
 
@@ -537,7 +579,7 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 	// nono does not expand "$HOME" in set_vars: the launcher then missed ~/.nvm and ran a node that aborts.
 	it("sets the real HOME for the gh and ssh command sandboxes, next to the agent socket", () => {
 		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
-		const profile = buildSessionProfile(base, { access: "readwrite", platform: "darwin", sockets: [], extraAllow: [], gitRules: [], sshAgent: { socket: "/s.sock", deny: [] } }) as any;
+		const profile = buildSessionProfile(base, { access: "readwrite", platform: "darwin", cmuxDeny: [], extraAllow: [], gitRules: [], sshAgent: { socket: "/s.sock", deny: [] } }) as any;
 		const commands = profile.platform_overrides.macos.command_policies.commands;
 		expect(commands.ssh.from.session.sandbox.environment.set_vars).toEqual({ HOME: os.userInfo().homedir, SSH_AUTH_SOCK: "/s.sock" });
 		expect(commands.gh.from.session.sandbox.environment.set_vars).toEqual({ HOME: os.userInfo().homedir });
@@ -546,7 +588,7 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 	// A per-owner gh config sits where session bash could read it (a project's .gh): only gh may.
 	it("lets only the gh command sandbox read each mapped gh config folder", () => {
 		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
-		const input = { access: "readwrite" as const, sockets: [], extraAllow: [], gitRules: [], ghConfigDirs: ["/p/shopware/.gh"] };
+		const input = { access: "readwrite" as const, cmuxDeny: [], extraAllow: [], gitRules: [], ghConfigDirs: ["/p/shopware/.gh"] };
 		const mac = buildSessionProfile(base, { ...input, platform: "darwin" }) as any;
 		const commands = mac.platform_overrides.macos.command_policies.commands;
 		expect(commands.gh.from.session.sandbox.fs_read).toContain("/p/shopware/.gh");
@@ -581,7 +623,7 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 	// ssh picks the agent key for an IdentityFile by its .pub; without it a per-host key is never offered.
 	it("lets only the ssh command sandbox read the public keys, on macOS only", () => {
 		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
-		const input = { access: "readwrite", platform: "darwin", sockets: [], extraAllow: [], gitRules: [], sshPublicKeys: ["/Users/me/.ssh/id_x.pub"] } as const;
+		const input = { access: "readwrite", platform: "darwin", cmuxDeny: [], extraAllow: [], gitRules: [], sshPublicKeys: ["/Users/me/.ssh/id_x.pub"] } as const;
 		const profile = buildSessionProfile(base, input) as any;
 		const commands = profile.platform_overrides.macos.command_policies.commands;
 		expect(commands.ssh.from.session.sandbox.fs_read_file).toEqual(["$HOME/.ssh/config", "$HOME/.ssh/known_hosts", "$HOME/.config/nono/pi-git-write.json", "/Users/me/.ssh/id_x.pub"]);
@@ -1258,18 +1300,22 @@ describe("sandbox-bash extension (nono)", () => {
 		await s.shutdown();
 	});
 
-	it("adds the cmux socket for a lead and a worker, and never the SSH agent as a session socket", async () => {
+	it("denies the cmux socket for a lead and a worker, and grants no session unix socket at all", async () => {
 		installFakeNono();
 		const sock = path.join(scratch, "cmux.sock");
 		fs.writeFileSync(sock, "");
 		process.env.CMUX_SOCKET_PATH = sock;
 		process.env.SSH_AUTH_SOCK = path.join(scratch, "ssh.sock");
+		const canonical = path.join(os.userInfo().homedir, ".local", "state", "cmux");
 		for (const worker of [false, true]) {
 			if (worker) process.env.WB_WORKER = "1";
 			const s = setup();
 			await s.start();
-			expect(s.profile().filesystem.unix_socket, `worker=${worker}`).toEqual([sock]);
+			expect(s.profile().filesystem.unix_socket ?? [], `worker=${worker}`).toEqual([]);
+			expect(s.profile().filesystem.deny, `worker=${worker}`).toEqual(expect.arrayContaining([sock, canonical]));
 			expect(JSON.stringify(s.profile())).not.toContain("ssh.sock");
+			const report = await s.sandboxReport();
+			expect(report, `worker=${worker}`).toMatch(/cmux socket denied/);
 			await s.shutdown();
 		}
 	});
@@ -1655,7 +1701,7 @@ describe("lead grant rules", () => {
 		const file = path.join(dir, "f.txt");
 		fs.writeFileSync(file, "x");
 		const base = { filesystem: { read: ["$HOME/x"] } };
-		const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [], local: { filesystem: { read: ["/data"] } } };
+		const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, cmuxDeny: [], extraAllow: [], gitRules: [], local: { filesystem: { read: ["/data"] } } };
 		const out = buildSessionProfile(base, { ...input, leadGrants: [{ path: dir, reason: "a", access: "read" }, { path: file, reason: "b", access: "read" }] }) as any;
 		expect(out.filesystem.read).toEqual(["$HOME/x", "/data", dir]);
 		expect(out.filesystem.read_file).toEqual([file]);
@@ -1771,7 +1817,7 @@ describe("lead grant rules", () => {
 		it("the profile gets the folder in filesystem.allow plus one deny rule on macOS, none without a write grant", () => {
 			const co = checkout("Projects", "app");
 			const base = { filesystem: { read: ["$HOME/x"] } };
-			const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [] };
+			const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, cmuxDeny: [], extraAllow: [], gitRules: [] };
 			const plain = buildSessionProfile(base, input);
 			const out = buildSessionProfile(base, { ...input, leadGrants: [{ path: co, reason: "w", access: "write" }] }) as any;
 			expect(out.filesystem.allow).toEqual([co]);
@@ -1925,7 +1971,7 @@ describe("lead grant rules", () => {
 
 			it("the profile holds a Linux write grant in filesystem.allow and no Seatbelt rule", () => {
 				const app = sub("app");
-				const input = { access: "readwrite" as const, platform: "linux" as NodeJS.Platform, sockets: [], extraAllow: [], gitRules: [] };
+				const input = { access: "readwrite" as const, platform: "linux" as NodeJS.Platform, cmuxDeny: [], extraAllow: [], gitRules: [] };
 				const out = buildSessionProfile({ filesystem: {} }, { ...input, leadGrants: [{ path: app, reason: "w", access: "write" }] }) as any;
 				expect(out.filesystem.allow).toEqual([app]);
 				expect(out.unsafe_macos_seatbelt_rules).toBeUndefined();
@@ -2270,6 +2316,25 @@ describe("sandbox_grant", () => {
 			expect(s.text(await s.grant({ path: checkout }))).toBe(`already granted write ${checkout}`);
 			expect(s.text(await s.grant({ path: checkout, access: "write" }))).toBe(`already granted write ${checkout}`);
 			expect(s.profile().filesystem.allow.filter((p: string) => p === checkout)).toHaveLength(1);
+		});
+
+		it("a refused grant leaves the session active", async () => {
+			// A write grant near Seatbelt's rule limit is refused by the profile backstop; the running sandbox stays as it was.
+			const base = path.join(fakeHome, "Projects");
+			const dir = path.join(base, "a".repeat(270 - base.length - 1));
+			fs.mkdirSync(dir, { recursive: true });
+			// A write grant names a folder inside a git checkout, so the long folder gets one.
+			fs.mkdirSync(path.join(dir, ".git"));
+			const long = fs.realpathSync(dir);
+			expect(long.length).toBe(270);
+			const s = await lead({ flags: { "no-sandbox-runner": true } });
+			const before = fs.readFileSync(s.profileFiles()[0], "utf8");
+			await expect(s.grant({ path: long, access: "write", reason: "tests write here" })).rejects.toThrow(
+				/refused: nono probe could not run \(a Seatbelt rule is \d+ chars; macOS accepts at most 1023\./,
+			);
+			expect(fs.readFileSync(s.profileFiles()[0], "utf8")).toBe(before);
+			expect(s.lastStatus()).toBe("sandbox: nono");
+			expect(s.text(await s.run("echo ok"))).toContain("ok");
 		});
 
 		it("AC8: a worker session gets NEEDS_LEAD for write too", async () => {
@@ -3230,4 +3295,112 @@ describe("bash through the persistent sandbox runner", () => {
 			else process.env.GIT_CONFIG_COUNT = savedGitCount;
 		});
 	}, 15_000);
+});
+
+describe("Seatbelt string limit (macOS)", () => {
+	const AGENT_DIR = "/Users/me/.pi/agent";
+	// A letters-only path of exactly n chars on disk, under the test's scratch folder: every component stays under
+	// macOS's 255-char name limit, so 4 regex chars per letter is the worst case the limit check must survive.
+	function cwdOfLength(n: number): string {
+		let dir = fs.mkdtempSync(path.join(scratch, "len-"));
+		while (dir.length < n) {
+			dir = path.join(dir, "a".repeat(Math.min(n - dir.length - 1, 200)));
+			fs.mkdirSync(dir);
+		}
+		expect(dir.length).toBe(n);
+		return dir;
+	}
+	const allLetterPath = (n: number): string => {
+		const parts: string[] = [];
+		for (let left = n - 1; left > 0; left -= 201) parts.push("a".repeat(Math.min(left, 200)));
+		return `/${parts.join("/")}`;
+	};
+	const regexOf = (rule: string): RegExp => new RegExp(rule.match(/regex #"(.*)"\)\)$/)![1]!);
+	const longest = (rules: readonly string[]): number => Math.max(...rules.map((r) => regexOf(r).source.length));
+
+	it("renders every rule within 1023 chars for a 200-char all-letter cwd", () => {
+		const rules = auditSeatbeltRules(allLetterPath(200), AGENT_DIR) as string[];
+		expect(longest(rules)).toBeLessThanOrEqual(SEATBELT_STRING_MAX);
+	});
+
+	it("renders every rule within 1023 chars for a 230-char all-letter cwd", () => {
+		const rules = auditSeatbeltRules(allLetterPath(SEATBELT_SAFE_PATH_CHARS), AGENT_DIR) as string[];
+		expect(longest(rules)).toBeLessThanOrEqual(SEATBELT_STRING_MAX);
+	});
+
+	it("denies exactly what the single-alternation rule denied", () => {
+		const cwd = "/Users/me/Projects/a.b+c";
+		const rules = auditSeatbeltRules(cwd, AGENT_DIR) as string[];
+		const regexEscape = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const entries = PROTECTED_CONFIG_ENTRIES.map((e) => anyCase(e).replace(/\./g, "\\."));
+		const single = new RegExp(`^${anyCase(regexEscape(cwd))}/(.*/)?\\.[pP][iI]/(${entries.join("|")})(/.*)?$`);
+		const perOp = (op: string) => rules.filter((r) => r.startsWith(`(deny ${op} `)).map(regexOf);
+		const spellings = (entry: string) => [
+			entry,
+			entry.toUpperCase(),
+			entry.toLowerCase(),
+			entry.replace(/[A-Za-z]/g, (c: string, i: number) => (i % 2 ? c.toUpperCase() : c.toLowerCase())),
+		];
+		let compared = 0;
+		for (const entry of PROTECTED_CONFIG_ENTRIES) {
+			for (const spelled of spellings(entry)) {
+				for (const dotPi of [".pi", ".PI", ".Pi"]) {
+					for (const p of [`${cwd}/${dotPi}/${spelled}`, `${cwd}/${dotPi}/${spelled}/x`, `${cwd}/a/b/${dotPi}/${spelled}`, `${cwd}/a/b/${dotPi}/${spelled}/x/y`]) {
+						for (const op of ["file-write*", "file-link"]) {
+							expect(perOp(op).some((re) => re.test(p)), `${op} ${p}`).toBe(single.test(p));
+							compared++;
+						}
+					}
+				}
+			}
+		}
+		for (const p of [`${cwd}/.pi/settings.json.bak`, `${cwd}/.pi/extensions-notes.md`, `${cwd}/docs/x.md`]) {
+			for (const op of ["file-write*", "file-link"]) expect(perOp(op).some((re) => re.test(p)), `${op} ${p}`).toBe(false);
+		}
+		expect(compared).toBeGreaterThan(100);
+	});
+
+	it("start blocks a 260-char start folder with the length, the limit and the fix", async () => {
+		installFakeNono();
+		const s = setup({ cwd: cwdOfLength(260) });
+		await withPlatform("darwin", () => s.start());
+		await expect(s.run("echo hi")).rejects.toThrow(
+			/Seatbelt rule is \d+ chars; macOS accepts at most 1023\. The start folder .* is 260 chars\. .*230 chars always fit\..*\.worktrees\/<short-name>/,
+		);
+		expect(s.lastStatus()).toBe("bash blocked: nono unavailable");
+		expect(await s.sandboxReport()).toMatch(/is 260 chars/);
+		const calls = s.fake.exec.mock.calls as Array<[string, string[]]>;
+		expect(calls.filter(([cmd, args]) => /(^|\/)nono$/.test(cmd) || args.some((a) => a.includes("--profile")))).toEqual([]);
+	});
+
+	it("a 200-char start folder goes active with the per-entry rules", async () => {
+		installFakeNono();
+		const s = setup({ cwd: cwdOfLength(200), flags: { "no-sandbox-runner": true } });
+		await withPlatform("darwin", () => s.start());
+		expect(s.text(await s.run("echo ok"))).toContain("ok");
+		expect(s.lastStatus()).toMatch(/^sandbox: nono/);
+		const rules: string[] = s.profile().unsafe_macos_seatbelt_rules;
+		for (const entry of PROTECTED_CONFIG_ENTRIES) {
+			const tail = `${anyCase(entry).replace(/\./g, "\\.")}(/.*)?$"))`;
+			expect(rules.filter((r) => r.startsWith("(deny file-write* ") && r.endsWith(tail)), entry).toHaveLength(1);
+			expect(rules.filter((r) => r.startsWith("(deny file-link ") && r.endsWith(tail)), entry).toHaveLength(1);
+		}
+	});
+
+	it("buildSessionProfile throws the limit message on darwin and not on linux", () => {
+		// A write grant names a folder that exists, so the path starts at the real temp folder; 270 chars keeps its
+		// rule over the limit whatever random characters the temp folder's name holds.
+		const grant = cwdOfLength(270);
+		const base = { workdir: { access: "readwrite" }, filesystem: { allow: [] }, unsafe_macos_seatbelt_rules: [] };
+		const input = {
+			access: "readwrite" as const,
+			platform: "darwin" as NodeJS.Platform,
+			cmuxDeny: [],
+			extraAllow: [],
+			gitRules: [],
+			leadGrants: [{ path: grant, reason: "test", access: "write" as const }],
+		};
+		expect(() => buildSessionProfile(base, input)).toThrow(/Seatbelt rule is \d+ chars; macOS accepts at most 1023\./);
+		expect(() => buildSessionProfile(base, { ...input, platform: "linux" })).not.toThrow();
+	});
 });

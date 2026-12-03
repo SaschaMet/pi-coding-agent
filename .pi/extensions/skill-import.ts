@@ -8,10 +8,12 @@ import {
     type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { expandHomePath, isShadowedProjectCopy, isWithinRoot } from "./lib/extension-helpers.ts";
+import { PERMISSIONS_FILE, parsePermissionsFile, type ParseResult } from "./lib/skill-permissions.ts";
 import {
     AUDIT_TOOLS,
     buildAuditPrompt,
     buildInPlaceAuditPrompt,
+    BYTES_DIFFER_REMEDY,
     findCollision,
     inspectSkillFile,
     inspectSkillFolder,
@@ -19,6 +21,8 @@ import {
     isError,
     libraryDirOf,
     NAME_PATTERN,
+    NAME_TAKEN_REMEDY,
+    NO_SOURCE_HINT,
     parseArgs,
     parseVerdict,
     readConfig,
@@ -154,7 +158,55 @@ function provenanceFor(root: SkillRoot, dir: string, prior: LedgerEntry | null, 
     return { source: "global", commit: null };
 }
 
-function entryFor(subject: SkillSubject, verdict: "PASS" | "REVIEW"): LedgerEntry {
+/** The permission line every approval summary shows; standalone skills never carry permissions. */
+function permissionsLine(dir: string, standalone: boolean): string {
+    if (standalone) return "Permissions: none";
+    const parsed = parsePermissionsFile(dir, os.homedir());
+    if (parsed === undefined) return "Permissions: none";
+    if (!parsed.ok) return `Permissions: invalid, not approvable: ${parsed.reason}`;
+    return `Permissions: ${parsed.permissions.outside.length} outside command(s), asked separately after this dialog`;
+}
+
+const APPROVE_PERMISSIONS = "Approve permissions";
+const SKIP_PERMISSIONS = "Skip permissions";
+
+/**
+ * The second, separate approval: the skill stays usable when this is skipped, so a
+ * human can trust a skill's text without its standing permissions. Only a click on
+ * "Approve permissions" returns the fingerprint; Skip, timeout and errors return nothing.
+ */
+async function askPermissionApproval(ctx: ExtensionContext, name: string, parsed: ParseResult | undefined): Promise<string | undefined> {
+    if (parsed === undefined || !parsed.ok) return undefined;
+    const lines = parsed.permissions.outside.map((entry) => {
+        const command = entry.exact !== undefined ? `exact:  ${entry.exact}` : `prefix: ${entry.prefix}`;
+        return entry.cwdRoots.length > 0 ? `${command}\n        only in: ${entry.cwdRoots.join(", ")}` : command;
+    });
+    const message = [
+        `Approve the outside-sandbox permissions of skill ${name}?`,
+        "",
+        `While ${name} is loaded in a lead session, these commands run OUTSIDE the nono sandbox with no dialog (audited, decision "skill"):`,
+        ...lines,
+        "",
+        "{skillDir} is the folder the skill was loaded from. A prefix also covers any arguments after it, except shell syntax.",
+        "A pinned script is as strong as that script; a pi entry is as strong as its tool list.",
+        ...(parsed.permissions.note ? [`Note from the skill: ${parsed.permissions.note}`] : []),
+    ].join("\n");
+    try {
+        const choice = await ctx.ui.select(message, [APPROVE_PERMISSIONS, SKIP_PERMISSIONS], { timeout: 120_000 });
+        return choice === APPROVE_PERMISSIONS ? parsed.sha256 : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/** The approved fingerprint survives only when the file still parses to the same fingerprint. */
+function confirmedPermissions(dir: string, approved: string | undefined): string | undefined {
+    if (approved === undefined) return undefined;
+    const now = parsePermissionsFile(dir, os.homedir());
+    return now?.ok && now.sha256 === approved ? approved : undefined;
+}
+
+function entryFor(subject: SkillSubject, verdict: "PASS" | "REVIEW", permissionsSha256?: string): LedgerEntry {
     return {
         key: subject.key,
         name: subject.name,
@@ -168,6 +220,7 @@ function entryFor(subject: SkillSubject, verdict: "PASS" | "REVIEW"): LedgerEntr
         source: subject.source,
         commit: subject.commit,
         approvedBy: "human-dialog",
+        ...(permissionsSha256 !== undefined ? { permissionsSha256 } : {}),
     };
 }
 
@@ -184,7 +237,10 @@ function auditAllSummary(run: AuditAllMode, writableCount: number, ledgerRoot: s
         "",
         ...run.rows.map((row) => {
             const flagged = row.files.filter((file) => file.flags.length > 0).length;
-            return `${row.subject.name}  ${kindLabel(row.subject)}  ${row.verdict ?? "NO VERDICT"}  ${row.subject.treeSha256}  flagged:${flagged}  ${row.subject.source}`;
+            const permissions = !row.subject.standalone && fs.existsSync(path.join(row.subject.dir, PERMISSIONS_FILE))
+                ? `  permissions not approved here; run /skill-import --reaudit ${row.subject.name}`
+                : "";
+            return `${row.subject.name}  ${kindLabel(row.subject)}  ${row.verdict ?? "NO VERDICT"}  ${row.subject.treeSha256}  flagged:${flagged}  ${row.subject.source}${permissions}`;
         }),
     ];
     const blocks = run.rows.filter((row) => row.verdict === "BLOCK").length;
@@ -203,6 +259,7 @@ function reauditSummary(subject: SkillSubject, verdict: "PASS" | "REVIEW"): stri
         `Files: ${subject.files.length} files`,
         `Flagged: ${flagged.length > 0 ? flagged.map((file) => `${file.relPath} [${file.flags.join(", ")}]`).join("; ") : "none"}`,
         `Ledger entry: ${subject.key}${subject.prior !== null ? " (replaces the current entry)" : ""}`,
+        permissionsLine(subject.dir, subject.standalone),
     ].join("\n");
 }
 
@@ -318,6 +375,9 @@ export default function skillImport(pi: ExtensionAPI): void {
             approved = false;
         }
         if (!approved) return reject(ctx, "declined");
+        const permissions = subject.standalone
+            ? undefined
+            : await askPermissionApproval(ctx, subject.name, parsePermissionsFile(subject.dir, os.homedir()));
 
         // The hash is taken again after the audit: the folder must be exactly the bytes
         // the dialog showed, or nothing is written (AC15).
@@ -334,7 +394,7 @@ export default function skillImport(pi: ExtensionAPI): void {
         pending = undefined;
         clearAuditExemption();
         try {
-            upsertLedgerEntries(current.ledgerRoot, [entryFor(subject, verdict)]);
+            upsertLedgerEntries(current.ledgerRoot, [entryFor(subject, verdict, confirmedPermissions(subject.dir, permissions))]);
         } catch (error) {
             ctx.ui.notify(`skill-import failed: ${(error as Error).message}`, "error");
             return;
@@ -360,6 +420,7 @@ export default function skillImport(pi: ExtensionAPI): void {
             approved = false;
         }
         if (!approved) return reject(ctx, "declined");
+        const permissions = await askPermissionApproval(ctx, staged.name, parsePermissionsFile(staged.stagingDir, os.homedir()));
 
         const result = installStaged({
             staged,
@@ -390,6 +451,8 @@ export default function skillImport(pi: ExtensionAPI): void {
             commit,
             approvedBy: "human-dialog",
         };
+        const approvedPermissions = confirmedPermissions(result.installedDir, permissions);
+        if (approvedPermissions !== undefined) entry.permissionsSha256 = approvedPermissions;
         try {
             upsertLedgerEntries(libraryRepo, [entry]);
         } catch (error) {
@@ -610,13 +673,17 @@ export default function skillImport(pi: ExtensionAPI): void {
         );
         const keys = new Set(distinct.map((subject) => subject.key));
         if (keys.size > 1) {
+            // A project skill plus a global copy with other bytes is a stale sync mirror, not a
+            // rival skill: the same sync remedy as byte-different library copies applies.
+            const kinds = distinct.map((subject) => subject.root.kind).sort();
+            const staleMirror = kinds.length === 2 && kinds[0] === "global-skills" && kinds[1] === "project-skills";
             return {
-                error: `ambiguous: "${name}" lives under different ledger keys (${[...keys].join(", ")}) at ${subjects.map((subject) => subject.dir).join(", ")}\n${USAGE}`,
+                error: `ambiguous: "${name}" lives under different ledger keys (${[...keys].join(", ")}) at ${subjects.map((subject) => subject.dir).join(", ")}\n${staleMirror ? `${BYTES_DIFFER_REMEDY}\n` : ""}${USAGE}`,
             };
         }
         if (new Set(subjects.map((subject) => subject.treeSha256)).size > 1) {
             return {
-                error: `ambiguous: the copies of "${name}" differ in bytes at ${subjects.map((subject) => subject.dir).join(", ")}\n${USAGE}`,
+                error: `ambiguous: the copies of "${name}" differ in bytes at ${subjects.map((subject) => subject.dir).join(", ")}\n${BYTES_DIFFER_REMEDY}\n${USAGE}`,
             };
         }
         // Byte-identical copies (a synced mirror) are one skill: one key, one hash decides.
@@ -808,7 +875,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                     "https://example.com/owner/repo.git or local",
                 );
                 const typed = answer === undefined ? "" : sanitizeSource(answer);
-                if (typed === "") return refuse(ctx, "cancelled: no source given");
+                if (typed === "") return refuse(ctx, `cancelled: no source given\n${NO_SOURCE_HINT}`);
                 isLocal = typed === "local";
                 source = typed;
             }
@@ -821,7 +888,7 @@ export default function skillImport(pi: ExtensionAPI): void {
             const collision = findCollision(libraryRepo, staged.name);
             if (collision) {
                 removeStaging(staged.stagingDir);
-                return refuse(ctx, `name taken: ${collision}`);
+                return refuse(ctx, `name taken: ${collision}\n${NAME_TAKEN_REMEDY}`);
             }
 
             const flagged = staged.files.filter((file) => file.flags.length > 0);
@@ -869,6 +936,7 @@ function summary(mode: { kind: "install"; staged: StagedSkill; target: Target; s
         `Files: ${staged.files.length} files`,
         `Flagged: ${flagged.length > 0 ? flagged.map((file) => `${file.relPath} [${file.flags.join(", ")}]`).join("; ") : "none"}`,
         `Installs to: ${path.join(libraryDirOf(libraryRepo, target), staged.name)}`,
+        permissionsLine(staged.stagingDir, false),
     ].join("\n");
 }
 

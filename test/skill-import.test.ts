@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import skillImportExtension from "../.pi/extensions/skill-import.ts";
 import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
 import {
+	buildAuditPrompt,
+	buildInPlaceAuditPrompt,
 	parseArgs,
 	parseVerdict,
 	readConfig,
@@ -20,6 +22,7 @@ import {
 	loadGateState,
 	verifySkill,
 } from "../.pi/extensions/lib/skill-audit-gate.ts";
+import { parsePermissionsFile } from "../.pi/extensions/lib/skill-permissions.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
 const SKILL_MD = "---\nname: demo-skill\ndescription: demo\n---\n# Demo\n";
@@ -32,6 +35,13 @@ let lib: string;
 let agentDir: string;
 let cwd: string;
 let previousEnv: { agent?: string; tmp?: string };
+
+/** The tree hash an audit prompt carries, with its eight groups joined back together. */
+function promptHash(prompt: string): string {
+	const grouped = /Tree hash \(sha256, grouped\): ((?:[0-9a-f]{8} ){7}[0-9a-f]{8})$/m.exec(prompt);
+	if (!grouped) throw new Error(`no grouped tree hash in prompt:\n${prompt}`);
+	return grouped[1].replaceAll(" ", "");
+}
 
 function write(file: string, content: string | Buffer, mode?: number) {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -64,6 +74,7 @@ type Overrides = {
 	idle?: boolean;
 	confirm?: (title: string, message: string) => Promise<boolean>;
 	input?: (title: string) => Promise<string | undefined>;
+	select?: (title: string, options: string[]) => Promise<string | undefined>;
 };
 
 function setup(overrides: Overrides = {}) {
@@ -82,6 +93,7 @@ function setup(overrides: Overrides = {}) {
 	const notifications: string[] = [];
 	const confirm = vi.fn(overrides.confirm ?? (async () => true));
 	const input = vi.fn(overrides.input ?? (async () => undefined));
+	const select = vi.fn(overrides.select ?? (async () => undefined));
 	const sessionManager: object = {};
 	const ctx = {
 		cwd,
@@ -95,9 +107,10 @@ function setup(overrides: Overrides = {}) {
 			},
 			confirm,
 			input,
+			select,
 		},
 	};
-	return { pi, ctx, notifications, confirm, input, setActiveTools, order, started: false };
+	return { pi, ctx, notifications, confirm, input, select, setActiveTools, order, started: false };
 }
 
 async function run(env: ReturnType<typeof setup>, args: string) {
@@ -213,7 +226,10 @@ describe("skill-import: staging and audit start", () => {
 		const staged = path.join(os.tmpdir(), "pi-skill-import", stagingFolders()[0]);
 		expect(prompt).toContain(staged);
 		expect(prompt).toContain("demo-skill");
-		expect(prompt).toMatch(/[0-9a-f]{64}/);
+		// Grouped, so a secret-scanning prompt hook's 64-hex rule cannot match it.
+		expect(prompt).toMatch(/Tree hash \(sha256, grouped\): (?:[0-9a-f]{8} ){7}[0-9a-f]{8}$/m);
+		expect(prompt).not.toMatch(/[0-9a-f]{64}/);
+		expect(promptHash(prompt)).toBe(hashOf(staged));
 		expect(prompt).toContain("skill-audit");
 		expect(prompt).toContain("Verdict: PASS");
 		expect(prompt).toContain("Verdict: REVIEW");
@@ -290,7 +306,10 @@ describe("skill-import: staging and audit start", () => {
 		fs.mkdirSync(path.join(lib, ".pi", dir, "demo-skill"));
 		const env = setup();
 		await run(env, demo);
-		expect(env.notifications.join("\n")).toContain("name taken");
+		const text = env.notifications.join("\n");
+		expect(text).toContain("name taken");
+		// The refusal names the update path instead of leaving the human to guess.
+		expect(text).toContain("land the new bytes in its folder, then run /skill-import --reaudit <name>");
 		expect(stagingFolders()).toEqual([]);
 		expect(env.pi.sentUserMessages).toHaveLength(0);
 	});
@@ -592,7 +611,7 @@ describe("skill-import: verdict and install", () => {
 	it.each(["PASS", "REVIEW"])("asks once on %s with the full summary", async (verdict) => {
 		const env = await startAudit({ confirm: async () => false });
 		const staged = path.join(os.tmpdir(), "pi-skill-import", stagingFolders()[0]);
-		const hash = /([0-9a-f]{64})/.exec(env.pi.sentUserMessages[0])![1];
+		const hash = promptHash(env.pi.sentUserMessages[0]);
 		await settle(env, `Report\nVerdict: ${verdict}`);
 
 		expect(env.confirm).toHaveBeenCalledTimes(1);
@@ -619,7 +638,7 @@ describe("skill-import: verdict and install", () => {
 		const stagedBytes = new Map(
 			["SKILL.md", "references/a.md", "scripts/run.sh"].map((rel) => [rel, fs.readFileSync(path.join(staged, rel))]),
 		);
-		const hash = /([0-9a-f]{64})/.exec(env.pi.sentUserMessages[0])![1];
+		const hash = promptHash(env.pi.sentUserMessages[0]);
 		await settle(env, "Verdict: PASS");
 
 		const dest = path.join(lib, ".pi", "skill-library", "demo-skill");
@@ -658,7 +677,7 @@ describe("skill-import: verdict and install", () => {
 		const staged = path.join(os.tmpdir(), "pi-skill-import", stagingFolders()[0]);
 		expect(fs.readdirSync(staged).includes(".DS_Store")).toBe(false);
 		expect(fs.readdirSync(path.join(staged, "references")).includes(".DS_Store")).toBe(false);
-		const hash = /([0-9a-f]{64})/.exec(env.pi.sentUserMessages[0])![1];
+		const hash = promptHash(env.pi.sentUserMessages[0]);
 		expect(hashOf(demo)).toBe(hash);
 		await settle(env, "Verdict: PASS");
 		const dest = path.join(lib, ".pi", "skill-library", "demo-skill");
@@ -716,6 +735,7 @@ describe("skill-import: verdict and install", () => {
 		});
 		await settle(env, "Verdict: PASS");
 		expect(env.notifications.at(-1)).toContain("name taken");
+		expect(env.notifications.at(-1)).toContain("then run /skill-import --reaudit <name>");
 		expect(fs.readdirSync(path.join(lib, ".pi", "skill-library"))).toEqual([]);
 	});
 
@@ -762,6 +782,8 @@ describe("skill-import: verdict and install", () => {
 });
 
 describe("skill-import: reaudit", () => {
+	const SYNC_REMEDY = "Make the copies byte-identical first: run npm run pi:sync-global in the library repo, then retry.";
+
 	function makeSkillFolder(dir: string, name: string, options: { script?: boolean } = {}): { staleHash: string; currentHash: string } {
 		write(path.join(dir, "SKILL.md"), skillMdFor(name));
 		if (options.script) write(path.join(dir, "scripts", "run.sh"), "echo hi\n", 0o644);
@@ -830,7 +852,24 @@ describe("skill-import: reaudit", () => {
 		await run(env, "--reaudit demo-skill");
 
 		expect(env.pi.sentUserMessages).toHaveLength(0);
-		expect(env.notifications.join("\n")).toContain("ambiguous");
+		const text = env.notifications.join("\n");
+		// The differing mirror keeps its own key; the refusal still names the sync remedy.
+		expect(text).toContain("ambiguous: \"demo-skill\" lives under different ledger keys");
+		expect(text).toContain(SYNC_REMEDY);
+	});
+
+	it("reaudit refuses byte-different library copies and names the sync remedy", async () => {
+		useCwdAsLibraryRepo();
+		const dir = path.join(cwd, ".pi", "skill-library", "demo-skill");
+		makeSkillFolder(dir, "demo-skill");
+		write(path.join(agentDir, "skill-library", "demo-skill", "SKILL.md"), `${skillMdFor("demo-skill")}\nA different edit.\n`);
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		const text = env.notifications.join("\n");
+		expect(text).toContain("ambiguous: the copies of \"demo-skill\" differ in bytes");
+		expect(text).toContain(SYNC_REMEDY);
 	});
 
 	it("reaudit replaces entry after dialog", async () => {
@@ -843,7 +882,8 @@ describe("skill-import: reaudit", () => {
 		// One read-only audit turn on the installed folder, in place.
 		expect(env.pi.sentUserMessages).toHaveLength(1);
 		expect(env.pi.sentUserMessages[0]).toContain(dir);
-		expect(env.pi.sentUserMessages[0]).toContain(currentHash);
+		expect(promptHash(env.pi.sentUserMessages[0])).toBe(currentHash);
+		expect(env.pi.sentUserMessages[0]).not.toMatch(/[0-9a-f]{64}/);
 		expect((env.pi as any).activeTools).toEqual(["read", "grep", "find", "ls"]);
 		expect(auditTurnActive(env.ctx.sessionManager)).toBe(true);
 		await settle(env, "Report\nVerdict: PASS");
@@ -947,6 +987,8 @@ describe("skill-import: reaudit", () => {
 		expect(text).toContain("ambiguous");
 		expect(text).toContain(skills);
 		expect(text).toContain(library);
+		// Two project roots are rival skills, not a stale mirror: a sync would not help.
+		expect(text).not.toContain(SYNC_REMEDY);
 		expect(env.pi.sentUserMessages).toHaveLength(0);
 	});
 
@@ -1472,6 +1514,9 @@ describe("skill-import: provenance and target", () => {
 			expect(stagingFolders()).toEqual([]);
 			expect(env.pi.sentUserMessages).toHaveLength(0);
 			expect(env.setActiveTools).not.toHaveBeenCalled();
+			const text = env.notifications.join("\n");
+			expect(text).toContain("cancelled: no source given");
+			expect(text).toContain("expects a URL (https://...) or the word local");
 		},
 	);
 
@@ -1524,5 +1569,108 @@ describe("readConfig refuses a linked config (N7)", () => {
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("skill-import: audit prompts survive secret-scanning hooks", () => {
+	const hash = "0123456789abcdef".repeat(4);
+
+	it.each([
+		["buildAuditPrompt", buildAuditPrompt("/tmp/stage", "demo-skill", hash)],
+		["buildInPlaceAuditPrompt", buildInPlaceAuditPrompt("/tmp/skill", "demo-skill", hash)],
+	])("%s prints the tree hash in eight groups and no 64-hex run", (_name, prompt) => {
+		expect(prompt).toContain(
+			"Tree hash (sha256, grouped): 01234567 89abcdef 01234567 89abcdef 01234567 89abcdef 01234567 89abcdef",
+		);
+		expect(prompt).not.toMatch(/[0-9a-f]{64}/i);
+		expect(promptHash(prompt)).toBe(hash);
+	});
+});
+
+describe("skill-import: skill permissions", () => {
+	const PERMS = { version: 1, outside: [{ exact: "jq --version" }] };
+
+	function permsFolder(dir: string, perms: unknown): void {
+		write(path.join(dir, "SKILL.md"), skillMdFor("demo-skill"));
+		write(path.join(dir, "pi-permissions.json"), typeof perms === "string" ? perms : JSON.stringify(perms));
+	}
+
+	async function reaudit(select: Overrides["select"]) {
+		useCwdAsLibraryRepo();
+		const dir = path.join(cwd, ".pi", "skills", "demo-skill");
+		permsFolder(dir, PERMS);
+		const env = setup({ select });
+		await run(env, "--reaudit demo-skill");
+		await settle(env, "Verdict: PASS");
+		return { env, dir, entries: readLedgerEntries() };
+	}
+
+	it("writes the fingerprint only after Approve permissions, in a second dialog", async () => {
+		const { env, dir, entries } = await reaudit(async () => "Approve permissions");
+		expect(env.confirm.mock.calls[0][1]).toContain("Permissions: 1 outside command(s)");
+		expect(env.select).toHaveBeenCalledTimes(1);
+		const [message, options] = env.select.mock.calls[0];
+		expect(message).toContain("exact:  jq --version");
+		expect(options).toEqual(["Approve permissions", "Skip permissions"]);
+		const parsed = parsePermissionsFile(dir, os.homedir());
+		expect(parsed?.ok).toBe(true);
+		expect(entries[0].permissionsSha256).toBe(parsed?.ok ? parsed.sha256 : "missing");
+		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), dir).ok).toBe(true);
+	});
+
+	it.each([
+		["Skip permissions", async () => "Skip permissions"],
+		["a timeout", async () => undefined],
+		["a dialog error", async () => {
+			throw new Error("ui gone");
+		}],
+	])("writes the skill entry without permissions on %s", async (_name, select) => {
+		const { entries } = await reaudit(select as Overrides["select"]);
+		expect(entries).toHaveLength(1);
+		expect(entries[0].permissionsSha256).toBeUndefined();
+	});
+
+	it("shows an invalid file as not approvable and never asks", async () => {
+		useCwdAsLibraryRepo();
+		const dir = path.join(cwd, ".pi", "skills", "demo-skill");
+		permsFolder(dir, { version: 1, outside: [{ prefix: "sudo ls" }] });
+		const env = setup({ select: async () => "Approve permissions" });
+		await run(env, "--reaudit demo-skill");
+		await settle(env, "Verdict: PASS");
+		expect(env.confirm.mock.calls[0][1]).toContain("Permissions: invalid, not approvable:");
+		expect(env.select).not.toHaveBeenCalled();
+		const entries = readLedgerEntries();
+		expect(entries).toHaveLength(1);
+		expect(entries[0].permissionsSha256).toBeUndefined();
+	});
+
+	it("install asks for permissions after the skill and stores the fingerprint", async () => {
+		makeDemo();
+		write(path.join(demo, "pi-permissions.json"), JSON.stringify(PERMS));
+		const env = setup({ select: async () => "Approve permissions" });
+		await run(env, demo);
+		await settle(env, "Verdict: PASS");
+		expect(env.confirm.mock.calls[0][1]).toContain("Permissions: 1 outside command(s)");
+		const dest = path.join(lib, ".pi", "skill-library", "demo-skill");
+		const parsed = parsePermissionsFile(dest, os.homedir());
+		const ledger = JSON.parse(fs.readFileSync(path.join(lib, ".pi", "skill-audit", "ledger.json"), "utf8"));
+		expect(ledger.entries[0].permissionsSha256).toBe(parsed?.ok ? parsed.sha256 : "missing");
+	});
+
+	it("--audit-all never approves permissions and marks the row", async () => {
+		useCwdAsLibraryRepo();
+		const dir = path.join(cwd, ".pi", "skills", "demo-skill");
+		permsFolder(dir, PERMS);
+		const env = setup({ confirm: async () => true, select: async () => "Approve permissions" });
+		await run(env, "--audit-all");
+		const prompt = env.pi.sentUserMessages.at(-1);
+		await emit(env, "before_agent_start", { messageType: "user", prompt });
+		await emit(env, "message_end", assistant("Verdict: PASS"));
+		await emit(env, "agent_settled", { aborted: false });
+		expect(env.confirm.mock.calls[0][1]).toContain("permissions not approved here; run /skill-import --reaudit demo-skill");
+		expect(env.select).not.toHaveBeenCalled();
+		const entries = readLedgerEntries();
+		expect(entries).toHaveLength(1);
+		expect(entries[0].permissionsSha256).toBeUndefined();
 	});
 });

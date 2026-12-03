@@ -26,6 +26,7 @@ import {
 	verifySkillByName,
 	isAgentDefinitionFile,
 	verifyLoadedSkillFile,
+	verifiedSkillEntry,
 	writeLedgerAtomic,
 	type GateState,
 	type LedgerEntry,
@@ -1304,6 +1305,17 @@ describe("skill-audit-gate tool vetoes (step 4)", () => {
 		expect(configRead).toBeUndefined();
 	});
 
+	it("run_outside_sandbox: a command touching the skill-audit ledger is vetoed", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const command = `echo x > ${projectLedgerPath(repo)}`;
+		const blocked = await toolCall(pi, "run_outside_sandbox", { command }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("skill-audit-gate");
+		// Only shell tools reach the token scan: under a file tool the command is inert data.
+		expect(await toolCall(pi, "read", { command }, ctx)).toBeUndefined();
+	});
+
 	it("ledger is a directory: fail closed (AC2)", async () => {
 		fs.rmSync(projectLedgerPath(repo));
 		fs.mkdirSync(projectLedgerPath(repo));
@@ -1937,7 +1949,6 @@ export function loadCustomAgents(cwd) {
 			"cat .pi/skill-audit/ledger.json; touch x",
 			"git add .pi/skill-audit/ledger.json && echo done",
 			"git diff -- .pi/skill-audit > out.txt",
-			"cat .pi/skill-audit/ledger.json | grep key",
 			"echo $(cat .pi/skill-audit/ledger.json)",
 		]) {
 			const blocked = await toolCall(pi, "bash", { command }, ctx);
@@ -1956,6 +1967,207 @@ export function loadCustomAgents(cwd) {
 		// The allowlist is about the ledger: an unaudited skill folder still blocks.
 		const skillBlock = await toolCall(pi, "bash", { command: "git add .pi/skills/unaudited" }, ctx);
 		expect(skillBlock?.block).toBe(true);
+	});
+
+	it("heredoc bodies are checked as code and named in the reason", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const command = "python3 - <<'EOF'\nprint('x')\n# `.pi/skills/../../outside` and .pi/skill-audit/ledger.json\nEOF";
+		const blocked = await toolCall(pi, "bash", { command }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("heredoc body");
+		expect(blocked?.reason).toContain("python3");
+		expect(blocked?.reason).toContain(".pi/skills/../../outside");
+		expect(blocked?.reason).not.toContain("`");
+		// An unterminated heredoc is still checked.
+		const open = await toolCall(pi, "bash", { command: "cat <<EOF\n.pi/skill-audit/ledger.json" }, ctx);
+		expect(open?.block).toBe(true);
+		expect(open?.reason).toContain("heredoc body");
+	});
+
+	it("heredoc consumer after a pipe", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+		const command = "ls | python3 - <<'EOF'\n# .git/config\nEOF";
+		const blocked = await toolCall(pi, "bash", { command }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("heredoc body");
+		expect(blocked?.reason).toContain("read by 'python3'");
+	});
+
+	it("a refused flag alone never blocks a command that names no protected path", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const command of [
+			"tail -f app.log",
+			"git diff --output=notes.txt",
+			"sort -o out.txt",
+			"file -C magic",
+			"git log --show-signature",
+			"git hash-object -w notes.txt",
+			"grep -o lock notes.txt",
+		]) {
+			expect(await toolCall(pi, "bash", { command }, ctx), command).toBeUndefined();
+		}
+	});
+
+	describe("read-only diagnostics on protected paths", () => {
+		const ALLOWED = [
+			"git diff .pi/skill-audit/ledger.json | head -40",
+			'f=.pi/skill-audit/ledger.json; git hash-object "$f"',
+			"f=.pi/skill-audit/ledger.json; git hash-object $f",
+			"f=.pi/skill-audit/ledger.json; g=.git/HEAD; cat $f | wc -l",
+			"ls -la .git/index.lock",
+			"ls .git | grep lock",
+			'ls .git | grep -E "lock|index"',
+			"stat .git/index.lock 2>/dev/null",
+			"ls .git 2>&1 | head",
+			"git rev-parse HEAD:.pi/skill-audit/ledger.json",
+			"git cat-file -p HEAD:.pi/skill-audit/ledger.json | wc -l",
+			"git ls-files .pi/skill-audit | sort",
+			"git log --oneline -5 -- .pi/skill-audit | tail -3",
+			'cat .pi/skill-audit/ledger.json | grep -E "key|name" | cut -d, -f1',
+			"wc -l .pi/skill-audit/ledger.json",
+			"file .git/HEAD",
+			"head -n 5 .git/HEAD",
+			"cat .pi/skill-audit/ledger.json | grep key",
+			"ls .git | sort -u",
+			"ls .git | sort -k2,2 -t: -rn",
+			"ls .git | sort -S1G",
+			"ls .git | sort --key=2 --reverse",
+			"file -b .git/HEAD",
+			"file -L list.txt .git/HEAD",
+			"ls .git | grep -o lock",
+			"ls -o .git/HEAD",
+			"git diff --out''put=notes.txt",
+			"x=notes; git diff --output=$x.txt; echo",
+		];
+		const BLOCKED = [
+			"ls .git > out.txt",
+			"ls .git >> out.txt",
+			"cat .pi/skill-audit/ledger.json | tee .pi/skill-audit/ledger.json",
+			"cat .pi/skill-audit/ledger.json | sed -i s/a/b/ .pi/skill-audit/ledger.json",
+			"ls .git | sort -o .git/config",
+			"ls .git | sort -ro .git/config",
+			"ls .git | sort --output=.git/config",
+			"git hash-object -w .pi/skill-audit/ledger.json",
+			"git hash-object -tw .pi/skill-audit/ledger.json",
+			"git hash-object --write .pi/skill-audit/ledger.json | head",
+			"git diff --output=.pi/skill-audit/ledger.json",
+			"git log -o .pi/skill-audit/ledger.json",
+			"git diff --ext-diff .pi/skill-audit | head",
+			"git add .pi/skill-audit/ledger.json | head",
+			"git checkout -- .pi/skill-audit/ledger.json | head",
+			"git restore .pi/skill-audit/ledger.json",
+			"git stash push -- .pi/skill-audit | head",
+			"git reset --hard -- .git | head",
+			"git commit -a -- .pi/skill-audit | head",
+			"git worktree add .git/worktrees/x | head",
+			"git -C .git status | head",
+			"git -c core.pager=x log -- .git | head",
+			"cp x .git/config",
+			"mv .git/config x",
+			"rm .git/index.lock",
+			"ln -s x .git/y",
+			"chmod 600 .git/config",
+			"touch .git/x",
+			`python3 -c "open('.pi/skill-audit/ledger.json','w')"`,
+			`node -e "require('fs').writeFileSync('.pi/skill-audit/ledger.json','')"`,
+			"ls .git; rm x",
+			"ls .git && touch x",
+			"ls .git || true",
+			"ls .git |& tee x",
+			"ls .git &",
+			"ls $(echo .git)",
+			"ls `echo .git`",
+			"ls .git | xargs rm",
+			"ls .git | bash",
+			"ls .git | python3 -",
+			"ls .git | awk 1",
+			"find .git -delete",
+			"cat .pi/skill-audit/ledger.json < x",
+			"cat .git/HEAD <<EOF",
+			"cat .git/HEAD\nrm x",
+			"tail -f .git/HEAD",
+			"file -C .git/HEAD",
+			"ls .git | head | head | head | head | head",
+			"ls .git 2>&1x",
+			"ls .git 2>out.txt",
+			"ls .git 3>&1",
+			'f=.pi/skill-audit/ledger.json; rm "$f"',
+			'f=.pi/skill-audit/ledger.json; echo x > "$f"',
+			'g=$(pwd); ls "$g" .git',
+			"f=a b; ls $f .git",
+			'ls "$undefined" .git',
+			"f=-o; ls .git | sort $f .git/config",
+			"f=x; g=x; h=x; i=x; j=x; ls .git",
+			"ls '.git",
+			'ls ".git | rm x',
+			// Quote shapes must not hide an operator.
+			"ls '.git' ; rm x",
+			'ls ".git"; rm x',
+			"ls .git\\; rm x",
+			// The skill rule is unchanged: an unaudited skill root still blocks.
+			"ls .pi/skills",
+			// Prefix spellings and glued values of flags that write a file or run a program.
+			"ls .git | sort --o=.git/config",
+			"ls .git | sort --outpu=.git/config",
+			"ls .git | sort -o.git/config",
+			"ls .git | sort -T.git",
+			"ls .git | sort --temp=.git",
+			"ls .git | sort --comp=cat",
+			"ls .git | sort -C cat",
+			"file --comp -m .git/HEAD .git/HEAD",
+			"file -Cm .git/HEAD .git/HEAD",
+			"git log --show-signature -- .git",
+			"git log --format=%G? -- .git",
+			"tail --fo .git/HEAD",
+			"git diff --outpu=.git/HEAD",
+			"git diff --ext .git/HEAD",
+			"git diff --textc .git/HEAD",
+			// Single git commands: a refused flag disarms the read-only allowance; the path veto decides.
+			"git diff --output=.git/HEAD",
+			"git diff --ext-diff .pi/skill-audit/ledger.json",
+			"git show --textconv HEAD:.pi/skill-audit/ledger.json",
+			// A value glued to a flag, at expansion or quoted, is path-checked as a value too.
+			"f=--output=.git/HEAD; git diff $f",
+			'f="--output=.git/HEAD"; git diff "$f"',
+			"git diff --output=\".git/HEAD\"",
+			// Unscannable shells hide a protected path glued to a flag: every flag token's value is path-checked.
+			"git diff --output=.git/HEAD; echo done",
+			"git diff --output=.git/HEAD && echo done",
+			"git diff --output=.git/HEAD > /dev/null",
+			"git diff --outpu=.git/HEAD; echo done",
+			// Quotes inside a token must not hide a flag; a path split across a variable must not hide the path.
+			"git diff --out''put=.pi/skill-audit/ledger.json",
+			'git diff --out""put=.git/HEAD',
+			"git diff -''-output=.git/HEAD",
+			"git diff --ext''-diff .pi/skill-audit/ledger.json",
+			"git show --text''conv HEAD:.pi/skill-audit/ledger.json",
+			"git hash-object -''w .pi/skill-audit/ledger.json",
+			"git log --format=%''G? -- .git",
+			"git diff --out''put=.git/HEAD | head",
+			"x=.pi; git diff --output=$x/skill-audit/ledger.json; echo",
+			"x=.pi/skill-audit; cat $x/ledger.json; echo done",
+		];
+
+		beforeEach(() => {
+			fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+		});
+
+		it.each(ALLOWED)("allows %s", async (command) => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			expect(await toolCall(pi, "bash", { command }, ctx)).toBeUndefined();
+		});
+
+		it.each(BLOCKED)("blocks %s", async (command) => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block).toBe(true);
+		});
 	});
 
 	it("N6: git read commands may not write the ledger through --output or -o", async () => {
@@ -1982,6 +2194,10 @@ export function loadCustomAgents(cwd) {
 });
 
 describe("bash tokenization", () => {
+	it("tokenizeCommand strips backticks", () => {
+		expect(tokenizeCommand("echo `x`")).toEqual(["echo", "x"]);
+	});
+
 	it("splits on whitespace and strips quote pairs", () => {
 		expect(tokenizeCommand('bash -c "cat .pi/skills/b/SKILL.md"')).toEqual([
 			"bash",
@@ -2166,5 +2382,42 @@ describe("skill-audit-gate static checks", () => {
 			const source = fs.readFileSync(file, "utf8");
 			expect(/SKIP|BYPASS|DISABLE/.test(source), file).toBe(false);
 		}
+	});
+});
+
+describe("skill-audit-gate: permissionsSha256 and verifiedSkillEntry", () => {
+	const SHA = "a".repeat(64);
+
+	it("the committed ledger, written before permissionsSha256 existed, still loads", () => {
+		const committed = loadLedger(projectLedgerPath(process.cwd()));
+		expect("error" in committed ? committed.error : "").toBe("");
+		expect("entries" in committed && committed.entries.size).toBeGreaterThan(0);
+	});
+
+	it("entries without the field stay valid; a valid field loads", () => {
+		const plain = makeSkill(path.join(repo, ".pi", "skills", "plain"), "plain");
+		const perms = makeSkill(path.join(repo, ".pi", "skills", "perms"), "perms");
+		writeProjectLedger([entryFor("project-skills", "plain", plain), entryFor("project-skills", "perms", perms, { permissionsSha256: SHA })]);
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("entries" in state && state.entries.size).toBe(2);
+		expect(verifySkill(freshState(), plain).ok).toBe(true);
+	});
+
+	it.each([["not hex", "z".repeat(64)], ["too short", "abc"], ["a number", 7]])("a permissionsSha256 that is %s fails the whole ledger closed", (_name, value) => {
+		const dir = makeSkill(path.join(repo, ".pi", "skills", "bad"), "bad");
+		writeProjectLedger([entryFor("project-skills", "bad", dir, { permissionsSha256: value as string })]);
+		expect("error" in loadLedger(projectLedgerPath(repo))).toBe(true);
+	});
+
+	it("returns the matching entry for a verified SKILL.md and refuses everything else", () => {
+		const dir = makeSkill(path.join(repo, ".pi", "skills", "perms"), "perms");
+		writeProjectLedger([entryFor("project-skills", "perms", dir, { permissionsSha256: SHA })]);
+		const ok = verifiedSkillEntry(freshState(), path.join(dir, "SKILL.md"));
+		expect(ok).toMatchObject({ ok: true, name: "perms", entry: { permissionsSha256: SHA } });
+		expect(verifiedSkillEntry(freshState(), path.join(dir, "references", "a.md")).ok).toBe(false);
+		write(path.join(dir, "references", "a.md"), "changed\n");
+		const changed = verifiedSkillEntry(freshState(), path.join(dir, "SKILL.md"));
+		expect(changed.ok).toBe(false);
+		expect(changed.ok ? "" : changed.reason).toContain("hash mismatch");
 	});
 });

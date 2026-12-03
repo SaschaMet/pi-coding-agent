@@ -67,6 +67,32 @@ describe("sandboxed-bash skill", () => {
         expect(text).toContain("Only SSH remotes go through `ssh-guard`");
         expect(text).toContain("do not rewrite the remote");
         expect(text.toLowerCase()).not.toContain("insteadof");
+        // A push GitHub refuses names the account the ssh config picked; the remedy routes
+        // through a per-account alias and the ssh-agent, never a wider profile.
+        expect(text).toContain("the ssh config picked a key of another GitHub account");
+        expect(text).toContain("Host <alias>");
+        expect(text).toContain("git@<alias>:<owner>/<repo>.git");
+        expect(text).toContain("the agent signs");
+        expect(text).toContain("ssh-add --apple-use-keychain <key>");
+    });
+
+    // Known sandbox noise: the skill names each line up front, so an agent does not chase it (2026-12-02 retro).
+    it("documents the 2026-12-02 sandbox papercuts: push -u noise, gh body-file, hook skip, cmux cache", () => {
+        const { text } = readSkill();
+        expect(text).toContain("could not write config file .git/config");
+        expect(text).toContain("the push itself succeeded");
+        expect(text).toContain("--body-file - <<'EOF'");
+        expect(text).toContain("GRAPHIFY_SKIP_HOOK=1");
+        expect(text).toContain("~/Library/Caches/cmux");
+    });
+
+    // The reference's Write row and hook-dispatcher paragraph carry the same two profile facts as the skill.
+    it("pins the cmux cache grant and the hook skip in the gates-and-guards reference", () => {
+        const guards = fs.readFileSync(path.join(process.cwd(), "docs", "reference", "gates-and-guards.md"), "utf-8");
+        const writeRow = guards.split("\n").find((line) => line.startsWith("| Write |"));
+        const dispatcher = guards.split("\n").find((line) => line.startsWith("The git dispatcher hands each hook"));
+        expect(writeRow).toContain("~/Library/Caches/cmux");
+        expect(dispatcher).toContain("GRAPHIFY_SKIP_HOOK=1");
     });
 
     it("names the temp folders and the one shared read rule", () => {
@@ -157,6 +183,85 @@ describe("sandboxed-bash skill", () => {
             expect(extensions).toMatch(/no owner prompt/);
             expect(extensions).toContain("60 minutes");
         });
+
+        it("reference documents run_outside_sandbox: schema, fail-closed rules, audit, store veto, narrow prefixes", () => {
+            const guards = read("docs", "reference", "gates-and-guards.md");
+            expect(guards).toContain("run-outside-sandbox.ts");
+            expect(guards).toContain("PI_DELEGATIONS_DIR");
+            expect(guards).toContain("PI_RUN_OUTSIDE_AUDIT");
+            expect(guards).toContain("commandPrefixes");
+            expect(guards).toContain("exactCommands");
+            expect(guards).toContain("cwdRoots");
+            expect(guards).toContain("editPaths");
+            expect(guards).toContain('"subagents": true');
+            expect(guards).toContain("chmod 600");
+            expect(guards).toContain("Allow once");
+            expect(guards).toContain("NEEDS_HUMAN");
+            expect(guards).toContain("run-outside-sandbox.jsonl");
+            expect(guards).toContain("human-owned");
+            expect(guards).toContain("Keep prefixes narrow");
+            expect(guards).toContain("process group");
+            expect(guards).toContain("deny_vars");
+            expect(read("AGENTS.md")).toContain("run_outside_sandbox");
+            const extensions = read(".pi", "extensions", "AGENTS.md");
+            expect(extensions).toContain("run-outside-sandbox.ts");
+            expect(extensions).toContain("protectedConfigEntryForSession");
+        });
+    });
+
+    it("says the cmux socket is denied to bash and routes cmux work to the tool", () => {
+        const { text } = readSkill();
+        expect(text).toContain("the cmux control socket is denied to bash");
+        expect(text).toMatch(/`cmux` CLI from bash fails with a connection error/);
+        expect(text).toContain("`cmux_orchestrate` tool");
+        expect(text).toMatch(/a worker may only `signal` and `ping`/);
+    });
+
+    // AC13: the orchestration skills drive cmux through the tool; no bash recipe calls the CLI and no template makes a worker run it.
+    it("keeps the cmux CLI out of fenced bash blocks of handsoff, hill-climb and their references, and out of worker templates", () => {
+        const skills = path.join(process.cwd(), ".pi", "skills");
+        const files = [
+            ["handsoff", "SKILL.md"],
+            ["handsoff", "references", "lead-playbook.md"],
+            ["handsoff", "references", "templates.md"],
+            ["handsoff", "references", "eval-scenarios.md"],
+            ["hill-climb", "SKILL.md"],
+            ["hill-climb", "references", "verifier-recipes.md"],
+        ];
+        for (const parts of files) {
+            const body = fs.readFileSync(path.join(skills, ...parts), "utf-8");
+            for (const m of body.matchAll(/^```(?:bash|sh|zsh)\n([\s\S]*?)^```/gm)) expect(m[1], parts.join("/")).not.toMatch(/\bcmux\s/);
+            expect(body, parts.join("/")).not.toMatch(/cmux (wait-for|send|new-split|read-screen|close-surface|ping)/);
+            expect(body, parts.join("/")).not.toContain("wait-or-prompt");
+        }
+    });
+
+    it("boots handsoff leads with lead: true so they keep the spawn verbs, and workers only signal", () => {
+        const skills = path.join(process.cwd(), ".pi", "skills");
+        const handsoff = fs.readFileSync(path.join(skills, "handsoff", "SKILL.md"), "utf-8");
+        expect(handsoff).toContain("lead: true");
+        expect(handsoff).toContain("CMUX_PI_LEAD=1");
+        const playbook = fs.readFileSync(path.join(skills, "handsoff", "references", "lead-playbook.md"), "utf-8");
+        expect(playbook).toContain('verb: "signal"');
+        const hillClimb = fs.readFileSync(path.join(skills, "hill-climb", "SKILL.md"), "utf-8");
+        expect(hillClimb).toContain('`verb: "signal"`');
+        const subagent = fs.readFileSync(path.join(process.cwd(), ".pi", "SUBAGENT.md"), "utf-8");
+        expect(subagent).toContain("refuses every verb except `signal` and `ping`");
+    });
+
+    it("documents the cmux_orchestrate tool and the socket deny where the code is described", () => {
+        const read = (...parts: string[]) => fs.readFileSync(path.join(process.cwd(), ...parts), "utf-8");
+        const guards = read("docs", "reference", "gates-and-guards.md");
+        expect(guards).toContain("### cmux_orchestrate tool");
+        expect(guards).toContain("cmuxSocketDeny");
+        expect(guards).toContain("CMUX_PI_LEAD=1");
+        expect(guards).toMatch(/Unix sockets \| `\$TMPDIR\/tsx-<uid>\/`[^\n]*cmux control socket \(denied/);
+        expect(guards).not.toContain("The cmux socket is allowed");
+        expect(read("docs", "reference", "commands.md")).toContain("| `cmux_orchestrate` | `cmux-orchestrate.ts` |");
+        expect(read("docs", "reference", "configuration.md")).toContain("| `CMUX_PI_LEAD` |");
+        expect(read("docs", "Architecture.md")).toContain("`cmux-orchestrate`");
+        expect(read(".pi", "extensions", "AGENTS.md")).toContain("`cmux-orchestrate.ts`");
+        expect(read("scripts", "git-guards-e2e.sh")).toContain("extensions/lib/cmux-orchestrate.ts");
     });
 
     // Models change; the skill follows the cmux skill's worker model rule instead.

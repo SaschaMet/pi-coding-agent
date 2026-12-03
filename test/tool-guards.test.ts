@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import toolGuards from "../.pi/extensions/tool-guards.ts";
+import { checkCmuxSurface } from "../.pi/extensions/lib/cmux-guard.ts";
 import { isReadonlySession, readonlyBashViolation } from "../.pi/extensions/lib/tool-guards.ts";
-import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
+import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
 function setup() {
     const pi = createFakePi();
@@ -237,8 +238,9 @@ describe("tool-guards: cmux target guard", () => {
         ["timeout 10 cmux send --help 2>&1 | head -40"],
         ["cmux paste --help"],
         ["for v in paste paste-buffer send-panel; do cmux $v --help | head -5; done"],
-    ])("allows a safe target: %s", async (command) => {
-        expect(await bash(command)).toBeUndefined();
+    ])("allows a safe target: %s", (command) => {
+        // The target rule only; what the text would run is the escape guard's question.
+        expect(checkCmuxSurface(command)).toBeUndefined();
     });
 
     it.each([["ls -la"], ["echo cmux send x"], ['cmux read-screen --surface "$W" --lines 20'], ["cmux new-split right --surface surface:1"]])(
@@ -320,7 +322,6 @@ describe("tool-guards: cmux target guard", () => {
         ["cmux diff --staged"],
         ["cmux workspace list --json"],
         ["cmux tree --workspace workspace:2"],
-        ["cmux send --workspace workspace:2 --surface surface:5 x"],
         ['cmux send --surface "$CMUX_PANEL_ID" x'],
         ['grep -rln "cmux" .pi/extensions .pi/local-packages'],
         ["cmux tab-action --action rename --tab tab:3 --title review"],
@@ -351,16 +352,199 @@ describe("tool-guards: cmux target guard", () => {
     });
 });
 
+describe("tool-guards: cmux escape guard", () => {
+    const TABLE = [
+        ["0", "0", "2", "surface", "surface:5", "pane:1", "worker"],
+        ["0", "0", "1", "process", "10", "surface:5", "node"],
+        ["0", "0", "1", "surface", "surface:6", "pane:2", "bare"],
+        ["0", "0", "1", "process", "20", "surface:6", "zsh"],
+    ]
+        .map((row) => row.join("\t"))
+        .join("\n");
+    const NEW_SPLIT_COMMAND = 'cmux new-split right --command "touch /tmp/x"';
+
+    type Setup = { hasUI: boolean; answer?: string; table?: { stdout: string; code: number } | Error; tools?: string[]; toolName?: string };
+
+    function escapeSetup(options: Setup) {
+        const pi = createFakePi();
+        pi.activeTools.push(...(options.tools ?? []));
+        const exec = vi.fn(async () => {
+            if (options.table instanceof Error) throw options.table;
+            return { stdout: options.table?.stdout ?? TABLE, stderr: "", code: options.table?.code ?? 0, killed: false };
+        });
+        pi.exec = exec;
+        toolGuards(asExtensionAPI(pi));
+        const ui = createFakeUi();
+        ui.select.mockResolvedValue(options.answer as never);
+        const ctx = { cwd: process.cwd(), hasUI: options.hasUI, ui, abort: vi.fn() };
+        const call = async (command: unknown) => {
+            for (const handler of pi.handlers.get("tool_call") ?? []) {
+                const result = await handler({ toolCallId: "c", toolName: options.toolName ?? "bash", input: { command } }, ctx);
+                if (result) return result;
+            }
+            return undefined;
+        };
+        return { call, exec, ui };
+    }
+
+    let savedMarker: string | undefined;
+    beforeEach(() => {
+        savedMarker = process.env.CMUX_PI_HOOKS_DISABLED;
+        delete process.env.CMUX_PI_HOOKS_DISABLED;
+    });
+    afterEach(() => {
+        if (savedMarker === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
+        else process.env.CMUX_PI_HOOKS_DISABLED = savedMarker;
+    });
+
+    it("blocks a non-text command", async () => {
+        const verdict = await escapeSetup({ hasUI: false }).call(["cmux", "popup"]);
+        expect(verdict?.block).toBe(true);
+        expect(verdict?.reason).toMatch(/^\[CMUX-ESCAPE\]/);
+        expect(verdict?.reason).toContain("NEEDS_HUMAN");
+    });
+
+    it("names a failed pane probe in the reason", async () => {
+        const verdict = await escapeSetup({ hasUI: false, table: { stdout: "", code: 1 } }).call('cmux send --surface surface:5 "hello"');
+        expect(verdict?.block).toBe(true);
+        expect(verdict?.reason).toContain("cmux top");
+        expect(verdict?.reason).toMatch(/failed|could not/);
+    });
+
+    it("prefixes every block reason with the marker and the route", async () => {
+        const { call } = escapeSetup({ hasUI: false });
+        for (const command of [NEW_SPLIT_COMMAND, 'cmux send --surface surface:6 "ls -la"', 'cmux send --surface surface:5 "pi --no-session --no-sandbox"', "cmux hooks install", "osascript -e 'beep'"]) {
+            const verdict = await call(command);
+            expect(verdict?.block, command).toBe(true);
+            expect(verdict?.reason, command).toMatch(/^\[CMUX-ESCAPE\]/);
+            expect(verdict?.reason, command).toContain("run_outside_sandbox");
+        }
+    });
+
+    it("blocks a command that cmux starts when no human can answer", async () => {
+        const { call, ui } = escapeSetup({ hasUI: false });
+        const verdict = await call(NEW_SPLIT_COMMAND);
+
+        expect(verdict?.block).toBe(true);
+        expect(verdict?.reason).toMatch(/^\[CMUX-ESCAPE\]/);
+        expect(verdict?.reason).toContain("NEEDS_HUMAN");
+        expect(verdict?.reason).toContain("run_outside_sandbox");
+        expect(ui.select).not.toHaveBeenCalled();
+    });
+
+    it("names the tool as the route only when it is active", async () => {
+        const off = await escapeSetup({ hasUI: false }).call(NEW_SPLIT_COMMAND);
+        const on = await escapeSetup({ hasUI: false, tools: ["run_outside_sandbox"] }).call(NEW_SPLIT_COMMAND);
+
+        expect(off?.reason).toMatch(/Ask the user to run it/);
+        expect(on?.reason).toContain("Use the run_outside_sandbox tool");
+        expect(on?.reason).not.toMatch(/Ask the user to run it/);
+    });
+
+    it("asks the human once with the exact command and lets one yes through", async () => {
+        const { call, ui } = escapeSetup({ hasUI: true, answer: "Allow once" });
+
+        expect(await call(NEW_SPLIT_COMMAND)).toBeUndefined();
+        expect(ui.select).toHaveBeenCalledTimes(1);
+        const [title, options, config] = ui.select.mock.calls[0] as unknown as [string, string[], { timeout: number }];
+        expect(title).toContain("touch /tmp/x");
+        expect(title).toContain(NEW_SPLIT_COMMAND);
+        expect(options).toEqual(["Allow once", "No"]);
+        expect(config.timeout).toBe(120_000);
+    });
+
+    it("blocks as declined on No and as NEEDS_HUMAN on no answer", async () => {
+        const no = await escapeSetup({ hasUI: true, answer: "No" }).call(NEW_SPLIT_COMMAND);
+        const silent = await escapeSetup({ hasUI: true }).call(NEW_SPLIT_COMMAND);
+
+        expect(no?.block).toBe(true);
+        expect(no?.reason).toContain("declined");
+        expect(no?.reason).not.toContain("NEEDS_HUMAN");
+        expect(silent?.block).toBe(true);
+        expect(silent?.reason).toContain("NEEDS_HUMAN");
+    });
+
+    it("never opens a dialog for a worker, even with a screen", async () => {
+        process.env.CMUX_PI_HOOKS_DISABLED = "1";
+        const { call, ui } = escapeSetup({ hasUI: true, answer: "Allow once" });
+        const verdict = await call(NEW_SPLIT_COMMAND);
+
+        expect(verdict?.block).toBe(true);
+        expect(ui.select).not.toHaveBeenCalled();
+    });
+
+    it("never escape-checks the outside tool: a cmux command through it is gated and audited there", async () => {
+        const { call, ui, exec } = escapeSetup({ hasUI: true, answer: "No", toolName: "run_outside_sandbox" });
+
+        expect(await call(NEW_SPLIT_COMMAND)).toBeUndefined();
+        expect(await call("cmux hooks install")).toBeUndefined();
+        expect(ui.select).not.toHaveBeenCalled();
+        expect(exec).not.toHaveBeenCalled();
+    });
+
+    it("never opens a dialog for a hard verb or program", async () => {
+        const { call, ui } = escapeSetup({ hasUI: true, answer: "Allow once" });
+
+        expect((await call("cmux hooks install"))?.block).toBe(true);
+        expect((await call("osascript -e 'beep'"))?.block).toBe(true);
+        expect(ui.select).not.toHaveBeenCalled();
+    });
+
+    it("passes the documented boot line and its enter key with no probe", async () => {
+        const { call, exec, ui } = escapeSetup({ hasUI: false });
+        const boot = 'WORKER_MODEL="$(~/.pi/agent/bin/model-role -- implementation)"; cmux send --surface surface:6 "CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL"';
+
+        expect(await call(boot)).toBeUndefined();
+        expect(await call("cmux send-key --surface surface:6 enter")).toBeUndefined();
+        expect(exec).not.toHaveBeenCalled();
+        expect(ui.select).not.toHaveBeenCalled();
+    });
+
+    it("probes with cmux top and passes prose to an agent pane", async () => {
+        const { call, exec } = escapeSetup({ hasUI: false });
+
+        expect(await call('cmux send --workspace workspace:2 --surface surface:5 "You are a cmux worker. Do it."')).toBeUndefined();
+        expect(exec).toHaveBeenCalledTimes(1);
+        expect(exec).toHaveBeenCalledWith("cmux", ["top", "--all", "--processes", "--format", "tsv"], { timeout: 3000 });
+    });
+
+    it("blocks text typed into a pane that runs only a shell", async () => {
+        const verdict = await escapeSetup({ hasUI: false }).call('cmux send --surface surface:6 "ls -la"');
+
+        expect(verdict?.block).toBe(true);
+        expect(verdict?.reason).toMatch(/^\[CMUX-ESCAPE\]/);
+        expect(verdict?.reason).toContain("ls -la");
+    });
+
+    it.each([
+        ["a failing exec", { stdout: "", code: 1 }],
+        ["a thrown exec", new Error("timeout")],
+        ["an unparseable table", { stdout: "not a table", code: 0 }],
+    ])("fails closed on %s", async (_name, table) => {
+        const verdict = await escapeSetup({ hasUI: false, table }).call('cmux send --surface surface:5 "hello"');
+
+        expect(verdict?.block).toBe(true);
+    });
+
+    it("never probes when the text needs no pane kind", async () => {
+        const { call, exec } = escapeSetup({ hasUI: false });
+
+        expect(await call("cmux tree --all")).toBeUndefined();
+        expect(await call('cmux send --surface "$CMUX_SURFACE_ID" "ls"')).toBeUndefined();
+        expect(exec).not.toHaveBeenCalled();
+    });
+});
+
 const READONLY_TOOLS = ["read", "bash", "grep", "find", "ls"];
 
-function readonlySetup(tools: string[]) {
+function readonlySetup(tools: string[], toolName = "bash") {
     const pi = createFakePi();
     pi.setActiveTools(tools);
     toolGuards(asExtensionAPI(pi));
     const ctx = { cwd: process.cwd(), hasUI: false, abort: vi.fn() };
     return async (command: string) => {
         for (const handler of pi.handlers.get("tool_call") ?? []) {
-            const result = await handler({ toolCallId: "c", toolName: "bash", input: { command } }, ctx);
+            const result = await handler({ toolCallId: "c", toolName, input: { command } }, ctx);
             if (result) return result;
         }
         return undefined;
@@ -456,6 +640,14 @@ describe("tool-guards: read-only session bash", () => {
         ["edit only", ["read", "bash", "edit"]],
     ])("leaves a session with %s alone", async (_name, tools) => {
         expect(await readonlySetup(tools)("git init x")).toBeUndefined();
+    });
+
+    it("run_outside_sandbox: a read-only session blocks a write outside $TMPDIR/pi-reports/ with [READ-ONLY]", async () => {
+        const outside = readonlySetup([...READONLY_TOOLS, "run_outside_sandbox"], "run_outside_sandbox");
+        const verdict = await outside("echo a > ~/.cache/evil");
+        expect(verdict?.block).toBe(true);
+        expect(verdict?.reason).toMatch(/^\[READ-ONLY\]/);
+        expect(await outside("echo ok")).toBeUndefined();
     });
 });
 
