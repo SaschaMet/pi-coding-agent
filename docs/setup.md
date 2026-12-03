@@ -502,7 +502,7 @@ Layout:
 
 ```text
 ~/Projects/Private/pi-personal/
-  package.json              the pi manifest: names the two folders below
+  package.json              the pi manifest: `pi.skills` must name `./.pi/skills`
   leak-terms.txt            your leak-guard term list (yours only; see below)
   .pi/
     skills/<name>/SKILL.md  one folder per skill
@@ -510,7 +510,7 @@ Layout:
     skill-audit/ledger.json written by /skill-import; the overlay's approval list
 ```
 
-`package.json` (the `pi` object decides which folders load):
+`package.json` (the `pi` object names the folders; for skills only `./.pi/skills` loads):
 
 ```json
 {
@@ -519,7 +519,9 @@ Layout:
 }
 ```
 
-Where it may live: a folder you own that is not agent-writable ground — never inside a temp folder or `~/.pi-sandbox`. The skill-audit gate refuses such a link: a folder the session can write has a ledger it could forge. A normal choice is `~/Projects/Private/pi-personal`.
+`pi.skills` must name `./.pi/skills` exactly, and the folder must be a real folder, not a symlink: a linked package adds exactly one skill root, `<package>/.pi/skills`. Other skill entries and a top-level `skills/` folder are ignored — the sandbox write denies cover a package's `.pi/skills` and `.pi/skill-audit` and nothing else in it, so any other folder would be a trust root the model can rewrite. `pi.subagents` loads the agents folder as before.
+
+Where it may live: a folder you own that is not agent-writable ground — never inside a temp folder or `~/.pi-sandbox`. The skill-audit gate refuses such a link: a folder the session can write has a ledger it could forge. A normal choice is `~/Projects/Private/pi-personal`. One limit on where you start pi: a linked package strictly below the session's working directory adds no root, so a session in a parent folder of the overlay (`~/Projects` or `~/Projects/Private` above it) sees none of its skills — from there bash could rename the whole package away and move a forged one into its place. A session inside the overlay, in a sibling project, or anywhere unrelated sees them.
 
 Link it from a normal terminal (the command writes the entry into `~/.pi/agent/settings.json`, which Pi's sandbox cannot write). Use the real binary when your shell has a `pi` shim (step 2):
 
@@ -531,7 +533,9 @@ $(npm prefix -g)/bin/pi install /Users/<you>/Projects/Private/pi-personal
 
 Only the global settings file links an overlay. A `packages` entry in a project's `.pi/settings.json` adds nothing — a folder the agent can write must never become a trust root. Restart pi after linking or unlinking.
 
-Audit: pi hides every skill a human has not approved. Start pi **inside the overlay folder** and run `/skill-import --reaudit <name>` once per skill; the approval lands in the overlay's `.pi/skill-audit/ledger.json` and the skill then loads from every project. Any edit to a skill folder un-trusts it until you re-audit. One condition: `--reaudit` runs only inside the repo named in `~/.pi/agent/skill-import.json` (step 6.4), so point that file at the overlay while you audit (the command expects an `.pi/skill-library` folder there; an empty one is fine) and set it back afterwards.
+Audit: pi hides every skill a human has not approved. Start pi **inside the overlay folder** and run `/skill-import --reaudit <name>` once per skill, or `/skill-import --audit-all` for all of them; the approval lands in the overlay's `.pi/skill-audit/ledger.json` and the skill then loads from every project. That in-place audit needs no `skill-import.json` entry (step 6.4) and no `.pi/skill-library` folder. From any other folder a re-audit of an overlay skill is refused and the message names the overlay folder; `--audit-all` elsewhere skips the overlay's skills. Any edit to a skill folder un-trusts it until you re-audit.
+
+A skill's `pi-permissions.json` grants stay off while the session runs inside the overlay folder: bash there could swap the package, so the refusal says to start pi in another folder, and a re-audit does not help. From other projects the grants work as usual.
 
 Unlink:
 
@@ -541,7 +545,7 @@ $(npm prefix -g)/bin/pi remove /Users/<you>/Projects/Private/pi-personal
 
 The overlay's skills and agents disappear; nothing else changes.
 
-Leak guard: with `PI_PERSONAL_TERMS` pointing at your term list, `npm test` in the public repo fails when a tracked file contains one of the terms (case-insensitive; one term per line, `#` starts a comment). Add the export to your shell profile:
+Leak guard: with `PI_PERSONAL_TERMS` pointing at your term list, `npm test` in the public repo fails when a tracked file's name or content contains one of the terms (case-insensitive; one term per line, `#` starts a comment; a name hit reports `path: term`, a content hit reports file and line). Add the export to your shell profile:
 
 ```bash
 export PI_PERSONAL_TERMS=~/Projects/Private/pi-personal/leak-terms.txt
@@ -551,7 +555,7 @@ Without the variable the test is skipped.
 
 **Never put keys or tokens in the overlay.** It is a repo you push to a remote; secrets live in `~/.pi/agent/models.json` (step 6.1) or the keychain.
 
-Check: start pi in any project; the session lists the overlay's skills with the others.
+Check: start pi in a project that is not a parent folder of the overlay; the session lists the overlay's skills with the others. A parent folder lists none of them.
 
 ### 10.7 Your own defaults
 
@@ -565,7 +569,7 @@ cp -n examples/machine-config/pi/model-roles.local.json ~/.config/pi/model-roles
 chmod 600 ~/.config/pi/model-roles.local.json
 ```
 
-A role the shared file defines still needs a `claude-bridge/` id in its chain when your file replaces it; a role only your file defines does not. A missing file changes nothing. Linux note: the sandbox profile grants read of the local roles file on macOS only; on Linux add `$HOME/.config/pi/model-roles.local.json` under `read_file` in `~/.config/nono/pi-local.json` (step 6.5). Check: `~/.pi/agent/bin/model-role -- <role>` prints the merged model; an unknown role name exits 2 with the available roles.
+A role the shared file defines still needs a `claude-bridge/` id in its chain when your file replaces it; a role only your file defines does not. A missing file changes nothing. Linux note: the sandbox profile grants read of the local roles file on macOS only; on Linux add `$HOME/.config/pi/model-roles.local.json` under `read_file` in `~/.config/nono/pi-local.json` (step 6.5). *Unverified: whether that read path suffices under Landlock on Linux — check with `nono why --self --path ~/.config/pi/model-roles.local.json --op read`.* Check: `~/.pi/agent/bin/model-role -- <role>` prints the merged model; an unknown role name exits 2 with the available roles.
 
 Personal read paths: the shared sandbox profile grants no personal folder. Grant your own in `~/.config/nono/pi-local.json` (step 6.5).
 

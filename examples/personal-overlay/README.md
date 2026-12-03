@@ -8,7 +8,7 @@ Copy this folder to a new location outside the public repo (for example `~/Proje
 
 ```text
 pi-personal/
-  package.json            pi manifest: which folders hold skills and agents
+  package.json            pi manifest: `pi.skills` must name `./.pi/skills`
   .gitignore
   leak-terms.example.txt  copy to leak-terms.txt and list the terms to keep out of the public repo
   .pi/
@@ -17,11 +17,13 @@ pi-personal/
     skill-audit/ledger.json   created by /skill-import; the approval list for this overlay
 ```
 
-`package.json` names the two folders under `pi`:
+`package.json` names the folders under `pi`:
 
 ```json
 "pi": { "skills": ["./.pi/skills"], "subagents": ["./.pi/agents"] }
 ```
+
+For skills, only `./.pi/skills` counts: a linked package adds exactly that one skill root, and the folder must be a real folder, not a symlink. Other skill entries and a top-level `skills/` folder are ignored. `pi.subagents` loads the agents folder as before.
 
 ## Link it
 
@@ -29,21 +31,22 @@ pi-personal/
 pi install ~/Projects/pi-personal
 ```
 
-Run it in a normal terminal: it writes `~/.pi/agent/settings.json`, which Pi's sandbox cannot write. This adds the folder to `packages` in `~/.pi/agent/settings.json`. Only that global file links an overlay: a folder named in a project's `.pi/settings.json` is not trusted. Restart pi in any project and the overlay's skills and agents are listed.
+Run it in a normal terminal: it writes `~/.pi/agent/settings.json`, which Pi's sandbox cannot write. This adds the folder to `packages` in `~/.pi/agent/settings.json`. Only that global file links an overlay: a folder named in a project's `.pi/settings.json` is not trusted. Restart pi and the overlay's skills and agents are listed — except from a parent folder of the overlay: a linked package strictly below the session's working directory adds no root (bash in a parent folder could swap the whole package). A session inside the overlay or in a sibling project sees them.
 
 Use the real pi binary (`$(npm prefix -g)/bin/pi`) when your shell has a `pi` shim.
 
 ## Audit a skill
 
-Pi hides every skill a human has not approved. Start a session **inside the overlay folder** and re-audit each skill by name:
+Pi hides every skill a human has not approved. Start a session **inside the overlay folder** and re-audit each skill by name, or audit all of them at once:
 
 ```text
 /skill-import --reaudit <name>
+/skill-import --audit-all
 ```
 
 Review the verdict and approve. The approval is written to `.pi/skill-audit/ledger.json` in the overlay and is valid from every other project. Any later edit to the skill folder removes the approval until you audit it again.
 
-`--reaudit` runs only inside the repo named in `~/.pi/agent/skill-import.json`: while that names the public repo, the command refuses here. Point it at the overlay to audit (the command expects an `.pi/skill-library` folder to exist — an empty one is fine), then point it back. The skill-audit gate itself trusts the overlay's ledger from every project either way.
+The session in the overlay folder audits in place: no `skill-import.json` change and no `.pi/skill-library` folder is needed. From any other folder a re-audit of an overlay skill is refused and the message names the overlay folder; `--audit-all` there skips the overlay's skills. The skill-audit gate itself trusts the overlay's ledger from every project either way.
 
 ## Unlink it
 
@@ -61,7 +64,7 @@ List the terms in `leak-terms.txt` (one per line, see `leak-terms.example.txt`) 
 export PI_PERSONAL_TERMS=~/Projects/pi-personal/leak-terms.txt
 ```
 
-`npm test` in the public repo then fails when a tracked file contains one of them, and names the file and line. Without the variable the test is skipped.
+`npm test` in the public repo then fails when a tracked file's name or content contains one of them, and names the file (with the line, for a content hit). Without the variable the test is skipped.
 
 ## Never put these in the overlay
 
