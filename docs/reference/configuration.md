@@ -370,6 +370,7 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `AGENT_USAGE_BAR_SNAPSHOT` | `lib/usage-bar.ts` | Override the usage-bar snapshot path | `<CLAUDE_CONFIG_DIR>/usage-bar/usage.json` |
 | `CLAUDE_CONFIG_DIR` | `lib/usage-bar.ts` | Base dir for usage-bar snapshots | `~/.claude` |
 | `CMUX_SURFACE_ID` | `cmux-status.ts`, `lib/extension-helpers.ts` | Marks a cmux pane; sidebar pill state key | unset (not in cmux) |
+| `CMUX_CLI_SENTRY_DISABLED`, `CMUX_CLAUDE_HOOK_SENTRY_DISABLED` | read by the cmux CLI; set by `.pi/nono/pi-bash.json` (`set_vars`) and per machine in `~/.zshenv` | `1` stops the cmux CLI's Sentry error reports, which the app's telemetry switch does not cover | `1` in the sandbox; unset elsewhere until setup step 6.12 |
 | `CMUX_SOCKET_PATH` | `lib/extension-helpers.ts` | Live cmux socket; part of the in-cmux check | unset |
 | `CMUX_WORKSPACE_ID` | `cmux-status.ts`, `lib/cache-clock.ts` | Workspace tab pill; cache-clock pill mirror | unset |
 | `CMUX_PI_HOOKS_DISABLED` | `notify.ts`, `tool-guards.ts`, `run-outside-sandbox.ts`, `lib/sandbox-bash.ts`, `lib/cmux-escape.ts` | `1` marks a cmux worker: silences desktop notifications, and the guards treat the session as unwatched (no `run_outside_sandbox` dialog, only a delegation entry with `"subagents": true` covers it; `[CMUX-ESCAPE]` findings block instead of asking; `sandbox_grant` refuses) | unset |
