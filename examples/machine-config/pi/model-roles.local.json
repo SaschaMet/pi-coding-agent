@@ -1,0 +1,24 @@
+{
+    "roles": {
+        "research": {
+            "model": "zai/glm-5.3",
+            "thinking": "low",
+            "fallback": [
+                {
+                    "model": "claude-bridge/claude-haiku-5-5",
+                    "thinking": "low"
+                }
+            ]
+        },
+        "writer": [
+            {
+                "model": "zai/glm-5.3",
+                "thinking": "medium"
+            },
+            {
+                "model": "iqRouter/grunt",
+                "thinking": "medium"
+            }
+        ]
+    }
+}

@@ -10,6 +10,10 @@ import { Type } from "typebox";
 /** Refs the tool accepts: literal surface:N, never an index, UUID or variable. */
 export const SURFACE_REF = /^surface:\d+$/;
 
+// Role names are data from the roles files; the shape alone is checked here, and
+// model-role refuses a name no file defines.
+const ROLE_NAME_SOURCE = "^[a-z][a-z0-9-]{0,31}$";
+
 /** The thinking levels a boot line may carry: the schema and the model-role check read this one list. */
 const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -41,16 +45,7 @@ export const VERB_PARAMETERS = Type.Union(
                 surface: Type.String(),
                 agent: Type.Union([Type.Literal("pi"), Type.Literal("claude"), Type.Literal("codex"), Type.Literal("gemini")]),
                 model: Type.Optional(Type.String()),
-                modelRole: Type.Optional(
-                    Type.Union([
-                        Type.Literal("orchestrator"),
-                        Type.Literal("lead"),
-                        Type.Literal("review"),
-                        Type.Literal("implementation"),
-                        Type.Literal("research"),
-                        Type.Literal("copywriter"),
-                    ]),
-                ),
+                modelRole: Type.Optional(Type.String({ pattern: ROLE_NAME_SOURCE })),
                 thinking: Type.Optional(Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)))),
                 private: Type.Optional(Type.Boolean()),
                 lead: Type.Optional(Type.Boolean()),
@@ -113,12 +108,7 @@ export const TOOL_PARAMETERS = Type.Object(
             Type.Union([Type.Literal("pi"), Type.Literal("claude"), Type.Literal("codex"), Type.Literal("gemini")], { description: "boot (required)" }),
         ),
         model: Type.Optional(Type.String({ description: "boot" })),
-        modelRole: Type.Optional(
-            Type.Union(
-                ["orchestrator", "lead", "review", "implementation", "research", "copywriter"].map((role) => Type.Literal(role)),
-                { description: "boot" },
-            ),
-        ),
+        modelRole: Type.Optional(Type.String({ pattern: ROLE_NAME_SOURCE, description: "boot: a role the roles files define" })),
         thinking: Type.Optional(
             Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)), { description: "boot" }),
         ),

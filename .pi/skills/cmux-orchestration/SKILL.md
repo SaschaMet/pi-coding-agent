@@ -78,7 +78,7 @@ cmux_orchestrate {verb: "boot", surface: "surface:42", agent: "pi", modelRole: "
 cmux_orchestrate {verb: "boot", surface: "surface:43", agent: "pi", modelRole: "research"}
 ```
 
-Roles: `orchestrator`, `lead`, `review`, `implementation`, `research`, `copywriter`. Instead of a role, pass a literal `model` (letters, digits, `. _ / : -` only), optionally with `thinking` (`minimal` to `max`); not both, and not `thinking` with `modelRole`. For lookup research that feeds a document, boot with `model` plus `thinking: "medium"`.
+Roles: `orchestrator`, `lead`, `review`, `implementation`, `research`, plus any extra role your local roles file defines (an unknown role is refused with the list of known ones). Instead of a role, pass a literal `model` (letters, digits, `. _ / : -` only), optionally with `thinking` (`minimal` to `max`); not both, and not `thinking` with `modelRole`. For lookup research that feeds a document, boot with `model` plus `thinking: "medium"`.
 
 **Fallback:** only when the worker fails to boot or its model backend errors (e.g. 503 busy, unknown model), respawn that worker on the role's fallbacks in order (`~/.pi/agent/bin/model-role -- <role> --fallback 1` in bash prints the model id, then `--fallback 2`, and so on; pass it as `model`), one respawn per fallback, and report each respawn to the user. When the list is used up (the command exits 1 with `no fallback <n>`), stop and report. The rule itself is in **Model roles** in `SYSTEM.md`.
 
