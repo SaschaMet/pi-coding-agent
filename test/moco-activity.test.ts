@@ -1827,3 +1827,50 @@ describe("suggest: meeting rules", () => {
 		expect(t.writes).toHaveLength(0);
 	});
 });
+
+describe("tickets", () => {
+	const D2 = "2026-11-11";
+
+	it("prints the sorted unique ticket keys per day from session titles of one project, and nothing else", async () => {
+		const t = setup({
+			sessions: [
+				pi("a", piSession(A, [at("09:00"), at("09:15")], { title: "EDGWEB-12 cart fix" })),
+				claude("c", claudeSession(A, [at("10:00"), at("10:15")], { title: "EDGWEB-7 and EDGWEB-12 review" })),
+				pi("b", piSession(A, [at("09:00", D2), at("09:20", D2)], { title: "EDGWEB-30 checkout" })),
+				pi("s", piSession(B, [at("11:00")], { title: "SUP-1 other project" })),
+				pi("p", piSession(A, [at("12:00")], { title: "no key here" })),
+			],
+			commits: [{ repo: A, email: "me@example.com", line: commitLine("13:00", "EDGWEB-99 commit subject") }],
+			repos: [A],
+		});
+		const code = await run(["tickets", "--project", "Website Relaunch", "--from", D, "--to", D2], t.deps);
+		expect(code).toBe(0);
+		expect(t.stdout()).toBe(`Tickets for Website Relaunch, ${D} to ${D2}:\n${D}  EDGWEB-7, EDGWEB-12\n${D2}  EDGWEB-30`);
+		expect(t.everything()).not.toContain("SUP-1");
+		expect(t.everything()).not.toContain("cart fix");
+		expect(t.everything()).not.toContain("EDGWEB-99");
+		// Local only: no MOCO request, no secret read.
+		expect(t.calls).toEqual([]);
+	});
+
+	it("leaves out days outside the range", async () => {
+		const t = setup({ sessions: [pi("a", piSession(A, [at("09:00", D2)], { title: "EDGWEB-30" }))] });
+		expect(await run(["tickets", "--project", "Website Relaunch", "--from", D, "--to", D], t.deps)).toBe(0);
+		expect(t.stdout()).toBe(`Tickets for Website Relaunch, ${D} to ${D}:\nNo ticket keys in session titles.`);
+	});
+
+	it("exits 1 for an unknown project and names the configured ones", async () => {
+		const t = setup();
+		expect(await run(["tickets", "--project", "Nope", "--from", D], t.deps)).toBe(1);
+		expect(t.stderr()).toContain('unknown project "Nope"');
+		expect(t.stderr()).toContain("Website Relaunch");
+	});
+
+	it("needs --project and --from", async () => {
+		const t = setup();
+		expect(await run(["tickets", "--from", D], t.deps)).toBe(1);
+		expect(t.stderr()).toContain("--project");
+		expect(await run(["tickets", "--project", "Website Relaunch"], t.deps)).toBe(1);
+		expect(t.stderr()).toContain("--from");
+	});
+});

@@ -6,6 +6,8 @@ import runOutsideSandboxExtension from "../.pi/extensions/run-outside-sandbox.ts
 import * as runOutsideSandbox from "../.pi/extensions/run-outside-sandbox.ts";
 import { systemTempRoots } from "../.pi/extensions/lib/extension-helpers.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
+import { SUBAGENT_TAG } from "../.pi/extensions/lib/sandbox-bash.ts";
+import { activateGrant, activeGrant, clearGrants, expandForSkill, parsePermissionsText } from "../.pi/extensions/lib/skill-permissions.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
 // The tool under test plus its store veto. Fixtures live under
@@ -515,5 +517,73 @@ describe("run_outside_sandbox extension", () => {
         const unrelated = path.join(base, "unrelated", "x.json");
         expect((await call("write", { path: unrelated, content: "x" })).every((r: any) => !r?.block)).toBe(true);
         expect(ui.select).not.toHaveBeenCalled();
+    });
+});
+
+describe("run_outside_sandbox: skill permissions", () => {
+    function grant(session: object, options: { recheck?: () => boolean } = {}): void {
+        const parsed = parsePermissionsText(JSON.stringify({ version: 1, outside: [{ exact: "printf skill ok" }] }), os.homedir());
+        if (!parsed.ok) throw new Error(parsed.reason);
+        activateGrant(session, {
+            name: "demo-skill",
+            sha256: parsed.sha256,
+            entries: expandForSkill(parsed.permissions, "/x", os.homedir()),
+            recheck: options.recheck ?? (() => true),
+        });
+    }
+
+    it("runs a covered command with no dialog and audits decision skill", async () => {
+        const s = setup({ hasUI: true });
+        grant(s.ctx.sessionManager);
+        const result = await s.run({ command: "printf skill ok", reason: "run the skill fixture" });
+        expect(textOf(result)).toMatch(/^exit 0\n/);
+        expect(result.details).toMatchObject({ decision: "skill", skill: "demo-skill" });
+        expect(s.ui.select).not.toHaveBeenCalled();
+        const lines = readAudit();
+        expect(lines[0]).toMatchObject({ phase: "attempt", decision: "skill", skill: "demo-skill", command: "printf skill ok" });
+        clearGrants(s.ctx.sessionManager);
+    });
+
+    it.each([
+        ["an uncovered command", "printf other"],
+        ["shell syntax after the command", "printf skill ok; printf x"],
+        ["a store path", "printf skill ~/.config/pi/x"],
+    ])("asks the dialog for %s", async (_name, command) => {
+        const s = setup({ hasUI: true });
+        grant(s.ctx.sessionManager);
+        s.ui.select.mockResolvedValue("No");
+        await expect(s.run({ command, reason: "run the skill fixture" })).rejects.toThrow();
+        expect(readAudit().some((line) => line.decision === "skill")).toBe(false);
+        clearGrants(s.ctx.sessionManager);
+    });
+
+    it("drops a grant whose recheck fails and falls back to the dialog", async () => {
+        const s = setup({ hasUI: true });
+        grant(s.ctx.sessionManager, { recheck: () => false });
+        s.ui.select.mockResolvedValue("Allow once");
+        const result = await s.run({ command: "printf skill ok", reason: "run the skill fixture" });
+        expect(result.details.decision).toBe("dialog");
+        expect(activeGrant(s.ctx.sessionManager, "demo-skill")).toBeUndefined();
+    });
+
+    it("never applies a grant held by another session", async () => {
+        const s = setup({ hasUI: true });
+        grant({});
+        s.ui.select.mockResolvedValue("Allow once");
+        const result = await s.run({ command: "printf skill ok", reason: "run the skill fixture" });
+        expect(result.details.decision).toBe("dialog");
+    });
+
+    it.each([
+        ["a subagent", { hasUI: true, prompt: () => `child ${SUBAGENT_TAG}` }, false],
+        ["a cmux worker", { hasUI: true }, true],
+        ["a headless session", { hasUI: false }, false],
+    ])("never applies a grant in %s", async (_name, options, worker) => {
+        if (worker) process.env.CMUX_PI_HOOKS_DISABLED = "1";
+        const s = setup(options);
+        grant(s.ctx.sessionManager);
+        await expect(s.run({ command: "printf skill ok", reason: "run the skill fixture" })).rejects.toThrow(/no delegation covers/);
+        expect(readAudit().some((line) => line.decision === "skill")).toBe(false);
+        clearGrants(s.ctx.sessionManager);
     });
 });

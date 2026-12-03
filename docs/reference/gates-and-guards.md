@@ -328,7 +328,8 @@ Rollback: delete `.pi/extensions/sandbox-bash.ts` (and its global copy), or star
 
 One sanctioned route for a command that legitimately must run outside nono (`git worktree add`, the `pi:sync-global` dry run that EPERMs reading `~/.pi/agent`, full gate runs). Logic in `lib/delegations.ts` (the fail-closed delegation loader); the extension registers the `run_outside_sandbox` tool and vetoes file-tool writes into the store. Every call — allowed or refused — is audited.
 
-- Dialog route (interactive, non-subagent, non-worker session): a select dialog with `Allow once` and `No`, naming the command, cwd and reason; no answer within 120 s refuses with `NEEDS_HUMAN`. The delegation file is never consulted when a human is present — the dialog always runs.
+- Skill route (interactive lead session, before the dialog): a command covered by the approved `pi-permissions.json` of a skill loaded in this session runs with no dialog and is audited with `"decision":"skill"`; see "Skill permissions" below.
+- Dialog route (interactive, non-subagent, non-worker session): a select dialog with `Allow once` and `No`, naming the command, cwd and reason; no answer within 120 s refuses with `NEEDS_HUMAN`. The delegation file is never consulted when a human is present — the dialog runs unless a loaded skill's approved permissions cover the command (skill route above).
 - Delegation route (no UI, a subagent session, or a cmux worker): the command runs only when a valid, unexpired, human-owned delegation entry matches; otherwise the refusal ends with `NEEDS_HUMAN`. A cmux worker (`CMUX_PI_HOOKS_DISABLED=1`) gets no dialog even when its pane has a screen, because nobody watches it and another agent could answer the dialog with `cmux send-key`; it is covered only by an entry with `"subagents": true`, and any other entry leaves it at `NEEDS_HUMAN`.
 - `--no-sandbox` sessions refuse outright: that session already runs bash unsandboxed, so it should use `bash`.
 - Built-in refusals, before any dialog or delegation: a command whose text names `~/.config/pi`, `~/.config/nono` or a skill-audit folder (`~/.pi/agent/skill-audit` or any `.pi/skill-audit` segment) after `~` and `$HOME` expansion is refused; a path built in another way is not caught by this check — the dialog and the delegation matcher are the real gate. The refusal names the store and where the human edits it by hand.
@@ -392,6 +393,39 @@ A `bash`, `sh`, `node`, `python`, `npm run` or `npx` prefix delegates arbitrary 
 - A non-secret file outside the project can be read by an approved command without the read-boundary guard seeing it.
 
 Rollback: delete `.pi/extensions/run-outside-sandbox.ts` and `.pi/extensions/lib/delegations.ts`, then `npm run pi:sync-global`.
+
+## Skill permissions (`skill-permissions.ts`)
+
+A skill may declare the outside-sandbox commands it needs in `pi-permissions.json`, next to its `SKILL.md`. After a separate human approval in `/skill-import`, those commands run through `run_outside_sandbox` with no dialog, but only while the skill is loaded in an interactive lead session. Logic in `lib/skill-permissions.ts` (parser, hard limits, matcher, per-session registry); the extension only wires events. Worked example: `examples/skill-permissions/`.
+
+Schema v1 (closed: any other key, at any level, makes the whole file invalid):
+
+| Key | Meaning |
+| --- | --- |
+| `version` | `1` |
+| `note` | optional text, at most 200 characters, shown in the approval dialog |
+| `outside` | 1 to 32 entries; each has exactly one of `exact` (the whole command) or `prefix` (the command start, covered at a token boundary), plus optional `cwdRoots` (absolute or `~/` folders; empty or absent = any cwd) |
+
+`{skillDir}` in an entry stands for the skill folder's realpath, and only that spelling matches: a path through a symlink could be swapped for another folder after activation, while the tree hash pins only the real folder. A realpath with whitespace or shell characters matches nothing.
+
+Hard limits — no skill can lift these, and one broken entry makes the whole file grant nothing:
+
+- No entry contains shell control or expansion syntax (the delegation `SHELL_SYNTAX` set), a quote, `~`, `$`, a brace other than `{skillDir}`, or a store path (`~/.config/pi`, `~/.config/nono`, `~/.pi/agent/skill-audit`, any `.pi/skill-audit`).
+- A `prefix` covers any arguments after it, so it may only start a script inside `{skillDir}` (directly, or through an interpreter) or be a `pi` helper. Any other command must be an `exact` entry.
+- These first words are never allowed: `sudo su doas eval exec env xargs command builtin nohup time watch ssh scp rsync curl wget nc open osascript security launchctl crontab git rm mv cp chmod chown dd nice timeout caffeinate arch stdbuf script find make`.
+- Interpreters and shells (`bash sh zsh fish dash ksh csh tcsh pwsh node deno bun bunx python python3 ruby perl php npx npm pnpm yarn tsx ts-node uv uvx`, and versioned names such as `python3.12` or `node22`) only run a script inside `{skillDir}`; between the interpreter and the script only `--use-env-proxy --no-warnings --experimental-strip-types -I -u` may appear.
+- A nested `pi` entry must be a `prefix` with `-p` or `--print`, `--no-session`, `--no-extensions` with `-e builtin:mcp` (project extensions of the cwd would otherwise load outside the sandbox), `--no-skills`, and `--tools` naming only exact `mcp__<server>__<tool>` names (no `*`, no `codemode`, no `tool_search`, no file tools: with extensions off the read guards are off too, so a file tool would reach every file), and it must name `cwdRoots`. When matching, the rest of the command must be exactly one double-quoted prompt with no `"`, `$`, backslash, backtick or shell syntax inside, so no flag can follow.
+- `cwdRoots` is never `$HOME` or a parent of it, never a protected path (the `sandbox_grant` list), never a store path.
+- No read or write grants, and no grants in subagents, cmux workers or headless sessions (schema v1).
+- A pinned script prefix is as strong as that script; a `pi` entry is as strong as its tool list. The tree hash makes both stick: any byte change in the folder un-trusts the skill and its grants.
+
+Approval: `/skill-import <path>` and `/skill-import --reaudit <name>` show a `Permissions:` line in the skill dialog. After the skill "yes", a second dialog lists every entry verbatim (`Approve permissions` / `Skip permissions`; a 120 s timeout skips). Only "Approve" writes `permissionsSha256` (the canonical-JSON fingerprint of the file) into the ledger entry, after re-parsing the file. An invalid file is shown as "invalid, not approvable" and gets no second dialog. `--audit-all` never approves permissions; its table marks such skills with "permissions not approved here; run /skill-import --reaudit <name>". Skipping keeps the skill usable, with dialogs as before.
+
+Activation: on `/skill:<name>` or a successful `read` of the skill's `SKILL.md`, in an interactive lead session only (not a subagent, a cmux worker or a headless run). The skill must verify (tree hash), and its ledger `permissionsSha256` must equal the current file's fingerprint. One notice lists every granted command. A refusal notice names the cause and the fix (`/skill-import --reaudit <name>`). Grants are kept per session (keyed by the session's `SessionManager`) and cleared on `session_start`. Before every use the grant re-checks the tree hash and fingerprint, and a failed check drops it.
+
+In `run_outside_sandbox`, the skill check runs after the `--no-sandbox` and store refusals and before the dialog. A covered command runs with no dialog; its audit lines carry `"decision":"skill"` and `"skill":"<name>"`. Anything not covered gets the dialog as before.
+
+Rollback: re-audit the skill and choose "Skip permissions"; or delete `.pi/extensions/skill-permissions.ts`, `.pi/extensions/lib/skill-permissions.ts` and the hunk in `run-outside-sandbox.ts`, then `npm run pi:sync-global`.
 
 ## Tool guards (`tool-guards.ts`)
 
@@ -492,6 +526,7 @@ Rollback: delete `degenerate-output.ts` and `lib/degenerate-output.ts`, then `np
 - Verdict BLOCK, no verdict, or an aborted run rejects. PASS or REVIEW opens a yes/no dialog; chat text cannot approve. BLOCK never gets a ledger entry, so a blocked audit stays unaudited.
 - `--reaudit` and `--audit-all` (with or without `--only`) run only inside the library repo or one of its git worktrees; a worktree writes its own `<cwd>/.pi/skill-audit/ledger.json`, so each checkout's git-tracked ledger is the one its skills verify against.
 - On yes it re-checks the tree hash, copies the staged bytes, and writes the entry in `.pi/skill-audit/ledger.json` under an exclusive `ledger.json.lock` (a lock held by another writer is retried for 5 seconds; a lock still held after that refuses, naming the exact `rm <lock>` command for a normal terminal — the sandbox blocks removing it from Pi). Third-party skills go to `.pi/skill-library/` only; `.pi/skills/` takes only `source: "local"`.
+- A skill folder with a `pi-permissions.json` gets a `Permissions:` line in the dialog and, after the skill "yes", a second `Approve permissions` / `Skip permissions` dialog (install and `--reaudit` only; `--audit-all` never approves permissions). See "Skill permissions".
 - Its own `fs` writes bypass the tool guards by design: the dialog is the gate.
 - A `pull` keeps local-only skill folders the ledger covers and the ledger itself (`scripts/sync-pi-config.md`).
 - Refusals name their remedy: `name taken` points to the update flow below, a byte-different global copy (`differ in bytes`, or a stale `.pi/skills` mirror under its own ledger key) points to `npm run pi:sync-global`, and an empty source answer repeats what the prompt expects (a URL or `local`).

@@ -26,6 +26,7 @@ import {
 	matchDelegationForCommand,
 } from "./lib/delegations.ts";
 import { within } from "./lib/protected-config.ts";
+import { matchActiveSkillGrant } from "./lib/skill-permissions.ts";
 
 // One sanctioned unsandboxed route. The human decides per call (dialog) or up front
 // (delegation file the sandbox cannot write), every call is audited before it runs,
@@ -48,6 +49,7 @@ type RunParams = { command: string; reason: string; cwd?: string; timeout?: numb
 type Decision =
 	| { kind: "dialog" }
 	| { kind: "delegation"; id: string }
+	| { kind: "skill"; name: string }
 	| { kind: "refusal"; reason: string };
 
 type RunResult = {
@@ -66,8 +68,9 @@ type AuditLine = {
 	command: string;
 	cwd: string;
 	reason: string;
-	decision: "dialog" | "delegation" | "refusal";
+	decision: "dialog" | "delegation" | "skill" | "refusal";
 	delegationId?: string;
+	skill?: string;
 	exitCode?: number | null;
 	timedOut?: boolean;
 };
@@ -365,6 +368,15 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 		// dialog with cmux send-key: it takes the delegation route like a subagent.
 		const worker = process.env.CMUX_PI_HOOKS_DISABLED === "1";
 		const subagent = isSubagentContext(ctx);
+		// A loaded skill's approved permissions cover its listed commands, in an
+		// interactive lead session only; anything they do not cover asks as before.
+		if (ctx.hasUI && !subagent && !worker) {
+			const skill = matchActiveSkillGrant(ctx.sessionManager, {
+				command: params.command,
+				realCwd: resolvePathWithRealAncestor(resolvedCwd),
+			});
+			if (skill !== undefined) return { kind: "skill", name: skill };
+		}
 		if (ctx.hasUI && !subagent && !worker) {
 			// Dialog always wins in an interactive lead session: the delegation files
 			// are never even read on this route.
@@ -428,7 +440,8 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 			"Runs one shell command outside the nono sandbox from the pi host process. "
 			+ "timeout is in seconds (default 600, range 1..1800). Every guard still sees the call "
 			+ "and every call is audited. A refusal ends with NEEDS_HUMAN. Prefer sandboxed bash; "
-			+ "pushes and gh stay in bash.",
+			+ "pushes and gh stay in bash. A command covered by the approved pi-permissions.json of a skill "
+			+ "loaded in this session runs without the dialog; write it exactly as the skill says.",
 		parameters: Type.Object(
 			{
 				command: Type.String({ minLength: 1 }),
@@ -460,6 +473,7 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 				reason: cut(params.reason, 400),
 				decision: decision.kind,
 				...(decision.kind === "delegation" ? { delegationId: decision.id } : {}),
+				...(decision.kind === "skill" ? { skill: decision.name } : {}),
 			};
 			// The audit line must land before the command runs: a call whose record
 			// cannot be written never executes.
@@ -481,6 +495,7 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 			const details = {
 				decision: decision.kind,
 				...(decision.kind === "delegation" ? { delegationId: decision.id } : {}),
+				...(decision.kind === "skill" ? { skill: decision.name } : {}),
 				command: params.command,
 				cwd: resolvedCwd,
 				reason: params.reason,
@@ -491,6 +506,7 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 			pi.appendEntry("run-outside-sandbox", {
 				decision: decision.kind,
 				...(decision.kind === "delegation" ? { delegationId: decision.id } : {}),
+				...(decision.kind === "skill" ? { skill: decision.name } : {}),
 				command: params.command,
 				cwd: resolvedCwd,
 				reason: params.reason,

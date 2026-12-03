@@ -22,6 +22,7 @@ import {
 	parsePiSession,
 	type ProjectMap,
 	ticketKeys,
+	ticketsByDay,
 	type TicketEstimate,
 } from "./activity.ts";
 
@@ -341,6 +342,7 @@ function formatActivity(a: Partial<Activity>): string {
 
 const COMMANDS = {
 	projects: {},
+	tickets: { from: { type: "string" }, to: { type: "string" }, project: { type: "string" } },
 	list: { from: { type: "string" }, to: { type: "string" }, project: { type: "string" } },
 	sum: {
 		from: { type: "string" },
@@ -860,6 +862,29 @@ async function estimateRule(
 	return { held, result };
 }
 
+// Local only: reads the session logs, never MOCO or the Keychain, and prints ticket keys, never log text.
+async function ticketsCommand(deps: Deps, values: Values): Promise<number> {
+	if (typeof values.project !== "string" || values.project.trim() === "") {
+		throw new UsageError("tickets needs --project <name from ~/.config/moco/projects.json>");
+	}
+	if (values.from === undefined) throw new UsageError("tickets needs --from YYYY-MM-DD");
+	const from = parseDate(values.from, "--from");
+	const to = values.to === undefined ? isoDay(deps.now()) : parseDate(values.to, "--to");
+	if (from > to) throw new UsageError("--from must not be after --to");
+	const map = await loadConfig(deps);
+	const project = map.projects.find((p) => p.project === values.project);
+	if (project === undefined) {
+		const names = map.projects.map((p) => p.project).join(", ");
+		throw new UsageError(`unknown project "${values.project}"; configured: ${names}. Use a project name from ~/.config/moco/projects.json`);
+	}
+	const logs = await readEvents(deps, from);
+	const days = ticketsByDay(logs.events, project, map, from, to);
+	deps.out(`Tickets for ${project.project}, ${from} to ${to}:`);
+	if (days.length === 0) deps.out("No ticket keys in session titles.");
+	for (const [day, keys] of days) deps.out(`${day}  ${keys.join(", ")}`);
+	return 0;
+}
+
 async function suggestCommand(deps: Deps, values: Values, connectToMoco: () => Promise<Moco>): Promise<number> {
 	if (values.out === undefined) throw new UsageError("suggest needs --out <path prefix>");
 	const given = {
@@ -930,7 +955,7 @@ export async function run(argv: string[], unsafeDeps: Deps): Promise<number> {
 	try {
 		const [command, ...rest] = argv;
 		if (!command || !Object.hasOwn(COMMANDS, command)) {
-			throw new UsageError(`unknown command "${command ?? ""}". Use: projects | list | sum | add | suggest | delete | update`);
+			throw new UsageError(`unknown command "${command ?? ""}". Use: projects | list | sum | add | suggest | delete | update | tickets`);
 		}
 		const options = COMMANDS[command as Command];
 		const values = parseArgs({ args: rest, options, strict: true, allowPositionals: false }).values as Values;
@@ -945,6 +970,7 @@ export async function run(argv: string[], unsafeDeps: Deps): Promise<number> {
 			if (typeof values.file !== "string") throw new UsageError("update needs --file <json>");
 			updates = parseUpdates(await deps.readFile(values.file));
 		}
+		if (command === "tickets") return await ticketsCommand(deps, values);
 		if (command === "suggest") {
 			return await suggestCommand(deps, values, async () => {
 				const connection = await connect(deps);
