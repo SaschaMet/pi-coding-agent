@@ -11,7 +11,7 @@
     { "prefix": "node --use-env-proxy {skillDir}/scripts/moco.ts update" },
     { "prefix": "node --use-env-proxy {skillDir}/scripts/moco.ts tickets" },
     {
-      "prefix": "pi -p --no-session --no-extensions -e builtin:mcp --no-skills --tools mcp__atlassian__getJiraIssue",
+      "prefix": "pi -p --no-session --no-extensions -e builtin:mcp --no-skills --model claude-bridge/claude-haiku-5-5:medium --tools mcp__atlassian__getJiraIssue",
       "cwdRoots": ["~/Projects/UQ/GrüneErde/shopware"]
     }
   ]

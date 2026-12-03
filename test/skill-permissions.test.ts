@@ -167,6 +167,33 @@ describe("parsePermissionsText: nested pi", () => {
 	});
 
 	it.each([
+		["a model with a thinking level", "claude-bridge/claude-haiku-5-5:medium"],
+		["a model without a level", "zai/glm-5.3"],
+	])("accepts one --model pin: %s", (_name, id) => {
+		const prefix = PI.replace("--tools", `--model ${id} --tools`);
+		expect(outside({ prefix, cwdRoots: roots }).ok).toBe(true);
+	});
+
+	it.each([
+		["a second --model", "--model a/b --model c/d"],
+		["a missing value", "--model"],
+		["the = form", "--model=a/b"],
+		["a dollar", "--model a/$b"],
+		["a semicolon", "--model a/b;c"],
+		["a quote", "--model a/'b'"],
+		["no provider", "--model haiku"],
+		["an unknown level", "--model a/b:turbo"],
+	])("refuses a --model pin with %s", (_name, flag) => {
+		const prefix = `pi -p --no-session --no-extensions -e builtin:mcp --no-skills ${flag} --tools mcp__atlassian__getJiraIssue`;
+		expect(outside({ prefix, cwdRoots: roots }).ok).toBe(false);
+	});
+
+	it("refuses a model id with a space (it splits into a stray token)", () => {
+		const prefix = PI.replace("--tools", "--model a/b c --tools");
+		expect(outside({ prefix, cwdRoots: roots }).ok).toBe(false);
+	});
+
+	it.each([
 		["no cwdRoots", { prefix: PI }],
 		["exact instead of prefix", { exact: PI, cwdRoots: roots }],
 		["no -p", { prefix: PI.replace("-p ", ""), cwdRoots: roots }],
@@ -318,6 +345,9 @@ describe("parsePermissionsFile", () => {
 			expect(prefixes).toContain(`node --use-env-proxy {skillDir}/scripts/moco.ts ${sub}`);
 		}
 		expect(prefixes.some((prefix) => prefix?.endsWith("/scripts/moco.ts"))).toBe(false);
+		expect(prefixes).toContain(
+			"pi -p --no-session --no-extensions -e builtin:mcp --no-skills --model claude-bridge/claude-haiku-5-5:medium --tools mcp__atlassian__getJiraIssue",
+		);
 	});
 
 	it("parses the shipped example", () => {

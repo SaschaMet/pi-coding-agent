@@ -37,6 +37,8 @@ const INTERPRETERS = new Set([
 const VERSIONED_INTERPRETER = /^(python|node|perl|ruby|php|bun|deno)[\d.]+$/;
 const INTERPRETER_FLAGS = new Set(["--use-env-proxy", "--no-warnings", "--experimental-strip-types", "-I", "-u"]);
 const MCP_TOOL = /^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+$/;
+// One pinned model, provider/id with an optional thinking level; nothing the shell could expand.
+const MODEL_ID = /^[a-z0-9-]+\/[A-Za-z0-9._-]+(:(minimal|low|medium|high|xhigh|max))?$/;
 // After a pi prefix the rest is exactly one double-quoted prompt: no flag can follow.
 const PI_REMAINDER = /^\s+"[^"$\\`\n\r]*"$/;
 
@@ -87,6 +89,7 @@ function piReason(tokens: string[], isPrefix: boolean, cwdRoots: string[]): stri
 	let noExtensions = false;
 	let mcpExtension = false;
 	let noSkills = false;
+	let model: string | undefined;
 	let tools: string | undefined;
 	for (let i = 1; i < tokens.length; i++) {
 		const token = tokens[i];
@@ -97,10 +100,12 @@ function piReason(tokens: string[], isPrefix: boolean, cwdRoots: string[]): stri
 		else if ((token === "-e" || token === "--extension") && tokens[i + 1] === "builtin:mcp" && !mcpExtension) {
 			mcpExtension = true;
 			i++;
+		} else if (token === "--model" && model === undefined && i + 1 < tokens.length && MODEL_ID.test(tokens[i + 1])) {
+			model = tokens[++i];
 		} else if (token === "--tools" && tools === undefined && i + 1 < tokens.length) {
 			tools = tokens[++i];
 		} else {
-			return `pi entries allow only -p/--print, --no-session, --no-extensions, -e builtin:mcp, --no-skills and one --tools list (found ${token})`;
+			return `pi entries allow only -p/--print, --no-session, --no-extensions, -e builtin:mcp, --no-skills, one --model <provider/id[:level]> and one --tools list (found ${token})`;
 		}
 	}
 	if (!print) return "a pi entry needs -p or --print";
