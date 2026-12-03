@@ -22,6 +22,7 @@ import {
 	loadGateState,
 	verifySkill,
 } from "../.pi/extensions/lib/skill-audit-gate.ts";
+import { parsePermissionsFile } from "../.pi/extensions/lib/skill-permissions.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
 const SKILL_MD = "---\nname: demo-skill\ndescription: demo\n---\n# Demo\n";
@@ -73,6 +74,7 @@ type Overrides = {
 	idle?: boolean;
 	confirm?: (title: string, message: string) => Promise<boolean>;
 	input?: (title: string) => Promise<string | undefined>;
+	select?: (title: string, options: string[]) => Promise<string | undefined>;
 };
 
 function setup(overrides: Overrides = {}) {
@@ -91,6 +93,7 @@ function setup(overrides: Overrides = {}) {
 	const notifications: string[] = [];
 	const confirm = vi.fn(overrides.confirm ?? (async () => true));
 	const input = vi.fn(overrides.input ?? (async () => undefined));
+	const select = vi.fn(overrides.select ?? (async () => undefined));
 	const sessionManager: object = {};
 	const ctx = {
 		cwd,
@@ -104,9 +107,10 @@ function setup(overrides: Overrides = {}) {
 			},
 			confirm,
 			input,
+			select,
 		},
 	};
-	return { pi, ctx, notifications, confirm, input, setActiveTools, order, started: false };
+	return { pi, ctx, notifications, confirm, input, select, setActiveTools, order, started: false };
 }
 
 async function run(env: ReturnType<typeof setup>, args: string) {
@@ -1580,5 +1584,93 @@ describe("skill-import: audit prompts survive secret-scanning hooks", () => {
 		);
 		expect(prompt).not.toMatch(/[0-9a-f]{64}/i);
 		expect(promptHash(prompt)).toBe(hash);
+	});
+});
+
+describe("skill-import: skill permissions", () => {
+	const PERMS = { version: 1, outside: [{ exact: "jq --version" }] };
+
+	function permsFolder(dir: string, perms: unknown): void {
+		write(path.join(dir, "SKILL.md"), skillMdFor("demo-skill"));
+		write(path.join(dir, "pi-permissions.json"), typeof perms === "string" ? perms : JSON.stringify(perms));
+	}
+
+	async function reaudit(select: Overrides["select"]) {
+		useCwdAsLibraryRepo();
+		const dir = path.join(cwd, ".pi", "skills", "demo-skill");
+		permsFolder(dir, PERMS);
+		const env = setup({ select });
+		await run(env, "--reaudit demo-skill");
+		await settle(env, "Verdict: PASS");
+		return { env, dir, entries: readLedgerEntries() };
+	}
+
+	it("writes the fingerprint only after Approve permissions, in a second dialog", async () => {
+		const { env, dir, entries } = await reaudit(async () => "Approve permissions");
+		expect(env.confirm.mock.calls[0][1]).toContain("Permissions: 1 outside command(s)");
+		expect(env.select).toHaveBeenCalledTimes(1);
+		const [message, options] = env.select.mock.calls[0];
+		expect(message).toContain("exact:  jq --version");
+		expect(options).toEqual(["Approve permissions", "Skip permissions"]);
+		const parsed = parsePermissionsFile(dir, os.homedir());
+		expect(parsed?.ok).toBe(true);
+		expect(entries[0].permissionsSha256).toBe(parsed?.ok ? parsed.sha256 : "missing");
+		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), dir).ok).toBe(true);
+	});
+
+	it.each([
+		["Skip permissions", async () => "Skip permissions"],
+		["a timeout", async () => undefined],
+		["a dialog error", async () => {
+			throw new Error("ui gone");
+		}],
+	])("writes the skill entry without permissions on %s", async (_name, select) => {
+		const { entries } = await reaudit(select as Overrides["select"]);
+		expect(entries).toHaveLength(1);
+		expect(entries[0].permissionsSha256).toBeUndefined();
+	});
+
+	it("shows an invalid file as not approvable and never asks", async () => {
+		useCwdAsLibraryRepo();
+		const dir = path.join(cwd, ".pi", "skills", "demo-skill");
+		permsFolder(dir, { version: 1, outside: [{ prefix: "sudo ls" }] });
+		const env = setup({ select: async () => "Approve permissions" });
+		await run(env, "--reaudit demo-skill");
+		await settle(env, "Verdict: PASS");
+		expect(env.confirm.mock.calls[0][1]).toContain("Permissions: invalid, not approvable:");
+		expect(env.select).not.toHaveBeenCalled();
+		const entries = readLedgerEntries();
+		expect(entries).toHaveLength(1);
+		expect(entries[0].permissionsSha256).toBeUndefined();
+	});
+
+	it("install asks for permissions after the skill and stores the fingerprint", async () => {
+		makeDemo();
+		write(path.join(demo, "pi-permissions.json"), JSON.stringify(PERMS));
+		const env = setup({ select: async () => "Approve permissions" });
+		await run(env, demo);
+		await settle(env, "Verdict: PASS");
+		expect(env.confirm.mock.calls[0][1]).toContain("Permissions: 1 outside command(s)");
+		const dest = path.join(lib, ".pi", "skill-library", "demo-skill");
+		const parsed = parsePermissionsFile(dest, os.homedir());
+		const ledger = JSON.parse(fs.readFileSync(path.join(lib, ".pi", "skill-audit", "ledger.json"), "utf8"));
+		expect(ledger.entries[0].permissionsSha256).toBe(parsed?.ok ? parsed.sha256 : "missing");
+	});
+
+	it("--audit-all never approves permissions and marks the row", async () => {
+		useCwdAsLibraryRepo();
+		const dir = path.join(cwd, ".pi", "skills", "demo-skill");
+		permsFolder(dir, PERMS);
+		const env = setup({ confirm: async () => true, select: async () => "Approve permissions" });
+		await run(env, "--audit-all");
+		const prompt = env.pi.sentUserMessages.at(-1);
+		await emit(env, "before_agent_start", { messageType: "user", prompt });
+		await emit(env, "message_end", assistant("Verdict: PASS"));
+		await emit(env, "agent_settled", { aborted: false });
+		expect(env.confirm.mock.calls[0][1]).toContain("permissions not approved here; run /skill-import --reaudit demo-skill");
+		expect(env.select).not.toHaveBeenCalled();
+		const entries = readLedgerEntries();
+		expect(entries).toHaveLength(1);
+		expect(entries[0].permissionsSha256).toBeUndefined();
 	});
 });

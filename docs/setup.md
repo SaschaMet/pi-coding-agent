@@ -296,7 +296,7 @@ Check: start `pi`; the footer and colors match [ui-customization.md](reference/u
 
 ### 6.11 Outside-sandbox delegations — `~/.config/pi/delegations/*.json` (optional)
 
-The `run_outside_sandbox` tool runs one command outside nono. In an interactive session it asks you with a dialog. Subagents, print-mode runs and cmux workers get no dialog: they run a command only when a delegation file you own covers it, else the refusal ends with `NEEDS_HUMAN`. You own the folder; the sandbox cannot write `~/.config`, and file-tool writes there are vetoed.
+The `run_outside_sandbox` tool runs one command outside nono. In an interactive session it asks you with a dialog, unless a loaded skill's approved `pi-permissions.json` covers the command. Subagents, print-mode runs and cmux workers get no dialog: they run a command only when a delegation file you own covers it, else the refusal ends with `NEEDS_HUMAN`. You own the folder; the sandbox cannot write `~/.config`, and file-tool writes there are vetoed.
 
 ```bash
 mkdir -p ~/.config/pi/delegations && chmod go-w ~/.config/pi/delegations
@@ -499,6 +499,7 @@ graphify hook install
 Only skills with an entry in `.pi/skill-audit/ledger.json` — same name, whole-folder hash, verdict PASS or REVIEW — reach the model. The ledger ships with the repo, so skills work right after clone. There is no bypass flag; a missing or corrupt ledger blocks every skill.
 
 - **You edited a skill** (`.pi/skills/` or `.pi/skill-library/`): the gate blocks it until you re-audit it with `/skill-import --reaudit <name>`. After a push, `~/.pi/agent/skills/<name>` holds a byte-identical copy of the project skill; `--reaudit` treats it as the same skill (one audit, one dialog, one ledger entry) and still refuses when the copies differ in bytes.
+- **A skill with a `pi-permissions.json`** (for example `moco-timesheet`): the re-audit shows a second dialog listing its outside-sandbox commands. "Approve permissions" lets them run without a dialog while the skill is loaded; "Skip permissions" keeps the skill with dialogs as before. Example and rules: `examples/skill-permissions/README.md`.
 - **A skill from another repo or vendor**: bring it in with `/skill-import <path>` — read-only audit, a dialog you approve, then a ledger entry. That is the only install path.
 - **Right after clone**, a skill can still fail with `hash mismatch … run /skill-import`: the committed ledger is older than the committed skill folder. This happens whenever a commit edits a skill without a new ledger entry (PR #44 edited `cmux-orchestration`, `graphify`, `handsoff`, `hill-climb` and `sandboxed-bash`); run `/skill-import --reaudit <name>` for each, or `/skill-import --audit-all` from inside this repo.
 

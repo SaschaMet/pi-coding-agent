@@ -489,9 +489,9 @@
       "key": "library:moco-timesheet",
       "name": "moco-timesheet",
       "locationKind": "library",
-      "treeSha256": "c7a6641597c21eb18e47429cee919d2e977ef8f0df3fda4ed76f5ee159a4f1a9",
+      "treeSha256": "acee705c1a0faf5f536fcc6fd67b90b65ab1dbafbc017fc28d826d09fd376089",
       "verdict": "REVIEW",
-      "auditedAt": "2026-12-02T18:49:40.853Z",
+      "auditedAt": "2026-12-03T10:04:33.323Z",
       "source": "global",
       "commit": null,
       "approvedBy": "human-dialog"

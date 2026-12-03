@@ -3,8 +3,9 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { access, readdir, readFile, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { access, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, relative } from "node:path";
 import { parseArgs } from "node:util";
 import {
 	type ActivityEvent,
@@ -22,6 +23,7 @@ import {
 	parsePiSession,
 	type ProjectMap,
 	ticketKeys,
+	ticketsByDay,
 	type TicketEstimate,
 } from "./activity.ts";
 
@@ -37,6 +39,10 @@ export interface Deps {
 	// Repo roots (directories holding .git) at or under dir, at most maxDepth levels down.
 	findRepos: (dir: string, maxDepth: number) => Promise<string[]>;
 	home: string;
+	// The only folder file arguments may name: an approved skill permission runs this
+	// script outside the sandbox, so it must never read or write files elsewhere for a caller.
+	tmpdir: string;
+	realpath: (path: string) => Promise<string>;
 	now: () => Date;
 	out: (text: string) => void;
 	err: (text: string) => void;
@@ -341,6 +347,7 @@ function formatActivity(a: Partial<Activity>): string {
 
 const COMMANDS = {
 	projects: {},
+	tickets: { from: { type: "string" }, to: { type: "string" }, project: { type: "string" } },
 	list: { from: { type: "string" }, to: { type: "string" }, project: { type: "string" } },
 	sum: {
 		from: { type: "string" },
@@ -860,6 +867,68 @@ async function estimateRule(
 	return { held, result };
 }
 
+// Local only: reads the session logs, never MOCO or the Keychain, and prints ticket keys, never log text.
+async function ticketsCommand(deps: Deps, values: Values): Promise<number> {
+	if (typeof values.project !== "string" || values.project.trim() === "") {
+		throw new UsageError("tickets needs --project <name from ~/.config/moco/projects.json>");
+	}
+	if (values.from === undefined) throw new UsageError("tickets needs --from YYYY-MM-DD");
+	const from = parseDate(values.from, "--from");
+	const to = values.to === undefined ? isoDay(deps.now()) : parseDate(values.to, "--to");
+	if (from > to) throw new UsageError("--from must not be after --to");
+	const map = await loadConfig(deps);
+	const project = map.projects.find((p) => p.project === values.project);
+	if (project === undefined) {
+		const names = map.projects.map((p) => p.project).join(", ");
+		throw new UsageError(`unknown project "${values.project}"; configured: ${names}. Use a project name from ~/.config/moco/projects.json`);
+	}
+	const logs = await readEvents(deps, from);
+	const days = ticketsByDay(logs.events, project, map, from, to);
+	deps.out(`Tickets for ${project.project}, ${from} to ${to}:`);
+	if (days.length === 0) deps.out("No ticket keys in session titles.");
+	for (const [day, keys] of days) deps.out(`${day}  ${keys.join(", ")}`);
+	return 0;
+}
+
+const FILE_FLAGS = { file: "read", meetings: "read", estimates: "read", out: "write" } as const;
+
+async function requireTempPaths(deps: Deps, values: Values): Promise<void> {
+	let root: string;
+	try {
+		root = await deps.realpath(deps.tmpdir);
+	} catch {
+		throw new UsageError(`cannot resolve the temp folder ${deps.tmpdir}`);
+	}
+	for (const [flag, kind] of Object.entries(FILE_FLAGS)) {
+		const given = values[flag as keyof typeof FILE_FLAGS];
+		if (typeof given !== "string") continue;
+		const refuse = () => new UsageError(`--${flag} must name a file inside the temp folder ${root} (an absolute path, no link out of it); got ${given}`);
+		if (!isAbsolute(given)) throw refuse();
+		let real: string;
+		try {
+			// A read follows the file itself; a write creates a new file, so its folder decides.
+			real = kind === "read" ? await deps.realpath(given) : `${await deps.realpath(dirname(given))}/${basename(given)}`;
+		} catch {
+			throw refuse();
+		}
+		const rel = relative(root, real);
+		if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw refuse();
+		// Later steps use the checked real path, so a link swapped in afterwards is not followed.
+		values[flag as keyof typeof FILE_FLAGS] = real;
+	}
+}
+
+// Right before a write: the folder must still be the real folder that was checked.
+async function requireUnchangedFolder(deps: Deps, path: string): Promise<void> {
+	let now: string | undefined;
+	try {
+		now = await deps.realpath(dirname(path));
+	} catch {
+		now = undefined;
+	}
+	if (now !== dirname(path)) throw new UsageError(`the folder of ${path} changed after the check; nothing more was written. Run suggest again with a new --out`);
+}
+
 async function suggestCommand(deps: Deps, values: Values, connectToMoco: () => Promise<Moco>): Promise<number> {
 	if (values.out === undefined) throw new UsageError("suggest needs --out <path prefix>");
 	const given = {
@@ -913,6 +982,7 @@ async function suggestCommand(deps: Deps, values: Values, connectToMoco: () => P
 		if (await deps.exists(path)) throw new UsageError(`${path} already exists. Pick another --out or remove it.`);
 	}
 	for (const [i, path] of targets.entries()) {
+		await requireUnchangedFolder(deps, path);
 		await deps.writeFile(path, `${JSON.stringify(rows.slice(i * MAX_ROWS, (i + 1) * MAX_ROWS), null, 2)}\n`);
 		written.push(path);
 	}
@@ -930,10 +1000,11 @@ export async function run(argv: string[], unsafeDeps: Deps): Promise<number> {
 	try {
 		const [command, ...rest] = argv;
 		if (!command || !Object.hasOwn(COMMANDS, command)) {
-			throw new UsageError(`unknown command "${command ?? ""}". Use: projects | list | sum | add | suggest | delete | update`);
+			throw new UsageError(`unknown command "${command ?? ""}". Use: projects | list | sum | add | suggest | delete | update | tickets`);
 		}
 		const options = COMMANDS[command as Command];
 		const values = parseArgs({ args: rest, options, strict: true, allowPositionals: false }).values as Values;
+		await requireTempPaths(deps, values);
 		let rows: Row[] = [];
 		if (command === "add") {
 			if (typeof values.file !== "string") throw new UsageError("add needs --file <json>");
@@ -945,6 +1016,7 @@ export async function run(argv: string[], unsafeDeps: Deps): Promise<number> {
 			if (typeof values.file !== "string") throw new UsageError("update needs --file <json>");
 			updates = parseUpdates(await deps.readFile(values.file));
 		}
+		if (command === "tickets") return await ticketsCommand(deps, values);
 		if (command === "suggest") {
 			return await suggestCommand(deps, values, async () => {
 				const connection = await connect(deps);
@@ -1036,6 +1108,8 @@ if (import.meta.main) {
 		),
 		findRepos: findGitRepos,
 		home: homedir(),
+		tmpdir: tmpdir(),
+		realpath: (path) => realpath(path),
 		now: () => new Date(),
 		out: (text) => console.log(text),
 		err: (text) => console.error(text),

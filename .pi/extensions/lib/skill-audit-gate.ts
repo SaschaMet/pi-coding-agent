@@ -52,6 +52,8 @@ export type LedgerEntry = {
 	source: string;
 	commit: string | null;
 	approvedBy: "human-dialog";
+	/** Fingerprint of the approved pi-permissions.json; absent = the skill's permissions are off. */
+	permissionsSha256?: string;
 };
 
 /** Loaded trust store: entries by key, or an error that blocks every skill (fail closed). */
@@ -332,6 +334,9 @@ function validateEntry(candidate: unknown, ledgerPath: string): LedgerEntry | un
 	if (!SHA256_PATTERN.test(entry.treeSha256)) return undefined;
 	if (entry.key !== `${entry.locationKind}:${entry.name}`) return undefined;
 	if (entry.auditedAt === "" || entry.source === "") return undefined;
+	if (raw.permissionsSha256 !== undefined && (typeof raw.permissionsSha256 !== "string" || !SHA256_PATTERN.test(raw.permissionsSha256))) {
+		return undefined;
+	}
 	void ledgerPath;
 	return entry;
 }
@@ -952,6 +957,33 @@ export function verifyLoadedSkillFile(state: GateState, filePath: string): Verif
 		};
 	}
 	return verifyPath(state, filePath);
+}
+
+/**
+ * The ledger entry behind a loaded skill folder's SKILL.md, only when the folder
+ * verifies (same lookup and hash rule as the gate). Standalone skills and anything
+ * that does not verify return an error: they can never carry permissions.
+ */
+export function verifiedSkillEntry(
+	state: GateState,
+	filePath: string,
+): { ok: true; name: string; skillDir: string; entry: LedgerEntry } | { ok: false; reason: string } {
+	const resolved = resolveInputPath(filePath, state.repoRoot);
+	const cls = classifyInState(state, resolved);
+	if (cls.kind !== "skill-folder" || resolved !== path.join(cls.skillDir, "SKILL.md")) {
+		return { ok: false, reason: `${filePath} is not the SKILL.md of a skill folder` };
+	}
+	const verdict = verifyFolder(state, cls.root, cls.skillDir);
+	if (!verdict.ok) return { ok: false, reason: verdict.reason ?? "the skill does not verify" };
+	const name = skillNameOfFolder(cls.skillDir);
+	const ledger = ledgerStateFor(state, cls.root.ledgerPath);
+	const hashed = treeSha256Cached(state, cls.skillDir);
+	if (name === undefined || "error" in ledger || "error" in hashed) return { ok: false, reason: "the skill does not verify" };
+	const entry = ledgerKeyCandidates(cls.root, name)
+		.map((key) => ledger.entries.get(key))
+		.find((candidate): candidate is LedgerEntry => candidate !== undefined && candidate.treeSha256 === hashed.treeSha256);
+	if (entry === undefined) return { ok: false, reason: "the skill does not verify" };
+	return { ok: true, name, skillDir: cls.skillDir, entry };
 }
 
 /** Spec entry point: the verdict for one installed skill folder. Never throws. */

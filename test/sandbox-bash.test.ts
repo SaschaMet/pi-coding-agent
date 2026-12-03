@@ -358,7 +358,7 @@ describe("buildSessionProfile", () => {
 				"/private/tmp/repo/.pi",
 				"/Users/me/Projects/axbyc/.pi",
 				`${cwd}/.pix`,
-				`${cwd}/.pi/skills/a/SKILL.md`,
+				`${cwd}/.pi/notes/a.md`,
 			]) expect(denied("file-write*", p), p).toBe(false);
 		});
 
@@ -440,6 +440,34 @@ describe("buildSessionProfile", () => {
 				`${cwd}/docs/x.md`,
 				`${cwd}/.pi/settings.json.bak`,
 				`${cwd}/.pi/extensions-notes.md`,
+			]) expect(denied("file-write*", p), p).toBe(false);
+		});
+
+		it("denies writes into skill roots under cwd and the agent dir, so a granted skill script cannot be swapped", () => {
+			// Skill-declared permissions run {skillDir} scripts outside the sandbox; the tree
+			// hash is checked before the spawn, so bash must not rewrite the folder in between.
+			for (const op of ["file-write*", "file-link"]) {
+				for (const p of [
+					`${cwd}/.pi/skills`,
+					`${cwd}/.pi/skills/a/SKILL.md`,
+					`${cwd}/.pi/skill-library/moco-timesheet/scripts/moco.ts`,
+					`${cwd}/.PI/Skill-Library/x`,
+					`${cwd}/.worktrees/x/.pi/skill-library/y/z.ts`,
+					`${cwd}/.agents/skills/a/SKILL.md`,
+					`${cwd}/sub/.agents/skills`,
+					`${agentDir}/skills/a/SKILL.md`,
+					`${agentDir}/skill-library/moco-timesheet/scripts/moco.ts`,
+				]) expect(denied(op, p), `${op} ${p}`).toBe(true);
+			}
+			// The .agents entry itself (rename or replace with a link), like the .pi entry.
+			for (const p of [`${cwd}/.agents`, `${cwd}/sub/.AGENTS`]) expect(denied("file-write*", p), p).toBe(true);
+			expect(denied("file-write*", `${cwd}/.agentsx`)).toBe(false);
+			for (const p of [
+				"/private/var/T/repo/.pi/skill-library/x/SKILL.md",
+				`${cwd}/.pi/skillsx/a.md`,
+				`${cwd}/.pi/skill-library-notes.md`,
+				`${cwd}/.agents/other/a.md`,
+				`${agentDir}/sessions/x.jsonl`,
 			]) expect(denied("file-write*", p), p).toBe(false);
 		});
 

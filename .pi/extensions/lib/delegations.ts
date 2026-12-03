@@ -298,18 +298,21 @@ export function loadDelegations(
 
 // Shell control or expansion syntax: a prefix entry must never cover a command that
 // carries any of it after the prefix, because the whole command runs as one shell program.
-const SHELL_SYNTAX = /[;&|`<>()\n\r\\]|\$\(|\$\{/;
+export const SHELL_SYNTAX = /[;&|`<>()\n\r\\]|\$\(|\$\{/;
+
+/** The one prefix rule, shared with skill-declared permissions. */
+export function prefixCovers(command: string, prefix: string): boolean {
+	if (!command.startsWith(prefix)) return false;
+	// A prefix ends at a token boundary: "git" covers "git status", never "github x".
+	const next = command.charAt(prefix.length);
+	if (next !== "" && !/\s/.test(next)) return false;
+	// Chaining or expansion after the prefix would delegate arbitrary code.
+	return !SHELL_SYNTAX.test(command.slice(prefix.length));
+}
 
 function commandMatches(command: string, entry: DelegationEntry): boolean {
 	if (entry.exactCommands.includes(command)) return true;
-	return entry.commandPrefixes.some((prefix) => {
-		if (!command.startsWith(prefix)) return false;
-		// A prefix ends at a token boundary: "git" covers "git status", never "github x".
-		const next = command.charAt(prefix.length);
-		if (next !== "" && !/\s/.test(next)) return false;
-		// Chaining or expansion after the prefix would delegate arbitrary code.
-		return !SHELL_SYNTAX.test(command.slice(prefix.length));
-	});
+	return entry.commandPrefixes.some((prefix) => prefixCovers(command, prefix));
 }
 
 /** First entry whose command, cwd, subagent and expiry rules all hold wins. */

@@ -26,6 +26,7 @@ import {
 	verifySkillByName,
 	isAgentDefinitionFile,
 	verifyLoadedSkillFile,
+	verifiedSkillEntry,
 	writeLedgerAtomic,
 	type GateState,
 	type LedgerEntry,
@@ -2381,5 +2382,42 @@ describe("skill-audit-gate static checks", () => {
 			const source = fs.readFileSync(file, "utf8");
 			expect(/SKIP|BYPASS|DISABLE/.test(source), file).toBe(false);
 		}
+	});
+});
+
+describe("skill-audit-gate: permissionsSha256 and verifiedSkillEntry", () => {
+	const SHA = "a".repeat(64);
+
+	it("the committed ledger, written before permissionsSha256 existed, still loads", () => {
+		const committed = loadLedger(projectLedgerPath(process.cwd()));
+		expect("error" in committed ? committed.error : "").toBe("");
+		expect("entries" in committed && committed.entries.size).toBeGreaterThan(0);
+	});
+
+	it("entries without the field stay valid; a valid field loads", () => {
+		const plain = makeSkill(path.join(repo, ".pi", "skills", "plain"), "plain");
+		const perms = makeSkill(path.join(repo, ".pi", "skills", "perms"), "perms");
+		writeProjectLedger([entryFor("project-skills", "plain", plain), entryFor("project-skills", "perms", perms, { permissionsSha256: SHA })]);
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("entries" in state && state.entries.size).toBe(2);
+		expect(verifySkill(freshState(), plain).ok).toBe(true);
+	});
+
+	it.each([["not hex", "z".repeat(64)], ["too short", "abc"], ["a number", 7]])("a permissionsSha256 that is %s fails the whole ledger closed", (_name, value) => {
+		const dir = makeSkill(path.join(repo, ".pi", "skills", "bad"), "bad");
+		writeProjectLedger([entryFor("project-skills", "bad", dir, { permissionsSha256: value as string })]);
+		expect("error" in loadLedger(projectLedgerPath(repo))).toBe(true);
+	});
+
+	it("returns the matching entry for a verified SKILL.md and refuses everything else", () => {
+		const dir = makeSkill(path.join(repo, ".pi", "skills", "perms"), "perms");
+		writeProjectLedger([entryFor("project-skills", "perms", dir, { permissionsSha256: SHA })]);
+		const ok = verifiedSkillEntry(freshState(), path.join(dir, "SKILL.md"));
+		expect(ok).toMatchObject({ ok: true, name: "perms", entry: { permissionsSha256: SHA } });
+		expect(verifiedSkillEntry(freshState(), path.join(dir, "references", "a.md")).ok).toBe(false);
+		write(path.join(dir, "references", "a.md"), "changed\n");
+		const changed = verifiedSkillEntry(freshState(), path.join(dir, "SKILL.md"));
+		expect(changed.ok).toBe(false);
+		expect(changed.ok ? "" : changed.reason).toContain("hash mismatch");
 	});
 });

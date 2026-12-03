@@ -417,6 +417,31 @@ export function ticketKeys(text: string): string[] {
 	return [...new Set(text.match(TICKET_KEY) ?? [])];
 }
 
+/**
+ * Ticket keys per local day for one project, from session-log titles only: git
+ * subjects and every other log text stay out, so a lookup never exposes a conversation.
+ */
+export function ticketsByDay(events: ActivityEvent[], project: ProjectEntry, map: ProjectMap, from: string, to: string): [string, string[]][] {
+	const days = new Map<string, Set<string>>();
+	for (const e of events) {
+		if (e.source === "git" || e.note === undefined) continue;
+		if (projectFor(e.cwd, map) !== project) continue;
+		const day = dayKey(e.at);
+		if (day < from || day > to) continue;
+		const keys = ticketKeys(e.note);
+		if (keys.length === 0) continue;
+		const set = days.get(day) ?? new Set<string>();
+		for (const key of keys) set.add(key);
+		days.set(day, set);
+	}
+	const byNumber = (a: string, b: string) => {
+		const [pa, na] = [a.slice(0, a.lastIndexOf("-")), Number(a.slice(a.lastIndexOf("-") + 1))];
+		const [pb, nb] = [b.slice(0, b.lastIndexOf("-")), Number(b.slice(b.lastIndexOf("-") + 1))];
+		return pa === pb ? na - nb : pa.localeCompare(pb);
+	};
+	return [...days].sort(([a], [b]) => a.localeCompare(b)).map(([day, keys]) => [day, [...keys].sort(byNumber)]);
+}
+
 function ticketItems(events: ActivityEvent[]): { key: string; events: number }[] {
 	const counts = new Map<string, number>();
 	for (const e of [...events].sort((a, b) => a.at - b.at)) {

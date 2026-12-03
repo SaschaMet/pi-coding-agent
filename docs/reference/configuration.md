@@ -183,9 +183,18 @@ This file configured the removed `pi-mcp-adapter` package, which replaced Pi's b
 | `source` | Where it came from (e.g. `global`) |
 | `commit` | Commit sha or `null` |
 | `approvedBy` | `human-dialog` (the dialog is the trust anchor) |
+| `permissionsSha256` | Optional. Fingerprint of the skill's approved `pi-permissions.json`; absent (all entries written before skill permissions existed, and every "Skip permissions") = the skill's permissions are off |
 
 - **Mirror rule**: a `global-skills:<name>` folder is the sync-push mirror of the repo's `.pi/skills/<name>`, and the push copies the project ledger to the global one — so the mirror verifies against either `global-skills:<name>` or `project-skills:<name>`; one name, hash decides. Every other kind keeps its single key. `/skill-import --reaudit <name>` treats a byte-identical `~/.pi/agent/skills/<name>` copy the same way: it is the project skill, not a rival — one audit, one dialog, one ledger entry under the project key; a copy whose bytes differ still refuses as ambiguous. Every approved re-audit writes a fresh `auditedAt`, with the key and hash unchanged when the bytes are.
 - **What breaks**: a missing, unreadable, non-regular, symlinked, or extra-hard-linked ledger blocks **every** skill (fail closed; there is no flag or env-var bypass). A folder that changed after its audit fails with `hash mismatch` — fix with `/skill-import --reaudit <name>`.
+
+### `pi-permissions.json` — a skill's outside-sandbox commands
+
+- **Path**: `<skill folder>/pi-permissions.json`, inside the audited folder (the tree hash covers it).
+- **Who writes it**: the skill author. It does nothing until a human approves it in `/skill-import` (separate dialog; the ledger stores `permissionsSha256`).
+- **Purpose**: lists the commands `run_outside_sandbox` may run without a dialog while the skill is loaded in an interactive lead session.
+- **Schema**: `{"version": 1, "note"?: string, "outside": [{"exact" | "prefix": string, "cwdRoots"?: [paths]}]}`, closed; `{skillDir}` stands for the skill folder. Example: `examples/skill-permissions/pi-permissions.json`; hard limits: [gates-and-guards.md](gates-and-guards.md) ("Skill permissions").
+- **What breaks**: an invalid file grants nothing (the import dialog says why). Editing it un-trusts the skill until `/skill-import --reaudit <name>`.
 
 ### `trust.json` — three different things
 

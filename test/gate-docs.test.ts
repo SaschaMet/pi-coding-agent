@@ -72,6 +72,16 @@ describe("quality gate docs", () => {
         expect(systemMd).not.toContain('--model "$(~/.pi/agent/bin/model-role -- <role>)"');
     });
 
+    it("gates-and-guards.md documents the skill-permission hard limits and approval", () => {
+        const guards = fs.readFileSync(path.join(REPO_ROOT, "docs/reference/gates-and-guards.md"), "utf8");
+        expect(guards).toContain("## Skill permissions (`skill-permissions.ts`)");
+        expect(guards).toContain("Hard limits — no skill can lift these, and one broken entry makes the whole file grant nothing");
+        expect(guards).toContain("A pinned script prefix is as strong as that script; a `pi` entry is as strong as its tool list.");
+        for (const file of ["docs/reference/gates-and-guards.md", "docs/reference/configuration.md", "examples/skill-permissions/README.md"]) {
+            expect(fs.readFileSync(path.join(REPO_ROOT, file), "utf8"), file).toContain("pi-permissions.json");
+        }
+    });
+
     it("gates-and-guards.md says a prefix that runs project code is as strong as arbitrary code", () => {
         const guards = fs.readFileSync(path.join(REPO_ROOT, "docs/reference/gates-and-guards.md"), "utf8");
         expect(guards).toContain("is as strong as arbitrary code");

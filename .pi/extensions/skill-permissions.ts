@@ -1,0 +1,146 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isSubagentContext } from "./lib/delegations.ts";
+import { isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
+import { createGateCache, loadGateState, verifiedSkillEntry, type GateCache } from "./lib/skill-audit-gate.ts";
+import {
+	activateGrant,
+	activeGrant,
+	clearGrants,
+	expandForSkill,
+	PERMISSIONS_FILE,
+	parsePermissionsFile,
+	type ActiveGrant,
+} from "./lib/skill-permissions.ts";
+
+// Switches a skill's approved pi-permissions.json on when the skill loads in a lead
+// session (/skill:<name> or a successful read of its SKILL.md) and off on
+// session_start. run_outside_sandbox reads the grants; this file only wires events.
+
+const REGISTERED = Symbol.for("pi.extensions.skill-permissions.registered");
+
+export type Activation =
+	| { kind: "none" }
+	| { kind: "active"; grant: ActiveGrant; commands: string[] }
+	| { kind: "refused"; name: string; reason: string };
+
+function expandHome(raw: string): string {
+	if (raw === "~") return os.homedir();
+	return raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : raw;
+}
+
+/**
+ * Judges one loaded SKILL.md. "none" = not a skill folder or no permission file
+ * (silent). Every other outcome names the skill; a refusal says why.
+ */
+export function judgeActivation(input: { filePath: string; cwd: string; agentDir: string; home: string; cache: GateCache }): Activation {
+	const loadedFile = path.resolve(input.cwd, expandHome(input.filePath));
+	if (path.basename(loadedFile) !== "SKILL.md") return { kind: "none" };
+	const realFile = resolveInputPath(input.filePath, input.cwd);
+	if (!fs.existsSync(path.join(path.dirname(realFile), PERMISSIONS_FILE))) return { kind: "none" };
+	const stateNow = () => loadGateState(input.cwd, input.agentDir, input.home, input.cache);
+	const verified = verifiedSkillEntry(stateNow(), realFile);
+	const fallbackName = path.basename(path.dirname(realFile));
+	if (!verified.ok) return { kind: "refused", name: fallbackName, reason: verified.reason };
+	const parsed = parsePermissionsFile(verified.skillDir, input.home);
+	if (parsed === undefined) return { kind: "none" };
+	if (!parsed.ok) return { kind: "refused", name: verified.name, reason: `${PERMISSIONS_FILE} is invalid: ${parsed.reason}` };
+	const approved = verified.entry.permissionsSha256;
+	if (approved === undefined) return { kind: "refused", name: verified.name, reason: "its permissions were never approved" };
+	if (approved !== parsed.sha256) return { kind: "refused", name: verified.name, reason: `${PERMISSIONS_FILE} differs from the approved one` };
+	const skillDir = verified.skillDir;
+	const grant: ActiveGrant = {
+		name: verified.name,
+		sha256: parsed.sha256,
+		entries: expandForSkill(parsed.permissions, skillDir, input.home),
+		recheck: () => {
+			const again = verifiedSkillEntry(stateNow(), realFile);
+			if (!again.ok || again.entry.permissionsSha256 !== parsed.sha256) return false;
+			const now = parsePermissionsFile(skillDir, input.home);
+			return now?.ok === true && now.sha256 === parsed.sha256;
+		},
+	};
+	const commands = parsed.permissions.outside.map((entry) => {
+		const command = entry.exact ?? `${entry.prefix} …`;
+		return entry.cwdRoots.length > 0 ? `${command} (only in ${entry.cwdRoots.join(", ")})` : command;
+	});
+	return { kind: "active", grant, commands };
+}
+
+/** Only an interactive lead session can hold grants: no subagent, no cmux worker, no headless run. */
+export function canHoldGrants(ctx: ExtensionContext): boolean {
+	if (!ctx.hasUI) return false;
+	if (process.env.CMUX_PI_HOOKS_DISABLED === "1") return false;
+	return !isSubagentContext(ctx);
+}
+
+export default function skillPermissions(pi: ExtensionAPI): void {
+	if (isShadowedProjectCopy(import.meta.url)) return;
+	const guardPi = pi as ExtensionAPI & Record<PropertyKey, unknown>;
+	if (guardPi[REGISTERED]) return;
+	guardPi[REGISTERED] = true;
+	const agentDir = getAgentDir();
+	const cache = createGateCache();
+
+	const notify = (ctx: ExtensionContext, message: string, level: "info" | "warning" | "error"): void => {
+		try {
+			ctx.ui.notify(message, level);
+		} catch {
+			// A notice failure must never break the session.
+		}
+	};
+
+	const activate = (filePath: string, ctx: ExtensionContext): void => {
+		try {
+			const session = ctx.sessionManager as unknown;
+			if (typeof session !== "object" || session === null) return;
+			if (!canHoldGrants(ctx)) return;
+			const verdict = judgeActivation({ filePath, cwd: ctx.cwd, agentDir, home: os.homedir(), cache });
+			if (verdict.kind === "none") return;
+			if (verdict.kind === "refused") {
+				notify(ctx, `skill permissions off for ${verdict.name}: ${verdict.reason}; fix: /skill-import --reaudit ${verdict.name}`, "warning");
+				return;
+			}
+			if (activeGrant(session, verdict.grant.name)?.sha256 === verdict.grant.sha256) return;
+			activateGrant(session, verdict.grant);
+			notify(
+				ctx,
+				[`skill permissions active for ${verdict.grant.name} until the session ends; these run outside the sandbox with no dialog:`, ...verdict.commands.map((c) => `  ${c}`)].join("\n"),
+				"warning",
+			);
+		} catch {
+			// Fail closed: an error activates nothing; the dialogs stay as they are.
+		}
+	};
+
+	pi.on("session_start", async (_event, ctx: ExtensionContext) => {
+		const session = ctx.sessionManager as unknown;
+		if (typeof session === "object" && session !== null) clearGrants(session);
+	});
+
+	pi.on("input", async (event, ctx: ExtensionContext) => {
+		const text = (event as { text?: unknown }).text;
+		if (typeof text !== "string" || !text.startsWith("/skill:")) return { action: "continue" };
+		// Same name cut and lookup as Pi's own expansion and the audit gate.
+		const space = text.indexOf(" ");
+		const name = space === -1 ? text.slice("/skill:".length) : text.slice("/skill:".length, space);
+		try {
+			const match = pi.getCommands().find((command) => command.name === `skill:${name}` && command.source === "skill");
+			const filePath = match?.sourceInfo?.path;
+			if (typeof filePath === "string" && filePath !== "") activate(filePath, ctx);
+		} catch {
+			// Fail closed.
+		}
+		return { action: "continue" };
+	});
+
+	pi.on("tool_result", async (event, ctx: ExtensionContext) => {
+		const result = event as { toolName?: unknown; isError?: unknown; input?: Record<string, unknown> };
+		if (result.toolName !== "read" || result.isError !== false) return undefined;
+		const filePath = result.input?.path;
+		if (typeof filePath === "string" && path.basename(filePath) === "SKILL.md") activate(filePath, ctx);
+		return undefined;
+	});
+}
