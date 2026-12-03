@@ -17,7 +17,7 @@ Anonymized templates for the per-machine files behind [docs/setup.md](../../docs
 | `pi-agent/themes/my-dark.json` | `~/.pi/agent/themes/my-dark.json` | nothing | no | 6.10 |
 | `hindsight/coding-agent.json` | `~/.hindsight/coding-agent.json` | `apiToken` | yes (token) | 6.7 |
 | `nono/pi-local.json` | `~/.config/nono/pi-local.json` | the example read grant | no | 6.5 |
-| `nono/pi-git-write.json` | `~/.config/nono/pi-git-write.json` | repos, `.gh` path | no (tokens live in `.gh`) | 10 |
+| `nono/pi-git-write.json` | `~/.config/nono/pi-git-write.json` | repos, `.gh` path, `sshHosts` | no (tokens live in `.gh`) | 10 |
 | `pi-delegations/example.json` | `~/.config/pi/delegations/<name>.json` (optional) | `expires`, `cwdRoots`, the commands | no | 6.11 |
 | `ssh/config.snippet` | append to `~/.ssh/config` | key file names | no | 10 |
 | `repo/piSettings.json` | `<repo>/piSettings.json` | nothing | no | 10 |
