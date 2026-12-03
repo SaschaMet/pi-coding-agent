@@ -32,7 +32,7 @@ cd pi-coding-agent
 | [`docs/reference/gates-and-guards.md`](docs/reference/gates-and-guards.md) | Every gate and guard: what it blocks and how to unblock it |
 | [`docs/reference/pii-redaction.md`](docs/reference/pii-redaction.md) | Reversible PII redaction: behavior, failure modes, gaps |
 | [`docs/reference/hindsight.md`](docs/reference/hindsight.md) | Memory server: setup, banks, housekeeping, rollback |
-| [`docs/reference/mcp-gateways.md`](docs/reference/mcp-gateways.md) | Shared Docker MCP gateways; the disabled playwright and atlassian servers |
+| [`docs/reference/mcp-gateways.md`](docs/reference/mcp-gateways.md) | Shared Docker MCP gateways and the disabled playwright server |
 | [`docs/reference/ui-customization.md`](docs/reference/ui-customization.md) | Footer, theme, and package patches for the UI |
 | [`docs/reference/server-procedures.md`](docs/reference/server-procedures.md) | Linux server: nono install, sync, dot-env relocation |
 | [`docs/reference/security-guard-repo-setup.md`](docs/reference/security-guard-repo-setup.md) | Machine-wide security guard: install check, repo hooks, blocked bypasses |
@@ -100,7 +100,7 @@ If you changed files directly in `~/.pi/agent`, pull first so you do not lose th
 npm run pi:pull-global
 ```
 
-Push and pull mirror files: they delete files that exist only on the target side. Dry-run first (`--dry-run`) and review the `Would delete` list; a push with pending deletes stops until `--allow-delete`. Read [`scripts/sync-pi-config.md`](scripts/sync-pi-config.md) before you use either.
+Push and pull mirror files: they delete files that exist only on the target side. Dry-run first (`--dry-run`) and review the `Would delete` list; a push with pending deletes stops until `--allow-delete`. Read [`scripts/sync-pi-config.md`](scripts/sync-pi-config.md) before you use either. A push keeps what is yours: the global values of `defaultProvider`, `defaultModel`, `enabledModels` and `theme` (the repo values are first-install defaults), and `packages` entries only the global file names — for example a linked personal overlay.
 
 ## Syncing Skills to Other Agents
 
@@ -197,9 +197,9 @@ pisync() {
 
 - Normal inspection and edits stay in the current session.
 - Use `Agent` from `@tintinweb/pi-subagents` only when you ask for delegation.
-- Resolve the role's model first, then pass it: `~/.pi/agent/bin/model-role -- <role>` prints the model and thinking level (also `--fallback`, `--chain`, `--json`). Pass the resolved `model` and `thinking` to `Agent`. The model-roles guard blocks model ids outside `.pi/model-roles.json`.
+- Resolve the role's model first, then pass it: `~/.pi/agent/bin/model-role -- <role>` prints the model and thinking level (also `--fallback`, `--chain`, `--json`). Pass the resolved `model` and `thinking` to `Agent`. The model-roles guard blocks model ids outside the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`).
 - Get background results with `get_subagent_result`. Redirect a running agent with `steer_subagent`.
-- Custom agents must live in `.pi/agents/` or `$PI_CODING_AGENT_DIR/agents/`.
+- Custom agents must live in `.pi/agents/`, `$PI_CODING_AGENT_DIR/agents/`, or a linked personal overlay's agents folder.
 
 ## Troubleshooting
 

@@ -15,7 +15,7 @@ One long-lived gateway per profile, on localhost only, started by launchd (`Keep
 
 - Command: `docker mcp gateway run --profile <p> --transport streaming --host 127.0.0.1 --port <n>` (wrapper: `scripts/mcp-gateway-run.sh`). Pi supports streamable HTTP only, not SSE, so `streaming` is the transport.
 - Auth: the gateway requires a bearer token on HTTP (`MCP_GATEWAY_AUTH_TOKEN`). The token lives in `~/.config/pi-mcp-gateway/token` (0600), is created by the installer, and is passed by environment, never argv. `mcp.json` reads it with `"Authorization": "!echo Bearer $(cat ~/.config/pi-mcp-gateway/token)"`.
-- Playwright (disabled) stays a per-session stdio entry. A fourth server in `.pi/mcp.json`, `atlassian` (Atlassian Jira and Confluence: remote URL `https://mcp.atlassian.com/v2/mcp?tools=all`, OAuth dynamic client registration), is also disabled — it is the one entry not backed by a local Docker gateway. The sandbox server was removed from `.pi/mcp.json` on 2026-12-01 (see below).
+- Playwright (disabled) stays a per-session stdio entry. The `atlassian` server (Atlassian Jira and Confluence: remote URL `https://mcp.atlassian.com/v2/mcp?tools=all`, OAuth dynamic client registration) no longer ships in `.pi/mcp.json`; a user who needs it adds their own entry to `~/.pi/agent/mcp.json` — a push keeps a server only that file names, and the user's entry wins on a name clash. The sandbox server was removed from `.pi/mcp.json` on 2026-12-01 (see below).
 
 ## Prerequisites (Docker Desktop MCP Toolkit)
 

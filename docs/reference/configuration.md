@@ -31,8 +31,8 @@ Files that never sync either direction (`EXCLUDED_TOP_LEVEL_PATHS` in `scripts/s
 
 Two files merge instead of overwrite:
 
-- **`settings.json`**: repo keys win over global keys, the `packages` array is merged by npm package name (the global entry's version spec wins for a name it already has), and machine-local keys (`lastChangelogVersion`) stay. Any other key you edit in the global file is overwritten by the next push, so make durable changes in the repo's `.pi/settings.json` and push; pick a model per session with `/model` (it never changes the startup default) or per run with `pi --model <pattern>`.
-- **`mcp.json`**: servers merge by name; on a conflict the global entry wins.
+- **`settings.json`**: repo keys win over global keys — with one exception on a push: `defaultProvider`, `defaultModel`, `enabledModels` and `theme` are first-install defaults, so a value the global file already has stays (the repo value lands only when the key is missing; `enabledModels` is kept whole, never merged). The `packages` array merges by identity — an npm spec by package name, any other entry by exact string or its `source`; the global entry wins on a match, an entry only the global file names (for example a linked personal overlay) survives a push, and a non-string entry is kept. Machine-local keys (`lastChangelogVersion`) stay. Any other key you edit in the global file is overwritten by the next push, so make durable changes in the repo's `.pi/settings.json` and push; pick a model per session with `/model` (it never changes the startup default) or per run with `pi --model <pattern>`.
+- **`mcp.json`**: servers merge by name; on a conflict the global entry wins, and a server only the global file names (for example your own `atlassian` entry) survives a push.
 
 ## Protected config
 
@@ -135,9 +135,8 @@ The `notices` object needs Pi's newer settings schema (verified against the inst
 | `MCP_DOCKER_PLAYWRIGHT` | `docker mcp gateway run --profile playwright` | `false` | Browser automation; enable via `/mcp` |
 | `MCP_DOCKER_CONTEXT7` | `url` `http://127.0.0.1:8812/mcp` | yes | Library docs; `Authorization` header runs `!echo Bearer $(cat ~/.config/pi-mcp-gateway/token)` |
 | `MCP_DOCKER_FETCH_WEB_SEARCH` | `url` `http://127.0.0.1:8813/mcp` | yes | Fetch and web search; same token header |
-| `atlassian` | `url` `https://mcp.atlassian.com/v2/mcp?tools=all` | `false` | OAuth dynamic client registration (`"clientRegistration": "dcr"`) |
 
-Every server sets `exposure: "codemode"`. A `!`-prefixed header value runs a shell command (the command must be the whole value); `${VAR}` interpolates. Project MCP loads only in a trusted project (see [trust.json](#trustjson--three-different-things)).
+Every server sets `exposure: "codemode"`. A `!`-prefixed header value runs a shell command (the command must be the whole value); `${VAR}` interpolates. Project MCP loads only in a trusted project (see [trust.json](#trustjson--three-different-things)). The repo ships no `atlassian` server: a user who needs Jira or Confluence adds their own entry to `~/.pi/agent/mcp.json` (a push keeps it — see the merge rule above).
 
 - **What breaks**: the two `127.0.0.1` servers need the shared Docker MCP gateways and their bearer token — one-time setup in [mcp-gateways.md](mcp-gateways.md). Without it both fail to connect.
 
@@ -233,7 +232,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Paths**: `.pi/nono/pi-bash.json` (tracked) → `~/.pi/agent/nono/pi-bash.json`; each session renders it into `~/.pi/agent/sandbox-run/<pid>-<hex>.json`.
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. The human-side extensions go in `~/.config/nono/pi-local.json` instead.
-- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs, `~/.pi-sandbox`, and (macOS) cmux's cache `~/Library/Caches/cmux`; reads limited to agent dirs plus macOS `~/Projects`, `~/Documents/Documents`, `~/Library/Preferences`; denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`, `bin/glab-guard` (the last three on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
+- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs, `~/.pi-sandbox`, and (macOS) cmux's cache `~/Library/Caches/cmux`; reads limited to agent dirs plus macOS `~/Projects` and `~/Library/Preferences` — no personal folder is granted (a notes vault or `~/Documents` needs a `read` grant in `~/.config/nono/pi-local.json`) — and `read_file` reaches `~/.pi/agent/model-roles.json` plus, on macOS, `~/.config/pi/model-roles.local.json` (on Linux add that path to `pi-local.json` if you use a local roles file); denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`, `bin/glab-guard` (the last three on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
 - **What breaks**: an invalid profile blocks bash entirely (fail closed), as does a missing `nono` binary (>= 0.82.0). `nono why --self --path <p> --op read` explains any denial.
 
 ### `~/.config/nono/pi-local.json` — human-owned sandbox grants
@@ -349,6 +348,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 | --- | --- |
 | `~/.pi/agent/sessions/` | Session transcripts |
 | `~/.pi/agent/npm/` | Installed Pi packages (created by `pi install`; a fresh clone has no `.pi/npm` at all) |
+| a linked local package's folder (anywhere you own, e.g. `~/Projects/Private/pi-personal`) | A personal overlay: skills and agents loaded in place, linked by a `packages` entry in `~/.pi/agent/settings.json` (`pi install <folder>`); its skills verify against its own `.pi/skill-audit/ledger.json` — [gates-and-guards.md](gates-and-guards.md) (Skill audit gate) |
 | `~/.pi/agent/mcp-cache.json`, `models-store.json`, `mcp-project-approvals.json`, `mcp-auth.json`, `mcp.log`, `mcp-last-seen-version.json` | MCP and model-catalog runtime state |
 | `~/.pi/agent/claude-bridge.json`, `claude-bridge-diag.log`, `claude-bridge/` | claude-bridge provider state |
 | `~/.pi/agent/pi-cache-optimizer-stats.d/`, `compact-tools-notices/` | Package runtime state |
