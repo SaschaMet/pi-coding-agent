@@ -41,6 +41,9 @@ export function parseGitSshArgs(argv: readonly string[]): GitSshCall | { error: 
 			options.push(arg);
 		} else if (arg === "-o" && argv[i + 1] === "SendEnv=GIT_PROTOCOL") {
 			options.push(arg, argv[++i]);
+		} else if (arg === "-p" && options.includes("-p")) {
+			// With two ports the check and ssh could each pick a different one.
+			return { error: "option -p is given twice" };
 		} else if (arg === "-p" && /^[0-9]{1,5}$/.test(argv[i + 1] ?? "") && Number(argv[i + 1]) > 0 && Number(argv[i + 1]) < 65536) {
 			options.push(arg, argv[++i]);
 		} else {

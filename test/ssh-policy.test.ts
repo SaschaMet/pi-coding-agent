@@ -90,6 +90,8 @@ describe("parseGitSshArgs", () => {
 			["-i", "/tmp/key", "github.com", "git-upload-pack 'a/b'"],
 			["-G", "github.com"],
 			["-p", "22x", "github.com", "git-upload-pack 'a/b'"],
+			// Two ports: the check and ssh could each pick a different one.
+			["-p", "2222", "-p", "22", "github.com", "git-upload-pack 'a/b'"],
 			["-oProxyCommand=x", "github.com", "git-upload-pack 'a/b'"],
 			["-T", "github.com", "git-upload-pack 'a/b'"],
 			["--", "github.com", "git-upload-pack 'a/b'"],
@@ -201,12 +203,14 @@ describe("sshHosts: other SSH git hosts", () => {
 			expect(d.allow, String(port)).toBe(false);
 			if (!d.allow) expect(d.reason).toMatch(/port 2222 is not the port the ssh config gives/);
 		}
+		// Compared as text: another spelling of the same number is refused, not guessed.
+		expect(checkGitSsh(withPort("022"), "git.example.com", forgejo, { user: "git", port: "22" }).allow).toBe(false);
 	});
 
 	// The path that runs must be the path that was checked: no case, slash or suffix variant.
 	it("refuses a repo path that is not in the checked spelling", () => {
 		const raw = (repoPath: string, service: "upload-pack" | "receive-pack") => parse(["forgejo", `git-${service} '${repoPath}'`]);
-		for (const repoPath of ["alice/some-repo", "alice/some-repo.git", "/alice/some-repo.git"]) {
+		for (const repoPath of ["alice/some-repo", "alice/some-repo.git", "/alice/some-repo", "/alice/some-repo.git"]) {
 			expect(checkGitSsh(raw(repoPath, "receive-pack"), "git.example.com", forgejo, GIT).allow, repoPath).toBe(true);
 		}
 		for (const repoPath of ["Alice/Some-Repo.git", "alice/some-repo/", " alice/some-repo", "alice/some-repo.GIT", "/alice/some-repo.git/"]) {

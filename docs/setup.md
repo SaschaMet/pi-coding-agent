@@ -472,9 +472,9 @@ ssh-guard refuses every host but GitHub unless `~/.config/nono/pi-git-write.json
 - Paths have exactly two parts. GitLab subgroups (`group/sub/repo`) and one-part names do not work, and listing one makes the whole file invalid, which also stops GitHub pushes.
 - The login must be the user `git`: `git@<host>` in the remote URL or `User git` in the ssh config. Any other user (`root@<host>`, your own account) is refused, because your key may open a shell account on the same machine.
 - A port in the remote URL must equal the `Port` of the host's ssh config block; set the port there and leave it out of the URL.
-- The remote URL names the repo in lower case as `owner/repo` or `owner/repo.git`. `Alice/Repo` or a trailing slash is refused, so the path the server gets is the path the guard checked.
+- The remote URL names the repo in lower case as `owner/repo` or `owner/repo.git` (a leading `/`, as `ssh://` URLs send it, is fine). `Alice/Repo` or a trailing slash is refused, so the path the server gets is the path the guard checked.
 - `github.com` and `ssh.github.com` are not allowed as keys: GitHub runs through `write` only. Do not list GitHub IP addresses or GitHub Enterprise hosts either.
-- `sshHosts` is for forges (Forgejo, Gitea) that treat `alice/repo`, `alice/repo.git` and `/alice/repo` as one repo: the guard accepts those three spellings. Do not list a plain OpenSSH server with `git-shell`, where those are different directories.
+- `sshHosts` is for forges (Forgejo, Gitea) that treat `alice/repo`, `alice/repo.git`, `/alice/repo` and `/alice/repo.git` as one repo: the guard accepts those four spellings. Do not list a plain OpenSSH server with `git-shell`, where those are different directories.
 - Each hostname may appear once; a second key that differs only in case makes the file invalid.
 - Give the host its own `Host` block in `~/.ssh/config` (`HostName`, `User git`, `Port`, `IdentityFile`), then run `ssh -T <alias>` once in a normal terminal so `~/.ssh/known_hosts` holds its key; the sandbox only reads that file.
 - Missing or invalid file: every host but GitHub is refused, fetch included. A bad `sshHosts` entry makes the whole file invalid: no pushes anywhere.
