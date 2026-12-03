@@ -38,7 +38,7 @@ const VERSIONED_INTERPRETER = /^(python|node|perl|ruby|php|bun|deno)[\d.]+$/;
 const INTERPRETER_FLAGS = new Set(["--use-env-proxy", "--no-warnings", "--experimental-strip-types", "-I", "-u"]);
 const MCP_TOOL = /^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+$/;
 // One pinned model, provider/id with an optional thinking level; nothing the shell could expand.
-const MODEL_ID = /^[a-z0-9-]+\/[A-Za-z0-9._-]+(:(minimal|low|medium|high|xhigh|max))?$/;
+const MODEL_ID = /^[a-z0-9][a-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9._-]*(:(off|minimal|low|medium|high|xhigh|max))?$/;
 // After a pi prefix the rest is exactly one double-quoted prompt: no flag can follow.
 const PI_REMAINDER = /^\s+"[^"$\\`\n\r]*"$/;
 

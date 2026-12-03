@@ -183,6 +183,8 @@ describe("parsePermissionsText: nested pi", () => {
 		["a quote", "--model a/'b'"],
 		["no provider", "--model haiku"],
 		["an unknown level", "--model a/b:turbo"],
+		["a flag-like provider", "--model -e/x"],
+		["a flag-like id", "--model a/-x"],
 	])("refuses a --model pin with %s", (_name, flag) => {
 		const prefix = `pi -p --no-session --no-extensions -e builtin:mcp --no-skills ${flag} --tools mcp__atlassian__getJiraIssue`;
 		expect(outside({ prefix, cwdRoots: roots }).ok).toBe(false);
