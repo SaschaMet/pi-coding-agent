@@ -144,6 +144,12 @@ Listed with reasons in [gates-and-guards.md](gates-and-guards.md#not-covered-her
 - `docs/specs/guard-repo-setup/`: `spec-guard-repo-setup.md` (+ `.html`), `research-guard-repo-setup.md`, `grill-summary-1.md`.
 - `docs/plans/env-guard-hardening/`: `plan-env-guard-hardening.md` (+ `.html`), `grill-summary-1.md`, `reports/` (grill rounds).
 
+## 2026-12-03: stash rule and splitter upgrades (PR #44)
+
+- What: a new rule blocks bare `git stash pop|apply|drop|clear` without a `stash@{N}` or commit-id ref; `git stash clear` has no ref form and is always blocked. The shared splitter now reads `#` comments, backslash-newline continuations and every git word, so a comment or a line break no longer hides a force push or `--no-verify`.
+- Why: a bare stash verb takes `stash@{0}`, which after a failed `git stash push` is often someone else's work; split shapes slipped past the git rules.
+- Verified: rows in `test/security-guard.test.ts` and `test/fixtures/security/cases.ts`; one policy for the Pi extension, the Claude hook and the git hooks.
+
 ## 2026-12-02: one verdict for bridged tools
 
 - What: pi's guard records every bridged tool call it judged — allow or deny — as `<agent dir>/state/guard-judged/<tool call id>` with content `{"tool":"<pi tool name>"}`. The Claude Code hook polls for that record for up to 1.5 s, unlinks it on a match, and skips its own check only then. Records older than 10 minutes are pruned when the guard loads. The global sync excludes `state`, so a push cannot delete or block on live records.

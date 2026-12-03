@@ -57,7 +57,7 @@ Pi here enforces a spec-gated workflow. Read `.pi/SYSTEM.md` and `AGENTS.md` for
 - After each run, `gates.ts` checks the final message: does it name every changed file, and does it claim "tests pass" only if a test ran? On a violation it warns the human. It never blocks completion. Toggle with `/gates on|off`.
 - `read-boundary-guard.ts` asks for approval when a path is outside the current directory. Without a UI, it blocks the path. Standing read reach comes from the human-owned `~/.config/nono/pi-local.json`; a `.pi/trust.json` in a project is ignored.
 - `write-boundary-guard.ts` arms itself when a spec or plan is written, then limits writes to the spec's `Modify` list. In a new session, run `/scope <path-to-spec>`. `/scope off` disarms.
-- `config-write-guard.ts` asks before any write to protected config (`.pi/extensions/`, `settings.json`, `models.json`, `model-roles.json`, …). The dialog needs a human session — subagents and print mode are blocked with `NEEDS_HUMAN`.
+- `config-write-guard.ts` asks before any write to protected config (`.pi/extensions/`, `settings.json`, `models.json`, `model-roles.json`, …). Without a human dialog or a matching human-owned delegation file (`~/.config/pi/delegations/*.json`, whose `editPaths` pre-approve exact hits), subagents and print mode are blocked with `NEEDS_HUMAN`.
 - Files under `~/.pi` are read-only for the agent.
 - Only skills with an entry in the audit ledger reach the model. New and edited skills go through `/skill-import` (`--reaudit <name>` after an edit).
 

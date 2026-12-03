@@ -223,7 +223,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Paths**: `.pi/nono/pi-bash.json` (tracked) → `~/.pi/agent/nono/pi-bash.json`; each session renders it into `~/.pi/agent/sandbox-run/<pid>-<hex>.json`.
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. The human-side extensions go in `~/.config/nono/pi-local.json` instead.
-- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs and `~/.pi-sandbox`; reads limited to agent dirs plus macOS `~/Projects`, `~/Documents/Documents`, `~/Library/Preferences`; denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`, `bin/glab-guard` (the last three on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
+- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs, `~/.pi-sandbox`, and (macOS) cmux's cache `~/Library/Caches/cmux`; reads limited to agent dirs plus macOS `~/Projects`, `~/Documents/Documents`, `~/Library/Preferences`; denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`, `bin/glab-guard` (the last three on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
 - **What breaks**: an invalid profile blocks bash entirely (fail closed), as does a missing `nono` binary (>= 0.82.0). `nono why --self --path <p> --op read` explains any denial.
 
 ### `~/.config/nono/pi-local.json` — human-owned sandbox grants
@@ -348,7 +348,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 | `~/.config/gh` | gh CLI config with its token — denied to the sandbox |
 | `~/.config/glab-cli` | glab CLI config with its token — readable only inside the glab command sandbox (macOS) |
 | `~/.claude/.credentials.json` | Claude Code login — denied to the sandbox |
-| `.cmux/cmux.json` | cmux workspace command presets (untracked; e.g. a "pi Team" preset that boots workers with `npm run agent -- --new-session --model zai/glm-5.3:high`) |
+| `.cmux/cmux.json` | cmux workspace command presets (tracked in git, never synced to `~/.pi/agent`; example copy in `examples/machine-config/repo/.cmux/cmux.json`; e.g. a "pi Team" preset that boots workers with `npm run agent -- --new-session --model zai/glm-5.3:high`) |
 | `graphify-out/graph.json` | The repo code graph; its presence arms the graphify-first guard (created by the `graphify` CLI) |
 | `.pi/scratch/`, `.pi/logs/`, `.claude/` | Scratch, logs, local Claude settings (gitignored) |
 | `.env` and `.env.*` | Real env files: unreadable in the sandbox (macOS seatbelt); on Linux move them under `~/.secrets/env/<project>/` via `scripts/server-env-relocate.sh`. `.example/.sample/.template/.dist/.defaults/.vault` variants are allowed |
@@ -372,7 +372,7 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `CMUX_SURFACE_ID` | `cmux-status.ts`, `lib/extension-helpers.ts` | Marks a cmux pane; sidebar pill state key | unset (not in cmux) |
 | `CMUX_SOCKET_PATH` | `lib/extension-helpers.ts` | Live cmux socket; part of the in-cmux check | unset |
 | `CMUX_WORKSPACE_ID` | `cmux-status.ts`, `lib/cache-clock.ts` | Workspace tab pill; cache-clock pill mirror | unset |
-| `CMUX_PI_HOOKS_DISABLED` | `notify.ts` | `1` silences desktop notifications | unset |
+| `CMUX_PI_HOOKS_DISABLED` | `notify.ts`, `tool-guards.ts`, `run-outside-sandbox.ts`, `lib/sandbox-bash.ts`, `lib/cmux-escape.ts` | `1` marks a cmux worker: silences desktop notifications, and the guards treat the session as unwatched (no `run_outside_sandbox` dialog, only a delegation entry with `"subagents": true` covers it; `[CMUX-ESCAPE]` findings block instead of asking; `sandbox_grant` refuses) | unset |
 | `WT_DEPS_DISABLE` | `wt-deps.ts` | `1` disables worktree node_modules linking | unset |
 | `WT_DEPS_BIN` | `wt-deps.ts` | Override the wt-deps binary path | `~/.local/bin/wt-deps` |
 | `HINDSIGHT_OPT_IN_ONLY` | set by `hindsight-repo.ts` | Scopes the runtime to opted-in repos | `true` in an opted-in repo |

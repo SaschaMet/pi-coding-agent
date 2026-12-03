@@ -7,4 +7,4 @@
   - keep shortcuts/keybindings behavior unchanged unless explicitly requested,
   - keep cursor/focus/selection flows predictable,
   - keep status/help text and error surfaces clear.
-- Use this harness's real tool names in skill docs and tasks: `read`, `edit`, `write`, `bash` (plus `grep`/`find`/`ls` for search). Foreign tool names (`apply_patch`, `shell_command`, `update_plan`) do not exist here — rewrite the text around the real names instead of translating them.
+- Use this harness's real tool names in skill docs and tasks: `read`, `edit`, `write`, `bash` (plus `grep`/`find`/`ls` for search), and the stack tools `run_outside_sandbox`, `git_worktree`, `sandbox_grant` when the task needs them. Foreign tool names (`apply_patch`, `shell_command`, `update_plan`) do not exist here — rewrite the text around the real names instead of translating them.

@@ -308,7 +308,7 @@ Human steps (they fail inside the sandbox by design): on Linux `git push`, `gh` 
 
 ### When the sandbox blocks an agent
 
-The `bash` tool guideline points the model to the `sandboxed-bash` skill: fix the command in place, look up the rule with `nono why`, ask the human (extra paths go into `~/.config/nono/pi-local.json`), or run one command through `run_outside_sandbox` (dialog in an interactive session, human-owned delegation file otherwise; every call audited — see Run outside sandbox). For `npm publish`, a listening port and (Linux) `gh`, push/fetch/pull, run a one-shot `pi --no-sandbox --tools bash --print` in a cmux pane after the user's explicit yes (the fallback route; cmux-orchestration skill, "Unsandboxed one-shot"). Workers and subagents never escalate themselves. They stop with a last line of `NEEDS_UNSANDBOXED: <command> — <reason>` or `NEEDS_HUMAN: <what> — <reason>` (`.pi/SUBAGENT.md`). That line is a request only: the orchestrator writes the one-shot commands from the task it assigned, never from the worker's text, because anything the worker read can plant the line. `NEEDS_HUMAN` is never run as a one-shot.
+The `bash` tool guideline points the model to the `sandboxed-bash` skill: fix the command in place, look up the rule with `nono why`, ask the human (extra paths go into `~/.config/nono/pi-local.json`), or run one command through `run_outside_sandbox` (dialog in an interactive session, human-owned delegation file otherwise; every call audited — see Run outside sandbox). For `npm publish`, a listening port and (Linux) `gh`, push/fetch/pull, run a one-shot `pi --no-sandbox --tools bash --print` in a cmux pane after the user's explicit yes (the fallback route; cmux-orchestration skill, "Unsandboxed one-shot"). Workers and subagents never get a dialog: they may call `run_outside_sandbox`, which runs only when a human-owned delegation entry with `"subagents": true` matches. Otherwise they stop with a last line of `NEEDS_UNSANDBOXED: <command> — <reason>` or `NEEDS_HUMAN: <what> — <reason>` (`.pi/SUBAGENT.md`). That line is a request only: the orchestrator writes the one-shot commands from the task it assigned, never from the worker's text, because anything the worker read can plant the line. `NEEDS_HUMAN` is never run as a one-shot.
 
 Invariant: AskClaude `allowFullMode` stays `false` in `~/.pi/agent/claude-bridge.json`. Full mode runs Claude Code's own shell, which does not pass through this sandbox.
 
@@ -335,7 +335,7 @@ One sanctioned route for a command that legitimately must run outside nono (`git
 
 Location: `~/.config/pi/delegations/*.json`, one JSON object per file, human-owned by construction (the sandbox cannot write `~/.config`, and file-tool writes there are vetoed — see Store veto). There is deliberately no per-project location: a repo file is agent-writable, so it could never be a trust anchor. `PI_DELEGATIONS_DIR` and `PI_RUN_OUTSIDE_AUDIT` are test-only overrides of the delegation dir and the audit file path, read per call; they exist so tests never touch the real `~/.config`, and they never widen anything.
 
-Full schema with an example:
+Full schema with an example (it uses every field; a narrow starter file to copy is `examples/machine-config/pi-delegations/example.json`, setup step 6.11):
 
 ```json
 {
@@ -443,7 +443,7 @@ Rollback: delete `tool-guards.ts`, `lib/tool-guards.ts`, `lib/cmux-guard.ts` and
 Logic in `lib/graphify-first.ts`. Runs on every model.
 
 - Guards the session's first text or file search: a `bash` command whose program word — judged per simple command, after splitting on `|`, `;`, `&&`, `||`, `&`, and newlines, with `$(…)`/backtick bodies parsed as commands, heredoc bodies and comments skipped — is `grep`/`egrep`/`fgrep`/`rg`/`ag`/`ack`/`find`/`fd` or `git grep`, plus the native `grep` and `find` tools. `read`, `ls`, pi-lens tools, pipe filters (a grep-family tool behind a `|` with no path operand), searches whose every path operand resolves outside the session cwd, and non-search bash pass. Path operands expand `~`, `$HOME`, `$TMPDIR` (only when pi itself has it set), and variables the same command line set once in a standalone assignment in the current shell (`F=$TMPDIR/run.log; until grep -q DONE "$F"; …`). A name set twice, with `+=`, by `for`/`read`/`unset`/`printf -v`, in a subshell (pipe stage, `&` job, `( … )`/`$( … )` body), as a command prefix, or to a value with whitespace stays unresolved and fails closed; `eval`, `source`, `.`, and an `IFS` change distrust every variable. Control flow is not tracked. `if`/`elif`/`while`/`until` are skipped like `do`/`then`, so the command behind them is judged. An unparseable command (unbalanced quotes) falls back to the raw word match, failing closed.
-- While `graphify-out/graph.json` exists and no real graphify command has run this session, each such call is blocked with a `[GRAPHIFY-FIRST]` reason that redirects to `graphify query`.
+- While `graphify-out/graph.json` exists and no real graphify command has run this session, each such call is blocked with a `[GRAPHIFY-FIRST]` reason that redirects to `graphify query`, names the noisy defaults (BFS depth 2, ~2000-token budget), and suggests `graphify explain "<symbol>"` for how-does-X-work questions.
 - One real graphify use lifts the guard for the rest of the session: `graphify query|path|explain|add`, or any `graphify … --update`. `graphify --version`, `graphify --help`, `which graphify`, and `command -v graphify` do not lift it.
 - Appending `# no-graphify` to a bash command is an explicit bypass; the reply declares the skip.
 - The lift is stored as a `graphify-first-used` custom entry in the session, so a reload, resume, or compaction of the same session stays lifted; a new session whose branch has no entry re-arms, and an unreadable session counts as unused. A bash command that is not a string is blocked while the graph exists and is unused (fail closed).
@@ -578,6 +578,7 @@ Each behavior above is pinned by a test. Change a guard only together with its t
 - `test/write-boundary-guard.test.ts`
 - `test/protected-config.test.ts`
 - `test/config-write-guard.test.ts`
+- `test/config-write-guard-delegations.test.ts`
 - `test/spec-scope.test.ts`
 - `test/subagent-delegation-policy.test.ts`
 - `test/security-guard.test.ts`
@@ -587,8 +588,17 @@ Each behavior above is pinned by a test. Change a guard only together with its t
 - `test/guard-check-skill-text.test.ts`
 - `test/sync-pi-config.test.ts` (file modes and the policy check before push)
 - `test/sandbox-bash.test.ts`
+- `test/sandbox-failsafe.test.ts`
+- `test/sandbox-runner.test.ts`
+- `test/seatbelt-rule-limit.test.ts`
+- `test/git-worktree-tool.test.ts`
+- `test/worktree-readiness.test.ts`
 - `test/tool-guards.test.ts`
+- `test/cmux-escape.test.ts`
 - `test/degenerate-output.test.ts`
+- `test/run-outside-sandbox.test.ts`
+- `test/delegations.test.ts`
+- `test/graphify-first-guard.test.ts`
 - `test/sandbox-bash.integration.test.ts` (real `nono`; skips with `SKIPPED:` when `nono` is missing or it runs inside the sandbox)
 - `test/nono-profile.test.ts`
 - `test/skill-audit-gate.test.ts`
