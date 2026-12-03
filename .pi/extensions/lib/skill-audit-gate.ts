@@ -824,7 +824,10 @@ function classifyInState(state: GateState, resolved: string): PathClass {
 
 // --- Hashing ------------------------------------------------------------------
 
-type StatFile = { relPath: string; mtimeMs: number; size: number };
+// One file's identity for the cache stamp. mtimeMs and size catch an edit; dev, ino and
+// ctimeMs catch a replaced file: `touch -r` copies atime/mtime but never ctime, and a
+// renamed-in file keeps its own new inode, so a swapped-in folder re-hashes.
+type StatFile = { relPath: string; mtimeMs: number; size: number; ino: number; dev: number; ctimeMs: number };
 
 /**
  * Stat-only walk mirroring `walkTree`'s traversal rules exactly (same skips, same
@@ -867,7 +870,7 @@ function statWalk(root: string, skipGit: boolean): { files: StatFile[] } | { err
 			if (files.length + 1 > MAX_FILES) return `Refused: more than ${MAX_FILES} files`;
 			total += stat.size;
 			if (total > MAX_TOTAL_BYTES) return `Refused: more than ${MAX_TOTAL_BYTES} bytes in total`;
-			files.push({ relPath, mtimeMs: stat.mtimeMs, size: stat.size });
+			files.push({ relPath, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, dev: stat.dev, ctimeMs: stat.ctimeMs });
 		}
 		return undefined;
 	};
@@ -897,11 +900,14 @@ export function hashSkillFile(file: string): { treeSha256: string } | { error: s
 	}
 }
 
-/** treeHash through the mtime+size cache: an edit changes the stamp and forces a re-hash (AC3). */
+/**
+ * treeHash through the stat-stamp cache: an edit — or a whole folder swapped in with
+ * equal sizes and copied mtimes — changes the stamp and forces a re-hash (AC3).
+ */
 function treeSha256Cached(state: GateState, dir: string): { treeSha256: string } | { error: string } {
 	const walked = statWalk(dir, true);
 	if ("error" in walked) return { error: walked.error };
-	const stamp = walked.files.map((f) => `${f.relPath}\0${f.mtimeMs}\0${f.size}`).join("\n");
+	const stamp = walked.files.map((f) => `${f.relPath}\0${f.mtimeMs}\0${f.size}\0${f.ino}\0${f.dev}\0${f.ctimeMs}`).join("\n");
 	const cached = state.cache.hashes.get(dir);
 	if (cached !== undefined && cached.stamp === stamp) return { treeSha256: cached.treeSha256 };
 	const hashed = hashSkillFolder(dir);

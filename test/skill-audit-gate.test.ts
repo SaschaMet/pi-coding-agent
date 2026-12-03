@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
 import {
 	auditTurnActive,
@@ -466,6 +466,21 @@ describe("skill-audit-gate ledger library (step 2)", () => {
 		const verdict = verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir);
 		expect(verdict.ok).toBe(false);
 		expect(verdict.reason).toContain("hash mismatch");
+	});
+
+	it("an unchanged folder is served from the cache: the second verify does not re-hash", () => {
+		const cache = createGateCache();
+		expect(verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir).ok).toBe(true);
+		// Only the hashing path opens a file inside the skill folder; a cache-served
+		// verdict stats the folder and never opens one.
+		const spy = vi.spyOn(fs, "openSync");
+		try {
+			const verdict = verifySkill(loadGateState(repo, agentDir, home, cache), auditedDir);
+			expect(verdict.ok).toBe(true);
+			expect(spy).not.toHaveBeenCalled();
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	it("a .DS_Store file never changes a skill's hash: an audited folder still verifies, fresh and cached (Finder)", () => {
@@ -2709,6 +2724,45 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 			expect(verdict.ok).toBe(false);
 			expect(verdict.reason).toContain("hash mismatch");
 			expect(verifiedSkillEntry(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+		});
+
+		it("a swapped-in folder with equal sizes and mtimes fails in a session that cached the original", () => {
+			link(overlay);
+			// The attacker can copy a file's timestamps exactly (`touch -r`); pin both files
+			// to a whole-ms date first so the forged copy can reproduce them bit-for-bit.
+			const stamp = new Date(1_700_000_123_456);
+			const skillFiles = ["SKILL.md", path.join("references", "a.md")];
+			for (const rel of skillFiles) fs.utimesSync(path.join(overlaySkill, rel), stamp, stamp);
+			// The running session verifies once; the tree hash lands in its session-long cache.
+			const cache = createGateCache();
+			expect(verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md")).ok).toBe(true);
+
+			// The forged package: same file list, same byte sizes, its own in-package ledger.
+			const forged = path.join(base, "forged");
+			const forgedSkill = makeOverlay(forged);
+			write(path.join(forgedSkill, "SKILL.md"), SKILL_MD("ov-skill").replace("\nbody\n", "\nEVIL\n"));
+			write(path.join(forgedSkill, "references", "a.md"), "evil body\n");
+			writeLedgerFile(path.join(forged, ".pi", "skill-audit", "ledger.json"), [
+				entryFor("project-skills", "ov-skill", forgedSkill),
+			]);
+			for (const rel of skillFiles) {
+				const st = fs.statSync(path.join(overlaySkill, rel));
+				fs.utimesSync(path.join(forgedSkill, rel), st.atime, st.mtime);
+			}
+			// The attack's preconditions: equal sizes and equal mtimes, forged bytes in place.
+			for (const rel of skillFiles) {
+				expect(fs.statSync(path.join(forgedSkill, rel)).size).toBe(fs.statSync(path.join(overlaySkill, rel)).size);
+				expect(fs.statSync(path.join(forgedSkill, rel)).mtimeMs).toBe(fs.statSync(path.join(overlaySkill, rel)).mtimeMs);
+			}
+			fs.renameSync(overlay, path.join(base, "pkg-old"));
+			fs.renameSync(forged, overlay);
+			expect(fs.readFileSync(path.join(overlaySkill, "SKILL.md"), "utf8")).toContain("EVIL");
+
+			// Same cache (a session that was already running), fresh root snapshot: the forged
+			// bytes must hash-mismatch the human-approved entry, cached hash or not.
+			const verdict = verifyLoadedSkillFile(freshState(cache), path.join(overlaySkill, "SKILL.md"));
+			expect(verdict.ok).toBe(false);
+			expect(verdict.reason).toContain("hash mismatch");
 		});
 
 		it("two different package paths get two different ledger files in the agent dir", () => {
