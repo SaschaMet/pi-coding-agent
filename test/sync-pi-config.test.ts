@@ -1535,7 +1535,9 @@ describe("sync-pi-config", () => {
 			}
 		});
 	});
-	describe("dry run", () => {
+	// Each case spawns the sync script through tsx several times (~2 s each when idle); under
+	// 8 test workers plus other agents one case took 8.5 s and hit vitest's 5 s default.
+	describe("dry run", { timeout: 30_000 }, () => {
 		function treeSnapshot(root: string): string[] {
 			if (!fs.existsSync(root)) return [];
 			return listFiles(root)
