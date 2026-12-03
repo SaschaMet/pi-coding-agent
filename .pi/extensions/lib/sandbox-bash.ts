@@ -1086,7 +1086,7 @@ export function protectedPaths(home: string): string[] {
 			...underHome(".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono", ".config/orca", ".orca"),
 			...underHome(".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/sandbox-run", ".pi/agent/sessions"),
 			...underHome(".claude/.credentials.json", ".local/state/nono", "Library/Keychains"),
-			// The vault stays readable through the base profile, so nothing under Documents needs a grant.
+			// Personal folders are never grantable by a session; a human adds one in pi-local.json.
 			...underHome("Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library"),
 			"/Volumes",
 		]),
