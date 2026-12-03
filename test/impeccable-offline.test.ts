@@ -8,6 +8,15 @@ const localDir = path.join(process.cwd(), ".pi", "skill-library", "impeccable", 
 const DEAD = "http://127.0.0.1:9";
 const VERSION = "0.1.14";
 
+// The wrapper's own default sites come from the script, so a fork that keeps other sites reachable needs no test edit.
+const OWN_HOSTS = (() => {
+    const text = fs.readFileSync(path.join(localDir, "chrome-offline"), "utf8");
+    const tail = /^bypass='localhost;127\.0\.0\.1;\[::1\]((?:;[^';]+)*)'$/m.exec(text)?.[1] ?? "";
+    return tail.split(";").filter(Boolean);
+})();
+const BYPASS = ["localhost", "127.0.0.1", "[::1]", ...OWN_HOSTS].join(";");
+const RULES = ["MAP * ~NOTFOUND", "EXCLUDE localhost", "EXCLUDE 127.0.0.1", ...OWN_HOSTS.map((h) => `EXCLUDE ${h}`)].join(", ");
+
 const tmpRoots: string[] = [];
 
 afterEach(() => {
@@ -124,11 +133,17 @@ describe("impeccable offline layer", () => {
         const args = res.stdout.split("\n").filter((l) => l.startsWith("ARG=")).map((l) => l.slice(4));
         expect(args).toEqual([
             `--proxy-server=${DEAD}`,
-            "--proxy-bypass-list=localhost;127.0.0.1;[::1];saschametzger.com;www.saschametzger.com",
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE saschametzger.com, EXCLUDE www.saschametzger.com",
+            `--proxy-bypass-list=${BYPASS}`,
+            `--host-resolver-rules=${RULES}`,
             "--headless=new",
             "about:blank",
         ]);
+    });
+
+    // An empty list would make the expectations above match a wrapper that keeps nothing reachable.
+    it("reads at least one own site from the wrapper", () => {
+        expect(OWN_HOSTS.length).toBeGreaterThan(0);
+        for (const host of OWN_HOSTS) expect(host).toMatch(/^[A-Za-z0-9.-]+$/);
     });
 
     it("allows exactly one extra host named in IMPECCABLE_REMOTE_HOST", () => {
@@ -144,8 +159,8 @@ describe("impeccable offline layer", () => {
         const args = res.stdout.split("\n").filter((l) => l.startsWith("ARG=")).map((l) => l.slice(4));
         expect(args.slice(0, 3)).toEqual([
             `--proxy-server=${DEAD}`,
-            "--proxy-bypass-list=localhost;127.0.0.1;[::1];saschametzger.com;www.saschametzger.com;example.org",
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE saschametzger.com, EXCLUDE www.saschametzger.com, EXCLUDE example.org",
+            `--proxy-bypass-list=${BYPASS};example.org`,
+            `--host-resolver-rules=${RULES}, EXCLUDE example.org`,
         ]);
     });
 
@@ -161,8 +176,8 @@ describe("impeccable offline layer", () => {
         expect(res.status, res.stderr).toBe(0);
         const args = res.stdout.split("\n").filter((l) => l.startsWith("ARG=")).map((l) => l.slice(4));
         expect(args.slice(1, 3)).toEqual([
-            "--proxy-bypass-list=localhost;127.0.0.1;[::1];saschametzger.com;www.saschametzger.com",
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE saschametzger.com, EXCLUDE www.saschametzger.com",
+            `--proxy-bypass-list=${BYPASS}`,
+            `--host-resolver-rules=${RULES}`,
         ]);
     });
 

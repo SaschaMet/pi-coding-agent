@@ -545,8 +545,8 @@ describe("worktree-gc.sh: review round 3", () => {
 	});
 
 	it("A10: handles a non-ASCII path with a space", { timeout: T }, () => {
-		const repo = makeRepo(scratch, "Grüne Erde");
-		const wt = addWorktree(repo, path.join(scratch, "Grüne Erde wt"));
+		const repo = makeRepo(scratch, "Acmé Shop");
+		const wt = addWorktree(repo, path.join(scratch, "Acmé Shop wt"));
 		const r = run(["--root", scratch, "--days", "0", "--apply"]);
 		expect(r.code).toBe(0);
 		expect(r.out).toContain(wt);

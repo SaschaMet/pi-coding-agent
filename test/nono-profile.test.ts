@@ -231,6 +231,15 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(readFile).toContain("$HOME/.pi/agent/model-roles.json");
 	});
 
+	// The user's own roles file is merged in by the same reader, so the sandbox must be able to read it too.
+	// Only macOS is proven to start with this optional file missing, so the grant stays off Linux.
+	it("profile: reads the user's local model-roles file on macOS only", () => {
+		const entries = (loadProfile().filesystem?.read_file ?? []).filter((e) => entryPath(e) === "$HOME/.config/pi/model-roles.local.json");
+		expect(entries).toHaveLength(1);
+		expect(entryWhen(entries[0])).toBe("macos");
+		expect(profileGrants(loadProfile(), "linux")).not.toContain("$HOME/.config/pi/model-roles.local.json");
+	});
+
 	it("never grants a parent of a secret path on Linux (profile entries)", () => {
 		const grants = profileGrants(loadProfile(), "linux").map(expand);
 		const offending = grants.flatMap((g) => SECRETS.filter((s) => isParentOrSame(g, s)).map((s) => `${g} -> ${s}`));
@@ -342,16 +351,47 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(`${res.status} ${res.stderr}`.trim()).toMatch(/^0\b/);
 	});
 
-	it("grants ~/Projects and the vault only on macOS", () => {
+	// That file is optional, so a machine without it must still get a working sandbox: nono accepts a
+	// read_file entry in object form, keeps the one for this platform and lists a path that does not exist
+	// instead of refusing to start.
+	it.skipIf(!version)("starts from a profile whose platform-scoped read_file targets do not exist", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nono-missing-read-file-"));
+		try {
+			const here = process.platform === "darwin" ? "macos" : "linux";
+			const other = here === "macos" ? "linux" : "macos";
+			const mine = path.join(dir, "no-such-folder", "kept-roles.local.json");
+			const theirs = path.join(dir, "no-such-folder", "skipped-roles.local.json");
+			const minimal = path.join(dir, "profile.json");
+			const read_file = [{ path: mine, when: here }, { path: theirs, when: other }];
+			fs.writeFileSync(minimal, JSON.stringify({ extends: "default", meta: { name: "missing-read-file" }, filesystem: { read_file } }));
+			const res = spawnSync("nono", ["run", "--profile", minimal, "--allow-cwd", "--dry-run", "--", "true"], { cwd: dir, encoding: "utf8", timeout: 30_000 });
+			expect(`${res.status} ${res.stderr}`.trim()).toMatch(/^0\b/);
+			const shown = `${res.stdout}${res.stderr}`;
+			expect(shown).toContain("kept-roles.local.json");
+			expect(shown).not.toContain("skipped-roles.local.json");
+			expect(fs.existsSync(mine)).toBe(false);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("grants ~/Projects only on macOS", () => {
 		const profile = loadProfile();
-		const isMacOnlyPath = (p: string) => /\/Projects(\/|$)|\/Documents\/Documents(\/|$)/.test(p);
+		const isMacOnlyPath = (p: string) => /\/Projects(\/|$)/.test(p);
 		const all = [profile.filesystem ?? {}, ...Object.values(profile.platform_overrides ?? {}).map((o) => o.filesystem ?? {})];
 		const found: PathEntry[] = [];
 		for (const block of all) for (const field of GRANT_FIELDS) found.push(...(block[field] ?? []).filter((e) => isMacOnlyPath(entryPath(e))));
-		expect(found.map(entryPath).sort()).toEqual(["$HOME/Documents/Documents", "$HOME/Projects"]);
+		expect(found.map(entryPath)).toEqual(["$HOME/Projects"]);
 		for (const entry of found) expect(entryWhen(entry)).toBe("macos");
 		expect(profileGrants(profile, "linux").filter(isMacOnlyPath)).toEqual([]);
-		expect(profileGrants(profile, "macos").filter(isMacOnlyPath).sort()).toEqual(["$HOME/Documents/Documents", "$HOME/Projects"]);
+		expect(profileGrants(profile, "macos").filter(isMacOnlyPath)).toEqual(["$HOME/Projects"]);
+	});
+
+	// A person's note vault is theirs to grant through ~/.config/nono/pi-local.json, never a shared default.
+	it("grants nothing under ~/Documents on any platform", () => {
+		const profile = loadProfile();
+		const underDocuments = (p: string) => /\/Documents(\/|$)/.test(p);
+		for (const target of ["macos", "linux"] as const) expect(profileGrants(profile, target).filter(underDocuments), target).toEqual([]);
 	});
 
 	it("excludes the three dangerous_commands groups and makes sudo, su, doas deny-only", () => {
@@ -759,7 +799,7 @@ describe("scripts/git-guards-e2e.sh", () => {
 		const account = regex("ACCOUNT");
 		const broken = regex("BROKEN");
 		const gitTrailer = "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.";
-		expect(matches(account, "ERROR: Permission to SaschaMet/pi-coding-agent.git denied to SaschaMetzger.")).toBe(true);
+		expect(matches(account, "ERROR: Permission to acme/pi-coding-agent.git denied to alice.")).toBe(true);
 		expect(matches(account, "ERROR: Repository not found.")).toBe(true);
 		expect(matches(account, gitTrailer)).toBe(false);
 		const crash = `----- Native stack trace -----\n\n 1: 0x1 node::DefaultAbortHandler\n${gitTrailer}`;

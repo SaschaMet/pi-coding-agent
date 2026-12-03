@@ -40,7 +40,7 @@ E`;
 
 // Real loop from a saved session: one grep script, re-run 34 times with the same output.
 const GREP_LOOP_COMMAND =
-    "cd /Users/saschametzger/Projects/UQ/EON/zam/application\necho \"=== AC3: Documented filter params vs backoffice-sent (research \u00a75) ===\"\necho \"\"\necho \"--- /internal/contracts (backoffice sends 17 keys) ---\"\ngrep -o \"filters\\[[a-zA-Z]*\\]\" src/Infrastructure/Controller/Internal/GetAllContractsController.php | sort -u\necho \"\"\necho \"--- /internal/xml-files (backoffice sends 8 keys) ---\"\ngrep -o \"filters\\[[a-zA-Z]*\\]\" src/Infrastructure/Controller/Internal/GetXmlExportedFilesController.php | sort -u";
+    "cd /Users/alice/Projects/acme/example/shop/application\necho \"=== AC3: Documented filter params vs backoffice-sent (research \u00a75) ===\"\necho \"\"\necho \"--- /internal/contracts (backoffice sends 17 keys) ---\"\ngrep -o \"filters\\[[a-zA-Z]*\\]\" src/Infrastructure/Controller/Internal/GetAllContractsController.php | sort -u\necho \"\"\necho \"--- /internal/xml-files (backoffice sends 8 keys) ---\"\ngrep -o \"filters\\[[a-zA-Z]*\\]\" src/Infrastructure/Controller/Internal/GetXmlExportedFilesController.php | sort -u";
 const GREP_LOOP_RESULT =
     "=== AC3: Documented filter params vs backoffice-sent (research \u00a75) ===\n\n--- /internal/contracts (backoffice sends 17 keys) ---\nfilters[buyer]\nfilters[end]\n\n--- /internal/xml-files (backoffice sends 8 keys) ---\nfilters[from]\nfilters[partnerSlug]\nfilters[to]\n";
 

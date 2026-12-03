@@ -349,8 +349,8 @@ Full schema with an example (it uses every field; a narrow starter file to copy 
   "subagents": true,
   "exactCommands": ["npm run pi:sync-global -- --dry-run"],
   "commandPrefixes": ["git worktree", "npm run typecheck", "npm test"],
-  "cwdRoots": ["/Users/<you>/Projects/Private/pi-coding-agent"],
-  "editPaths": ["/Users/<you>/Projects/Private/pi-coding-agent/.worktrees"]
+  "cwdRoots": ["/Users/<you>/Projects/pi-coding-agent"],
+  "editPaths": ["/Users/<you>/Projects/pi-coding-agent/.worktrees"]
 }
 ```
 
