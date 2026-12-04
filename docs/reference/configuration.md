@@ -11,7 +11,7 @@ The repo is the source of truth; the machine runs a copy:
 - **`.pi/` in this repo** — tracked in git. Edit here.
 - **`~/.pi/agent`** — the live global runtime the `pi` command loads. `npm run pi:sync-global` (push) mirrors the repo's `.pi/` there. `npm run pi:pull-global` (pull) mirrors it back.
 
-A push mirrors and deletes: it removes global files the repo lacks (it stops first and prints the list until you rerun with `--allow-delete`; run `--dry-run` to preview). It copies file modes (an executable stays executable), checks the security policy first, and copies `.pi/SYSTEM.md` to `~/.claude/CLAUDE.md`. A pull mirrors the global tree into the repo and deletes repo-only files, but it keeps local-only extension files, every ledgered skill folder, and the audit ledger itself. Neither direction deletes `mcp.json` as target-only (it merges instead), and neither ever touches pi's self-managed `install/` or `bin/pi` — a push never deletes or overwrites them, a pull never imports them (deleting either removes the running pi). Push details, exclusions, and the security-policy check: [scripts/sync-pi-config.md](../../scripts/sync-pi-config.md).
+A push mirrors and deletes: it removes global files the repo lacks (it stops first and prints the list until you rerun with `--allow-delete`; run `--dry-run` to preview). It copies file modes (an executable stays executable), checks the security policy first, and copies `.pi/SYSTEM.md` to `~/.claude/CLAUDE.md`. A pull mirrors the global tree into the repo and deletes repo-only files, but it keeps local-only extension files, every ledgered skill folder, and the audit ledger itself. Neither direction deletes `mcp.json` as target-only (it merges instead), and neither direction syncs `crashes.json` (pi's own crash log: a push must not delete it, a pull must not import it). pi's self-managed `install/` and `bin/pi` are one-sided: a push never copies, overwrites, deletes, or lists the global copies — deleting either removes the running pi; a pull imports nothing from the global install and deletes a repo-side twin like any other target-only file. Push details, exclusions, and the security-policy check: [scripts/sync-pi-config.md](../../scripts/sync-pi-config.md).
 
 Files that never sync either direction (`EXCLUDED_TOP_LEVEL_PATHS` in `scripts/sync-pi-config.ts`, per-machine because they hold credentials, machine-local paths, or runtime state):
 
@@ -28,8 +28,10 @@ Files that never sync either direction (`EXCLUDED_TOP_LEVEL_PATHS` in `scripts/s
 | `claude-bridge.json`, `claude-bridge-diag.log`, `claude-bridge/` | claude-bridge provider state |
 | `pi-cache-optimizer-stats.d/`, `compact-tools-notices/` | Package runtime state |
 | `sandbox-run/`, `sandbox.json` | Live per-session sandbox settings; a push that deletes them kills bash in running sessions |
+| `state` | Security-guard judged-call records: per-machine runtime state written by Pi's guard and deleted by the Claude Code hook |
+| `crashes.json` | pi's own crash log (uncaught-exception records), written by the runtime at the top level of the agent dir: a push must not delete it, a pull must not import it into the repo |
 
-pi's self-managed install — `install/` and the `bin/pi` launcher — never syncs either direction, via its own preserve rule rather than `EXCLUDED_TOP_LEVEL_PATHS` (the rest of `bin/` syncs).
+pi's self-managed install — `install/` and the `bin/pi` launcher — is guarded via its own preserve rule rather than `EXCLUDED_TOP_LEVEL_PATHS` (the rest of `bin/` syncs): a push never copies, overwrites, deletes, or lists the global copies, and a pull imports nothing from the global install but deletes a repo-side twin like any other target-only file.
 
 Two files merge instead of overwrite:
 
@@ -356,6 +358,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 | `~/.pi/agent/claude-bridge.json`, `claude-bridge-diag.log`, `claude-bridge/` | claude-bridge provider state |
 | `~/.pi/agent/pi-cache-optimizer-stats.d/`, `compact-tools-notices/` | Package runtime state |
 | `~/.pi/agent/sandbox-run/`, `sandbox.json` | Rendered per-session sandbox settings (a vanished session file blocks bash until restart) |
+| `~/.pi/agent/crashes.json` | pi's own crash log, written by the runtime's uncaught-exception handler |
 | `~/.claude/usage-bar/usage.json`, `zai.json`, `cache.d/` | Snapshots for the agent-usage-bar menu-bar app (mode 0600 in a 0700 folder; never a key) |
 | `~/.claude/CLAUDE.md` | Copy of `.pi/SYSTEM.md` (written by the sync) |
 | `~/.config/gh` | gh CLI config with its token — denied to the sandbox |

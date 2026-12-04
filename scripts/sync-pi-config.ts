@@ -52,6 +52,10 @@ const EXCLUDED_TOP_LEVEL_PATHS = new Set([
 	// Security-guard judged-call records — per-machine runtime state written by
 	// pi's guard and deleted by the Claude Code hook; never mirrored in either direction.
 	"state",
+	// pi's own crash log, written at the agent dir's top level by the runtime's
+	// uncaught-exception handler — per-machine runtime state: a push must not
+	// delete it, and a pull must not import it into the repo.
+	"crashes.json",
 ]);
 // Extension directories containing this marker file are considered
 // system-managed and will be pruned from local during sync.
@@ -455,8 +459,10 @@ function isLinkedLedgerRelativePath(relativePath: string): boolean {
 }
 
 // pi installs itself into the agent dir — `install/` holds the managed releases and
-// `bin/pi` is the launcher that execs the current one. Deleting or overwriting either
-// removes the running pi, so no sync direction may touch them.
+// `bin/pi` is the launcher that execs the current one. Overwriting or deleting the
+// global copies removes the running pi: a push never copies, overwrites, deletes, or
+// lists them; a pull imports nothing from the global install, and a repo-side twin
+// is deleted like any other target-only file.
 function isManagedInstallRelativePath(relativePath: string): boolean {
 	const normalized = relativePath.split(path.sep).join("/");
 	return normalized === "bin/pi" || normalized === "install" || normalized.startsWith("install/");

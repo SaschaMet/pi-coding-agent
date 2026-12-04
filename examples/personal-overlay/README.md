@@ -16,10 +16,17 @@ my-overlay/
     agents/<name>.md          one file per agent
 ```
 
-`package.json` names the folders under `pi`:
+The example ships one of each: `.pi/skills/example-skill/` and `.pi/agents/example-agent.md` — rename or replace them. A `SKILL.md` starts with a `---` frontmatter block: `name` (must equal the folder name) and `description` (when the skill applies). Agent files take pi's agent frontmatter (`description`, `tools`, `prompt_mode`, ...).
+
+`package.json` is a complete manifest:
 
 ```json
-"pi": { "skills": ["./.pi/skills"], "subagents": ["./.pi/agents"] }
+{
+  "name": "my-overlay",
+  "version": "0.1.0",
+  "private": true,
+  "pi": { "skills": ["./.pi/skills"], "subagents": ["./.pi/agents"] }
+}
 ```
 
 For skills, only `./.pi/skills` counts: a linked package adds exactly that one skill root, and the folder must be a real folder, not a symlink. Other skill entries and a top-level `skills/` folder are ignored. `pi.subagents` loads the agents folder as before.
