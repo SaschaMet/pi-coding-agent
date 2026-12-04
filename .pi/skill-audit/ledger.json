@@ -156,17 +156,6 @@
       "approvedBy": "human-dialog"
     },
     {
-      "key": "global-skills:obsidian-search",
-      "name": "obsidian-search",
-      "locationKind": "global-skills",
-      "treeSha256": "17db6f547175f5864b88fff7bd9e4fbae0b392f7d217a2e8393acac4eafd3b86",
-      "verdict": "REVIEW",
-      "auditedAt": "2026-12-01T22:08:36.744Z",
-      "source": "global",
-      "commit": null,
-      "approvedBy": "human-dialog"
-    },
-    {
       "key": "global-skills:package-patches",
       "name": "package-patches",
       "locationKind": "global-skills",
@@ -228,17 +217,6 @@
       "treeSha256": "b010ed7644889323fb5b4adfe8f2ddbb346c52dad477a4b350858a710e2ee964",
       "verdict": "PASS",
       "auditedAt": "2026-12-02T09:30:16.768Z",
-      "source": "global",
-      "commit": null,
-      "approvedBy": "human-dialog"
-    },
-    {
-      "key": "global-skills:software-factory",
-      "name": "software-factory",
-      "locationKind": "global-skills",
-      "treeSha256": "892fbde47ce73edab86250ecf76ac835200ae45c73f930e07b1915ed61adc3b1",
-      "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:08:47.923Z",
       "source": "global",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -310,28 +288,6 @@
       "approvedBy": "human-dialog"
     },
     {
-      "key": "global-skills:work-dashboard",
-      "name": "work-dashboard",
-      "locationKind": "global-skills",
-      "treeSha256": "bbf011e1e0a0e82930f205b750977878100d9ff0c888327da050cc068d5e5419",
-      "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:04.840Z",
-      "source": "global",
-      "commit": null,
-      "approvedBy": "human-dialog"
-    },
-    {
-      "key": "global-skills:youtube-transcript",
-      "name": "youtube-transcript",
-      "locationKind": "global-skills",
-      "treeSha256": "7fefdfeeb890081a91d5710d24be173745b6e461730e5be792084b25f189f0c1",
-      "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:25.116Z",
-      "source": "global",
-      "commit": null,
-      "approvedBy": "human-dialog"
-    },
-    {
       "key": "library:add-coding-standard",
       "name": "add-coding-standard",
       "locationKind": "library",
@@ -368,9 +324,9 @@
       "key": "library:cro-methodology",
       "name": "cro-methodology",
       "locationKind": "library",
-      "treeSha256": "b03a0a599f53e503eb9798770cd614c291511a432212ea42c51cbd4b109db5d8",
+      "treeSha256": "11f321f7bcce8386db9f743090983c366b8a0be00c3ee1e9c13fed7a205bd03f",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:08:36.954Z",
+      "auditedAt": "2026-12-04T07:40:20.008Z",
       "source": "global",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -481,17 +437,6 @@
       "treeSha256": "9c84f435276748bd0a09363be86fd03c6d12a75455bd3608c132a43dbad96a72",
       "verdict": "PASS",
       "auditedAt": "2026-12-01T22:09:04.865Z",
-      "source": "global",
-      "commit": null,
-      "approvedBy": "human-dialog"
-    },
-    {
-      "key": "library:moco-timesheet",
-      "name": "moco-timesheet",
-      "locationKind": "library",
-      "treeSha256": "acee705c1a0faf5f536fcc6fd67b90b65ab1dbafbc017fc28d826d09fd376089",
-      "verdict": "REVIEW",
-      "auditedAt": "2026-12-03T11:00:10.296Z",
       "source": "global",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -676,9 +621,9 @@
       "key": "project-skills:cmux-orchestration",
       "name": "cmux-orchestration",
       "locationKind": "project-skills",
-      "treeSha256": "8bcd8df9cde40b3f6dc676419bd9dada3e1e33d9ec78b2ff26f07a2d0e00a80c",
+      "treeSha256": "1cc2b530166d9c304fde0c96d0d2842ce5fa604852f0d21319b1c2de4846fcce",
       "verdict": "PASS",
-      "auditedAt": "2026-12-03T11:04:05.686Z",
+      "auditedAt": "2026-12-04T07:36:04.380Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -687,9 +632,9 @@
       "key": "project-skills:code-review",
       "name": "code-review",
       "locationKind": "project-skills",
-      "treeSha256": "6ebf25a3e26dab0db2bd65afdef7cfd5fa1c62bad94fa47d5637664cf98e22f6",
+      "treeSha256": "e43e9bbb2212c279d278910e051ea6cbd38098dc02ecf13d759cf364b78459f8",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:08:47.892Z",
+      "auditedAt": "2026-12-04T07:38:58.512Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -786,9 +731,9 @@
       "key": "project-skills:handsoff",
       "name": "handsoff",
       "locationKind": "project-skills",
-      "treeSha256": "5115aa9fd105be7cf835cdc5ae9b7f73ef285d570e98f21012444c32e0964b10",
+      "treeSha256": "56fe7257d885260cfd5dc7a23bd4d778748a997fdc7fcf1c7459e413a5d2b001",
       "verdict": "PASS",
-      "auditedAt": "2026-12-03T11:04:55.363Z",
+      "auditedAt": "2026-12-04T07:37:33.156Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -822,17 +767,6 @@
       "treeSha256": "530a47ed5aefa6e27e235ff117d7699bbb614c8628ff285da5ecec0f7276579f",
       "verdict": "PASS",
       "auditedAt": "2026-12-01T22:09:04.762Z",
-      "source": "local",
-      "commit": null,
-      "approvedBy": "human-dialog"
-    },
-    {
-      "key": "project-skills:obsidian-search",
-      "name": "obsidian-search",
-      "locationKind": "project-skills",
-      "treeSha256": "17db6f547175f5864b88fff7bd9e4fbae0b392f7d217a2e8393acac4eafd3b86",
-      "verdict": "REVIEW",
-      "auditedAt": "2026-12-01T22:08:36.420Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -898,7 +832,7 @@
       "locationKind": "project-skills",
       "treeSha256": "c3ec3ba3a794657a0414beef69256ca42d24838ac69f150bd3da3efabe3d135c",
       "verdict": "PASS",
-      "auditedAt": "2026-12-03T11:06:01.453Z",
+      "auditedAt": "2026-12-03T12:41:04.970Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -910,17 +844,6 @@
       "treeSha256": "e5490000940806183acb0328ec497e6df51c1a4a25cf73d7f85e92117e1773f0",
       "verdict": "PASS",
       "auditedAt": "2026-12-01T21:52:57.366Z",
-      "source": "local",
-      "commit": null,
-      "approvedBy": "human-dialog"
-    },
-    {
-      "key": "project-skills:software-factory",
-      "name": "software-factory",
-      "locationKind": "project-skills",
-      "treeSha256": "892fbde47ce73edab86250ecf76ac835200ae45c73f930e07b1915ed61adc3b1",
-      "verdict": "PASS",
-      "auditedAt": "2026-12-02T08:03:17.099Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -987,28 +910,6 @@
       "treeSha256": "ff2cb648bfecd97ff90f01b8995666b49e50ea386d22f2d813b22c27d52a8dbd",
       "verdict": "PASS",
       "auditedAt": "2026-12-01T22:08:47.896Z",
-      "source": "local",
-      "commit": null,
-      "approvedBy": "human-dialog"
-    },
-    {
-      "key": "project-skills:work-dashboard",
-      "name": "work-dashboard",
-      "locationKind": "project-skills",
-      "treeSha256": "bbf011e1e0a0e82930f205b750977878100d9ff0c888327da050cc068d5e5419",
-      "verdict": "PASS",
-      "auditedAt": "2026-12-02T08:03:17.099Z",
-      "source": "local",
-      "commit": null,
-      "approvedBy": "human-dialog"
-    },
-    {
-      "key": "project-skills:youtube-transcript",
-      "name": "youtube-transcript",
-      "locationKind": "project-skills",
-      "treeSha256": "2320448b36e70578d22c194ee617ca96d9c5a7613af0979de8afed761c688255",
-      "verdict": "PASS",
-      "auditedAt": "2026-12-02T12:14:54.511Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
