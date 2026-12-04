@@ -7,9 +7,16 @@ const read = (rel: string) => fs.readFileSync(path.join(exampleDir, rel), "utf8"
 
 describe("examples/personal-overlay", () => {
 	it("ships the files a colleague copies to start an overlay", () => {
-		for (const rel of ["README.md", "package.json", ".gitignore", ".pi/skills/.gitkeep", ".pi/agents/.gitkeep", "leak-terms.example.txt"]) {
+		for (const rel of ["README.md", "package.json", ".gitignore", ".pi/skills/example-skill/SKILL.md", ".pi/agents/example-agent.md", "leak-terms.example.txt"]) {
 			expect(fs.existsSync(path.join(exampleDir, rel)), rel).toBe(true);
 		}
+	});
+
+	it("keeps the example skill's folder name and frontmatter name identical", () => {
+		// /skill-import --reaudit <name> resolves by folder name and requires the
+		// frontmatter name to match it; the example must model that contract.
+		const skill = read(".pi/skills/example-skill/SKILL.md");
+		expect(skill).toMatch(/^---\r?\nname: example-skill\r?\n/);
 	});
 
 	it("declares a private package with exactly the two resource keys pi reads", () => {

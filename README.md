@@ -100,7 +100,7 @@ If you changed files directly in `~/.pi/agent`, pull first so you do not lose th
 npm run pi:pull-global
 ```
 
-Push and pull mirror files: they delete files that exist only on the target side. Dry-run first (`--dry-run`) and review the `Would delete` list; a push with pending deletes stops until `--allow-delete`. Read [`scripts/sync-pi-config.md`](scripts/sync-pi-config.md) before you use either. A push keeps what is yours: the global values of `defaultProvider`, `defaultModel`, `enabledModels` and `theme` (the repo values are first-install defaults), and `packages` entries only the global file names — for example a linked personal overlay.
+Push and pull mirror files: they delete files that exist only on the target side, never pi's self-managed `install/` and `bin/pi` or its `crashes.json` crash log. Dry-run first (`--dry-run`) and review the `Would delete` list; a push with pending deletes stops until `--allow-delete`. Read [`scripts/sync-pi-config.md`](scripts/sync-pi-config.md) before you use either. A push keeps what is yours: the global values of `defaultProvider`, `defaultModel`, `enabledModels` and `theme` (the repo values are first-install defaults), and `packages` entries only the global file names — for example a linked personal overlay.
 
 ## Syncing Skills to Other Agents
 

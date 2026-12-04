@@ -1078,8 +1078,9 @@ describe("sync-pi-config", () => {
 	});
 
 	// pi installs itself inside the agent dir — `install/` holds the managed releases,
-	// `bin/pi` is the launcher that execs the current one. Deleting either would remove
-	// the running pi, so no sync direction may copy, overwrite, delete, or list them.
+	// `bin/pi` is the launcher that execs the current one. A push must never copy,
+	// overwrite, delete, or list the global copies; a pull imports nothing from the
+	// global install and deletes a repo-side twin like any other target-only file.
 	const isPiInstallRelativePath = (rel: string) => {
 		const normalized = rel.split(path.sep).join("/");
 		return normalized === "bin/pi" || normalized.startsWith("install/");
@@ -1180,6 +1181,44 @@ describe("sync-pi-config", () => {
 		expect(pushed.deleted).not.toContain("bin/pi");
 		expect(fs.existsSync(otherTool)).toBe(false);
 		expect(fs.existsSync(launcher)).toBe(true);
+	});
+
+	// pi writes its own crash log, `crashes.json`, at the top level of the agent
+	// dir. Per-machine runtime state: a push must not delete it, and a pull must not
+	// import it into the repo.
+	it("push keeps a global crashes.json; a dry run does not list it", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-crashes-keep-");
+		const crashes = path.join(globalAgentDir, "crashes.json");
+		writeJson(crashes, [{ error: "write EPIPE" }]);
+
+		const dry = syncManagedPiDirectory("push", localPiDir, globalAgentDir, { dryRun: true });
+		expect(dry.deleted).not.toContain("crashes.json");
+
+		const pushed = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(pushed.deleted).not.toContain("crashes.json");
+		expect(fs.existsSync(crashes)).toBe(true);
+
+		const pulled = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+		expect(pulled.updated).not.toContain("crashes.json");
+		expect(fs.existsSync(path.join(localPiDir, "crashes.json"))).toBe(false);
+	});
+
+	// The rule is top-level-only, so it cannot hide a file the sync should manage:
+	// a backup copy or a same-named file inside a skill folder is still pruned.
+	it("push still deletes a crashes.json lookalike pi does not write", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-crashes-lookalike-");
+		const backup = path.join(globalAgentDir, "crashes.json.bak");
+		const nested = path.join(globalAgentDir, "skills", "foo", "crashes.json");
+		fs.writeFileSync(backup, "[]", "utf-8");
+		fs.mkdirSync(path.dirname(nested), { recursive: true });
+		fs.writeFileSync(nested, "[]", "utf-8");
+
+		const pushed = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+
+		expect(pushed.deleted).toContain("crashes.json.bak");
+		expect(pushed.deleted).toContain(path.join("skills", "foo", "crashes.json"));
+		expect(fs.existsSync(backup)).toBe(false);
+		expect(fs.existsSync(nested)).toBe(false);
 	});
 
 	it("push copies the skill-import extension and its lib file to global, not project-only", () => {
