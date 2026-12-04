@@ -21,6 +21,14 @@ describe("examples/personal-overlay", () => {
 		expect(typeof pkg.scripts?.test).toBe("string");
 	});
 
+	it("is named my-overlay and its README points at ~/Projects/my-overlay, not pi-personal", () => {
+		const pkg = JSON.parse(read("package.json")) as { name?: string };
+		expect(pkg.name).toBe("my-overlay");
+		const readme = read("README.md");
+		expect(readme).toContain("~/Projects/my-overlay");
+		expect(readme).not.toContain("pi-personal");
+	});
+
 	it("keeps installed dependencies out of git", () => {
 		expect(read(".gitignore").split("\n").map((l) => l.trim())).toContain("node_modules");
 	});

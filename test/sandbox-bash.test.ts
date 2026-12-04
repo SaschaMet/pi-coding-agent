@@ -476,16 +476,16 @@ describe("buildSessionProfile", () => {
 			// An overlay linked through the global settings keeps its skills under `.pi/skills`, so the
 			// per-cwd skill-root rules already cover it; a cwd elsewhere has no write grant to it at all.
 			const parent = "/Users/me/Projects";
-			const overlay = `${parent}/pi-personal`;
+			const overlay = `${parent}/my-overlay`;
 			const fromParent = auditSeatbeltRules(parent, agentDir) as string[];
 			const fromOverlay = auditSeatbeltRules(overlay, agentDir) as string[];
 			const deniedBy = (set: string[], op: string, p: string): boolean =>
 				set.filter((r) => r.startsWith(`(deny ${op} `)).some((r) => regexOf(r).test(p));
 			for (const op of ["file-write*", "file-link"]) {
-				expect(deniedBy(fromParent, op, `${parent}/pi-personal/.pi/skills/x/SKILL.md`), `${op} from the parent`).toBe(true);
+				expect(deniedBy(fromParent, op, `${parent}/my-overlay/.pi/skills/x/SKILL.md`), `${op} from the parent`).toBe(true);
 				expect(deniedBy(fromOverlay, op, `${overlay}/.pi/skills/x/SKILL.md`), `${op} from the overlay`).toBe(true);
 			}
-			expect(deniedBy(fromParent, "file-write*", `${parent}/pi-personal/.pi/skill-audit/ledger.json`)).toBe(true);
+			expect(deniedBy(fromParent, "file-write*", `${parent}/my-overlay/.pi/skill-audit/ledger.json`)).toBe(true);
 			expect(deniedBy(fromOverlay, "file-write*", `${overlay}/.pi/skill-audit/ledger.json`)).toBe(true);
 			// A cwd in another project matches nothing here: the overlay is simply outside its write reach.
 			const elsewhere = auditSeatbeltRules("/Users/me/Projects/other", agentDir) as string[];

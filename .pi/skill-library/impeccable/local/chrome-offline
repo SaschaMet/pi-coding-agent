@@ -1,7 +1,6 @@
 #!/bin/sh
-# Set as IMPECCABLE_BROWSER. The engine's Chrome may reach localhost and the
-# owner's own site only: no Google Fonts, no third-party page resources, no
-# background traffic.
+# Set as IMPECCABLE_BROWSER. The engine's Chrome may reach localhost only: no
+# Google Fonts, no third-party page resources, no background traffic.
 set -eu
 real=${IMPECCABLE_REAL_BROWSER:-}
 if [ -z "$real" ]; then
@@ -14,8 +13,8 @@ if [ -z "$real" ] || [ ! -x "$real" ]; then
   echo "chrome-offline: no Chromium browser found; set IMPECCABLE_REAL_BROWSER" >&2
   exit 127
 fi
-bypass='localhost;127.0.0.1;[::1];saschametzger.com;www.saschametzger.com'
-rules='MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE saschametzger.com, EXCLUDE www.saschametzger.com'
+bypass='localhost;127.0.0.1;[::1]'
+rules='MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
 # One extra host per run, set only after the user approved it in chat.
 # Plain ASCII host names only, so a value cannot widen the rules (no *, lists
 # or spaces). Characters are spelled out: ranges follow the locale under UTF-8.

@@ -90,4 +90,13 @@ describe("quality gate docs", () => {
         expect(example).toContain('"expires": "2026-12-02T20:00:00Z"');
         expect(example).toContain('"cwdRoots"');
     });
+
+    it("no durable doc points at the npm-prefix pi binary or keeps the old overlay and role names", () => {
+        for (const file of ["AGENTS.md", "docs/setup.md", "docs/reference/commands.md", "examples/personal-overlay/README.md"]) {
+            expect(fs.readFileSync(path.join(REPO_ROOT, file), "utf8"), `${file} still points at $(npm prefix -g)/bin/pi`).not.toContain("npm prefix -g)/bin/pi");
+        }
+        for (const file of ["docs/setup.md", "docs/reference/configuration.md"]) {
+            expect(fs.readFileSync(path.join(REPO_ROOT, file), "utf8"), `${file} still names pi-personal or copywriter`).not.toMatch(/pi-personal|copywriter/);
+        }
+    });
 });

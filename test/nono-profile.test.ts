@@ -726,6 +726,11 @@ describe("scripts/git-guards-e2e.sh", () => {
 	const script = path.join(repoRoot, "scripts", "git-guards-e2e.sh");
 	const text = fs.readFileSync(script, "utf8");
 
+	// The default unlisted probe is a public repo, so the refusal check needs none of the owner's repos.
+	it("defaults the unlisted repo to a public one, overridable via E2E_UNLISTED", () => {
+		expect(text).toMatch(/^UNLISTED=\$\{E2E_UNLISTED:-octocat\/Hello-World\}$/m);
+	});
+
 	it("refuses to run inside the Pi sandbox", () => {
 		const r = spawnSync("bash", [script], { encoding: "utf8", env: { ...process.env, SANDBOX_RUNTIME: "1" } });
 		expect(r.status).toBe(1);

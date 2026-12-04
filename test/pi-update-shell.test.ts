@@ -14,9 +14,17 @@ printf '%s\\n' "$@" >> "$FAKE_LOG"
 exit "\${FAKE_EXIT:-0}"
 `;
 
-describe("piupdate", () => {
+// Stands in for npm: _pi_real_bin's last resort runs `npm prefix -g`.
+const FAKE_NPM = `#!/bin/sh
+printf '%s\\n' /fake-npm-prefix
+`;
+
+const hasZsh = spawnSync("zsh", ["-c", "true"], { timeout: 5_000 }).status === 0;
+
+describe("piupdate and _pi_real_bin", () => {
     let dir: string;
     let fakePi: string;
+    let fakeNpmBin: string;
     let log: string;
 
     beforeEach(() => {
@@ -24,6 +32,9 @@ describe("piupdate", () => {
         fakePi = path.join(dir, "fake-pi");
         log = path.join(dir, "fake.log");
         fs.writeFileSync(fakePi, FAKE_PI, { mode: 0o755 });
+        fakeNpmBin = path.join(dir, "fake-npm-bin");
+        fs.mkdirSync(fakeNpmBin);
+        fs.writeFileSync(path.join(fakeNpmBin, "npm"), FAKE_NPM, { mode: 0o755 });
     });
 
     afterEach(() => {
@@ -44,6 +55,18 @@ describe("piupdate", () => {
 
     function recorded(): string[] {
         return fs.readFileSync(log, "utf8").trimEnd().split("\n");
+    }
+
+    // Sourcing must define _pi_real_bin; exit 98 keeps a missing function from passing vacuously.
+    function runRealBin(home: string, env: Record<string, string> = {}) {
+        const body = `source ${JSON.stringify(SCRIPT)}; typeset -f _pi_real_bin >/dev/null || exit 98; _pi_real_bin`;
+        const result = spawnSync("zsh", ["-fc", body], {
+            cwd: dir,
+            encoding: "utf8",
+            env: { ...process.env, PI_REAL_BIN: "", HOME: home, PATH: `${fakeNpmBin}:${process.env.PATH ?? ""}`, ...env },
+            timeout: 30_000,
+        });
+        return { code: result.status, out: result.stdout, err: result.stderr };
     }
 
     it("runs pi update from the repo root with the caller's args", () => {
@@ -73,5 +96,38 @@ describe("piupdate", () => {
         expect(result.code).not.toBe(0);
         expect(result.code).not.toBe(99);
         expect(fs.existsSync(log)).toBe(false);
+    });
+
+    it.skipIf(!hasZsh)("_pi_real_bin falls back to the npm-global binary when ~/.local/bin/pi is missing", () => {
+        const home = fs.mkdtempSync(path.join(dir, "home-"));
+
+        const result = runRealBin(home);
+
+        expect(result.code).toBe(0);
+        expect(result.out.trim()).toBe("/fake-npm-prefix/bin/pi");
+    });
+
+    it.skipIf(!hasZsh)("_pi_real_bin uses ~/.local/bin/pi when it exists and is executable", () => {
+        const home = fs.mkdtempSync(path.join(dir, "home-"));
+        const localPi = path.join(home, ".local", "bin", "pi");
+        fs.mkdirSync(path.dirname(localPi), { recursive: true });
+        fs.writeFileSync(localPi, "#!/bin/sh\n", { mode: 0o755 });
+
+        const result = runRealBin(home);
+
+        expect(result.code).toBe(0);
+        expect(result.out.trim()).toBe(localPi);
+    });
+
+    it.skipIf(!hasZsh)("_pi_real_bin keeps PI_REAL_BIN the strongest override", () => {
+        const home = fs.mkdtempSync(path.join(dir, "home-"));
+        const localPi = path.join(home, ".local", "bin", "pi");
+        fs.mkdirSync(path.dirname(localPi), { recursive: true });
+        fs.writeFileSync(localPi, "#!/bin/sh\n", { mode: 0o755 });
+
+        const result = runRealBin(home, { PI_REAL_BIN: fakePi });
+
+        expect(result.code).toBe(0);
+        expect(result.out.trim()).toBe(fakePi);
     });
 });

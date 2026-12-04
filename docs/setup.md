@@ -58,7 +58,7 @@ npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 
 Check: `pi --version` prints a version. Upstream docs: <https://pi.dev/docs/latest>.
 
-If `pi` on `PATH` is a shim (this machine's cmux setup), call the real binary for subcommands: `$(npm prefix -g)/bin/pi update`.
+If `pi` on `PATH` is a shim (this machine's cmux setup), call the real binary for subcommands: `~/.local/bin/pi update` (`~/.local/bin/pi` is pi's self-managed launcher, a link to `~/.pi/agent/bin/pi`).
 
 ## 3. Clone and install this repo
 
@@ -501,7 +501,7 @@ A personal overlay is a small private git repo that holds the skills and agents 
 Layout:
 
 ```text
-~/Projects/Private/pi-personal/
+~/Projects/my-overlay/
   package.json              the pi manifest: `pi.skills` must name `./.pi/skills`
   leak-terms.txt            your leak-guard term list (yours only; see below)
   .pi/
@@ -520,12 +520,12 @@ Layout:
 
 `pi.skills` must name `./.pi/skills` exactly, and the folder must be a real folder, not a symlink: a linked package adds exactly one skill root, `<package>/.pi/skills`. Other skill entries and a top-level `skills/` folder are ignored — the sandbox write denies cover a package's `.pi/skills` and `.pi/skill-audit` and nothing else in it, so any other folder would be a trust root the model can rewrite. `pi.subagents` loads the agents folder as before.
 
-Where it may live: a folder you own that is not agent-writable ground — never inside a temp folder or `~/.pi-sandbox`. The skill-audit gate refuses such a link: a folder the session can write could have its skill files swapped after the gate verifies them. A normal choice is `~/Projects/Private/pi-personal`. One limit on where you start pi: a linked package strictly below the session's working directory adds no root, so a session in a parent folder of the overlay (`~/Projects` or `~/Projects/Private` above it) sees none of its skills — kept as defense in depth: on macOS, exact-path Seatbelt write denies on the package and each of its folders down from the session cwd stop that rename-and-replace (Linux/Landlock has no such rule, unverified). A session inside the overlay, in a sibling project, or anywhere unrelated sees them.
+Where it may live: a folder you own that is not agent-writable ground — never inside a temp folder or `~/.pi-sandbox`. The skill-audit gate refuses such a link: a folder the session can write could have its skill files swapped after the gate verifies them. A normal choice is `~/Projects/my-overlay`. One limit on where you start pi: a linked package strictly below the session's working directory adds no root, so a session in a parent folder of the overlay (`~/Projects` above it) sees none of its skills — kept as defense in depth: on macOS, exact-path Seatbelt write denies on the package and each of its folders down from the session cwd stop that rename-and-replace (Linux/Landlock has no such rule, unverified). A session inside the overlay, in a sibling project, or anywhere unrelated sees them.
 
 Link it from a normal terminal (the command writes the entry into `~/.pi/agent/settings.json`, which Pi's sandbox cannot write). Use the real binary when your shell has a `pi` shim (step 2):
 
 ```bash
-$(npm prefix -g)/bin/pi install /Users/<you>/Projects/Private/pi-personal
+~/.local/bin/pi install /Users/<you>/Projects/my-overlay
 ```
 
 *unverified: the vendored Pi docs show local package installs as relative paths (`pi install ./local-package`); the absolute-path spelling follows the forms the skill-audit gate accepts.*
@@ -539,7 +539,7 @@ A skill's `pi-permissions.json` grants stay off while the session runs inside th
 Unlink:
 
 ```bash
-$(npm prefix -g)/bin/pi remove /Users/<you>/Projects/Private/pi-personal
+~/.local/bin/pi remove /Users/<you>/Projects/my-overlay
 ```
 
 The overlay's skills and agents disappear; nothing else changes.
@@ -547,7 +547,7 @@ The overlay's skills and agents disappear; nothing else changes.
 Leak guard: with `PI_PERSONAL_TERMS` pointing at your term list, `npm test` in the public repo fails when a tracked file's name or content contains one of the terms (case-insensitive; one term per line, `#` starts a comment; a name hit reports `path: term`, a content hit reports file and line). Add the export to your shell profile:
 
 ```bash
-export PI_PERSONAL_TERMS=~/Projects/Private/pi-personal/leak-terms.txt
+export PI_PERSONAL_TERMS=~/Projects/my-overlay/leak-terms.txt
 ```
 
 Without the variable the test is skipped.
@@ -560,7 +560,7 @@ Check: start pi in a project that is not a parent folder of the overlay; the ses
 
 What survives a push in `~/.pi/agent/settings.json`: the values of `defaultProvider`, `defaultModel`, `enabledModels` and `theme` when the global file already has the key (the repo value is the first-install default); every `packages` entry only your file names — the overlay above, for example; and `lastChangelogVersion`. Every other shared key: the repo wins. Details: [sync-pi-config.md](../../scripts/sync-pi-config.md).
 
-Your own roles: `~/.config/pi/model-roles.local.json` (env override `PI_MODEL_ROLES_LOCAL`), merged per role over the shared `~/.pi/agent/model-roles.json`, local wins. Copy the example and set your roles — a local role needs no `description` (the shared file requires one), and `copywriter` is a local-only role: it lives in the local file, not the shared file. Anything wrong with the file (a symlink, a group- or other-writable mode, a different owner, invalid JSON) fails closed: no role resolves and `Agent` spawns are refused:
+Your own roles: `~/.config/pi/model-roles.local.json` (env override `PI_MODEL_ROLES_LOCAL`), merged per role over the shared `~/.pi/agent/model-roles.json`, local wins. Copy the example and set your roles — a local role needs no `description` (the shared file requires one), and `writer` is a local-only role: it lives in the local file, not the shared file. Anything wrong with the file (a symlink, a group- or other-writable mode, a different owner, invalid JSON) fails closed: no role resolves and `Agent` spawns are refused:
 
 ```bash
 mkdir -p ~/.config/pi
@@ -605,7 +605,7 @@ graphify hook install
 Only skills with an entry in `.pi/skill-audit/ledger.json` — same name, whole-folder hash, verdict PASS or REVIEW — reach the model. The ledger ships with the repo, so skills work right after clone. There is no bypass flag; a missing or corrupt ledger blocks every skill.
 
 - **You edited a skill** (`.pi/skills/` or `.pi/skill-library/`): the gate blocks it until you re-audit it with `/skill-import --reaudit <name>`. After a push, `~/.pi/agent/skills/<name>` holds a byte-identical copy of the project skill; `--reaudit` treats it as the same skill (one audit, one dialog, one ledger entry) and still refuses when the copies differ in bytes.
-- **A skill with a `pi-permissions.json`** (for example `moco-timesheet`): the re-audit shows a second dialog listing its outside-sandbox commands. "Approve permissions" lets them run without a dialog while the skill is loaded; "Skip permissions" keeps the skill with dialogs as before. Example and rules: `examples/skill-permissions/README.md`.
+- **A skill with a `pi-permissions.json`**: the re-audit shows a second dialog listing its outside-sandbox commands. "Approve permissions" lets them run without a dialog while the skill is loaded; "Skip permissions" keeps the skill with dialogs as before. Example and rules: `examples/skill-permissions/README.md`.
 - **A skill from another repo or vendor**: bring it in with `/skill-import <path>` — read-only audit, a dialog you approve, then a ledger entry. That is the only install path.
 - **Right after clone**, a skill can still fail with `hash mismatch … run /skill-import`: the committed ledger is older than the committed skill folder. This happens whenever a commit edits a skill without a new ledger entry (PR #44 edited `cmux-orchestration`, `graphify`, `handsoff`, `hill-climb` and `sandboxed-bash`); run `/skill-import --reaudit <name>` for each, or `/skill-import --audit-all` from inside this repo.
 

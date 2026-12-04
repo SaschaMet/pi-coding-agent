@@ -276,7 +276,7 @@ const UNSAFE_DIR = /[\s"'$`\\*?[\]{}();&|<>~#!]/;
  * pins only the real folder. An unsafe realpath leaves those entries unmatched.
  */
 export function expandForSkill(permissions: SkillPermissions, realSkillDirRaw: string, home: string): ExpandedEntry[] {
-	// One Unicode form on both sides: macOS paths may arrive decomposed (Grüne Erde).
+	// One Unicode form on both sides: macOS paths may arrive decomposed (Grüße).
 	const realSkillDir = realSkillDirRaw.normalize("NFC");
 	const usable = path.isAbsolute(realSkillDir) && !UNSAFE_DIR.test(realSkillDir);
 	return permissions.outside.map((entry) => {

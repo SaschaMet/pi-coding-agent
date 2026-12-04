@@ -73,7 +73,7 @@ describe("deslop skill files", () => {
 
     it("carries no rules from the business skill it was ported from", () => {
         for (const rel of ["SKILL.md", "references/slop.md", "references/compression.md", "scripts/slop-check.mjs"]) {
-            expect(read(rel)).not.toMatch(/Katrin|HWG|Befund|Sascha/);
+            expect(read(rel)).not.toMatch(/HWG|Befund|Sascha/);
         }
     });
 });

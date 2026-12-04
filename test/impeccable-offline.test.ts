@@ -140,10 +140,9 @@ describe("impeccable offline layer", () => {
         ]);
     });
 
-    // An empty list would make the expectations above match a wrapper that keeps nothing reachable.
-    it("reads at least one own site from the wrapper", () => {
-        expect(OWN_HOSTS.length).toBeGreaterThan(0);
-        for (const host of OWN_HOSTS) expect(host).toMatch(/^[A-Za-z0-9.-]+$/);
+    // The scrubbed wrapper defaults to loopback only; a real host needs the IMPECCABLE_REMOTE_HOST override.
+    it("holds loopback only in the wrapper's default bypass", () => {
+        expect(OWN_HOSTS).toEqual([]);
     });
 
     it("allows exactly one extra host named in IMPECCABLE_REMOTE_HOST", () => {
