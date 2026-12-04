@@ -22,7 +22,7 @@ Records whose folder was deleted by hand are pruned (`git worktree prune --expir
 
 ## What is deleted
 
-- The worktree folder, **including everything git ignores in it**: `.env*` files, local databases, `node_modules`, build output, caches. `git status` does not show them, so the clean check does not protect them.
+- The worktree folder, **including everything git ignores in it**: `.env*` files, local databases, `node_modules`, the copied `graphify-out/graph.json`, build output, caches. `git status` does not show them, so the clean check does not protect them.
 - Protection against losing a nested repo or nested worktree: a worktree that contains another worktree or any nested repo is kept (`contains another worktree`, `contains a nested repo`).
 - Protection against losing commits: the detached-HEAD rule above.
 - Stale records (see the 14-day prune expiry above).
