@@ -154,7 +154,7 @@ flowchart LR
 
     subgraph machine["machine — ~/.pi/agent (global PI runtime)"]
         synced["synced mirror of the tracked tree"]
-        per["per-machine state — never synced:<br/>auth.json, sessions/, npm/, models.json,<br/>skill-import.json, subagents.json, zentui.json + themes/,<br/>mcp-*, sandbox-run/, claude-bridge state, install/ + bin/pi"]
+        per["per-machine state — never synced:<br/>auth.json, sessions/, npm/, models.json,<br/>skill-import.json, subagents.json, zentui.json + themes/,<br/>mcp-*, sandbox-run/, claude-bridge state, crashes.json, install/ + bin/pi"]
     end
 
     tracked -->|"push (primary): npm run pi:sync-global<br/>mirror + prune; --dry-run first, --allow-delete for deletes"| synced
