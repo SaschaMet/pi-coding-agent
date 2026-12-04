@@ -74,9 +74,9 @@ Time with `time.perf_counter()` around `subprocess.run`, memory with `/usr/bin/t
 
 ## Text
 
-Criteria that have numbers: `words` (within a band: two criteria, `words_min` higher and `words_max` lower), `flesch_de` or `flesch_reading_ease` (higher; `textstat` package), `sentences_over_25_words` (lower), `exclamation_marks` (lower, target 0), `em_dashes` (lower, target 0), `forbidden_phrases` (lower, target 0, list from the voice skill), `required_terms_present` (higher, floor), `links_broken` (lower, target 0), `title_chars` (band), `meta_chars` (band).
+Criteria that have numbers: `words` (within a band: two criteria, `words_min` higher and `words_max` lower), `flesch_de` or `flesch_reading_ease` (higher; `textstat` package), `sentences_over_25_words` (lower), `exclamation_marks` (lower, target 0), `em_dashes` (lower, target 0), `forbidden_phrases` (lower, target 0, list from a voice or style guide), `required_terms_present` (higher, floor), `links_broken` (lower, target 0), `title_chars` (band), `meta_chars` (band).
 
-A skill with a pass/fail gate (`$helpful-content`) becomes a criterion only if its verdict is produced by a command; a judgement from the model in the loop is not a score. Readability and pattern counts are.
+A skill with a pass/fail gate (a content-quality skill, for example) becomes a criterion only if its verdict is produced by a command; a judgement from the model in the loop is not a score. Readability and pattern counts are.
 
 ## Reverse engineering
 

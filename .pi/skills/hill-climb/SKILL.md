@@ -23,7 +23,7 @@ Each step ends on a check. Do not start the next step before it passes.
 
 ### 1. Intake and research
 
-Pin down the artifact (path or URL), what "better" means to the user, and any hard limits they state. Then research what "perfect" is for this kind of artifact and how experts measure it. Pick the sources that fit: web search for standards and reference examples, the repository's own tests and benchmarks, files the user attached, a domain skill (`$seo`, `$impeccable`, `$helpful-content`, ...). Delegate noisy research to a read-only subagent; keep findings, not transcripts.
+Pin down the artifact (path or URL), what "better" means to the user, and any hard limits they state. Then research what "perfect" is for this kind of artifact and how experts measure it. Pick the sources that fit: web search for standards and reference examples, the repository's own tests and benchmarks, files the user attached, a domain skill you have for the field (an SEO or content-quality skill, for example). Delegate noisy research to a read-only subagent; keep findings, not transcripts.
 
 Check: you can name 2 to 6 candidate criteria, each with a tool or command that prints a number.
 
