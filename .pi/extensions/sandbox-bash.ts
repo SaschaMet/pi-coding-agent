@@ -506,7 +506,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		label: "git worktree (trusted)",
 		executionMode: "sequential",
 		description:
-			"Create or remove a git worktree under a checkout's .worktrees/ folder on a handsoff/ or hill-climb/ branch. Use it because bash cannot write git pointer files in the sandbox. add links node_modules and .pi/npm from the main checkout so typecheck and tests run there; remove unlinks those links first and links them again when git refuses the remove.",
+			"Create or remove a git worktree under a checkout's .worktrees/ folder on a handsoff/ or hill-climb/ branch. Use it because bash cannot write git pointer files in the sandbox. add links node_modules and .pi/npm from the main checkout so typecheck and tests run there, and copies graphify-out/graph.json so graphify query works; remove unlinks those links first and links them again when git refuses the remove.",
 		parameters: Type.Object(
 			{
 				action: Type.Union([Type.Literal("add"), Type.Literal("remove")]),
@@ -529,12 +529,13 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			}
 			const notes = [
 				...(result.linked ?? []).map((p) => `linked ${p}`),
+				...(result.copied ?? []).map((p) => `copied ${p}`),
 				...(result.skippedLinks ?? []).map((p) => `skipped link ${p}`),
 				...(result.unlinked ?? []).map((p) => `unlinked ${p}`),
 			];
 			return {
 				content: [{ type: "text", text: `exit 0\n${result.stdout}${result.stderr}${notes.length ? `\n${notes.join("\n")}\n` : ""}` }],
-				details: { exitCode: result.exitCode, gitArgs: result.gitArgs, linked: result.linked, unlinked: result.unlinked, relinked: result.relinked, skippedLinks: result.skippedLinks },
+				details: { exitCode: result.exitCode, gitArgs: result.gitArgs, linked: result.linked, copied: result.copied, unlinked: result.unlinked, relinked: result.relinked, skippedLinks: result.skippedLinks },
 			};
 		},
 	});

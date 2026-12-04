@@ -13,6 +13,15 @@ const BASE_REF = /^[A-Za-z0-9._/~^@{}-]+$/;
 const GIT_TIMEOUT_MS = 120_000;
 const PARAM_KEYS = new Set(["action", "path", "branch", "base"]);
 
+// The code graph is git-ignored, so a new worktree checks out without one and `graphify query`
+// and the graphify-first guard find nothing. A copy, not a link: a link is a write path into the
+// main checkout, and a link named graphify-out is not matched by the .gitignore rule
+// `graphify-out/*`. The copy describes main at worktree-creation time, not the branch.
+const GRAPH_DIR = "graphify-out";
+const GRAPH_FILE = path.join(GRAPH_DIR, "graph.json");
+// A few megabytes at a time: the copy never holds a second full graph in memory.
+const GRAPH_COPY_CHUNK_BYTES = 1 << 20;
+
 export interface WorktreeParams {
 	action: "add" | "remove";
 	path: string;
@@ -28,6 +37,8 @@ export interface WorktreeResult {
 	stderr?: string;
 	gitArgs?: string[];
 	linked?: string[];
+	/** The main checkout's code graph, copied (never linked) into the new worktree on add. */
+	copied?: string[];
 	unlinked?: string[];
 	/** One outcome line per link after git refused a remove: `relinked <path>` or `could not relink <path>: <why>`. */
 	relinked?: string[];
@@ -311,6 +322,111 @@ function linkSharedDirs(
 	return { linked, skipped };
 }
 
+// A copy problem never fails the add: the worktree exists, so the skip names the path and the
+// reason. The copy runs by descriptor, not copyFileSync: this trusted process reads bytes a
+// sandboxed session could not reach, so nothing may be read through a link or swapped in between
+// the check and the read. Real bytes, no APFS clone: ~4 MB per worktree, deleted with it.
+function copyGraph(main: string, target: string): { copied: string[]; skipped: SkippedLink[] } {
+	const copied: string[] = [];
+	const skipped: SkippedLink[] = [];
+	const srcDir = path.join(main, GRAPH_DIR);
+	const source = path.join(main, GRAPH_FILE);
+	const copy = path.join(target, GRAPH_FILE);
+	let sourceFd: number | undefined;
+	let copyFd: number | undefined;
+	try {
+		const srcDirStat = lstatOrNone(srcDir);
+		// No graphify-out in the main checkout is the normal case, not a problem worth a line.
+		if (!srcDirStat) return { copied, skipped };
+		if (!srcDirStat.isDirectory()) {
+			skipped.push({ link: copy, why: `${srcDir} is not a real folder` });
+			return { copied, skipped };
+		}
+		try {
+			// O_NOFOLLOW refuses a link at the final name outright; O_NONBLOCK keeps a fifo's
+			// open from hanging the add.
+			sourceFd = fs.openSync(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+		} catch (error) {
+			const why = (error as NodeJS.ErrnoException).code === "ELOOP" ? `${source} is not a regular file` : errorMessage(error);
+			skipped.push({ link: copy, why });
+			return { copied, skipped };
+		}
+		const opened = fs.fstatSync(sourceFd);
+		if (!opened.isFile()) {
+			skipped.push({ link: copy, why: `${source} is not a regular file` });
+			return { copied, skipped };
+		}
+		if (!sourceStillTrusted(main, srcDir, source, opened)) {
+			skipped.push({ link: copy, why: "changed while the tool ran" });
+			return { copied, skipped };
+		}
+		const problem = prepareGraphDestination(target);
+		if (problem) {
+			skipped.push({ link: copy, why: problem });
+			return { copied, skipped };
+		}
+		// Exclusive creation and O_NOFOLLOW: nothing present is ever overwritten or followed.
+		copyFd = fs.openSync(copy, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o644);
+		copyGraphBytes(sourceFd, copyFd);
+		copied.push(copy);
+	} catch (error) {
+		// A half-written copy would arm the graphify guard on a broken graph, so a copy this run
+		// created goes again; only a regular file is unlinked, never anything a swap put there.
+		if (copyFd !== undefined && lstatOrNone(copy)?.isFile()) {
+			try {
+				fs.unlinkSync(copy);
+			} catch {
+				// The skip line already names the copy; git's own remove reports a leftover.
+			}
+		}
+		skipped.push({ link: copy, why: errorMessage(error) });
+	} finally {
+		for (const fd of [sourceFd, copyFd]) {
+			if (fd === undefined) continue;
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// The copy's outcome is already decided; a failed close never fails the add.
+			}
+		}
+	}
+	return { copied, skipped };
+}
+
+// The path must still name the folder and file that were opened: a swap in between, or a link
+// anywhere on the source path, makes the opened descriptor untrustworthy.
+function sourceStillTrusted(main: string, srcDir: string, source: string, opened: fs.Stats): boolean {
+	const nowStat = lstatOrNone(source);
+	if (!nowStat || !nowStat.isFile()) return false;
+	return realpath(srcDir) === path.join(realpath(main), GRAPH_DIR) && nowStat.ino === opened.ino && nowStat.dev === opened.dev;
+}
+
+// Prepares the worktree side for the copy: a branch can track graphify-out as a link to anywhere
+// or as a file, and writing through or over it would leave the worktree, so only a real, still
+// free folder is written into. Returns the skip reason when the destination cannot be used.
+function prepareGraphDestination(target: string): string | undefined {
+	const dir = path.join(target, GRAPH_DIR);
+	const copy = path.join(target, GRAPH_FILE);
+	const dirStat = lstatOrNone(dir);
+	if (dirStat && !dirStat.isDirectory()) return `${dir} is not a real folder`;
+	if (lstatOrNone(copy)) return "already exists";
+	if (!dirStat) fs.mkdirSync(dir);
+	// The target path was verified real after git ran, so a different real path means a swap.
+	if (realpath(dir) !== dir) return "changed while the tool ran";
+	return undefined;
+}
+
+function copyGraphBytes(sourceFd: number, copyFd: number): void {
+	const buffer = Buffer.allocUnsafe(GRAPH_COPY_CHUNK_BYTES);
+	for (;;) {
+		const read = fs.readSync(sourceFd, buffer, 0, buffer.length, null);
+		if (read === 0) break;
+		for (let written = 0; written < read; ) {
+			written += fs.writeSync(copyFd, buffer, written, read - written);
+		}
+	}
+}
+
 // The shared links are untracked, so git refuses a clean remove while they exist.
 // Only links at the two shared names go; a real folder is left for git's own clean-or-dirty verdict.
 function unlinkSharedDirs(target: string): string[] {
@@ -475,9 +591,12 @@ function execute(rawParams: unknown, { cwd, realGit, env }: WorktreeOptions): Wo
 	if (landed !== target) return { ...added, ok: false, refused: [`${target} moved while git ran`] };
 	// Tests and typecheck run in the new worktree through the main checkout's installed folders.
 	const links = linkSharedDirs(main, target);
+	// The graph copy needs the same nothing-fails-the-add guarantee as the links.
+	const graph = copyGraph(main, target);
 	return {
 		...added,
 		linked: links.linked,
-		skippedLinks: links.skipped.map(({ link, why }) => `${link}: ${why}`),
+		copied: graph.copied,
+		skippedLinks: [...links.skipped, ...graph.skipped].map(({ link, why }) => `${link}: ${why}`),
 	};
 }

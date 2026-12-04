@@ -35,7 +35,7 @@ Vitest unit + integration suites for guards, sync, delegation policy, spec scope
 
 ## Worktrees
 
-- The git_worktree tool links `node_modules/` and `.pi/npm/` from the main checkout into every worktree it adds, so `npm run typecheck` and `npm test` run there; remove unlinks both links first. Sandbox bash cannot create the `.pi/npm` link itself (writes under `.pi` are denied) — use the tool.
+- The git_worktree tool links `node_modules/` and `.pi/npm/` and copies `graphify-out/graph.json` from the main checkout into every worktree it adds, so `npm run typecheck` and `npm test` run there; remove unlinks both links first. Sandbox bash cannot create the `.pi/npm` link itself (writes under `.pi` are denied) — use the tool.
 - `.gitignore` spells both without a trailing slash (`.pi/npm`, not `.pi/npm/`): a slash-terminated pattern matches directories only, never a link, and the link then shows untracked and blocks `git worktree remove`.
 - Outside-cwd fixtures in `read-boundary-guard.test.ts` live in `os.tmpdir()` with the temp exemption mocked off. Never move them under the repo: when the repo is itself a linked worktree, `isWithinMainCheckout` exempts every repo path from the prompt, and the outside-cwd tests stop testing what they claim.
 - `npm test` works in a sandboxed worktree: the package script already passes `--configLoader runner`. For a subset, run `npx vitest run <files> --configLoader runner --maxWorkers=8` and keep the flag: vite's default loader writes its bundled config to `node_modules/.vite-temp` through the link, which the sandbox denies (`Startup Error … EPERM`); the runner loader skips that write.
