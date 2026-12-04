@@ -137,7 +137,7 @@ describe("model-roles", () => {
 	it("the committed file defines the five shared roles, each with a description, and nothing personal", () => {
 		const roles = lib.loadModelRoles(PROJECT);
 		expect(lib.roleNames(roles)).toEqual(["orchestrator", "lead", "review", "implementation", "research"]);
-		expect(roles.roles.copywriter).toBeUndefined();
+		expect(roles.roles.writer).toBeUndefined();
 		for (const role of lib.roleNames(roles)) {
 			expect(roles.roles[role].description, role).toBeTruthy();
 		}

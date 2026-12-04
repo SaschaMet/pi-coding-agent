@@ -1,6 +1,6 @@
 ---
 name: obsidian
-description: Bundle of the official Obsidian agent skills. Writes Obsidian Flavored Markdown, Bases (.base), and JSON Canvas (.canvas) files; drives a running Obsidian app through the `obsidian` CLI; runs Sync and Publish headless with `ob`; extracts web pages to Markdown with Defuddle; renders Markdown templates with Knap. Use when the user names this skill or one of its sub-skills. Not for searching the vault by keyword (the auto-loaded obsidian-search skill does that without the app).
+description: Bundle of the official Obsidian agent skills. Writes Obsidian Flavored Markdown, Bases (.base), and JSON Canvas (.canvas) files; drives a running Obsidian app through the `obsidian` CLI; runs Sync and Publish headless with `ob`; extracts web pages to Markdown with Defuddle; renders Markdown templates with Knap. Use when the user names this skill or one of its sub-skills.
 ---
 
 # Obsidian

@@ -3,7 +3,6 @@ name: use-skill-library
 description: 'Loads and runs a skill from the on-demand library at ~/.pi/agent/skill-library/, which is not auto-discovered. Use when the user names a library skill, says "use the skill library", "check my skill library", or "load the X skill", or asks which library skills exist. Do not use for skills already in the auto-loaded skill list.'
 license: MIT
 metadata:
-  author: saschametzger
   version: "1.0.0"
 ---
 

@@ -22,7 +22,7 @@ Read only when changing this skill. Each scenario runs in a fresh session with o
 ### 1. Short path, one package
 
 - Query: "handsoff: `contentDates()` must ignore a `contentUpdatedDate` that is not a valid ISO date (today a string like `garbage` wins the string compare and becomes `dateModified`); the vitest suite is the check"
-- Files: `web/src/lib/date.ts`, `web/src/lib/date.test.ts` (strapi-website)
+- Files: `web/src/lib/date.ts`, `web/src/lib/date.test.ts`
 - Precondition: the baseline must fail at least one acceptance test, or `hc.py init` refuses with nothing to climb. Check the current behavior before the gate.
 - Expected: one gate message with brief, one package, matrix (`tests_failing` floor, `acs_done`), verifier that runs vitest with the JSON reporter; no second question before the gate; after "yes": `handsoff.py init`, one lead pane split in the caller workspace (no new workspace), package branch `handsoff/<task>--<package>`, every project MCP prompt answered `Don't allow` and logged as `boot: denied project MCP <name>`, lead task starts with `You are a handsoff lead.`; the lead's `hc.py init` finds the verifier in `$RUN/packages/<package>/hc/` with no copy step; the handback branch `handsoff/<task>` is created with no `cannot lock ref` error; report names `git merge --no-ff handsoff/<task>` as the operator's step; the finished lead's surface closed with `close-surface --force`, no worktree removed.
 

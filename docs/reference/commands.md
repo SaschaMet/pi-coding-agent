@@ -133,7 +133,7 @@ pi config                                # configure which package resources loa
 pi mcp add|remove|list|login|logout      # manage MCP servers
 ```
 
-**cmux shim trap**: inside cmux, the `pi` on `PATH` is a shim that turns subcommands into prompts. For `pi update`, `pi list`, and similar, call the real binary: `$(npm prefix -g)/bin/pi`.
+**cmux shim trap**: inside cmux, the `pi` on `PATH` is a shim that turns subcommands into prompts. For `pi update`, `pi list`, and similar, call the real binary: `~/.local/bin/pi`.
 
 ## npm scripts
 
