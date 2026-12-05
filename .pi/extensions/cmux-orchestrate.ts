@@ -12,7 +12,10 @@ import {
     buildBootLine,
     classifyScreen,
     insideCmux,
+    inputBoxState,
     MODEL_LITERAL,
+    probeWithRetry,
+    screenShowsDialog,
     screenTail,
     surfaceProblem,
     surfaceRefFromOutput,
@@ -26,7 +29,7 @@ import {
 } from "./lib/cmux-orchestrate.ts";
 import { parseProcessTable, type SurfaceKind } from "./lib/cmux-escape.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
-import { allowedLevels, allowedModels, defaultModelRolesPath, loadModelRoles, type ModelRoles, type ThinkingLevel } from "./lib/model-roles.ts";
+import { allowedLevels, allowedModels, defaultModelRolesPath, loadModelRoles, roleNames, type ModelRoles, type ThinkingLevel } from "./lib/model-roles.ts";
 
 // One trusted route to the cmux app. Sandboxed bash cannot reach the cmux control
 // socket (the nono session profile denies it), and every verb here runs through
@@ -42,6 +45,14 @@ const ROLE_TIMEOUT_MS = 5_000;
 const WAIT_FOR_TIMEOUT_MS = 20_000;
 const PANE_DIALOG_TIMEOUT_MS = 120_000;
 const PROBE_ARGS = ["top", "--all", "--processes", "--format", "tsv"];
+// The send verify loop pauses before every screen read: the pane's TUI needs a moment to
+// move the pasted text out of the input box, and reading too soon reads the text back.
+const VERIFY_PAUSE_MS = 700;
+const VERIFY_READS = 3;
+// One wait slice is short enough that a dialog is seen well inside its ~120 s life, and
+// three idle reads are enough to call a worker idle inside a 30 s budget.
+const WAIT_SLICE_SECONDS = 5;
+const WAIT_IDLE_READS = 3;
 
 type CliToolResult = { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> };
 type ExecResult = { stdout: string; stderr: string; code: number; killed: boolean };
@@ -49,6 +60,32 @@ type ExecResult = { stdout: string; stderr: string; code: number; killed: boolea
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
+
+const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
+
+/**
+ * Surfaces this session booted and has not closed, as `Map<surfaceRef, {agent}>`. It lives on
+ * globalThis because the sleep guard in tool-guards.ts — a separate extension instance —
+ * reads the open count; only this file writes it. A stale entry can only make that rule
+ * stricter, never weaker, and every probe prunes entries whose surface left the table.
+ */
+export function openWorkers(): Map<string, { agent: string }> {
+    // SAFETY: the registry holds only what this file put there — a Map keyed by surface ref —
+    // so the double cast reads back our own shape; anything else is replaced below.
+    const holder = globalThis as unknown as Record<symbol, unknown>;
+    let workers = holder[OPEN_WORKERS];
+    if (!(workers instanceof Map)) {
+        workers = new Map<string, { agent: string }>();
+        holder[OPEN_WORKERS] = workers;
+    }
+    return workers as Map<string, { agent: string }>;
+}
+
+// An ambiguous pane's refusal and the way out: two panes share one tty, so neither the
+// probe nor the registry alone proves which pane runs the agent this session booted.
+const AMBIGUOUS_PANE_REFUSAL =
+    "shares its tty with another pane, so the pane check cannot prove which pane runs the agent; " +
+    "split again and boot the agent on the fresh pane, or send to a pane this session booted";
 
 /**
  * Why the raw tool parameters do not match the closed verb contract. The pi runtime
@@ -79,6 +116,20 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         return (await pi.exec(command, args, { timeout })) as ExecResult;
     }
 
+    const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+    /** Reads a pane's screen for classification; a failed read reads as empty (fail closed). */
+    async function readScreen(surface: string): Promise<string> {
+        const readArgv = argvFor("read-screen", { surface, lines: 40 }, process.env);
+        if ("refused" in readArgv) throw new Error(`cmux_orchestrate refused: ${readArgv.refused}`);
+        try {
+            const read = await exec("cmux", readArgv.argv, EXEC_TIMEOUT_MS);
+            return read.stdout;
+        } catch {
+            return "";
+        }
+    }
+
     /** Runs one validated argv through the cmux CLI in the pi process, outside nono. */
     async function runCli(verb: string, argv: string[]): Promise<CliToolResult> {
         let result: ExecResult;
@@ -102,15 +153,19 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
 
     /** Which surfaces run an agent, from the pane-kind probe; a failed probe is a refusal. */
     async function probeSurfaceKinds(): Promise<{ kinds: Map<string, SurfaceKind>; problem: string | undefined }> {
-        let result: ExecResult;
-        try {
-            result = await exec("cmux", PROBE_ARGS, PROBE_TIMEOUT_MS);
-        } catch (error) {
-            return { kinds: new Map(), problem: `the pane check failed (${errorMessage(error)})` };
-        }
-        if (result.code !== 0) return { kinds: new Map(), problem: `the pane check failed (cmux top exited ${result.code})` };
-        const kinds = parseProcessTable(result.stdout);
-        if (kinds.size === 0) return { kinds, problem: "the pane check failed (cmux top printed no surfaces)" };
+        // cmux top flakes once in a while, so the probe retries twice before a verb refuses.
+        const probe = await probeWithRetry(
+            async () => {
+                const result = await exec("cmux", PROBE_ARGS, PROBE_TIMEOUT_MS);
+                return { stdout: result.stdout, stderr: result.stderr, code: result.code, killed: result.killed };
+            },
+            pause,
+        );
+        if (probe.failed) return { kinds: new Map(), problem: `the pane check failed (${probe.problem})` };
+        const kinds = parseProcessTable(probe.stdout);
+        // A registry entry whose surface left the table is stale: the pane is gone. A failed
+        // probe keeps every entry — pruning on a failed read could hide live workers.
+        for (const ref of [...openWorkers().keys()]) if (!kinds.has(ref)) openWorkers().delete(ref);
         return { kinds, problem: undefined };
     }
 
@@ -215,6 +270,17 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         return { model: parsed.model, thinking: parsed.thinking };
     }
 
+    /** close tears a pane down; the registry entry goes when the pane is gone for good. */
+    async function closeVerb(params: VerbParams): Promise<CliToolResult> {
+        const built = argvFor("close", params, process.env);
+        if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
+        const result = await runCli("close", built.argv);
+        const gone = result.details.exitCode === 0 || /not exist|not found|no such|unknown surface/i.test(result.content[0]?.text ?? "");
+        // exit 0, or cmux saying the surface is already gone: no worker runs there either way.
+        if (gone) openWorkers().delete(params.surface as string);
+        return result;
+    }
+
     async function splitVerb(params: VerbParams): Promise<CliToolResult> {
         const built = argvFor("split", params, process.env);
         if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
@@ -266,14 +332,31 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         if (kind === undefined) {
             throw new Error(`cmux_orchestrate refused: ${params.surface} does not exist in this workspace; call tree to find refs`);
         }
+        if (kind === "ambiguous") {
+            // A booted surface must start as an unambiguous shell or a fresh split: typing a
+            // boot line into a pane whose owner is unproven could hit the wrong pane.
+            throw new Error(`cmux_orchestrate refused: ${params.surface} ${AMBIGUOUS_PANE_REFUSAL}`);
+        }
         const resolved = await resolveModel(params);
         if ("problem" in resolved) throw new Error(`cmux_orchestrate refused: ${resolved.problem}`);
+        // The role reaches the boot line only for a pi pane started through modelRole, and
+        // only when the loaded role file names it: the tab title must never carry a made-up name.
+        const role = params.agent === "pi" && params.modelRole !== undefined ? (params.modelRole as string) : undefined;
+        if (role !== undefined) {
+            const loaded = loadedRoles();
+            if ("problem" in loaded) throw new Error(`cmux_orchestrate refused: ${loaded.problem}; fix it or pass model instead`);
+            const names = roleNames(loaded.roles);
+            if (!names.includes(role)) {
+                throw new Error(`cmux_orchestrate refused: modelRole ${role} is not a role the roles file names; use one of ${names.join(", ")}`);
+            }
+        }
         const line = buildBootLine({
             agent: params.agent as "pi" | "claude" | "codex" | "gemini",
             model: resolved.model,
             ...(resolved.thinking !== undefined ? { thinking: resolved.thinking } : {}),
             ...(params.private === true ? { private: true } : {}),
             ...(params.lead === true ? { lead: true } : {}),
+            ...(role !== undefined ? { role } : {}),
             ...(checkedCwd !== undefined ? { cwd: checkedCwd } : {}),
         });
         const sendArgv = argvFor("send", { surface: params.surface, text: line }, process.env);
@@ -293,6 +376,20 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         const enterArgv = argvFor("send-key", { surface: params.surface, key: "enter" }, process.env);
         if ("refused" in enterArgv) throw new Error(`cmux_orchestrate refused: ${enterArgv.refused}`);
         const enterResult = await runCli("send-key", enterArgv.argv);
+        if (enterResult.details.exitCode !== 0 || enterResult.details.killed === true) {
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: `booted on ${params.surface}: ${line}\n${sendResult.content[0]?.text ?? ""}${enterResult.content[0]?.text ?? ""}\nthe Enter key failed, so the boot line was not submitted; the pane holds an unsubmitted line`,
+                    },
+                ],
+                details: { verb: "boot", line, sendArgv, enterArgv, exitCode: enterResult.details.exitCode },
+            };
+        }
+        // The worker is up from this session's point of view: the sleep rule and the
+        // ambiguous-pane rule now count this pane as this session's own.
+        openWorkers().set(params.surface as string, { agent: params.agent as string });
         return {
             content: [
                 {
@@ -304,80 +401,236 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         };
     }
 
+    /** The send flow: paste, one Enter, then read the input box until it empties — the text is never typed twice. */
     async function sendVerb(params: VerbParams): Promise<CliToolResult> {
         const surface = surfaceProblem(params.surface);
         if (surface) throw new Error(`cmux_orchestrate refused: ${surface}`);
+        const text = params.text as string;
         const probe = await probeSurfaceKinds();
         if (probe.problem) {
             throw new Error(`cmux_orchestrate refused: ${probe.problem}; every pane counts as unsafe until the probe works`);
         }
         const kind = probe.kinds.get(params.surface as string);
-        if (kind !== "agent") {
+        if (kind === "shell") {
             throw new Error(
-                `cmux_orchestrate refused: ${params.surface} shows ${kind === "shell" ? "a plain shell, not an agent" : "no pane"}; `
-                + "boot an agent there first (the boot verb) and send prose to it",
+                `cmux_orchestrate refused: ${params.surface} shows a plain shell, not an agent; `
+                    + "boot an agent there first (the boot verb) and send prose to it",
             );
         }
-        const risk = textRisk(params.text as string);
+        if (kind === undefined) {
+            throw new Error(`cmux_orchestrate refused: ${params.surface} shows no pane; boot an agent there first (the boot verb) and send prose to it`);
+        }
+        if (kind === "ambiguous" && !openWorkers().has(params.surface as string)) {
+            throw new Error(`cmux_orchestrate refused: ${params.surface} ${AMBIGUOUS_PANE_REFUSAL}`);
+        }
+        // One screen read before anything is typed, for every pane kind: an open dialog
+        // answers to the human only, and the Enter below would pick its highlighted default.
+        const screen = await readScreen(params.surface as string);
+        if (screenShowsDialog(screen)) {
+            throw new Error(`cmux_orchestrate refused: ${params.surface} shows a dialog only the human answers; answer it first (the read-screen verb)`);
+        }
+        const boxProblem = kind === "ambiguous" ? ambiguousBoxProblem(params.surface as string, screen, text) : undefined;
+        if (boxProblem) throw new Error(`cmux_orchestrate refused: ${boxProblem}`);
+        const risk = textRisk(text);
         if (risk) throw new Error(`cmux_orchestrate refused: ${risk}`);
         const own = await callerSurfaceRef();
         if ("problem" in own) throw new Error(`cmux_orchestrate refused: ${own.problem}; send is refused to stay safe`);
         if (params.surface === own.ref) {
             throw new Error("cmux_orchestrate refused: the target is this session's own pane (an agent typing to itself is a prompt-injection loop)");
         }
-        const built = argvFor("send", params, process.env);
+        const built = argvFor("send", { ...params, paste: true }, process.env);
         if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
-        return await runCli("send", built.argv);
+        const paste = await runCli("send", built.argv);
+        const notDelivered = (message: string): CliToolResult => ({
+            content: [{ type: "text", text: `${paste.content[0]?.text ?? ""}\n${message}` }],
+            details: { ...paste.details, verb: "send", status: "not-delivered" },
+        });
+        if (paste.details.exitCode !== 0 || paste.details.killed === true) {
+            // The paste failed (for example the box held a draft): an Enter would submit
+            // someone else's text, so nothing else is pressed.
+            return notDelivered("the text was not delivered, so Enter was not pressed; the pane is unchanged");
+        }
+        if (kind === "ambiguous" && !(await pasteLanded(params.surface as string, text))) {
+            return notDelivered(
+                "the box did not come to hold the pasted text, so Enter was not pressed; "
+                    + "the text may sit in the box unsent; read the screen before sending again",
+            );
+        }
+        const enterArgv = argvFor("send-key", { surface: params.surface, key: "enter" }, process.env);
+        if ("refused" in enterArgv) throw new Error(`cmux_orchestrate refused: ${enterArgv.refused}`);
+        await runCli("send-key", enterArgv.argv);
+        return await verifySubmit(params.surface as string, text, built.argv, enterArgv.argv);
     }
 
-    /** The wait loop: 15-second wait-for slices, a screen read between slices, bounded by the budget. */
-    async function waitVerb(params: VerbParams, signal: AbortSignal | undefined): Promise<CliToolResult> {
+    /**
+     * Why an ambiguous pane's input box is not safe to type into yet, or undefined when it
+     * is. The box must be empty: the registry and the box prove the pane, and an earlier
+     * send that reported not-delivered leaves its text sitting in the box.
+     */
+    function ambiguousBoxProblem(surface: string, screen: string, text: string): string | undefined {
+        const state = inputBoxState(screen, text);
+        if (state === "unknown") {
+            // The registry proves this session booted the pane; the screen proves an agent
+            // input box is on it. Either missing and the pane is not proven safe: fail closed.
+            return `${surface} ${AMBIGUOUS_PANE_REFUSAL}`;
+        }
+        if (state === "holds-text") {
+            // Pasting into a box that already holds text and pressing Enter would deliver
+            // the text twice, and the text is never typed twice.
+            return `${surface} shows an input box that already holds text; read the screen, and let the worker take or clear the text before sending again`;
+        }
+        return undefined;
+    }
+
+    /**
+     * Whether the paste landed in an ambiguous pane's box: paused reads until the box
+     * holds the pasted text, at most three. pi redraws asynchronously, so every read
+     * waits out the same pause the verify loop uses; an unpause read would race the
+     * redraw and call the paste lost while the text sits in the box. Only a box that
+     * came to hold the text gets the Enter: an exited pi leaves its empty box on screen
+     * with the shell prompt below it, and the pasted text plus Enter would run in the
+     * shell.
+     */
+    async function pasteLanded(surface: string, text: string): Promise<boolean> {
+        for (let read = 0; read < VERIFY_READS; read++) {
+            await pause(VERIFY_PAUSE_MS);
+            if (inputBoxState(await readScreen(surface), text) === "holds-text") return true;
+        }
+        return false;
+    }
+
+    /** The verify half of send: pause before every read, up to three reads, then at most one more Enter. */
+    async function verifySubmit(
+        surface: string,
+        text: string,
+        sendArgv: string[],
+        enterArgv: string[],
+    ): Promise<CliToolResult> {
+        const reads: string[] = [];
+        const box = async (): Promise<ReturnType<typeof inputBoxState>> => {
+            await pause(VERIFY_PAUSE_MS);
+            const screen = await readScreen(surface);
+            reads.push(screen);
+            return inputBoxState(screen, text);
+        };
+        const statusOf = (status: string, tail?: string): CliToolResult => ({
+            content: [{ type: "text", text: `status: ${status}${tail ? `\n\n${tail}` : ""}` }],
+            details: { verb: "send", status, sendArgv, enterArgv, reads: reads.length, ...(tail !== undefined ? { screenTail: tail } : {}) },
+        });
+        for (let read = 0; read < VERIFY_READS; read++) {
+            const state = await box();
+            if (state === "empty") return statusOf("submitted");
+            if (state === "unknown") return statusOf("unverified", screenTail(reads.at(-1)!));
+        }
+        // The box kept the text through three reads (~2 s): one more Enter cannot
+        // double-submit — the box still holds the text — where retyping could.
+        await runCli("send-key", enterArgv);
+        const state = await box();
+        if (state === "empty") return statusOf("submitted");
+        if (state === "unknown") return statusOf("unverified", screenTail(reads.at(-1)!));
+        return statusOf("unsent", screenTail(reads.at(-1)!));
+    }
+
+    /** The wait verb's targets: the array form or the single surface+token form, never both. */
+    function waitTargets(params: VerbParams): Array<{ surface: string; token: string }> {
+        if (params.targets !== undefined) {
+            if (params.surface !== undefined || params.token !== undefined) {
+                throw new Error("cmux_orchestrate refused: give either targets or one surface and token, not both");
+            }
+            const targets = params.targets as Array<{ surface: string; token: string }>;
+            for (const target of targets) {
+                const surface = surfaceProblem(target.surface);
+                if (surface) throw new Error(`cmux_orchestrate refused: ${surface}`);
+                const token = tokenProblem(target.token);
+                if (token) throw new Error(`cmux_orchestrate refused: ${token}`);
+            }
+            return targets;
+        }
+        if (params.surface === undefined || params.token === undefined) {
+            throw new Error("cmux_orchestrate refused: wait needs targets, or one surface and token");
+        }
         const surface = surfaceProblem(params.surface);
         if (surface) throw new Error(`cmux_orchestrate refused: ${surface}`);
         const token = tokenProblem(params.token);
         if (token) throw new Error(`cmux_orchestrate refused: ${token}`);
-        const timeoutSeconds = typeof params.timeoutSeconds === "number" ? params.timeoutSeconds : 600;
-        const statusOf = (status: string, slices: number, tail?: string): CliToolResult => ({
-            content: [{ type: "text", text: `status: ${status}${tail ? `\n\n${tail}` : ""}` }],
-            details: { verb: "wait", status, slices, ...(tail !== undefined ? { screenTail: tail } : {}) },
-        });
+        return [{ surface: params.surface as string, token: params.token as string }];
+    }
+
+    /** The wait loop: 5-second slices, every target's wait-for concurrent, one screen read per target after each slice. */
+    async function waitVerb(params: VerbParams, signal: AbortSignal | undefined): Promise<CliToolResult> {
+        const timeoutSeconds = typeof params.timeoutSeconds === "number" ? params.timeoutSeconds : 60;
+        const targets = waitTargets(params);
+        const statusOf = (
+            status: string,
+            answers: { surface: string; token: string } | { surface: string; token: string }[] | undefined,
+            slices: number,
+            tail?: string,
+        ): CliToolResult => {
+            const answerList = answers === undefined ? [] : Array.isArray(answers) ? answers : [answers];
+            const lines = [
+                `status: ${status}`,
+                // One line per answering target: a token signalled while wait ran is consumed,
+                // so a signalled target listed like a still-waiting one would lose its done
+                // signal for good.
+                ...answerList.map((answer) => `target: ${answer.surface} ${answer.token}${status === "signalled" ? " signalled" : ""}`),
+                // One line per other target, so the caller knows what is still unwatched.
+                ...targets.filter((other) => !answerList.includes(other)).map((other) => `target: ${other.surface} ${other.token}`),
+            ];
+            return {
+                content: [{ type: "text", text: lines.join("\n") + (tail ? `\n\n${tail}` : "") }],
+                details: {
+                    verb: "wait",
+                    status,
+                    slices,
+                    ...(answerList.length === 1 ? { surface: answerList[0].surface, token: answerList[0].token } : {}),
+                    ...(answerList.length > 1 ? { signalled: answerList } : {}),
+                    ...(tail !== undefined ? { screenTail: tail } : {}),
+                },
+            };
+        };
         let waited = 0;
-        let idle = 0;
         let slices = 0;
-        let tail: string | undefined;
+        const idleReads = new Map<string, number>();
         while (waited < timeoutSeconds) {
             // The abort signal is honored between slices; a stopped wait can be called again with the same token.
             if (signal?.aborted) {
                 throw new Error(`cmux_orchestrate: wait aborted by the caller after ${slices} slice(s); call again with the same token to resume`);
             }
-            const slice = Math.min(15, timeoutSeconds - waited);
-            let waitCode: number;
-            try {
-                const run = await exec("cmux", ["wait-for", params.token as string, "--timeout", String(slice)], WAIT_FOR_TIMEOUT_MS);
-                waitCode = run.killed ? 1 : run.code;
-            } catch {
-                waitCode = 1;
-            }
+            const slice = Math.min(WAIT_SLICE_SECONDS, timeoutSeconds - waited);
+            // Every target's wait-for runs in this slice together, so a signal on any target
+            // is seen even while the others are still waiting.
+            const sliceStart = Date.now();
+            const codes = await Promise.all(
+                targets.map(async (target) => {
+                    try {
+                        const run = await exec("cmux", ["wait-for", target.token, "--timeout", String(slice)], WAIT_FOR_TIMEOUT_MS);
+                        return run.killed ? 1 : run.code;
+                    } catch {
+                        return 1;
+                    }
+                }),
+            );
             slices++;
+            const signalled = targets.filter((_target, index) => codes[index] === 0);
+            // A signal returns at once; anything else spends the whole slice, so a wait-for
+            // that fails at once (exec error, instant non-zero) cannot bunch the reads into
+            // a hot loop and starve the 5-s idle-read spacing.
+            if (signalled.length > 0) return statusOf("signalled", signalled, slices);
+            const spent = Date.now() - sliceStart;
+            if (spent < slice * 1000) await pause(slice * 1000 - spent);
             waited += slice;
-            if (waitCode === 0) return statusOf("signalled", slices);
-            const readArgv = argvFor("read-screen", { surface: params.surface, lines: 40 }, process.env);
-            if ("refused" in readArgv) throw new Error(`cmux_orchestrate refused: ${readArgv.refused}`);
-            let screen = "";
-            try {
-                const read = await exec("cmux", readArgv.argv, EXEC_TIMEOUT_MS);
-                screen = read.stdout;
-            } catch {
-                screen = "";
+            for (const target of targets) {
+                const screen = await readScreen(target.surface);
+                const status = classifyScreen(screen);
+                if (status === "prompt") return statusOf("prompt", target, slices, screenTail(screen));
+                if (status === "sandbox-stop") return statusOf("sandbox-stop", target, slices, screenTail(screen));
+                // Three consecutive non-working reads make an idle worker, even inside a 30 s budget.
+                const idle = status === "working" ? 0 : (idleReads.get(target.token) ?? 0) + 1;
+                idleReads.set(target.token, idle);
+                if (idle >= WAIT_IDLE_READS) return statusOf("idle", target, slices, screenTail(screen));
             }
-            tail = screenTail(screen);
-            const status = classifyScreen(screen);
-            if (status === "prompt") return statusOf("prompt", slices, tail);
-            if (status === "sandbox-stop") return statusOf("sandbox-stop", slices, tail);
-            idle = status === "working" ? 0 : idle + 1;
-            if (idle >= 4) return statusOf("idle", slices, tail);
         }
-        return statusOf("timeout", slices, tail);
+        return statusOf("timeout", undefined, slices);
     }
 
     /** The only shell-command verb, and the only dialog: a human sees the exact line before it runs. */
@@ -412,7 +665,9 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         executionMode: "sequential",
         description:
             "Drive the cmux terminal app: split panes, boot agent workers, send tasks, read screens, wait for results, tear down. "
-            + "Runs in the pi process, outside the bash sandbox, with a closed verb set. Sandboxed bash cannot reach the cmux socket.",
+            + "Runs in the pi process, outside the bash sandbox, with a closed verb set. Sandboxed bash cannot reach the cmux socket. "
+            + "send pastes the text and presses Enter itself, then verifies the pane's input box emptied (status submitted, unsent or unverified). "
+            + "wait takes 30, 60 or 90 s (default 60), can watch up to 8 surfaces at once, and returns the first answer.",
         parameters: TOOL_PARAMETERS,
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
             const problem = paramsProblem(params);
@@ -431,6 +686,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             if (verb === "send") return await sendVerb(params as VerbParams);
             if (verb === "split") return await splitVerb(params as VerbParams);
             if (verb === "wait") return await waitVerb(params as VerbParams, signal);
+            if (verb === "close") return await closeVerb(params as VerbParams);
             if (verb === "pane") return await paneVerb(params as VerbParams, ctx);
             const built = argvFor(verb, params as VerbParams, process.env);
             if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);

@@ -101,7 +101,7 @@ Per package, in the order of the package table:
 
 1. Create the worktree with the `git_worktree` tool: `action: add`, `branch: handsoff/<task>--<package>`, `path: $WT/<package>`, `base: $BASE`. No such tool (another repo): run `git worktree add -b handsoff/<task>--<package> "$WT/<package>" "$BASE"` in bash; if it fails with `Operation not permitted`, stop and ask the operator. Use `--`, not `/`: git cannot hold the handback branch `handsoff/<task>` next to refs under `handsoff/<task>/`. Then register it: `python3 -I "$HO" package --run "$RUN" --name <package> --worktree "$WT/<package>" --branch handsoff/<task>--<package>`.
 2. Split your workspace per `$cmux-orchestration` → Boot the Team with the tool: `cmux_orchestrate {verb: "split", direction: "<right|down>", anchor: "<ref>"}` returns the new surface ref `W`. The anchor is your own surface for the first lead (`tree` marks the caller) and the previous lead's surface for each next one; the direction alternates `right`, `down`, `right`, … (staircase). Then `cmux_orchestrate {verb: "boot", surface: "<W>", agent: "pi", modelRole: "lead", lead: true, cwd: "<literal $WT>/<package>"}`. The tool types `cd $WT/<package> && CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL` (`$WORKER_MODEL` is the lead role's model id the tool resolved) and, because of `lead: true`, adds `CMUX_PI_LEAD=1` after the marker: that is what lets the lead spawn its own workers (a plain worker may only `signal` and `ping`). On a boot failure or a backend error, respawn on the role's alternatives in order (`boot` again with `modelRole: "lead"` plus `alternative: 1`, then `alternative: 2`, …). There is no boot flag for grants: a lead's extra read paths come only from the human's `~/.config/nono/pi-local.json`. Answer the project MCP prompts with the loop in `$cmux-orchestration` → Boot verification (target = the lead's surface) and log each with `python3 -I "$HO" issue --run "$RUN" [--package <package>] --text "boot: denied project MCP <name>"`. Verify the model line.
-3. Send the lead task from [references/templates.md](references/templates.md) → Lead task with `send` plus `send-key` `enter`, then confirm the dispatch (`$cmux-orchestration` → Confirm every dispatch: `read-screen` shows `Working…` within 15 seconds, else one more Enter).
+3. Send the lead task from [references/templates.md](references/templates.md) → Lead task with one `send`: the tool pastes, presses Enter and verifies (`submitted`, `unsent`, `unverified`); on `unsent` or `unverified`, `read-screen` and press `send-key` `enter` once at most.
 4. `python3 -I "$HO" package --run "$RUN" --name <package> --workspace "$CMUX_WORKSPACE_ID" --surface <lead surface ref> --state running --stage boot`.
 
 Leads run in parallel. More than two packages: boot two, then boot the next when one settles, so one machine does not run ten builds at once.
@@ -112,7 +112,7 @@ Check: `handsoff.py status` lists every booted package as `running`, and each le
 
 While leads run, your own commands never touch `.git/worktrees/` or a lead's checkout: a command already running keeps its sandbox rules, so it could swap a worktree a lead creates and point that worker's git at another config.
 
-Call `cmux_orchestrate {verb: "wait", surface: "<lead surface>", token: "<package>-done"}` for every running lead (the tool waits in 15-second slices and reads the screen between them) and act on its status without asking the operator:
+Call `cmux_orchestrate {verb: "wait", targets: [{surface: "<lead surface>", token: "<package>-done"}, …]}` for the running leads (up to 8 targets in one call; 5-second slices, every target's screen read after each slice, the first event returned with that target named; `timeoutSeconds` 30, 60 or 90, default 60) and act on its status without asking the operator:
 
 | Status | Meaning | Do |
 | --- | --- | --- |
@@ -174,7 +174,7 @@ Run `npx tsx scripts/git-pointer-check.ts <main checkout>` first (when the repo 
 - **Do not** let a lead fix Medium or Low review findings. **Do** list them under accepted findings; only HIGH findings (and every security finding) get one fix round.
 - **Do not** read a lead's report from the screen. **Do** read `$RUN/packages/<package>/lead-report.md`; scrollback wraps and truncates.
 - **Do not** score a package from the lead's number. **Do** run its verifier yourself on the merged state; the lead already re-scored its workers, you re-score the lead.
-- **Do not** wait blind. **Do** use the tool's `wait` (15-second slices inside); a lead on a prompt never signals.
+- **Do not** wait blind. **Do** use the tool's `wait` (5-second slices inside, every target's screen read after each slice); a lead on a prompt never signals.
 - **Do not** create a worktree under `$TMPDIR`. A pane whose cwd is there loses the guards' temp exemptions, so every run-folder write, temp read, and armed-plan write prompts. **Do** use `$WT` in the git-excluded `.worktrees/`.
 - **Do not** compare merge scores taken with different packages. Worktrees in `.worktrees/` borrow the main checkout's `node_modules`. **Do** run `npm ci` in `$WT/merged` when the merge changed `package.json` or the lockfile.
 - **Do not** boot the leads before `handsoff.py init`. **Do** record the baseline SHA first; every branch and the merge start from it.

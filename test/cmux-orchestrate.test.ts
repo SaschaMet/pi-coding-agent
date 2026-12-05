@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import cmuxOrchestrateExtension from "../.pi/extensions/cmux-orchestrate.ts";
-import { argvFor, bootInputProblem, buildBootLine, classifyScreen, insideCmux, paneTextProblem, SURFACE_REF, textRisk, tokenProblem } from "../.pi/extensions/lib/cmux-orchestrate.ts";
+import { argvFor, bootInputProblem, buildBootLine, classifyScreen, insideCmux, paneTextProblem, screenShowsDialog, SURFACE_REF, textRisk, tokenProblem } from "../.pi/extensions/lib/cmux-orchestrate.ts";
+import * as cmuxOrchestrateLib from "../.pi/extensions/lib/cmux-orchestrate.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
 // The tool under test wraps the cmux CLI in the pi process. pi.exec is scripted per
@@ -297,17 +298,20 @@ describe("cmux_orchestrate fleet verbs", () => {
         const roleCall = s.calls.find((c) => c.command.endsWith("model-role"));
         expect(roleCall?.args).toEqual(["--", "implementation", "--json"]);
         const send = s.calls.find((c) => c.args[0] === "send");
-        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model zai/glm-5.3 --thinking medium");
+        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 CMUX_PI_ROLE=implementation pi --no-session --model zai/glm-5.3 --thinking medium");
     });
 
-    it("boot resolves a role name only a roles file defines", async () => {
-        writeRoles();
+    it("boot resolves modelRole with a role only the loaded roles file defines", async () => {
+        // The file must name the role: the in-process roleNames check gates the boot line.
+        const roles = JSON.parse(ROLES_FIXTURE) as { roles: Record<string, unknown> };
+        roles.roles.writer = { description: "Writes prose.", model: "zai/glm-5.3", thinking: "medium", alternatives: [{ model: "claude-bridge/claude-sonnet-5-5" }] };
+        writeRoles(roles);
         const s = setup({ exec: fleetExec({ modelRole: JSON.stringify({ model: "zai/glm-5.3", thinking: "medium" }) }) });
         await s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "writer" });
         const roleCall = s.calls.find((c) => c.command.endsWith("model-role"));
         expect(roleCall?.args).toEqual(["--", "writer", "--json"]);
         const send = s.calls.find((c) => c.args[0] === "send");
-        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model zai/glm-5.3 --thinking medium");
+        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 CMUX_PI_ROLE=writer pi --no-session --model zai/glm-5.3 --thinking medium");
     });
 
     it("boot resolves modelRole with alternative n through model-role --fallback and types the picked level", async () => {
@@ -326,7 +330,7 @@ describe("cmux_orchestrate fleet verbs", () => {
         const roleCall = s.calls.find((c) => c.command.endsWith("model-role"));
         expect(roleCall?.args).toEqual(["--", "lead", "--fallback", "2", "--json"]);
         const send = s.calls.find((c) => c.args[0] === "send");
-        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model zai/glm-5.3 --thinking high");
+        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 CMUX_PI_ROLE=lead pi --no-session --model zai/glm-5.3 --thinking high");
     });
 
     it("boot passes a modelRole thinking level through to model-role and types the resolved level", async () => {
@@ -336,7 +340,7 @@ describe("cmux_orchestrate fleet verbs", () => {
         const roleCall = s.calls.find((c) => c.command.endsWith("model-role"));
         expect(roleCall?.args).toEqual(["--", "lead", "--thinking", "high", "--json"]);
         const send = s.calls.find((c) => c.args[0] === "send");
-        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model claude-bridge/claude-opus-5-5 --thinking high");
+        expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 CMUX_PI_ROLE=lead pi --no-session --model claude-bridge/claude-opus-5-5 --thinking high");
     });
 
     it("boot refuses a level the chosen alternative pins away, typing nothing", async () => {
@@ -441,13 +445,28 @@ describe("cmux_orchestrate fleet verbs", () => {
         expect(s.calls.filter((c) => c.args[0] === "send-key")).toEqual([]);
     });
 
-    it("send types prose into an agent pane", async () => {
-        const s = setup({ exec: fleetExec() });
-        const result = await s.run({ verb: "send", surface: "surface:7", text: "build the feature now" });
+    it("send pastes prose into an agent pane, presses Enter and reports submitted", async () => {
+        vi.useFakeTimers();
+        // An empty pi input box: the rows between the last two ─ lines are whitespace.
+        const emptyBox = ["Working…", "──────────────────── claude-bridge/claude-opus-5-5:medium ─", "", "────────────────────────────", "for hints press ?"].join("\n");
+        const s = setup({
+            exec: (c) => {
+                if (c.args[0] === "top") return { stdout: TABLE };
+                if (c.args[0] === "identify") return { stdout: IDENTIFY };
+                if (c.args[0] === "read-screen") return { stdout: emptyBox };
+                return { stdout: "" };
+            },
+        });
+        const pending = s.run({ verb: "send", surface: "surface:7", text: "build the feature now" });
+        await vi.advanceTimersByTimeAsync(700);
+        const result = await pending;
         expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([
-            { command: "cmux", args: ["send", "--workspace", WORKSPACE, "--surface", "surface:7", "--", "build the feature now"] },
+            { command: "cmux", args: ["send", "--paste", "--workspace", WORKSPACE, "--surface", "surface:7", "--", "build the feature now"] },
         ]);
-        expect(textOf(result)).toContain("exit 0");
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toEqual([
+            { command: "cmux", args: ["send-key", "--workspace", WORKSPACE, "--surface", "surface:7", "--", "enter"] },
+        ]);
+        expect(result.details.status).toBe("submitted");
     });
 
     it("send-key presses exactly the allowed keys on the target surface", async () => {
@@ -571,6 +590,12 @@ describe("lib/cmux-orchestrate pure logic", () => {
 });
 
 describe("cmux_orchestrate rendezvous verbs", () => {
+    beforeEach(() => {
+        // A wait slice spends its full 5 s even when the scripted wait-for returns at
+        // once; fake timers keep that virtual instead of sleeping the suite for real.
+        vi.useFakeTimers();
+    });
+
     function waitExec(script: { waitCodes?: number[]; screens?: string[]; screen?: string }) {
         let waitIndex = 0;
         let screenIndex = 0;
@@ -609,12 +634,12 @@ describe("cmux_orchestrate rendezvous verbs", () => {
         expect(textOf(result)).not.toContain("screen tail");
         const waitCalls = s.calls.filter((c) => c.args[0] === "wait-for");
         expect(waitCalls).toHaveLength(1);
-        expect(waitCalls[0]?.args).toEqual(["wait-for", "tok", "--timeout", "15"]);
+        expect(waitCalls[0]?.args).toEqual(["wait-for", "tok", "--timeout", "5"]);
     });
 
-    it("wait reads the screen between 15-second slices with --lines 40", async () => {
+    it("wait reads the screen between 5-second slices with --lines 40", async () => {
         const s = setup({ exec: waitExec({ waitCodes: [1, 1, 0], screen: "Working…" }) });
-        await s.run({ verb: "wait", surface: "surface:6", token: "tok" });
+        await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
         const reads = s.calls.filter((c) => c.args[0] === "read-screen");
         expect(reads).toHaveLength(2);
         for (const read of reads) {
@@ -624,10 +649,11 @@ describe("cmux_orchestrate rendezvous verbs", () => {
 
     it("wait reports an approval prompt with the screen tail", async () => {
         const s = setup({ exec: waitExec({ screen: "Allow write outside current directory?" }) });
-        const result = await s.run({ verb: "wait", surface: "surface:6", token: "tok" });
-        expect(result.details.status).toBe("prompt");
-        expect(textOf(result)).toContain("status: prompt");
-        expect(textOf(result)).toContain("Allow write outside current directory?");
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
+        expect(outcome.result?.details.status).toBe("prompt");
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toContain("status: prompt");
+        expect(text).toContain("Allow write outside current directory?");
     });
 
     it("wait reports a sandbox stop on NEEDS_HUMAN, NEEDS_DOMAIN, NEEDS_UNSANDBOXED and bash blocked lines", async () => {
@@ -640,36 +666,32 @@ describe("cmux_orchestrate rendezvous verbs", () => {
             "  Refusing to run with the built-in defaults",
         ]) {
             const s = setup({ exec: waitExec({ screen: line }) });
-            const result = await s.run({ verb: "wait", surface: "surface:6", token: "tok" });
-            expect(result.details.status, line).toBe("sandbox-stop");
-            expect(textOf(result)).toContain("status: sandbox-stop");
+            const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
+            expect(outcome.result?.details.status, line).toBe("sandbox-stop");
+            const text = outcome.result ? textOf(outcome.result) : "";
+            expect(text, line).toContain("status: sandbox-stop");
         }
     });
 
-    it("wait reports idle after four non-working slices", async () => {
+    it("wait reports idle after three non-working reads", async () => {
         const s = setup({ exec: waitExec({ screen: "> ready" }) });
-        const result = await s.run({ verb: "wait", surface: "surface:6", token: "tok" });
-        expect(result.details.status).toBe("idle");
-        expect(textOf(result)).toContain("status: idle");
-        expect(s.calls.filter((c) => c.args[0] === "wait-for")).toHaveLength(4);
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
+        expect(outcome.result?.details.status).toBe("idle");
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toContain("status: idle");
+        expect(s.calls.filter((c) => c.args[0] === "wait-for")).toHaveLength(3);
     });
 
-    it("wait reports timeout after the full budget of 15-second slices (default 600 = 40 slices)", async () => {
+    it("wait reports timeout after the full budget of 5-second slices (default 60 = 12 slices)", async () => {
         const s = setup({ exec: waitExec({ screen: "Working…" }) });
-        const result = await s.run({ verb: "wait", surface: "surface:6", token: "tok" });
-        expect(result.details.status).toBe("timeout");
-        expect(textOf(result)).toContain("status: timeout");
-        expect(s.calls.filter((c) => c.args[0] === "wait-for")).toHaveLength(40);
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
+        expect(outcome.result?.details.status).toBe("timeout");
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toContain("status: timeout");
+        expect(s.calls.filter((c) => c.args[0] === "wait-for")).toHaveLength(12);
     });
 
-    it("wait honors a custom budget with a short final slice", async () => {
-        const s = setup({ exec: waitExec({ screen: "Working…" }) });
-        await s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds: 20 });
-        const waitCalls = s.calls.filter((c) => c.args[0] === "wait-for");
-        expect(waitCalls.map((c) => c.args.at(-1))).toEqual(["15", "5"]);
-    });
-
-    it("wait refuses a budget above 600 or below 1", async () => {
+    it("refuses a budget outside 30, 60 and 90", async () => {
         for (const timeoutSeconds of [601, 0, 12.5, "600"]) {
             const s = setup();
             await expect(s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds }), String(timeoutSeconds)).rejects.toThrow(
@@ -693,7 +715,8 @@ describe("cmux_orchestrate rendezvous verbs", () => {
                 return undefined;
             },
         });
-        await expect(s.run({ verb: "wait", surface: "surface:6", token: "tok" }, controller.signal)).rejects.toThrow(/abort/i);
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }, controller.signal));
+        expect(outcome.message).toMatch(/abort/i);
         expect(reads).toBe(1);
     });
 });
@@ -1129,5 +1152,901 @@ describe("textRisk (prose rules for the send verb)", () => {
         expect(textRisk("  /model")).toBe(MODEL_REFUSAL);
         expect(textRisk("\\t/model")).toBe(MODEL_REFUSAL);
         expect(textRisk("prose\n  /model zai/glm-5.3")).toBe(MODEL_REFUSAL);
+    });
+});
+
+// The open-worker registry is a global shared by every fake session in this file: one
+// test's boot must not feed the next test's ambiguous rule, and fake timers must not
+// leak past the test that enabled them.
+const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
+const registryOf = globalThis as unknown as Record<symbol, unknown>;
+
+afterEach(() => {
+    delete registryOf[OPEN_WORKERS];
+    vi.useRealTimers();
+});
+
+const openWorkers = (): Map<string, { agent: string }> | undefined => {
+    const value = registryOf[OPEN_WORKERS];
+    return value instanceof Map ? (value as Map<string, { agent: string }>) : undefined;
+};
+
+/** Awaits a tool call while virtual time runs: the send verify loop pauses before every screen read, and no test may wait a real 700 ms per read. */
+async function runWithTimers<T = any>(pending: Promise<T>, ms = 120_000): Promise<{ result?: T; message?: string }> {
+    const settled = pending.then(
+        (result) => ({ result }),
+        (error: unknown) => ({ message: error instanceof Error ? error.message : String(error) }),
+    );
+    await vi.advanceTimersByTimeAsync(ms);
+    return await settled;
+}
+
+// surface:6 runs zsh (shell), surface:7 runs node (agent). In the shared table PID 21
+// is listed under surface:7 and surface:8, so both surfaces read ambiguous: two panes
+// claim the same tty and the probe cannot tell which one runs the agent.
+const KINDS_TABLE = [
+    ["0", "0", "1", "process", "20", "surface:6", "zsh"],
+    ["0", "0", "1", "process", "21", "surface:7", "node"],
+]
+    .map((row) => row.join("\t"))
+    .join("\n");
+const BOOT_SHELL_TABLE = [
+    ["0", "0", "1", "process", "20", "surface:6", "zsh"],
+    ["0", "0", "1", "process", "22", "surface:7", "zsh"],
+]
+    .map((row) => row.join("\t"))
+    .join("\n");
+const SHARED_TABLE = [
+    ["0", "0", "1", "process", "20", "surface:6", "zsh"],
+    ["0", "0", "1", "process", "21", "surface:7", "node"],
+    ["0", "0", "1", "process", "21", "surface:8", "node"],
+]
+    .map((row) => row.join("\t"))
+    .join("\n");
+const IDENTIFY = JSON.stringify({ caller: { surface_ref: "surface:9" } });
+
+// A pi screen: the input box is the rows between the last two lines starting with ─
+// (the upper one ends with the model id); an empty box is whitespace only.
+const BOX_TOP = "───────────────────── claude-bridge/claude-opus-5-5:medium ─";
+const BOX_BOTTOM = "─────────────────────────────────────";
+const EMPTY_BOX_SCREEN = ["Working…", BOX_TOP, "", BOX_BOTTOM, "for hints press ?"].join("\n");
+const HOLDS_BOX_SCREEN = ["Working…", BOX_TOP, "> build the feature now", BOX_BOTTOM, "for hints press ?"].join("\n");
+const ONE_RULE_LINE_SCREEN = ["Working…", BOX_TOP, "for hints press ?"].join("\n");
+const NO_BOX_SCREEN = "codex pane\nno box rules here";
+const CLAUDE_EMPTY_BOX = ["╭──────────────────────────────╮", "│ >                            │", "╰──────────────────────────────╯"].join("\n");
+const CLAUDE_HOLDS_BOX = ["╭──────────────────────────────╮", "│ > build the feature now      │", "╰──────────────────────────────╯"].join("\n");
+
+// inputBoxState is reached through the namespace import for the same reason as
+// probeWithRetry below: a static named import of a missing export would stop this
+// whole file from loading, and every existing test with it.
+const inputBoxStateOf = (): ((screen: string, text: string) => string) => {
+    const fn = (cmuxOrchestrateLib as { inputBoxState?: unknown }).inputBoxState;
+    if (typeof fn !== "function") throw new Error("lib/cmux-orchestrate.ts does not export inputBoxState yet");
+    return fn as (screen: string, text: string) => string;
+};
+
+interface SendScript {
+    tables?: string[];
+    screens?: string[];
+    pasteCode?: number;
+    modelRole?: string;
+}
+
+/** Scripts one agent pane end to end: probe, identify, paste, Enter and verify reads. */
+function sendExec(script: SendScript = {}) {
+    let topIndex = 0;
+    let readIndex = 0;
+    return (call: ExecCall): ExecResult | undefined => {
+        const [verb] = call.args;
+        if (call.command.endsWith("model-role")) {
+            if (script.modelRole === undefined) return { stdout: "", code: 1 };
+            return { stdout: script.modelRole, code: 0 };
+        }
+        if (verb === "top") return { stdout: script.tables?.[topIndex++] ?? script.tables?.at(-1) ?? KINDS_TABLE };
+        if (verb === "identify") return { stdout: IDENTIFY };
+        if (verb === "send") return { code: script.pasteCode ?? 0 };
+        if (verb === "read-screen") return { stdout: script.screens?.[readIndex++] ?? script.screens?.at(-1) ?? EMPTY_BOX_SCREEN };
+        return { stdout: "" };
+    };
+}
+
+describe("cmux_orchestrate open-worker registry", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    it("a delivered boot registers the surface it booted", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec() });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        expect(openWorkers()?.get("surface:6")).toMatchObject({ agent: "pi" });
+    });
+
+    it("close with exit 0 removes the entry", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec() });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        expect(openWorkers()?.get("surface:6")).toMatchObject({ agent: "pi" });
+        await runWithTimers(s.run({ verb: "close", surface: "surface:6" }));
+        expect(openWorkers()?.has("surface:6")).toBe(false);
+    });
+
+    it("a probe table without the ref prunes the entry", async () => {
+        writeRoles();
+        const pruned = [["0", "0", "1", "process", "21", "surface:7", "node"]].map((row) => row.join("\t")).join("\n");
+        const s = setup({ exec: sendExec({ tables: [KINDS_TABLE, pruned] }) });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        expect(openWorkers()?.get("surface:6")).toMatchObject({ agent: "pi" });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:6", text: "hi" }));
+        expect(outcome.message).toMatch(/refused/i);
+        expect(openWorkers()?.has("surface:6")).toBe(false);
+    });
+});
+
+describe("cmux_orchestrate send to an ambiguous pane", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    it("delivers when this session booted it and its screen shows a pi input box", async () => {
+        writeRoles();
+        let topCalls = 0;
+        let readCalls = 0;
+        const s = setup({
+            exec: (call) => {
+                if (call.args[0] === "top") return { stdout: ++topCalls === 1 ? BOOT_SHELL_TABLE : SHARED_TABLE };
+                if (call.args[0] === "identify") return { stdout: IDENTIFY };
+                if (call.args[0] === "read-screen") {
+                    // 1: the pre-paste dialog/box check sees an empty box; 2: after the paste
+                    // the box holds the text (the Enter is allowed); 3: after the Enter it is
+                    // empty again.
+                    readCalls++;
+                    const screen = readCalls === 1 ? EMPTY_BOX_SCREEN : readCalls === 2 ? HOLDS_BOX_SCREEN : EMPTY_BOX_SCREEN;
+                    return { stdout: screen };
+                }
+                return { code: 0 };
+            },
+        });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        expect(openWorkers()?.get("surface:7")).toMatchObject({ agent: "pi" });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
+        expect(outcome.result?.details.status).toBe("submitted");
+        expect(s.calls.filter((c) => c.args[1] === "--paste")).toEqual([
+            { command: "cmux", args: ["send", "--paste", "--workspace", WORKSPACE, "--surface", "surface:7", "--", "build the feature now"] },
+        ]);
+    });
+
+    it("refuses a pane this session did not boot, naming the shared tty and the split-again workaround", async () => {
+        const s = setup({ exec: sendExec({ tables: [SHARED_TABLE] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
+        expect(outcome.message).toMatch(/shared|same terminal|tty/i);
+        expect(outcome.message).toMatch(/split again/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("refuses a booted pane whose screen shows no agent input box", async () => {
+        writeRoles();
+        let topCalls = 0;
+        const s = setup({
+            exec: (call) => {
+                if (call.args[0] === "top") return { stdout: ++topCalls === 1 ? BOOT_SHELL_TABLE : SHARED_TABLE };
+                if (call.args[0] === "identify") return { stdout: IDENTIFY };
+                if (call.args[0] === "read-screen") return { stdout: NO_BOX_SCREEN };
+                return { code: 0 };
+            },
+        });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
+        expect(outcome.message).toMatch(/split again/i);
+        expect(s.calls.filter((c) => c.args[1] === "--paste")).toEqual([]);
+    });
+
+    it("refuses a booted pane whose screen read fails", async () => {
+        writeRoles();
+        let topCalls = 0;
+        const s = setup({
+            exec: (call) => {
+                if (call.args[0] === "top") return { stdout: ++topCalls === 1 ? BOOT_SHELL_TABLE : SHARED_TABLE };
+                if (call.args[0] === "identify") return { stdout: IDENTIFY };
+                if (call.args[0] === "read-screen") throw new Error("read-screen failed");
+                return { code: 0 };
+            },
+        });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
+        expect(outcome.message).toMatch(/split again/i);
+        expect(s.calls.filter((c) => c.args[1] === "--paste")).toEqual([]);
+    });
+
+    // After pi exits, its last frame stays on screen: an empty box between two ─ rules
+    // with the shell prompt below. A paste then lands on the shell prompt, not in the
+    // box, and an Enter would run the text in zsh.
+    const EXITED_PI_SCREEN = ["──── claude-bridge/claude-opus-5-5:medium ─", "", "────────────────────────────────────", "%"].join("\n");
+    const EXITED_PI_PASTED = ["──── claude-bridge/claude-opus-5-5:medium ─", "", "────────────────────────────────────", "% hello worker, run the task"].join("\n");
+
+    it("presses no Enter when the pasted text lands outside the box: not-delivered (L3)", async () => {
+        writeRoles();
+        let topCalls = 0;
+        let readCalls = 0;
+        const s = setup({
+            exec: (call) => {
+                if (call.args[0] === "top") return { stdout: ++topCalls === 1 ? BOOT_SHELL_TABLE : SHARED_TABLE };
+                if (call.args[0] === "identify") return { stdout: IDENTIFY };
+                if (call.args[0] === "read-screen") return { stdout: ++readCalls === 1 ? EXITED_PI_SCREEN : EXITED_PI_PASTED };
+                return { code: 0 };
+            },
+        });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello worker, run the task" }));
+        // The paste itself succeeded, so only the after-paste screen read can tell the
+        // text never reached the agent's box — and withhold the Enter.
+        expect(outcome.result?.details.status).toBe("not-delivered");
+        const pasteIndex = s.calls.findIndex((c) => c.args[1] === "--paste");
+        expect(pasteIndex).toBeGreaterThanOrEqual(0);
+        expect(s.calls.slice(pasteIndex + 1).filter((c) => c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("still refuses a shell pane with today's message", async () => {
+        const s = setup({ exec: sendExec({ tables: [KINDS_TABLE] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:6", text: "hello" }));
+        expect(outcome.message).toMatch(/plain shell, not an agent/);
+        expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+    });
+
+    it("refuses a boot to an ambiguous pane", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ tables: [SHARED_TABLE] }) });
+        const outcome = await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        expect(outcome.message).toMatch(/split again/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+});
+
+describe("cmux_orchestrate send to an ambiguous pane: box state and post-paste reads (N4)", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    it("refuses a pre-paste box that already holds text: nothing is pasted (N4)", async () => {
+        writeRoles();
+        let topCalls = 0;
+        const s = setup({
+            exec: (call) => {
+                if (call.args[0] === "top") return { stdout: ++topCalls === 1 ? BOOT_SHELL_TABLE : SHARED_TABLE };
+                if (call.args[0] === "identify") return { stdout: IDENTIFY };
+                // The box already holds the text a previous not-delivered attempt left in
+                // it; a retry that pasted again and pressed Enter would deliver it twice.
+                if (call.args[0] === "read-screen") return { stdout: HOLDS_BOX_SCREEN };
+                return { code: 0 };
+            },
+        });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        const callsBeforeSend = s.calls.length;
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
+        expect(outcome.message ?? "").toMatch(/already holds text/);
+        expect(s.calls.slice(callsBeforeSend).filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("pauses and retries the post-paste read: empty then holds-text → submitted, one paste, one Enter (N4)", async () => {
+        writeRoles();
+        let topCalls = 0;
+        let readCalls = 0;
+        const s = setup({
+            exec: (call) => {
+                if (call.args[0] === "top") return { stdout: ++topCalls === 1 ? BOOT_SHELL_TABLE : SHARED_TABLE };
+                if (call.args[0] === "identify") return { stdout: IDENTIFY };
+                if (call.args[0] === "read-screen") {
+                    readCalls++;
+                    // 1: the pre-paste box is empty; 2: the paste has not redrawn yet (pi
+                    // redraws asynchronously); 3: the box holds the pasted text; 4: after
+                    // the Enter it is empty again.
+                    const screen = readCalls === 3 ? HOLDS_BOX_SCREEN : EMPTY_BOX_SCREEN;
+                    return { stdout: screen };
+                }
+                return { code: 0 };
+            },
+        });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        const pending = s.run({ verb: "send", surface: "surface:7", text: "build the feature now" });
+        // The post-paste read waits out the same pause the verify loop uses: an unpause
+        // read races pi's redraw, reports the box empty, and the text is never submitted.
+        await vi.advanceTimersByTimeAsync(0);
+        expect(readCalls).toBe(1);
+        const outcome = await runWithTimers(pending);
+        expect(outcome.result?.details.status).toBe("submitted");
+        expect(s.calls.filter((c) => c.args[1] === "--paste")).toHaveLength(1);
+        const pasteIndex = s.calls.findIndex((c) => c.args[1] === "--paste");
+        expect(s.calls.slice(pasteIndex + 1).filter((c) => c.args[0] === "send-key")).toHaveLength(1);
+        expect(readCalls).toBe(4);
+    });
+
+    it("three empty post-paste reads → not-delivered, no Enter, and the text may sit unsent (N4)", async () => {
+        writeRoles();
+        let topCalls = 0;
+        let readCalls = 0;
+        const s = setup({
+            exec: (call) => {
+                if (call.args[0] === "top") return { stdout: ++topCalls === 1 ? BOOT_SHELL_TABLE : SHARED_TABLE };
+                if (call.args[0] === "identify") return { stdout: IDENTIFY };
+                if (call.args[0] === "read-screen") {
+                    readCalls++;
+                    return { stdout: EMPTY_BOX_SCREEN };
+                }
+                return { code: 0 };
+            },
+        });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
+        expect(outcome.result?.details.status).toBe("not-delivered");
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toMatch(/may sit in the box unsent/);
+        expect(text).toMatch(/read the screen before sending again/);
+        const pasteIndex = s.calls.findIndex((c) => c.args[1] === "--paste");
+        expect(pasteIndex).toBeGreaterThanOrEqual(0);
+        expect(s.calls.slice(pasteIndex + 1).filter((c) => c.args[0] === "send-key")).toEqual([]);
+        // One pre-paste read plus the three paused post-paste reads: the retry budget.
+        expect(readCalls).toBe(4);
+    });
+});
+
+describe("cmux_orchestrate send submit-and-verify", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    it("pastes once, presses Enter once and reports submitted on an empty box", async () => {
+        const s = setup({ exec: sendExec({ screens: [EMPTY_BOX_SCREEN] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
+        expect(outcome.result?.details.status).toBe("submitted");
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toContain("submitted");
+        expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([
+            { command: "cmux", args: ["send", "--paste", "--workspace", WORKSPACE, "--surface", "surface:7", "--", "build the feature now"] },
+        ]);
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toEqual([
+            { command: "cmux", args: ["send-key", "--workspace", WORKSPACE, "--surface", "surface:7", "--", "enter"] },
+        ]);
+        // Two reads: the dialog check before the paste, then the verify read.
+        expect(s.calls.filter((c) => c.args[0] === "read-screen")).toHaveLength(2);
+    });
+
+    it("presses exactly one more Enter and reports unsent while the box keeps the text; never pastes twice", async () => {
+        const s = setup({ exec: sendExec({ screens: [HOLDS_BOX_SCREEN] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
+        expect(outcome.result?.details.status).toBe("unsent");
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toContain("unsent");
+        expect(text).toContain("build the feature now");
+        expect(s.calls.filter((c) => c.args[0] === "send")).toHaveLength(1);
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toHaveLength(2);
+        expect(s.calls.filter((c) => c.args[0] === "read-screen").length).toBeGreaterThanOrEqual(3);
+    });
+
+    it("reports unverified and presses no second Enter on an unknown screen layout", async () => {
+        const s = setup({ exec: sendExec({ screens: [NO_BOX_SCREEN] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
+        expect(outcome.result?.details.status).toBe("unverified");
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toContain("unverified");
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toHaveLength(1);
+    });
+
+    it("presses no Enter at all when the paste itself fails", async () => {
+        const s = setup({ exec: sendExec({ pasteCode: 1 }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toMatch(/not delivered/i);
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("presses the one extra Enter for a wrapped long line still in the box (M4, AC9)", async () => {
+        const wrapped = ["Working…", BOX_TOP, "> Read the whole task", "  file and carry it out", BOX_BOTTOM, "for hints press ?"].join("\n");
+        const s = setup({ exec: sendExec({ screens: [wrapped] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "Read the whole task file and carry it out" }));
+        expect(outcome.result?.details.status).toBe("unsent");
+        expect(s.calls.filter((c) => c.args[0] === "send")).toHaveLength(1);
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toHaveLength(2);
+    });
+
+    it("presses the one extra Enter for a box that holds only a paste marker (M4, AC9)", async () => {
+        const marker = ["Working…", BOX_TOP, "> [paste #1 +12 lines]", BOX_BOTTOM, "for hints press ?"].join("\n");
+        const s = setup({ exec: sendExec({ screens: [marker] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "a twelve-line task message" }));
+        expect(outcome.result?.details.status).toBe("unsent");
+        expect(s.calls.filter((c) => c.args[0] === "send")).toHaveLength(1);
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toHaveLength(2);
+    });
+});
+
+describe("inputBoxState (send verification)", () => {
+    it("reads the pi box between the last two ─ lines", () => {
+        const state = inputBoxStateOf();
+        expect(state(EMPTY_BOX_SCREEN, "build the feature now")).toBe("empty");
+        expect(state(HOLDS_BOX_SCREEN, "build the feature now")).toBe("holds-text");
+    });
+
+    it("reads a claude box from ╭/╰ and the > row", () => {
+        const state = inputBoxStateOf();
+        expect(state(CLAUDE_EMPTY_BOX, "build the feature now")).toBe("empty");
+        expect(state(CLAUDE_HOLDS_BOX, "build the feature now")).toBe("holds-text");
+    });
+
+    it("returns unknown when no box is recognisable", () => {
+        const state = inputBoxStateOf();
+        expect(state(NO_BOX_SCREEN, "build the feature now")).toBe("unknown");
+        expect(state(ONE_RULE_LINE_SCREEN, "build the feature now")).toBe("unknown");
+        expect(state("", "build the feature now")).toBe("unknown");
+    });
+
+    it("matches a long line the box wrapped over two rows, after collapsing whitespace (M4)", () => {
+        const state = inputBoxStateOf();
+        // The editor wraps a long row; the joined rows hold a \n where the text had a space.
+        const wrapped = ["Working…", BOX_TOP, "> Read the whole task", "  file and carry it out", BOX_BOTTOM, "for hints press ?"].join("\n");
+        expect(state(wrapped, "Read the whole task file and carry it out")).toBe("holds-text");
+    });
+
+    it("matches the paste marker the pi editor leaves for a large paste (M4)", () => {
+        const state = inputBoxStateOf();
+        // pi-tui replaces a paste of more than 10 lines or 1000 characters with a marker.
+        const linesMarker = ["Working…", BOX_TOP, "> [paste #1 +12 lines]", BOX_BOTTOM, "for hints press ?"].join("\n");
+        const charsMarker = ["Working…", BOX_TOP, "> [paste #2 1500 chars]", BOX_BOTTOM, "for hints press ?"].join("\n");
+        expect(state(linesMarker, "a twelve-line task message")).toBe("holds-text");
+        expect(state(charsMarker, "a 1500-character task message")).toBe("holds-text");
+    });
+
+    it("reads the last ╭/╰ box on screen, not a welcome banner above it (L5)", () => {
+        const state = inputBoxStateOf();
+        const banner = ["╭──────────────────────────────╮", "│ ✻ Welcome to Claude Code      │", "╰──────────────────────────────╯"].join("\n");
+        expect(state(`${banner}\n\n${CLAUDE_HOLDS_BOX}`, "build the feature now")).toBe("holds-text");
+        expect(state(`${banner}\n\n${CLAUDE_EMPTY_BOX}`, "build the feature now")).toBe("empty");
+    });
+});
+
+describe("cmux_orchestrate probe retry in the tool", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    it("a first failing cmux top is retried and the verb still succeeds", async () => {
+        let topCalls = 0;
+        const s = setup({
+            exec: (call) => {
+                if (call.args[0] === "top") {
+                    topCalls++;
+                    if (topCalls === 1) throw new Error("attempt one: not connected");
+                    return { stdout: KINDS_TABLE };
+                }
+                if (call.args[0] === "identify") return { stdout: IDENTIFY };
+                if (call.args[0] === "read-screen") return { stdout: EMPTY_BOX_SCREEN };
+                return { code: 0 };
+            },
+        });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
+        expect(outcome.result?.details.status).toBe("submitted");
+        expect(topCalls).toBe(2);
+    });
+
+    it("three failures refuse with the attempt count", async () => {
+        let topCalls = 0;
+        const s = setup({
+            exec: (call) => {
+                if (call.args[0] === "top") {
+                    topCalls++;
+                    return { stdout: "", stderr: "not connected", code: 1 };
+                }
+                return { code: 0 };
+            },
+        });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
+        expect(outcome.message).toMatch(/after 3 attempts/);
+        expect(topCalls).toBe(3);
+        expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+    });
+});
+
+describe("cmux_orchestrate wait (30/60/90 s, 1-8 targets)", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    /** Scripts wait-for per token and read-screen per target surface; both default to "still busy". */
+    function multiWaitExec(script: { codes?: Record<string, number[]>; screens?: Record<string, string[]> } = {}) {
+        const slices: Record<string, number> = {};
+        const reads: Record<string, number> = {};
+        return (call: ExecCall): ExecResult | undefined => {
+            const [verb] = call.args;
+            if (verb === "wait-for" && call.args[1] !== "-S") {
+                const token = call.args[1];
+                const slice = (slices[token] = (slices[token] ?? 0) + 1);
+                return { code: script.codes?.[token]?.[slice - 1] ?? script.codes?.[token]?.at(-1) ?? 1 };
+            }
+            if (verb === "read-screen") {
+                const surface = call.args[call.args.indexOf("--surface") + 1] ?? "";
+                const read = (reads[surface] = (reads[surface] ?? 0) + 1);
+                return { stdout: script.screens?.[surface]?.[read - 1] ?? script.screens?.[surface]?.at(-1) ?? "Working…" };
+            }
+            if (verb === "top") return { stdout: KINDS_TABLE };
+            return { stdout: "" };
+        };
+    }
+
+    it("accepts 30, 60 and 90 s and slices wait-for at 5 s", async () => {
+        for (const [timeoutSeconds, slices] of [[30, 6], [60, 12], [90, 18]] as Array<[number, number]>) {
+            const s = setup({ exec: multiWaitExec() });
+            const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds }));
+            expect(outcome.result?.details.status, `${timeoutSeconds} s`).toBe("timeout");
+            expect(s.calls.filter((c) => c.args[0] === "wait-for").map((c) => c.args.at(-1)), `${timeoutSeconds} s`).toEqual(
+                Array.from({ length: slices }, () => "5"),
+            );
+        }
+    });
+
+    it("refuses 45 and 600 through the closed verb contract", async () => {
+        for (const timeoutSeconds of [45, 600]) {
+            const s = setup({ exec: multiWaitExec() });
+            const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds }));
+            expect(outcome.message, `${timeoutSeconds} s`).toMatch(/refused/i);
+            expect(s.calls).toEqual([]);
+        }
+    });
+
+    it("defaults to a 60 s budget", async () => {
+        const s = setup({ exec: multiWaitExec() });
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
+        expect(outcome.result?.details.status).toBe("timeout");
+        expect(s.calls.filter((c) => c.args[0] === "wait-for")).toHaveLength(12);
+    });
+
+    it("reports idle after three non-working reads inside a 30 s budget", async () => {
+        const s = setup({ exec: multiWaitExec({ screens: { "surface:6": ["> ready"] } }) });
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds: 30 }));
+        expect(outcome.result?.details.status).toBe("idle");
+        expect(s.calls.filter((c) => c.args[0] === "wait-for").map((c) => c.args.at(-1))).toEqual(["5", "5", "5"]);
+    });
+
+    it("accepts 1 to 8 targets; the timeout names every one", async () => {
+        for (const size of [1, 2, 3, 4, 5, 6, 7, 8]) {
+            const targets = Array.from({ length: size }, (_, index) => ({ surface: `surface:${6 + index}`, token: `tok-${index}` }));
+            const s = setup({ exec: multiWaitExec() });
+            const outcome = await runWithTimers(s.run({ verb: "wait", targets, timeoutSeconds: 30 }));
+            expect(outcome.result?.details.status, `${size} targets`).toBe("timeout");
+            expect(s.calls.filter((c) => c.args[0] === "wait-for"), `${size} targets`).toHaveLength(6 * size);
+            const text = outcome.result ? textOf(outcome.result) : "";
+            for (const target of targets) expect(text, `${size} targets`).toContain(target.surface);
+        }
+    });
+
+    it("refuses zero and nine targets", async () => {
+        for (const size of [0, 9]) {
+            const targets = Array.from({ length: size }, (_, index) => ({ surface: `surface:${6 + index}`, token: `tok-${index}` }));
+            const s = setup({ exec: multiWaitExec() });
+            const outcome = await runWithTimers(s.run({ verb: "wait", targets }));
+            expect(outcome.message, `${size} targets`).toMatch(/refused/i);
+            expect(s.calls).toEqual([]);
+        }
+    });
+
+    it("refuses targets together with the single surface and token form", async () => {
+        const s = setup({ exec: multiWaitExec() });
+        const outcome = await runWithTimers(
+            s.run({ verb: "wait", surface: "surface:6", token: "tok", targets: [{ surface: "surface:7", token: "tok-b" }] }),
+        );
+        expect(outcome.message).toMatch(/refused/i);
+        expect(s.calls).toEqual([]);
+    });
+
+    it("the first event wins: a signal for the second target while the first still waits", async () => {
+        const s = setup({
+            exec: multiWaitExec({ codes: { "tok-a": [1], "tok-b": [0] } }),
+        });
+        const outcome = await runWithTimers(
+            s.run({
+                verb: "wait",
+                targets: [
+                    { surface: "surface:6", token: "tok-a" },
+                    { surface: "surface:7", token: "tok-b" },
+                ],
+            }),
+        );
+        expect(outcome.result?.details.status).toBe("signalled");
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toContain("surface:7");
+        expect(text).toContain("tok-b");
+        expect(text).toContain("surface:6");
+    });
+
+    it("reports every target that signalled in the same slice, one line each, all in details (M2)", async () => {
+        const s = setup({ exec: multiWaitExec({ codes: { "tok-a": [0], "tok-b": [0] } }) });
+        const outcome = await runWithTimers(
+            s.run({
+                verb: "wait",
+                targets: [
+                    { surface: "surface:6", token: "tok-a" },
+                    { surface: "surface:7", token: "tok-b" },
+                ],
+            }),
+        );
+        expect(outcome.result?.details.status).toBe("signalled");
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toContain("status: signalled");
+        // A token signalled in this slice is consumed: a signalled target listed like a
+        // still-waiting one would lose its done signal for good, so each gets its own line.
+        expect(text).toContain("target: surface:6 tok-a signalled");
+        expect(text).toContain("target: surface:7 tok-b signalled");
+        // Details carries both signalled targets, not only the first the loop found.
+        const details = JSON.stringify(outcome.result?.details ?? {});
+        expect(details).toContain("surface:6");
+        expect(details).toContain("tok-a");
+        expect(details).toContain("surface:7");
+        expect(details).toContain("tok-b");
+    });
+
+    it("spends the slice when every wait-for fails instantly: idle reads stay seconds apart, no hot loop (L2)", async () => {
+        // Date is faked together with the timers, so Date.now() inside the exec script
+        // is the virtual time the read happened at.
+        const readTimes: number[] = [];
+        const s = setup({
+            exec: (call: ExecCall): ExecResult | undefined => {
+                if (call.args[0] === "wait-for") return { code: 1 };
+                if (call.args[0] === "read-screen") {
+                    readTimes.push(Date.now());
+                    return { stdout: "> ready" };
+                }
+                return { stdout: "" };
+            },
+        });
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds: 30 }));
+        expect(outcome.result?.details.status).toBe("idle");
+        expect(readTimes).toHaveLength(3);
+        // 4000 rather than 5000: the slice's remainder may shrink by the measured elapsed.
+        const gaps = readTimes.slice(1).map((time, index) => time - readTimes[index]);
+        for (const gap of gaps) expect(gap).toBeGreaterThanOrEqual(4000);
+    });
+
+    it("a prompt on a second target names that target", async () => {
+        const s = setup({
+            exec: multiWaitExec({ screens: { "surface:6": ["Working…"], "surface:7": ["Allow write outside current directory?"] } }),
+        });
+        const outcome = await runWithTimers(
+            s.run({
+                verb: "wait",
+                targets: [
+                    { surface: "surface:6", token: "tok-a" },
+                    { surface: "surface:7", token: "tok-b" },
+                ],
+            }),
+        );
+        expect(outcome.result?.details.status).toBe("prompt");
+        const text = outcome.result ? textOf(outcome.result) : "";
+        expect(text).toContain("surface:7");
+        expect(text).toContain("tok-b");
+        expect(text).toContain("Allow write outside current directory?");
+    });
+});
+
+describe("CMUX_PI_ROLE on the boot line", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    it("a modelRole boot carries the role right before pi --no-session", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ modelRole: JSON.stringify({ model: "claude-bridge/claude-opus-5-5", thinking: "medium" }) }) });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "review" }));
+        const line = s.calls.find((c) => c.args[0] === "send")?.args.at(-1);
+        expect(line).toContain(" CMUX_PI_ROLE=review pi --no-session");
+    });
+
+    it("a literal model carries no CMUX_PI_ROLE", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec() });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        const line = s.calls.find((c) => c.args[0] === "send")?.args.at(-1);
+        expect(line).toBe("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model zai/glm-5.3 --thinking medium");
+    });
+
+    it("a role no roles file names is refused before anything is typed", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ modelRole: JSON.stringify({ model: "zai/glm-5.3", thinking: "medium" }) }) });
+        const outcome = await runWithTimers(s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "nosuch" }));
+        expect(outcome.message).toMatch(/refused/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("a non-pi agent carries no CMUX_PI_ROLE", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ modelRole: JSON.stringify({ model: "claude-bridge/claude-opus-5-5" }) }) });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:6", agent: "claude", modelRole: "review" }));
+        const line = s.calls.find((c) => c.args[0] === "send")?.args.at(-1);
+        expect(line).not.toContain("CMUX_PI_ROLE");
+    });
+
+    it("buildBootLine places the role after the lead marker", () => {
+        const plain = { agent: "pi", model: "zai/glm-5.3", thinking: "medium", role: "review" } as Parameters<
+            typeof buildBootLine
+        >[0] &
+            { role?: string };
+        expect(buildBootLine(plain)).toBe("CMUX_PI_HOOKS_DISABLED=1 CMUX_PI_ROLE=review pi --no-session --model zai/glm-5.3 --thinking medium");
+        const lead = { agent: "pi", model: "zai/glm-5.3", lead: true, role: "review" } as Parameters<typeof buildBootLine>[0] & {
+            role?: string;
+        };
+        expect(buildBootLine(lead)).toBe("CMUX_PI_HOOKS_DISABLED=1 CMUX_PI_LEAD=1 CMUX_PI_ROLE=review pi --no-session --model zai/glm-5.3");
+    });
+});
+
+// probeWithRetry is reached through the namespace import: a static named import of an export
+// that does not exist yet would stop this whole file from loading, and its existing tests from
+// running. Each test below fails with a clear reason until lib/cmux-orchestrate.ts exports it.
+type ProbeAttempt = { stdout: string; stderr?: string; code: number; killed?: boolean };
+type ProbeOutcome = { failed: false; stdout: string } | { failed: true; problem: string };
+type ProbeWithRetry = (run: () => Promise<ProbeAttempt>, pause: (ms: number) => Promise<void>) => Promise<ProbeOutcome>;
+
+const probeWithRetryOf = (): ProbeWithRetry => {
+    const fn = (cmuxOrchestrateLib as { probeWithRetry?: unknown }).probeWithRetry;
+    if (typeof fn !== "function") throw new Error("lib/cmux-orchestrate.ts does not export probeWithRetry yet");
+    return fn as ProbeWithRetry;
+};
+
+describe("probeWithRetry", () => {
+    // One process row under one surface: a table a probe can succeed with.
+    const TABLE = "0.0\t0\t1\tprocess\t20\tsurface:6\tzsh\n";
+    const good = (): ProbeAttempt => ({ stdout: TABLE, stderr: "", code: 0, killed: false });
+
+    const failingFirst: Array<[string, () => Promise<ProbeAttempt>]> = [
+        ["a thrown exec", () => Promise.reject(new Error("attempt one: exec timed out"))],
+        ["a non-zero exit", () => Promise.resolve({ stdout: "", stderr: "attempt one: not connected", code: 1 })],
+        ["a killed exec", () => Promise.resolve({ stdout: "", stderr: "", code: 0, killed: true })],
+        ["a table with no surfaces", () => Promise.resolve({ stdout: "", stderr: "", code: 0 })],
+    ];
+
+    it.each(failingFirst)("succeeds on the second attempt after %s", async (_label, first) => {
+        let calls = 0;
+        const pauses: number[] = [];
+        const run = async (): Promise<ProbeAttempt> => (++calls === 1 ? first() : good());
+        const pause = async (ms: number): Promise<void> => {
+            pauses.push(ms);
+        };
+
+        const result = await probeWithRetryOf()(run, pause);
+
+        expect(result).toEqual({ failed: false, stdout: TABLE });
+        expect(calls).toBe(2);
+        expect(pauses).toEqual([250]);
+    });
+
+    it("returns the last problem after three failures, with 250 then 500 ms pauses", async () => {
+        let calls = 0;
+        const pauses: number[] = [];
+        const run = async (): Promise<ProbeAttempt> => {
+            calls++;
+            if (calls === 1) throw new Error("attempt one: connection refused");
+            if (calls === 2) return { stdout: "", stderr: "attempt two: not connected", code: 1 };
+            return { stdout: "", stderr: "attempt three: pane probe crashed", code: 1 };
+        };
+        const pause = async (ms: number): Promise<void> => {
+            pauses.push(ms);
+        };
+
+        const result = await probeWithRetryOf()(run, pause);
+
+        const problem = result.failed ? result.problem : `unexpected success: ${JSON.stringify(result)}`;
+        expect(problem).toContain("after 3 attempts");
+        expect(problem).toContain("attempt three: pane probe crashed");
+        expect(pauses).toEqual([250, 500]);
+        expect(calls).toBe(3);
+    });
+});
+
+describe("cmux_orchestrate send refuses an open dialog (M1)", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    // A guard's approval dialog on an agent pane: the question, the highlighted option
+    // an Enter would pick, and a ["Yes","No"] select. Only the human answers these, so
+    // send must refuse instead of pressing the approving default.
+    const DIALOG_SCREEN = [
+        "Allow edit on protected config?",
+        "",
+        "  → Allow once",
+        "    Allow always",
+        "",
+        "Allow write outside the armed spec scope?",
+        "",
+        "  → Yes",
+        "    No",
+    ].join("\n");
+
+    it("refuses an agent pane with an open dialog: nothing is pasted or pressed (M1)", async () => {
+        const s = setup({ exec: sendExec({ screens: [DIALOG_SCREEN] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
+        expect(outcome.message ?? "").toMatch(/dialog/i);
+        expect(outcome.message ?? "").toMatch(/human/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("refuses an ambiguous booted pane with an open dialog, with the dialog reason (M1)", async () => {
+        writeRoles();
+        let topCalls = 0;
+        const s = setup({
+            exec: (call) => {
+                if (call.args[0] === "top") return { stdout: ++topCalls === 1 ? BOOT_SHELL_TABLE : SHARED_TABLE };
+                if (call.args[0] === "identify") return { stdout: IDENTIFY };
+                if (call.args[0] === "read-screen") return { stdout: DIALOG_SCREEN };
+                return { code: 0 };
+            },
+        });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
+        expect(outcome.message ?? "").toMatch(/dialog/i);
+        expect(outcome.message ?? "").toMatch(/human/i);
+        expect(s.calls.filter((c) => c.args[1] === "--paste")).toEqual([]);
+    });
+
+    it("a busy pane whose output merely quotes the dialog text is not refused (M1 strictness)", async () => {
+        // A worker can print the dialog wording as plain output (a grep hit). Without a
+        // select marker that is not a dialog, so send must still deliver the text.
+        const busy = [
+            "Working…",
+            "grep -rn 'Allow' docs/",
+            "docs/reference/gates-and-guards.md:334: Allow edit on protected config?",
+            BOX_TOP,
+            "",
+            BOX_BOTTOM,
+            "for hints press ?",
+        ].join("\n");
+        const s = setup({ exec: sendExec({ screens: [busy] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
+        expect(outcome.result?.details.status).toBe("submitted");
+        expect(s.calls.filter((c) => c.args[0] === "send")).toHaveLength(1);
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toHaveLength(1);
+    });
+});
+
+describe("cmux_orchestrate send refuses pi's own select dialog (N3)", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    // pi's escape dialog (extension-selector): the timeout title, the highlighted option
+    // and the navigation hint sit inside the bottom ─ box that replaces the editor. The
+    // title matches no PROMPT_PATTERN entry, so the in-box ↑↓ navigate line is the only
+    // marker — and the Enter send presses would pick "Allow once", approving an
+    // unsandboxed cmux command.
+    const ESCAPE_DIALOG_SCREEN = [
+        "the worker's transcript line above the dialog",
+        "────────────────────────────────────────",
+        "Run outside the sandbox? (117s)",
+        "  → Allow once",
+        "    No",
+        "↑↓ navigate  enter select  esc cancel",
+        "────────────────────────────────────────",
+    ].join("\n");
+
+    it("screenShowsDialog: a ↑↓ navigate line between the last two ─ rules is a dialog on its own (N3)", () => {
+        expect(screenShowsDialog(ESCAPE_DIALOG_SCREEN)).toBe(true);
+    });
+
+    it("screenShowsDialog: a ↑↓ navigate line quoted in output above the box is not a dialog (N3 strictness)", () => {
+        // A worker can quote the hint as plain output (a grep hit); only the line inside
+        // the bottom box marks a dialog, so steering a busy worker still works.
+        const quoted = [
+            "Working…",
+            "grep -rn 'navigate' docs/",
+            "docs/reference/ui.md:12: ↑↓ navigate  enter select  esc cancel",
+            BOX_TOP,
+            "",
+            BOX_BOTTOM,
+            "for hints press ?",
+        ].join("\n");
+        expect(screenShowsDialog(quoted)).toBe(false);
+    });
+
+    it("refuses an agent pane showing the escape dialog: nothing is pasted or pressed (N3)", async () => {
+        const s = setup({ exec: sendExec({ screens: [ESCAPE_DIALOG_SCREEN] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
+        expect(outcome.message ?? "").toMatch(/dialog/i);
+        expect(outcome.message ?? "").toMatch(/human/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
     });
 });

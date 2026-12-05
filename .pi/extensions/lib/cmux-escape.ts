@@ -7,7 +7,7 @@
 import type { Token } from "./bash-mutations.ts";
 import { allSegments, bareName, cmuxInvocations, commandWordAfterWrapper, isCommandWrapper, stripComments, type CmuxInvocation } from "./cmux-guard.ts";
 
-export type SurfaceKind = "shell" | "agent";
+export type SurfaceKind = "shell" | "agent" | "ambiguous";
 
 export type EscapeFinding = {
     kind: "exec" | "unsandboxed-agent" | "typed-shell" | "program";
@@ -81,9 +81,16 @@ export function parseBootCommand(text: string, assigned: ReadonlyMap<string, str
 
 const SURFACE_REF = /^surface:\d+$/;
 
-/** Maps each surface in a `cmux top --all --processes --format tsv` table to shell or agent. */
+/**
+ * Maps each surface in a `cmux top --all --processes --format tsv` table to shell, agent or
+ * ambiguous. cmux lists the same process rows under every surface that reports the same tty,
+ * so a surface is agent only when some agent process reaches it and no other surface; when
+ * every agent process it reaches is shared, the surface is ambiguous: its kind is unproven,
+ * and callers must treat it as a shell until this session proves otherwise.
+ */
 export function parseProcessTable(tsv: string): Map<string, SurfaceKind> {
-    const processes = new Map<string, { parent: string; name: string }>();
+    // One PID can be listed under several surfaces: keep every parent, never let a row win.
+    const processes = new Map<string, { parents: Set<string>; name: string }>();
     const surfaces = new Set<string>();
     for (const line of tsv.split("\n")) {
         const cols = line.split("\t");
@@ -92,22 +99,48 @@ export function parseProcessTable(tsv: string): Map<string, SurfaceKind> {
         const [, , , type, id, parent] = cols.map((col) => col.trim());
         const name = cols[6].trim();
         if (type === "process") {
-            processes.set(id, { parent, name });
-            if (SURFACE_REF.test(parent)) surfaces.add(parent);
+            const process = processes.get(id) ?? { parents: new Set<string>(), name };
+            process.parents.add(parent);
+            processes.set(id, process);
+            for (const ref of process.parents) if (SURFACE_REF.test(ref)) surfaces.add(ref);
         } else if (SURFACE_REF.test(id)) {
             surfaces.add(id);
         }
     }
-    const kinds = new Map<string, SurfaceKind>();
-    for (const surface of surfaces) kinds.set(surface, "shell");
-    for (const process of processes.values()) {
+    // The surfaces each agent process reaches, through every parent chain.
+    const reach = new Map<string, Set<string>>();
+    for (const [id, process] of processes) {
         if (!AGENT_PROCESSES.has(process.name)) continue;
-        let parent = process.parent;
-        // Bounded walk: a malformed table with a cycle must not hang the guard.
-        for (let hops = 0; hops < 64 && !SURFACE_REF.test(parent); hops++) parent = processes.get(parent)?.parent ?? "";
-        if (SURFACE_REF.test(parent)) kinds.set(parent, "agent");
+        reach.set(id, surfacesReached(id, process, processes));
+    }
+    const kinds = new Map<string, SurfaceKind>();
+    for (const surface of surfaces) {
+        const visitors = [...reach.values()].filter((surfacesReached) => surfacesReached.has(surface));
+        // Agent needs an agent process that reaches no other surface; shared ones leave the kind unproven.
+        kinds.set(surface, visitors.some((surfacesReached) => surfacesReached.size === 1) ? "agent" : visitors.length > 0 ? "ambiguous" : "shell");
     }
     return kinds;
+}
+
+/** The surfaces one agent process reaches through every parent chain: a bounded, cycle-safe walk. */
+function surfacesReached(id: string, process: { parents: Set<string>; name: string }, processes: ReadonlyMap<string, { parents: Set<string>; name: string }>): Set<string> {
+    const seen = new Set<string>([id]);
+    const reached = new Set<string>();
+    let frontier = [...process.parents];
+    for (let hops = 0; hops < 64 && frontier.length > 0; hops++) {
+        const next: string[] = [];
+        for (const parent of frontier) {
+            if (SURFACE_REF.test(parent)) {
+                reached.add(parent);
+                continue;
+            }
+            if (seen.has(parent)) continue;
+            seen.add(parent);
+            for (const grandparent of processes.get(parent)?.parents ?? []) next.push(grandparent);
+        }
+        frontier = next;
+    }
+    return reached;
 }
 
 // Verb → the flag that picks the pane. Same set the target guard checks.
@@ -915,7 +948,9 @@ function typedFindings(use: TypingUse, kinds: ReadonlyMap<string, SurfaceKind>, 
         }
         const where =
             target.kind === "ref"
-                ? `${target.ref}, a plain shell`
+                ? kind === "ambiguous"
+                    ? `${target.ref}, a pane whose process rows another pane also lists, so whether it runs an agent is unproven`
+                    : `${target.ref}, a plain shell`
                 : target.kind === "new"
                   ? "a new pane, a plain shell"
                   : `target ${JSON.stringify(target.value)} that is not a literal surface:N`;

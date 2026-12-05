@@ -7,7 +7,7 @@ import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
 const SURFACE_ID = "TEST-SURFACE-1";
 const OK_EXEC = { stdout: "", stderr: "", code: 0, killed: false };
-const ENV_KEYS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID"] as const;
+const ENV_KEYS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID", "CMUX_PI_ROLE"] as const;
 const saved: Record<string, string | undefined> = {};
 let tmpDir = "";
 
@@ -42,7 +42,14 @@ function register(): Fake {
 
 async function fire(
     pi: Fake,
-    event: "session_start" | "agent_start" | "agent_end" | "ui_prompt_start" | "ui_prompt_end" | "input",
+    event:
+        | "session_start"
+        | "session_info_changed"
+        | "agent_start"
+        | "agent_end"
+        | "ui_prompt_start"
+        | "ui_prompt_end"
+        | "input",
     mode: string,
     payload: Record<string, unknown> = {},
 ): Promise<void> {
@@ -736,6 +743,98 @@ describe("cmux-status extension", () => {
             execSpy.mockClear();
             await expect(call(tool, " \u202E-- ")).rejects.toThrow();
             expect(execSpy).not.toHaveBeenCalled();
+        });
+    });
+
+    describe("role prefix (CMUX_PI_ROLE)", () => {
+        const renamedTo = (title: string): string[] => ["rename-tab", "--surface", SURFACE_ID, "--title", title];
+        const renameCalls = (execSpy: { mock: { calls: readonly unknown[][] } }): string[][] =>
+            execSpy.mock.calls
+                .map(([, args]) => args as string[])
+                .filter((args) => args[0] === "rename-tab");
+
+        /** Starts a session, then optionally sets the topic from the session name. */
+        const startWithRole = async (pi: Fake, name?: string): Promise<void> => {
+            await fire(pi, "session_start", "tui");
+            if (name !== undefined) await fire(pi, "session_info_changed", "tui", { name });
+        };
+
+        it("renames the tab to the bare role at session start when no topic exists", async () => {
+            enterCmux();
+            process.env.CMUX_PI_ROLE = "review";
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await startWithRole(pi);
+            expect(renameCalls(execSpy)).toEqual([renamedTo("review")]);
+        });
+
+        it("prefixes the auto title from the session name", async () => {
+            enterCmux();
+            process.env.CMUX_PI_ROLE = "review";
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await startWithRole(pi, "Fix login redirect");
+            // The bare role lands at session start; the prefixed title follows once the name arrives.
+            expect(renameCalls(execSpy)).toEqual([renamedTo("review"), renamedTo("review · Fix login redirect")]);
+        });
+
+        it("prefixes a set_pane_title title and shows the prefixed title in the tool reply", async () => {
+            enterCmux();
+            process.env.CMUX_PI_ROLE = "review";
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            const tool = pi.tools.get("set_pane_title");
+            expect(tool).toBeDefined();
+            const result = await tool!.execute("id", { title: "Overlay diff check" }, undefined, undefined, {
+                mode: "tui",
+            });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(renameCalls(execSpy)).toEqual([
+                renamedTo("review"),
+                renamedTo("review · Overlay diff check"),
+            ]);
+            expect(result.content[0].text).toBe("Title requested: review · Overlay diff check");
+        });
+
+        it("keeps the role whole and cuts the topic by whole words to at most 40 characters", async () => {
+            enterCmux();
+            process.env.CMUX_PI_ROLE = "implementation";
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await startWithRole(pi, "Refactor authentication middleware configuration");
+            // The last rename carries the cut title; the first is the bare role.
+            const title = renameCalls(execSpy).at(-1)?.at(-1);
+            expect(title).toBe("implementation · Refactor authentication");
+            expect(Array.from(title ?? "")).toHaveLength(40);
+        });
+
+        it("keeps the order role · TICKET-1 subject for a ticket-bearing title", async () => {
+            enterCmux();
+            process.env.CMUX_PI_ROLE = "review";
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fire(pi, "session_start", "tui");
+            await fire(pi, "input", "tui", { text: "see TICKET-1", source: "interactive" });
+            await fire(pi, "session_info_changed", "tui", { name: "Fix login redirect" });
+            expect(renameCalls(execSpy)).toEqual([
+                renamedTo("review"),
+                renamedTo("review · TICKET-1 Fix login redirect"),
+            ]);
+        });
+
+        it("adds no prefix without the variable and for invalid values", async () => {
+            // Caps, spaces, separators, over-long and empty values all fall back to today's titles.
+            const cases: Array<string | undefined> = [undefined, "Review", "a b", "x;id", "a".repeat(33), ""];
+            for (const value of cases) {
+                enterCmux();
+                if (value === undefined) delete process.env.CMUX_PI_ROLE;
+                else process.env.CMUX_PI_ROLE = value;
+                const pi = register();
+                const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+                await startWithRole(pi, "Fix login redirect");
+                expect(renameCalls(execSpy)).toEqual([renamedTo("Fix login redirect")]);
+            }
         });
     });
 });

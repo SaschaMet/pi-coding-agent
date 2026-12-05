@@ -796,3 +796,40 @@ describe("tool-guards: read-only hook with a bad command", () => {
 		expect(verdict?.reason).toMatch(/^\[READ-ONLY\]/);
 	});
 });
+
+describe("tool-guards: sleep rule with open workers", () => {
+    // The open-worker registry cmux-orchestrate.ts owns: surfaces this session booted and has not
+    // closed. Read-only here; a Map (missing or empty) means no open worker.
+    const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
+    const registry = globalThis as unknown as Record<symbol, unknown>;
+
+    const setWorkers = (entries?: Array<[string, { agent: string }]>) => {
+        if (entries === undefined) delete registry[OPEN_WORKERS];
+        else registry[OPEN_WORKERS] = new Map(entries);
+    };
+
+    afterEach(() => {
+        setWorkers(undefined);
+    });
+
+    it.each([["bash"], ["run_outside_sandbox"]])("blocks %s sleep 120 while this session has a worker pane open", async (toolName) => {
+        setWorkers([["surface:5", { agent: "pi" }]]);
+        const { fire } = setup();
+        const verdict = await fire("tool_call", { toolCallId: "c", toolName, input: { command: "sleep 120" } });
+        expect(verdict?.block).toBe(true);
+        expect(verdict?.reason).toMatch(/^\[SLEEP\]/);
+        expect(verdict?.reason).toContain("cmux_orchestrate wait");
+    });
+
+    it("allows the same sleep when the open-worker registry is empty", async () => {
+        setWorkers([]);
+        const { fire } = setup();
+        expect(await fire("tool_call", { toolCallId: "c", toolName: "bash", input: { command: "sleep 120" } })).toBeUndefined();
+    });
+
+    it("allows the same sleep when the open-worker registry is missing", async () => {
+        setWorkers(undefined);
+        const { fire } = setup();
+        expect(await fire("tool_call", { toolCallId: "c", toolName: "bash", input: { command: "sleep 120" } })).toBeUndefined();
+    });
+});

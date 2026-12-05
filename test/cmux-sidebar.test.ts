@@ -10,7 +10,7 @@ const WORKSPACE_ID = "TEST-WORKSPACE-1";
 const STATE_KEY = `pi-${SURFACE_ID}`;
 const OK_EXEC = { stdout: "", stderr: "", code: 0, killed: false };
 const OPTS = { timeout: 3000 };
-const ENV_KEYS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID"] as const;
+const ENV_KEYS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID", "CMUX_PI_ROLE"] as const;
 
 const WORKING_ARGS = ["set-status", STATE_KEY, "working", "--icon", "sparkle", "--color", "#ff9500"];
 const NEEDS_INPUT_ARGS = ["set-status", STATE_KEY, "needs input", "--icon", "bell.fill", "--color", "#ff3b30"];
