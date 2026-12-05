@@ -54,6 +54,8 @@ import {
 	gitGuardSummary,
 	tmpDotenvDir,
 	auditSeatbeltRules,
+	trustStoreRulesProblem,
+	mergeRefreshedAuditRules,
 	seatbeltRuleLimitProblem,
 	startFolderAccess,
 	versionAtLeast,
@@ -583,6 +585,12 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		fs.renameSync(temp, file);
 	}
 
+	// One text for both places the audit rules can fail to build — start and the per-command
+	// refresh — so the human always sees the same shape of cause.
+	function trustStoreBlockedReason(realCwd: string, realAgentDir: string): string {
+		return `NEEDS_HUMAN: the trust-store rules cannot be built (${trustStoreRulesProblem(realCwd, realAgentDir)}); bash stays off`;
+	}
+
 	async function start(ctx: ExtensionContext): Promise<State> {
 		// Only srt read this; a value inherited from a parent pi must not reach bash.
 		delete process.env.SANDBOX_GRANTS;
@@ -658,11 +666,10 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		// profile regex that would also hit every `.pi` in temp and every clone.
 		let auditRules: string[] = [];
 		if (process.platform === "darwin") {
-			const rules = auditSeatbeltRules(canonicalPath(ctx.cwd), canonicalPath(getAgentDir()));
-			if (!rules)
-				return blocked(
-					`NEEDS_HUMAN: the trust-store rules cannot be built (a quote or line break in ${ctx.cwd}, the agent dir or the library repo path, or an unreadable library worktree list); bash stays off`,
-				);
+			const realCwd = canonicalPath(ctx.cwd);
+			const realAgentDir = canonicalPath(getAgentDir());
+			const rules = auditSeatbeltRules(realCwd, realAgentDir);
+			if (!rules) return blocked(trustStoreBlockedReason(realCwd, realAgentDir));
 			auditRules = rules;
 		}
 
@@ -744,14 +751,17 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	// A worktree created mid-session (by git_worktree or another session) gets the same write
-	// protection before the next command runs.
+	// protection before the next command runs: the session repo's pointer literals when the
+	// cwd is a repo, and the audit rules — which cover the library repo and its worktrees —
+	// rebuilt for every active session, so a library worktree added from outside is covered
+	// too. Rules are never dropped; a rebuild that fails or exceeds the limit blocks bash.
 	function refreshPointerLiterals(snapshot: State, ctx: ExtensionContext | undefined): State {
-		if (snapshot.kind !== "active" || !snapshot.common || !snapshot.top) return snapshot;
+		if (snapshot.kind !== "active") return snapshot;
 		let current = snapshot;
 		if (state !== snapshot) {
-			// A parallel command may already have refreshed the literals; only a different profile
+			// A parallel command may already have refreshed the rules; only a different profile
 			// file or a non-active state means a real restart.
-			if (state.kind !== "active" || state.profilePath !== snapshot.profilePath || !state.common) return blocked("sandbox is restarting");
+			if (state.kind !== "active" || state.profilePath !== snapshot.profilePath) return blocked("sandbox is restarting");
 			current = state;
 		}
 		const fail = (reason: string): State => {
@@ -760,24 +770,38 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			return state;
 		};
 		try {
-			const found = gitPointerLiterals(current.common!);
-			if (!found) return fail(`cannot list the git pointer files under ${current.common}`);
 			// A removed worktree's folder may still hold its pointer file, so literals are never dropped.
-			const next = [...new Set([...current.literals, ...found])].sort();
-			if (next.length === current.literals.length) return current;
-			let gitRules: string[] = [];
+			let literals = current.literals;
+			if (current.common && current.top) {
+				const found = gitPointerLiterals(current.common);
+				if (!found) return fail(`cannot list the git pointer files under ${current.common}`);
+				literals = [...new Set([...current.literals, ...found])].sort();
+			}
+			// The library under (or beside) the session may have gained a worktree record since
+			// start, or lost readability on one: the audit rules are rebuilt, never dropped.
+			let auditRules = current.input.auditRules ?? [];
 			if (process.platform === "darwin") {
-				const rules = gitWriteDenyRules({ top: current.top!, common: current.common!, main: current.main, literals: next });
+				const realCwd = canonicalPath(current.cwd);
+				const realAgentDir = canonicalPath(getAgentDir());
+				const rebuilt = auditSeatbeltRules(realCwd, realAgentDir);
+				if (!rebuilt) return fail(trustStoreBlockedReason(realCwd, realAgentDir));
+				auditRules = mergeRefreshedAuditRules(auditRules, rebuilt);
+			}
+			const gitGrew = literals.length > current.literals.length;
+			if (!gitGrew && auditRules.length === (current.input.auditRules ?? []).length) return current;
+			let gitRules = current.input.gitRules;
+			if (gitGrew && process.platform === "darwin" && current.top && current.common) {
+				const rules = gitWriteDenyRules({ top: current.top, common: current.common, main: current.main, literals });
 				if (!rules) return fail("a new git pointer path holds a quote or line break, which a Seatbelt rule cannot carry");
 				gitRules = rules;
-				// A rule over Seatbelt's string limit would fail inside nono with "Error reading string":
-				// refuse here, naming the start folder, before the live profile is rewritten.
-				const limit = seatbeltRuleLimitProblem([...gitRules, ...(current.input.auditRules ?? [])], { label: "start folder", path: canonicalPath(current.cwd) });
-				if (limit) return fail(limit);
 			}
-			const input = { ...current.input, gitRules };
+			// A rule over Seatbelt's string limit would fail inside nono with "Error reading string":
+			// refuse here, naming the start folder, before the live profile is rewritten.
+			const limit = seatbeltRuleLimitProblem([...gitRules, ...auditRules], { label: "start folder", path: canonicalPath(current.cwd) });
+			if (limit) return fail(limit);
+			const input = { ...current.input, gitRules, auditRules };
 			writeProfile(current.profilePath, current.base, input);
-			state = { ...current, input, literals: next };
+			state = { ...current, input, literals };
 			return state;
 		} catch (error) {
 			return fail(`cannot refresh git pointer protection: ${errorMessage(error)}`);
