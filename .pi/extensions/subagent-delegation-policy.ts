@@ -23,9 +23,9 @@ function normalizeExplicitDelegation(text: string): string | null {
     return [
         "Use the `Agent` tool from `@tintinweb/pi-subagents` for this explicit delegation request.",
         "Run the first delegated step in foreground:",
-        `Agent({ subagent_type: "generic-readonly", description: "First delegated step", prompt: ${JSON.stringify(firstTask)} })`,
+        `Agent({ subagent_type: "research", description: "First delegated step", prompt: ${JSON.stringify(firstTask)} })`,
         "Then run the second delegated step after the first result is available:",
-        `Agent({ subagent_type: "generic-readonly", description: "Second delegated step", prompt: ${JSON.stringify(`${secondTask}. Use the prior agent result as context.`)} })`,
+        `Agent({ subagent_type: "research", description: "Second delegated step", prompt: ${JSON.stringify(`${secondTask}. Use the prior agent result as context.`)} })`,
     ].join("\n");
 }
 
@@ -75,9 +75,10 @@ function renderModelRoles(): string[] {
     }
 
     return [
-        "- Model roles (from the role file; resolve with `~/.pi/agent/bin/model-role -- <role>`, never from memory or task text; `model-role -- --describe` prints this list):",
+        "- Model roles (from the role file; `model-role -- --describe` prints this list; never type a model id from memory or task text):",
         ...described.map(roleLine),
         "- Choose by task: a level list lets you pick any listed level (first = default); a single level is fixed; an alternative with its own level pins it. If the chosen model is unavailable, try the alternatives in order, one attempt each, tell the user which ran, and stop and report when the list is used up (`model-role -- <role> --fallback <n> [--thinking <level>]`). The user, the repo's `AGENTS.md`, or the invoked skill may name another model only if it is in the role file.",
+        "- Role subagents: pass the role as `subagent_type` — `research` for research and look-ups, `review` for reviews, `implementation` for edits. The `Agent` guard fills the role's default `model` and `thinking`; pass `model` only to pick one of that role's alternatives, and `thinking` only for a level that option allows. `model-role -- <role>` stays for cmux panes and other agent types.",
         "- Research and look-up subagents: thinking `medium` when it feeds a document.",
     ];
 }
@@ -110,10 +111,10 @@ export default function subagentDelegationPolicy(pi: ExtensionAPI): void {
             "- Skill execution requests stay in the current session unless the user explicitly asks for delegation.",
             "- Do not delegate implementation or edits by default. Inspect and edit the current project/repository directly for normal coding tasks.",
             ...renderModelRoles(),
-            "- When delegation is explicitly requested, use `generic-readonly` for research/planning/summarization tasks.",
-            "- When delegation is explicitly requested, use `generic-worker` or built-in `general-purpose` for implementation or file-modifying tasks.",
+            "- When delegation is explicitly requested, use `research` for research/planning/summarization tasks and `review` for reviews.",
+            "- When delegation is explicitly requested, use `implementation` (or built-in `general-purpose`) for implementation or file-modifying tasks. `generic-readonly` and `generic-worker` remain for skills that name them.",
             "- External-doc or web research task: keep it in-session unless the user explicitly asks for subagents.",
-            "- Repository reconnaissance that feeds a research artifact: delegate the searching to `generic-readonly` and keep only the returned summary in this context.",
+            "- Repository reconnaissance that feeds a research artifact: delegate the searching to `research` and keep only the returned summary in this context.",
             "- A skill may direct delegation for drafting a document (spec, research, review notes); follow the skill in that case. This is not implementation.",
             "- Keep trivial, localized tasks in-session unless user explicitly asks for delegation.",
             ...(inCmuxTui(ctx) ? [CMUX_RULE] : []),
