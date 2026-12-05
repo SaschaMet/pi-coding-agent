@@ -192,12 +192,15 @@ pisync() {
 
 - `generic-readonly`: read-only subagent for research, planning, summaries
 - `generic-worker`: mutating subagent for implementation and file edits
+- `research`: read-only research subagent; model and thinking come from the research role in the roles file
+- `review`: review subagent with fresh context; model and thinking come from the review role in the roles file
+- `implementation`: mutating subagent for planned implementation; model and thinking come from the implementation role in the roles file
 
 ## Delegation
 
 - Normal inspection and edits stay in the current session.
 - Use `Agent` from `@tintinweb/pi-subagents` only when you ask for delegation.
-- Resolve the role's model first, then pass it: `~/.pi/agent/bin/model-role -- <role>` prints the model and its default thinking level (also `--fallback <n>` for alternative n, `--chain`, `--thinking <level>`, `--json`, `--describe`). Pass the resolved `model` and `thinking` to `Agent`. The model-roles guard blocks model ids outside the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`) and thinking levels the file does not allow for that model.
+- Pass the role as `subagent_type` (`research`, `review`, `implementation`): the model-roles guard fills that role's `model` and `thinking`. A named `model` must be one of that role's options, a named `thinking` one that option allows. Use `~/.pi/agent/bin/model-role -- <role>` (also `--fallback <n>` for alternative n, `--chain`, `--thinking <level>`, `--json`, `--describe`) for other agent types, cmux workers, and picking an alternative; for other types the guard checks the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`) and the thinking levels the file allows for that model.
 - Get background results with `get_subagent_result`. Redirect a running agent with `steer_subagent`.
 - Custom agents must live in `.pi/agents/`, `$PI_CODING_AGENT_DIR/agents/`, or a linked personal overlay's agents folder.
 

@@ -157,7 +157,7 @@ describe("mcp.json", () => {
 });
 
 describe("delegated agents", () => {
-    for (const agent of ["generic-readonly", "generic-worker"]) {
+    for (const agent of ["generic-readonly", "generic-worker", "research", "review", "implementation"]) {
         it(`${agent} opts out of the built-in MCP extension`, () => {
             const fm = frontmatter(path.join(piDir, "agents", `${agent}.md`));
             expect(fm.exclude_extensions).toBe("builtin:mcp");

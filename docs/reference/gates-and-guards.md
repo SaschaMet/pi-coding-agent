@@ -528,8 +528,14 @@ Rollback: delete `degenerate-output.ts` and `lib/degenerate-output.ts`, then `np
 
 ## Subagent delegation policy (`subagent-delegation-policy.ts`)
 
-- Input matching "spawn a subagent for X and another for Y" is rewritten into two `Agent` calls with `generic-readonly`.
-- Every turn gets a hidden delegation policy message. Main rules: delegate only when asked, use `generic-readonly` for research and `generic-worker` for edits, subagents inherit the parent model, research subagents use the research model from `.pi/SYSTEM.md`.
+- Input matching "spawn a subagent for X and another for Y" is rewritten into two `Agent` calls with `research`.
+- Every turn gets a hidden delegation policy message. Main rules: delegate only when asked, use the role agent types (`research` for research and look-ups, `review` for reviews, `implementation` for edits; `generic-readonly` and `generic-worker` remain for skills that name them), role subagents get their model and thinking filled by the model-roles guard, other subagents inherit the parent model.
+
+## Model roles guard (`model-roles-guard.ts`)
+
+- Runs on every `Agent` tool call. A named `model` must be an id the merged roles file lists (exact ids only), and a named `thinking` a level that id may run at (the union across roles, for calls that name no role).
+- Role agents: a call whose `subagent_type` names a role (shared or local-only) gets `model` and `thinking` filled in place from that role — the default option when no `model` is named, or the option whose `model` was named. A model outside the role's options or a thinking level outside that option's list is blocked. Calls that name no role keep the union checks above, unchanged.
+- Fail closed: with no readable roles file, a spawn whose `subagent_type` is a core role name (`orchestrator`, `lead`, `review`, `implementation`, `research`) is blocked with the invalid-file reason; any other no-model spawn still passes. Workflow `agent()` and cross-extension RPC spawns skip the guard entirely and inherit the parent model unless they pass `model`.
 
 ## Subagent rules injection (`subagent-rules-injection.ts`)
 
@@ -640,6 +646,7 @@ Each behavior above is pinned by a test. Change a guard only together with its t
 - `test/config-write-guard-delegations.test.ts`
 - `test/spec-scope.test.ts`
 - `test/subagent-delegation-policy.test.ts`
+- `test/model-roles-guard.test.ts`
 - `test/security-guard.test.ts`
 - `test/security-parity.test.ts`
 - `test/security-git-hook.test.ts`

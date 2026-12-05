@@ -412,6 +412,44 @@ describe("model-roles", () => {
 		]);
 	});
 
+	it("hasRole is true only for roles the file itself defines", () => {
+		const roles = lib.validateModelRoles(arrayFile(), "f.json");
+		for (const role of ["lead", "review", "implementation", "research"]) {
+			expect(lib.hasRole(roles, role), role).toBe(true);
+		}
+		// inherited Object.prototype names are not roles, and neither is an unknown name
+		expect(lib.hasRole(roles, "constructor")).toBe(false);
+		expect(lib.hasRole(roles, "toString")).toBe(false);
+		expect(lib.hasRole(roles, "scribe")).toBe(false);
+	});
+
+	it("roleOptions lists the default first, then each alternative with its pinned levels", () => {
+		const roles = lib.validateModelRoles(arrayFile(), "f.json");
+		type Option = { model: string; thinking: string; levels: string[] };
+		const options = lib.roleOptions(roles, "implementation");
+		expect(options.map((option: Option) => option.model)).toEqual([
+			"openrouter/z-ai/glm-5.3",
+			"claude-bridge/claude-sonnet-5-5",
+			"iqRouter/grunt",
+		]);
+		expect(options.map((option: Option) => option.thinking)).toEqual(["medium", "medium", "low"]);
+		expect(options.map((option: Option) => option.levels)).toEqual([["medium"], ["medium"], ["low"]]);
+		// the first option is the role's default
+		expect(options[0].model).toBe(roles.roles.implementation.model);
+		// the old fallback spelling is still exactly one alternative
+		expect(lib.roleOptions(roles, "lead").map((option: Option) => option.model)).toEqual([
+			"claude-bridge/claude-opus-5-5",
+			"iqRouter/grunt",
+		]);
+	});
+
+	it("roleOptions throws for a role the file does not define", () => {
+		const roles = lib.validateModelRoles(baseFile(), "f.json");
+		expect(() => lib.roleOptions(roles, "scribe")).toThrow(/scribe/);
+		// an inherited property name must not resolve as a role
+		expect(() => lib.roleOptions(roles, "constructor")).toThrow(/constructor/);
+	});
+
 	it("validator names the key and index for each broken shape", () => {
 		const file = "model-roles.json";
 		const msg = (raw: unknown): string => {

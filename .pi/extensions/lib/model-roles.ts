@@ -434,6 +434,18 @@ export function roleChain(roles: ModelRoles, role: RoleName): string[] {
 	return [entry, ...entry.alternatives].map((option) => `${option.model}:${option.thinking}`);
 }
 
+/** True when `name` is a role this file defines: own properties only, so inherited
+ *  Object.prototype names ("constructor", "toString") never count as roles. */
+export function hasRole(roles: ModelRoles, name: string): boolean {
+	return Object.hasOwn(roles.roles, name);
+}
+
+/** The role's options in order: the default first, then each alternative. */
+export function roleOptions(roles: ModelRoles, role: RoleName): RoleOption[] {
+	const entry = entryOf(roles, role);
+	return [entry, ...entry.alternatives];
+}
+
 /** Every model a spawn may legally use: each id of every role's options, once each. */
 export function allowedModels(roles: ModelRoles): string[] {
 	const seen = new Set<string>();

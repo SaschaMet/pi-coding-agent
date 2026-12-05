@@ -142,11 +142,35 @@ describe("agent-skills-preload", () => {
 	it("no agent file this repo loads trips the check (F7, AC14)", () => {
 		// A scan that saw no files would pass vacuously; .pi/agents is git-tracked.
 		const project = fs.readdirSync(projectAgentsDir).filter((name) => name.endsWith(".md"));
-		expect(project).toEqual(expect.arrayContaining(["generic-readonly.md", "generic-worker.md"]));
+		expect(project).toEqual(
+			expect.arrayContaining([
+				"generic-readonly.md",
+				"generic-worker.md",
+				"research.md",
+				"review.md",
+				"implementation.md",
+			]),
+		);
 		// The real loader over the real repo: the session's own roots decide.
 		const agents = loadFrom(repoRoot);
-		expect([...agents.keys()]).toEqual(expect.arrayContaining(["generic-readonly", "generic-worker"]));
+		expect([...agents.keys()]).toEqual(
+			expect.arrayContaining([
+				"generic-readonly",
+				"generic-worker",
+				"research",
+				"review",
+				"implementation",
+			]),
+		);
 		expect(nonCompliant(agents)).toEqual([]);
+		// The loader maps the role agents to replace mode and maps no model or
+		// thinking onto them: the roles file owns those, and the guard fills them.
+		for (const name of ["research", "review", "implementation"]) {
+			const config = agents.get(name) as { promptMode?: string; model?: unknown; thinking?: unknown } | undefined;
+			expect(config?.promptMode, name).toBe("replace");
+			expect(config?.model, name).toBeUndefined();
+			expect(config?.thinking, name).toBeUndefined();
+		}
 	});
 
 	it("installed pi-subagents still normalizes the fields the check reads", () => {

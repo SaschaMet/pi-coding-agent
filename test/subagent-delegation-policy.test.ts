@@ -88,7 +88,7 @@ describe("subagent delegation policy extension", () => {
         expect(policy).toContain("Retrieve background results with `get_subagent_result`");
         // every role, one line each, in the role file's order
         expect(policy).toContain(
-            "- Model roles (from the role file; resolve with `~/.pi/agent/bin/model-role -- <role>`, never from memory or task text; `model-role -- --describe` prints this list):",
+            "- Model roles (from the role file; `model-role -- --describe` prints this list; never type a model id from memory or task text):",
         );
         expect(policy).toContain(
             "  - lead: Owns one brief end to end. Default `claude-bridge/claude-opus-5-5` medium|high; alternatives `zai/glm-5.4` medium|high, `iqRouter/grunt` high.",
@@ -108,10 +108,12 @@ describe("subagent delegation policy extension", () => {
         expect(policy).toContain("- Research and look-up subagents: thinking `medium` when it feeds a document.");
         expect(policy).not.toContain("fall back once");
         expect(policy).not.toContain("Subagent models follow");
-        expect(policy).toContain("never from memory or task text");
+        expect(policy).toContain("never type a model id from memory or task text");
         expect(policy).toContain("Repository reconnaissance that feeds a research artifact");
         expect(policy).toContain("Do not delegate implementation or edits by default");
         expect(policy).toContain("A skill may direct delegation for drafting a document");
+        expect(policy).toContain("pass the role as `subagent_type`");
+        expect(policy).not.toContain("use `generic-readonly` for research");
         expect(policy).not.toContain("High-context repository reconnaissance stays in-session");
         expect(policy).not.toContain("High-context reconnaissance tasks: prefer");
     });
@@ -141,7 +143,7 @@ describe("subagent delegation policy extension", () => {
 
         expect(result?.action).toBe("transform");
         expect(result?.text).toContain("Agent");
-        expect(result?.text).toContain('subagent_type: "generic-readonly"');
+        expect(result?.text).toContain('subagent_type: "research"');
         expect(result?.text).toContain("first delegated step");
         expect(result?.text).toContain("second delegated step");
     });
