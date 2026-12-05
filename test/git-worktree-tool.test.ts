@@ -55,10 +55,21 @@ describe("constants", () => {
 		expect(SAFE_GIT_ARGS).toEqual(["-c", "core.fsmonitor=false", "-c", "core.hooks" + "Path=/dev/null"]);
 	});
 
-	it("accepts only handsoff and hill-climb branch names", () => {
-		for (const ok of ["handsoff/t/p", "hill-climb/r/r1-w1"]) expect(WORKTREE_BRANCH.test(ok)).toBe(true);
-		for (const bad of ["main", "feature/x", "handsoff", "handsoff/", "handsoff/../x"]) {
-			expect(WORKTREE_BRANCH.test(bad)).toBe(false);
+	it("accepts only handsoff, hill-climb and factory branch names", () => {
+		const accepted = ["handsoff/t/p", "hill-climb/r/r1-w1", "factory/7-add-greeting", "factory/t/p"];
+		for (const branch of accepted) expect(WORKTREE_BRANCH.test(branch)).toBe(true);
+		const refused = [
+			"main",
+			"feature/x",
+			"handsoff",
+			"handsoff/",
+			"handsoff/../x",
+			"factory",
+			"factory/",
+			"factory/../x",
+		];
+		for (const branch of refused) {
+			expect(WORKTREE_BRANCH.test(branch)).toBe(false);
 		}
 	});
 });
@@ -187,6 +198,16 @@ describe("runGitWorktree add", () => {
 			const result = add(target, "handsoff/t/dup");
 			expect(result.refused?.length).toBeGreaterThan(0);
 			expect(fs.existsSync(target)).toBe(false);
+		});
+
+		it("names all three branch prefixes in its refusal", () => {
+			const result = add(path.join(main, ".worktrees", "h", "x"), "feature/x");
+			expect(result.ok).toBe(false);
+			const refusal = result.refused?.join(" ");
+			expect(refusal).toContain("branch feature/x must match");
+			for (const prefix of ["handsoff/<name>", "hill-climb/<name>", "factory/<name>"]) {
+				expect(refusal).toContain(prefix);
+			}
 		});
 
 		it("refuses a path inside a sibling worktree's .worktrees", () => {
