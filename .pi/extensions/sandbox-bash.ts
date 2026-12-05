@@ -506,7 +506,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		label: "git worktree (trusted)",
 		executionMode: "sequential",
 		description:
-			"Create or remove a git worktree under a checkout's .worktrees/ folder on a handsoff/ or hill-climb/ branch. Use it because bash cannot write git pointer files in the sandbox. add links node_modules and .pi/npm from the main checkout so typecheck and tests run there, and copies graphify-out/graph.json so graphify query works; remove unlinks those links first and links them again when git refuses the remove.",
+			"Create or remove a git worktree under a checkout's .worktrees/ folder on a handsoff/, hill-climb/ or factory/ branch. Use it because bash cannot write git pointer files in the sandbox. add links node_modules and .pi/npm from the main checkout so typecheck and tests run there, and copies graphify-out/graph.json so graphify query works; remove unlinks those links first and links them again when git refuses the remove.",
 		parameters: Type.Object(
 			{
 				action: Type.Union([Type.Literal("add"), Type.Literal("remove")]),

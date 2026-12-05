@@ -4,7 +4,7 @@ import path from "node:path";
 import { SEATBELT_SAFE_PATH_CHARS } from "./sandbox-bash.ts";
 
 // A dot-led segment is excluded so ".." can never pass as a name.
-export const WORKTREE_BRANCH = /^(handsoff|hill-climb)(\/(?!\.)[A-Za-z0-9._-]+)+$/;
+export const WORKTREE_BRANCH = /^(handsoff|hill-climb|factory)(\/(?!\.)[A-Za-z0-9._-]+)+$/;
 
 // git runs outside the sandbox: a planted fsmonitor command or hook must not run.
 export const SAFE_GIT_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
@@ -209,7 +209,7 @@ function checkBranch(branch: string): string | undefined {
 	for (const segment of branch.split("/")) {
 		if (segment.startsWith(".") || segment.endsWith(".lock")) return `branch ${branch} has an invalid segment`;
 	}
-	if (!WORKTREE_BRANCH.test(branch)) return `branch ${branch} must match handsoff/<name> or hill-climb/<name>`;
+	if (!WORKTREE_BRANCH.test(branch)) return `branch ${branch} must match handsoff/<name>, hill-climb/<name> or factory/<name>`;
 	return undefined;
 }
 
