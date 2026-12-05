@@ -621,9 +621,9 @@
       "key": "project-skills:cmux-orchestration",
       "name": "cmux-orchestration",
       "locationKind": "project-skills",
-      "treeSha256": "1cc2b530166d9c304fde0c96d0d2842ce5fa604852f0d21319b1c2de4846fcce",
+      "treeSha256": "bd847877293650a3ef329ab921df0088d19fe4e55813f646015c83c350029da8",
       "verdict": "PASS",
-      "auditedAt": "2026-12-04T07:36:04.380Z",
+      "auditedAt": "2026-12-05T11:05:00.261Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
@@ -731,9 +731,9 @@
       "key": "project-skills:handsoff",
       "name": "handsoff",
       "locationKind": "project-skills",
-      "treeSha256": "067953656204434456efac71660a88c29df6c8a46183e8758d84725790b898ae",
+      "treeSha256": "d2a9edec7b427ea90001da277c12b3f4a87e2b5bf05a3fc97b102e6420f65da1",
       "verdict": "REVIEW",
-      "auditedAt": "2026-12-05T08:04:24.690Z",
+      "auditedAt": "2026-12-05T11:05:04.559Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
