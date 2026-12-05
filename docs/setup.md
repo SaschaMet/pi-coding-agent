@@ -127,7 +127,7 @@ Check: `ls ~/.pi/agent/extensions` lists `sandbox-bash.ts` and the other guards.
 
 ## 6. Per-machine files
 
-Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for seven of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10, 6.11); step 6.12 is two shell lines live in [examples/machine-config/](../examples/machine-config/README.md) — copy, replace the placeholders, done.
+Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for eight of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10, 6.11, 6.13); step 6.12 is two shell lines live in [examples/machine-config/](../examples/machine-config/README.md) — copy, replace the placeholders, done.
 
 A dialog guards protected config — the entries of any `.pi` folder (and of `~/.pi/agent`) that later sessions load, execute, or route: `extensions/`, `nono/`, `security/`, `bin/`, `npm/`, `local-packages/`, `settings.json`, `agents/`, `subagents.json`, `mcp.json`, `mcp-adapter.json`, `models.json`, `model-roles.json`, `patches/`, `headroom/`. When a Pi session edits one, the dialog asks: "Allow once", "Allow config edits for this session", or "No" (no answer within 120 s blocks the edit with `NEEDS_HUMAN`). Subagents and print-mode runs get no dialog: without a matching human-owned delegation file (`~/.config/pi/delegations/*.json`, whose `editPaths` pre-approve exact hits; step 6.11) they are blocked with `NEEDS_HUMAN`, so approve such edits in an interactive session or grant them by delegation file. Sandboxed bash cannot write them at all. The entry list and every rule: [configuration.md](reference/configuration.md) (Protected config).
 
@@ -317,6 +317,19 @@ launchctl setenv CMUX_CLAUDE_HOOK_SENTRY_DISABLED 1
 ```
 
 `launchctl setenv` covers apps started from the Dock until logout. Also turn off "Send anonymous telemetry" in the cmux settings. Check: in a new terminal tab, `echo $CMUX_CLI_SENTRY_DISABLED` prints `1`.
+
+### 6.13 Orchestrator mandate — `~/.config/pi/orchestrator-mandate.json` (optional)
+
+A mandate lets one session pass `run_outside_sandbox` dialogs by itself while you are away: the orchestrator, a session you start yourself in a terminal with `--orchestrator` on the `orchestrator` role's Fable model. A passed command runs inside a write fence (writes only in the call's git checkout and temp folders, macOS only). **Version 1 passes only `git` and `gh`:** a call passes only when every segment is a `git` or `gh` command joined by `&&`, `||`, `;` or a newline, and a script passes only when every line is one. Everything else asks. Deletes, merged cleanup and PR merges are denied by default; a per-repo entry in the file can allow them for one repo, pinned to its `owner/repo`. Hard classes — a program other than `git` or `gh`, a pipe, a redirect, a background job, a shell keyword, trust stores, privilege, unrecoverable forms, default-branch pushes, uploads, security PR merges — always ask, and no file content can lift them. Leads, workers and subagents get nothing from it.
+
+Create the file from the example (edit `roots` and the repo entry to your own paths and repos):
+
+```bash
+cp -n examples/machine-config/pi/orchestrator-mandate.json ~/.config/pi/orchestrator-mandate.json
+chmod 600 ~/.config/pi/orchestrator-mandate.json
+```
+
+The file is yours alone: the sandbox cannot write `~/.config`, and the loader checks owner, mode, symlink and location like a delegation file — anything off turns the mandate off. Only a session you start yourself qualifies (a pane booted through `cmux_orchestrate` carries the worker marker and fails the proof); a model switch during the session ends the mandate until `/mandate on`. Check: `/mandate status` prints `file ok` and `proof ok`; an allowed `git fetch` runs with no dialog and a `mandate ran:` notice; `/mandate off` brings the dialog back. Turn it off any time: delete the file, set `enabled: false`, or `/mandate off`. Without the file nothing breaks — you answer the dialogs yourself. Rules, the fence and residual risks: [gates-and-guards.md](reference/gates-and-guards.md) ("Orchestrator mandate").
 
 ## 7. Claude models (optional)
 

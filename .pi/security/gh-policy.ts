@@ -1,5 +1,7 @@
 // What gh-guard lets through. gh runs with the owner's token, so the rules are an allow-list:
 // - reads on any repo, but repo-scoped commands must name it with -R (no guessing from the folder);
+// - merges and approvals are always refused: a PR merge must meet the mandate or the human
+//   (the reason names run_outside_sandbox);
 // - writes only for PRs, issues, CI reruns, workflow runs and release notes, only on repos in the
 //   write allowlist, never with a URL as the target;
 // - file input only from stdin ("-"), so gh can never be told to read and upload its own token file;
@@ -101,6 +103,10 @@ const HINTS: Record<string, string> = {
 };
 
 const URL_TARGET = /:\/\/|^(www\.)?github\.com\//i;
+
+// A merge or review submission on a PR: the two REST forms of merging or approving.
+const PR_MERGE_REVIEW_PATH = /^repos\/[^/]+\/[^/]+\/pulls\/[^/]+\/(merge|reviews)(\/|$)/i;
+const isApproveFlag = (arg: string): boolean => arg === "--approve" || arg === "-a" || arg.startsWith("--approve=");
 
 interface Flag {
 	long: string;
@@ -223,6 +229,11 @@ function checkApi(argv: string[], line: string[], allowlist: () => WriteAllowlis
 	}
 	const repo = normalizeRepo(`${match[1]}/${match[2]}`);
 	if (!repo) return { allow: false, reason: `repo ${match[1]}/${match[2]} is not owner/repo` };
+	// A merge or review submission is a PR merge or approval: the sandbox never runs
+	// it, whatever the write allowlist says, so every merge meets the mandate or the human.
+	if (PR_MERGE_REVIEW_PATH.test(pathPart)) {
+		return { allow: false, reason: "gh api pull merge or review is a PR merge or approval: run it through run_outside_sandbox" };
+	}
 	const denied = writeAllowed(repo, allowlist);
 	return denied ? { allow: false, reason: denied } : { allow: true, argv: line, kind: "write", repo };
 }
@@ -244,6 +255,14 @@ export function checkGhArgs(argv: readonly string[], allowlist: () => WriteAllow
 		if (HINTS[name]) return { allow: false, reason: HINTS[name] };
 		if (NOT_ENABLED.has(name) || NOT_ENABLED.has(top)) return { allow: false, reason: `gh ${name} is not enabled in the sandbox; ask the owner` };
 		return { allow: false, reason: `gh ${name} is not allowed in the sandbox (unknown, account-level or admin command)` };
+	}
+	// The same refusal for the typed forms, before flag validation: no flag form of a
+	// merge or approval slips through on a flag-table technicality.
+	if (name === "pr merge") {
+		return { allow: false, reason: "gh pr merge is a PR merge: run it through run_outside_sandbox" };
+	}
+	if (name === "pr review" && line.slice(2).some(isApproveFlag)) {
+		return { allow: false, reason: "gh pr review --approve is a PR approval: run it through run_outside_sandbox" };
 	}
 	const flags = parseSpec(spec.flags);
 	if (spec.repo === "flag") flags.push({ long: "repo", short: "R", mode: "value" });

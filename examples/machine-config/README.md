@@ -20,6 +20,7 @@ Anonymized templates for the per-machine files behind [docs/setup.md](../../docs
 | `nono/pi-git-write.json` | `~/.config/nono/pi-git-write.json` | repos, `.gh` path, `sshHosts` | no (tokens live in `.gh`) | 10 |
 | `pi-delegations/example.json` | `~/.config/pi/delegations/<name>.json` (optional) | `expires`, `cwdRoots`, the commands | no | 6.11 |
 | `pi/model-roles.local.json` | `~/.config/pi/model-roles.local.json` (optional) | the roles you add or replace | no | — |
+| `pi/orchestrator-mandate.json` | `~/.config/pi/orchestrator-mandate.json` (optional) | `roots`, the repo entry | no | 6.13 |
 | `ssh/config.snippet` | append to `~/.ssh/config` | key file names | no | 10 |
 | `repo/piSettings.json` | `<repo>/piSettings.json` | nothing | no | 10 |
 | `repo/.cmux/cmux.json` | `<repo>/.cmux/cmux.json` | nothing (optional) | no | — |
@@ -56,6 +57,13 @@ The local model-roles file is optional; it adds roles or replaces shared ones, p
 mkdir -p ~/.config/pi
 cp -n examples/machine-config/pi/model-roles.local.json ~/.config/pi/model-roles.local.json
 chmod 600 ~/.config/pi/model-roles.local.json
+```
+
+The orchestrator mandate is optional; copy it only when you want an orchestrator session to pass `run_outside_sandbox` dialogs on its own:
+
+```bash
+cp -n examples/machine-config/pi/orchestrator-mandate.json ~/.config/pi/orchestrator-mandate.json
+chmod 600 ~/.config/pi/orchestrator-mandate.json
 ```
 
 Per repo, and only when you want them:
@@ -95,6 +103,8 @@ GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com 
 **`repo/piSettings.json`** — Per-repo memory opt-in; only the exact boolean `true` turns memory on. A repo you clone can carry this file and switch memory on for itself — check `piSettings.json` in repos you clone.
 
 **`pi-delegations/example.json`** — One file is one delegation entry for the `run_outside_sandbox` tool. Sessions without a dialog (print mode) run a matching command outside nono; an interactive session always asks instead and never reads the file. Until you replace the `expires` placeholder with a real ISO-8601 date the file is ignored, so an unedited copy grants nothing. Keep entries narrow: prefer `exactCommands`, set a short `expires`, and limit `cwdRoots` to one checkout. Never delegate `bash`, `npm`, `npx`, `node` or `make` commands — they run files an agent can edit, which equals delegating arbitrary code. As shipped (`"subagents": false`) it covers print-mode runs only; `"subagents": true` also covers subagents and cmux workers, so set it only when you mean that. Every call is logged to `~/.config/pi/audit/run-outside-sandbox.jsonl`. Delete the file when the need ends. Rules: [gates-and-guards.md](../../docs/reference/gates-and-guards.md) ("Run outside sandbox").
+
+**`pi/orchestrator-mandate.json`** — The orchestrator mandate: a file only you can edit that lets one session started with `--orchestrator` pass `run_outside_sandbox` dialogs by itself, inside a write fence. Version 1 passes only `git` and `gh` calls — every segment a `git` or `gh` command, joined by `&&`, `||`, `;` or a newline, and every line of a snapshotted script — except the classes it denies (deletes, merged cleanup and PR merges by default; the hard classes always ask). Replace `roots` and the repo entry with your own paths and repos. Leads, workers and subagents get nothing from it. Turn it off by deleting the file, `enabled: false`, or `/mandate off`. Rules: [gates-and-guards.md](../../docs/reference/gates-and-guards.md) ("Orchestrator mandate"), setup step 6.13.
 
 **`repo/.cmux/cmux.json`** — Optional cmux preset that boots two worker panes. Copy it into a repo's `.cmux/` folder if you use cmux, and start it yourself from the cmux UI: its `npm run agent` command is not a boot line the cmux escape check accepts, so an agent that starts these panes gets a dialog (or a block without a screen). It works only in a clone of this repo (it runs `npm run agent`); in other repos replace each `command` with your own `pi` launch.
 

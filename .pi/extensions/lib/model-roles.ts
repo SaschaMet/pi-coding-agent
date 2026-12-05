@@ -449,6 +449,11 @@ export function roleOptions(roles: ModelRoles, role: RoleName): RoleOption[] {
 	return [entry, ...entry.alternatives];
 }
 
+/** Every role whose default or any alternative names this exact model id. */
+export function rolesForModel(roles: ModelRoles, model: string): string[] {
+	return roleNames(roles).filter((role) => roleOptions(roles, role).some((option) => option.model === model));
+}
+
 /** Every model a spawn may legally use: each id of every role's options, once each. */
 export function allowedModels(roles: ModelRoles): string[] {
 	const seen = new Set<string>();

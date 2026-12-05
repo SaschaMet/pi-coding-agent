@@ -121,7 +121,8 @@ describe("gh writes", () => {
 		allowed(["issue", "comment", "1", "-R", LISTED, "-b", "x"]);
 		allowed(["pr", "create", "-R", LISTED, "--head", "feature", "--title", "t", "--body-file", "-"]);
 		allowed(["pr", "comment", "3", "--repo", "saschamet/PI-coding-agent", "--body-file", "-"]);
-		allowed(["pr", "merge", "3", "-R", LISTED, "--squash", "--delete-branch"]);
+		// A merge is the one listed-repo write the sandbox refuses: it must meet the mandate or the human.
+		refused(["pr", "merge", "3", "-R", LISTED, "--squash", "--delete-branch"], /run_outside_sandbox/);
 		allowed(["issue", "create", "-R", LISTED, "-t", "x", "-F", "-"]);
 		allowed(["issue", "close", "1", "-R", LISTED, "-r", "completed"]);
 		allowed(["run", "rerun", "42", "-R", LISTED, "--failed"]);
@@ -203,6 +204,38 @@ describe("gh writes", () => {
 		refused(["api", "graphql", "-f", "query=MUTATION{x}"], /mutation/);
 		refused(["api", "graphql", "-F", "query=@q.graphql"]);
 		refused(["api", "graphql", "--input", "-"]);
+	});
+});
+
+// A merge or an approval must meet the mandate or the human, so the sandbox refuses
+// every merge form and names the escape hatch instead of running it with the owner's token.
+describe("sandboxed merges and approvals", () => {
+	it("refuses pr merge and pr review --approve, pointing at run_outside_sandbox", () => {
+		refused(["pr", "merge", "5", "-R", LISTED], /run_outside_sandbox/);
+		refused(["pr", "merge", "5", "-R", LISTED, "--squash"], /run_outside_sandbox/);
+		refused(["pr", "merge", "5", "--repo", LISTED], /run_outside_sandbox/);
+		refused(["pr", "merge", "5", `--repo=${LISTED}`], /run_outside_sandbox/);
+		refused(["pr", "merge", "5", "-R", LISTED, "--admin"], /run_outside_sandbox/);
+		refused(["pr", "review", "5", "--approve", "-R", LISTED], /run_outside_sandbox/);
+		refused(["pr", "review", "5", "-a", "-R", LISTED], /run_outside_sandbox/);
+	});
+
+	it("refuses the api merge and review endpoints, pointing at run_outside_sandbox", () => {
+		refused(["api", "-X", "PUT", `repos/${LISTED}/pulls/5/merge`], /run_outside_sandbox/);
+		refused(["api", "-X", "PUT", `repos/${LISTED}/pulls/5/merge/`], /run_outside_sandbox/);
+		refused(["api", "--method", "PUT", "repos/SaschaMet/PI-Coding-Agent/pulls/5/MERGE"], /run_outside_sandbox/);
+		refused(["api", "-X", "POST", `repos/${LISTED}/pulls/5/reviews`, "-f", "event=APPROVE"], /run_outside_sandbox/);
+	});
+
+	it("still allows the other reads and writes on a listed repo", () => {
+		allowed(["pr", "view", "5", "-R", LISTED]);
+		allowed(["pr", "review", "5", "--comment", "-b", "x", "-R", LISTED]);
+		allowed(["api", `repos/${LISTED}/pulls/5/reviews`]);
+		allowed(["pr", "create", "-R", LISTED, "--head", "feature", "--title", "t", "--body-file", "-"]);
+	});
+
+	it("refuses a merge on a repo that is not listed either way", () => {
+		refused(["pr", "merge", "5", "-R", "SaschaMet/other"]);
 	});
 });
 

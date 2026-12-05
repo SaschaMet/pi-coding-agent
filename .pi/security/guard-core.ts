@@ -128,7 +128,7 @@ function evaluatePathInput(value: string, call: ToolCall, policy: Policy): Decis
  * `text[i]` as a glob or brace, else "0". A string, not an array: brace
  * expansion copies words, and string slices and joins stay cheap.
  */
-interface ShellWord {
+export interface ShellWord {
 	text: string;
 	unquoted: string;
 }
@@ -144,7 +144,7 @@ export function splitShellCommands(command: string): string[][] {
 	return splitShellWords(command).commands.map((words) => words.map((word) => word.text));
 }
 
-interface SplitResult {
+export interface SplitResult {
 	commands: ShellWord[][];
 	/** The quote still open at the end of input, and where it opened. */
 	openQuote?: { quote: string; at: number };
@@ -169,7 +169,7 @@ function commentStartsBefore(tool: string): RegExp {
 }
 
 // PowerShell escapes with a backtick; a backslash there is the path separator.
-function splitShellWords(command: string, tool = "bash"): SplitResult {
+export function splitShellWords(command: string, tool = "bash"): SplitResult {
 	const escape = tool === "powershell" ? "`" : "\\";
 	const commentBefore = commentStartsBefore(tool);
 	// Only for a command that holds `)` (a dropped continuation may sit before the `#`): whether each line holds a quote.
@@ -256,11 +256,21 @@ function globToRegExp(glob: string): RegExp {
 }
 
 function isProtectedBranch(branch: string, policy: Policy): boolean {
-	const name = branch.replace(/^refs\/heads\//, "");
+	// git resolves a push destination against the remote's refs, so the same
+	// branch arrives in more than one spelling: heads/main and main both name
+	// refs/heads/main. A destination under refs/ that is neither heads/ nor
+	// tags/ is a ref the protected list cannot name, so it is protected
+	// outright rather than compared.
+	if (branch.startsWith("refs/tags/")) return false; // a tag is not a branch, whatever its name
+	if (branch.startsWith("refs/") && !branch.startsWith("refs/heads/")) return true;
+	const name = branch.replace(/^refs\/heads\//, "").replace(/^heads\//, "");
 	return policy.protectedBranches.some((pattern) => globToRegExp(pattern).test(name));
 }
 
-const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"]);
+// --attr-source and --shallow-file take a separate value: git reads the next word as
+// the option's value, so without them the word after them is skipped alone and the
+// subcommand is misplaced (the value may itself be `push`).
+const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source", "--shallow-file"]);
 const PUSH_OPTIONS_WITH_VALUE = new Set(["--repo", "-o", "--push-option", "--receive-pack", "--exec"]);
 const COMMIT_SHORT_WITH_VALUE = new Set(["m", "F", "C", "c", "t"]);
 const COMMIT_SHORT_ATTACHED_ONLY = new Set(["S", "u"]);

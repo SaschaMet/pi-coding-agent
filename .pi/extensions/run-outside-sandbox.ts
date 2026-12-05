@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,6 +25,10 @@ import {
 	loadDelegations,
 	matchDelegationForCommand,
 } from "./lib/delegations.ts";
+import { loadMandate, mandateFile, snapshotFolder } from "./lib/mandate-file.ts";
+import { mandateDecision, wireMandate, type MandateDecisionResult, type MandatePrView } from "./lib/mandate.ts";
+import { classify } from "./lib/command-effects.ts";
+import { prepareFence } from "./lib/sandbox-bash.ts";
 import { within } from "./lib/protected-config.ts";
 import { matchActiveSkillGrant } from "./lib/skill-permissions.ts";
 
@@ -38,18 +42,36 @@ const DEFAULT_TIMEOUT_SECONDS = 600;
 const STREAM_CAP_BYTES = 16 * 1024 * 1024;
 const STREAM_TAIL_BYTES = 64 * 1024;
 
+// The kernel's own refusal text, as macOS tools print it: the one signal a
+// fenced git run leaves when it exits 0 with a half-applied tree.
+const FENCE_DENIED_TEXT = "Operation not permitted";
+const FENCE_DENIAL_NOTE =
+	"mandate: the write fence denied a write (Operation not permitted); a git checkout may be partly applied — check git status and rerun with useMandate: false";
+
 // A `*` matches any run of characters; matching is case-insensitive so the OS's own
 // spelling of a variable name cannot smuggle a secret through. The strings equal the
 // nono profile's deny_vars: the unsandboxed child must hide at least what sandboxed
 // bash hides.
 export const SECRET_ENV_PATTERNS = ["*TOKEN*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*API_KEY*", "*_KEY", "*CREDENTIAL*", "*AUTH*"];
 
-type RunParams = { command: string; reason: string; cwd?: string; timeout?: number };
+type RunParams = { command: string; reason: string; cwd?: string; timeout?: number; useMandate?: boolean };
 
 type Decision =
-	| { kind: "dialog" }
+	| { kind: "dialog"; mandateMiss?: string }
 	| { kind: "delegation"; id: string }
 	| { kind: "skill"; name: string }
+	| {
+			kind: "mandate";
+			classes: readonly string[];
+			repo: string;
+			top: string;
+			variant: "net" | "plain";
+			mandateSha256: string;
+			/** The private copy a lone script call runs; absent for a typed command. */
+			snapshot?: { file: string; sha256: string; runCommand: string };
+			/** The command the fence runs when it differs from the typed one: a merge with its head pinned. */
+			runCommand?: string;
+		}
 	| { kind: "refusal"; reason: string };
 
 type RunResult = {
@@ -68,11 +90,21 @@ type AuditLine = {
 	command: string;
 	cwd: string;
 	reason: string;
-	decision: "dialog" | "delegation" | "skill" | "refusal";
+	decision: "dialog" | "delegation" | "skill" | "mandate" | "refusal";
 	delegationId?: string;
 	skill?: string;
+	classes?: string[];
+	repo?: string;
+	mandateSha256?: string;
+	/** The checked text of a script copy, on both the attempt and result lines. */
+	snapshotSha256?: string;
+	model?: string;
+	/** The reason a mandate miss showed the dialog, recorded on the dialog line. */
+	mandateMiss?: string;
 	exitCode?: number | null;
 	timedOut?: boolean;
+	/** A mandate run whose fence refused a write; the tree may be half-applied. */
+	fenceDenied?: boolean;
 };
 
 function errorMessage(error: unknown): string {
@@ -151,6 +183,30 @@ function appendAudit(line: AuditLine): void {
 	fs.appendFileSync(auditFile(), `${JSON.stringify(line)}\n`, { mode: 0o600 });
 }
 
+// The read the PR merge check needs: gh runs from this host process, outside
+// every sandbox, with the same scrubbed env a run gets and a 30 s cap; a
+// non-zero exit or an unparseable answer is a failure the check fails closed
+// on. Never reached by the tests — they inject their own reader.
+const ghPrView: MandatePrView = (argv) => {
+	try {
+		const out = spawnSync("gh", [...argv], {
+			encoding: "utf8",
+			timeout: 30_000,
+			env: scrubEnv(process.env),
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		if (out.error !== undefined) return { ok: false, reason: out.error.message };
+		if (out.status !== 0 || typeof out.stdout !== "string") return { ok: false, reason: `gh exited ${out.status}` };
+		const fields: unknown = JSON.parse(out.stdout);
+		if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
+			return { ok: false, reason: "gh pr view did not return a JSON object" };
+		}
+		return { ok: true, fields: fields as Record<string, unknown> };
+	} catch (error) {
+		return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+	}
+};
+
 function tailOf(chunks: readonly Buffer[], totalBytes: number, stream: "stdout" | "stderr"): { text: string; cut: boolean } {
 	const all = Buffer.concat(chunks);
 	if (totalBytes <= STREAM_TAIL_BYTES) return { text: all.toString("utf8"), cut: false };
@@ -169,13 +225,14 @@ function runOutside(
 	cwd: string,
 	timeoutSeconds: number,
 	signal: AbortSignal | undefined,
+	env: NodeJS.ProcessEnv = process.env,
 ): Promise<RunResult> {
 	return new Promise<RunResult>((resolve) => {
 		let child: ChildProcess;
 		try {
 			child = spawn("/bin/bash", ["-c", command], {
 				cwd,
-				env: scrubEnv(process.env),
+				env: scrubEnv(env),
 				detached: true,
 				stdio: ["ignore", "pipe", "pipe"],
 			});
@@ -318,7 +375,14 @@ function vetoTargets(toolName: string, input: unknown): string[] {
 	return [];
 }
 
-export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
+export default function runOutsideSandboxExtension(
+	pi: ExtensionAPI,
+	// The fence is the one injectable seam: tests pass a mock, production runs
+	// the sandbox-bash fence runner. The PR reader is the same shape of seam for
+	// the mandate's read-only PR resolution. Nothing else about the mandate is
+	// mockable.
+	options: { prepareFence?: typeof prepareFence; prView?: MandatePrView } = {},
+): void {
 	if (isShadowedProjectCopy(import.meta.url)) return;
 	const marker = Symbol.for("pi.extensions.run-outside-sandbox.registered");
 	// SAFETY: the dedup marker lives on the pi object itself, keyed by a Symbol.for like every other
@@ -353,6 +417,147 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 		throw new Error(reason);
 	};
 
+	// The mandate's session wiring (flag, latch, listeners, proof) plus the
+	// decision's session state. The file and the proof are re-read on every
+	// call: nothing is cached beyond the latch and the pass counters, which
+	// live in memory only — nothing reads the audit back, and a new session
+	// starts at zero.
+	const { session: mandateSession, proofFor } = wireMandate(pi);
+	const fenceRunner = options.prepareFence ?? prepareFence;
+	const mandateRate = { passesAt: [] as number[] };
+	let mandateRuns = 0;
+	let mandateLast = "";
+	let mandateLastDenied = false;
+	const mandateRecord = (command: string, denied: boolean): void => {
+		mandateRate.passesAt.push(Date.now());
+		mandateRuns += 1;
+		mandateLast = command;
+		mandateLastDenied = denied;
+	};
+
+	// A crashed run can strand its private script copy, but the folder is shared
+	// by every session: a copy younger than an hour is presumed live (a fenced
+	// script can run long), so the sweep takes only what has had time to be
+	// stranded.
+	const SNAPSHOT_SWEEP_AGE_MS = 60 * 60 * 1000;
+	pi.on("session_start", async () => {
+		try {
+			const folder = snapshotFolder();
+			if (!fs.existsSync(folder)) return;
+			for (const name of fs.readdirSync(folder)) {
+				if (!name.endsWith(".sh")) continue;
+				try {
+					const file = path.join(folder, name);
+					if (fs.statSync(file).mtimeMs < Date.now() - SNAPSHOT_SWEEP_AGE_MS) fs.rmSync(file, { force: true });
+				} catch {
+					// One stuck entry must not stop the sweep of the rest.
+				}
+			}
+		} catch {
+			// A folder that cannot be listed stays as it is.
+		}
+	});
+
+	// The call's git checkout: the fence's write reach and the repo entries'
+	// match point. A cwd outside every checkout cannot be fenced, so it cannot
+	// pass.
+	const checkoutOf = (cwd: string): { top: string; commonDir: string } | undefined => {
+		try {
+			// A capped lookup: a wedged filesystem makes the spawn time out, which
+			// reads as "not a checkout" and fails closed instead of hanging the call.
+			const out = spawnSync("git", ["rev-parse", "--show-toplevel", "--git-common-dir"], { cwd, encoding: "utf8", timeout: 5000 });
+			if (out.status !== 0 || out.stdout === null) return undefined;
+			const [top, common] = out.stdout.trim().split("\n");
+			if (!top || !common) return undefined;
+			return { top: fs.realpathSync(top), commonDir: path.resolve(cwd, common) };
+		} catch {
+			return undefined;
+		}
+	};
+
+	// The remote's own default branch, as git records it: a fixed branch list
+	// cannot know a repo whose default is develop or trunk, so the push check
+	// reads the remote's HEAD per push, capped, and a repo without the ref
+	// fails closed.
+	const remoteDefaultBranch = (cwd: string, remote: string): string | undefined => {
+		try {
+			const out = spawnSync("git", ["-C", cwd, "symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`], {
+				encoding: "utf8",
+				timeout: 5000,
+			});
+			if (out.status !== 0 || out.stdout === null) return undefined;
+			const ref = out.stdout.trim();
+			if (ref === "") return undefined;
+			return ref.startsWith(`${remote}/`) ? ref.slice(remote.length + 1) : ref;
+		} catch {
+			return undefined;
+		}
+	};
+
+	const mandateDecide = (params: RunParams, resolvedCwd: string, ctx: ExtensionContext): MandateDecisionResult => {
+		// Fail closed: any error inside the decision is a miss that names it.
+		try {
+			return mandateDecision({
+				command: params.command,
+				cwd: resolvedCwd,
+				latch: mandateSession.state(),
+				rate: { passesAt: mandateRate.passesAt },
+				deps: {
+					loadMandate: () => loadMandate(mandateFile(), { home: os.homedir() }),
+					proof: () => proofFor(ctx),
+					classify: (text: string, cwd: string) => {
+						const classified = classify(text, cwd, os.homedir());
+						return {
+							classes: [...classified.classes],
+							networkCreds: classified.networkCreds,
+							segments: classified.segments.map((segment) => ({
+								cwd: segment.cwd ?? cwd,
+								argv: segment.argv,
+								classes: [...segment.classes],
+								paths: segment.paths,
+							})),
+						};
+					},
+					checkout: checkoutOf,
+					platform: process.platform,
+					now: () => Date.now(),
+					snapshotDir: () => snapshotFolder(),
+					prView: options.prView ?? ghPrView,
+					defaultBranchOf: remoteDefaultBranch,
+				},
+			});
+		} catch (error) {
+			return { kind: "miss", reason: `mandate error: ${errorMessage(error)}` };
+		}
+	};
+
+	// The fence decides what runs: the raw command is never spawned, and a
+	// fence that cannot start refuses the call instead. A snapshotted pass
+	// hands the fence the private copy — read-granted, never writable — and the
+	// copy's run command, not the typed line.
+	const runMandateFenced = async (
+		params: RunParams,
+		resolvedCwd: string,
+		decision: Extract<Decision, { kind: "mandate" }>,
+		timeoutSeconds: number,
+		signal: AbortSignal | undefined,
+	): Promise<RunResult> => {
+		const fenced = fenceRunner({
+			command: decision.snapshot?.runCommand ?? decision.runCommand ?? params.command,
+			top: decision.top,
+			cwd: resolvedCwd,
+			variant: decision.variant,
+			env: process.env,
+			snapshotFile: decision.snapshot?.file,
+		});
+		if (!fenced.ok) {
+			return refuse(params, resolvedCwd, `run_outside_sandbox: the write fence could not start (${fenced.reason}); NEEDS_HUMAN`);
+		}
+		const run = await runOutside(fenced.shellCommand, resolvedCwd, timeoutSeconds, signal, fenced.env);
+		fenced.cleanup();
+		return run;
+	};
+
 	const decide = async (params: RunParams, resolvedCwd: string, ctx: ExtensionContext): Promise<Decision> => {
 		if (pi.getFlag("no-sandbox") === true) {
 			return {
@@ -377,6 +582,38 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 			});
 			if (skill !== undefined) return { kind: "skill", name: skill };
 		}
+		let mandateNote = "";
+		let mandateMiss: string | undefined;
+		if (ctx.hasUI && !subagent && !worker && params.useMandate === false) {
+			// The caller asked for the human: nothing of the mandate runs.
+			mandateNote = "\nmandate: skipped by caller\n";
+			mandateMiss = "skipped by caller";
+		} else if (ctx.hasUI && !subagent && !worker) {
+			const mandate = mandateDecide(params, resolvedCwd, ctx);
+				if (mandate.kind === "pass") {
+				return {
+					kind: "mandate",
+					classes: mandate.classes,
+					repo: mandate.repo,
+					top: mandate.top,
+					variant: mandate.variant,
+					mandateSha256: mandate.mandateSha256,
+					snapshot: mandate.snapshot,
+					runCommand: mandate.runCommand,
+				};
+			}
+			// A deny on a script's own text refuses the call with guard-core's
+			// reason: no dialog, nothing runs, a refusal line only.
+			if (mandate.kind === "refuse") {
+				return { kind: "refusal", reason: mandate.reason };
+			}
+			// A miss falls through to the dialog; the silent no-file miss adds no
+			// note at all.
+			if (mandate.reason !== undefined) {
+				mandateNote = `\nmandate: not passed — ${mandate.reason}\n`;
+				mandateMiss = mandate.reason;
+			}
+		}
 		if (ctx.hasUI && !subagent && !worker) {
 			// Dialog always wins in an interactive lead session: the delegation files
 			// are never even read on this route.
@@ -385,10 +622,11 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 				+ `command: ${params.command}\n`
 				+ `folder: ${resolvedCwd}\n`
 				+ `reason: ${params.reason}\n\n`
-				+ "It runs unsandboxed from the pi host process; the call is audited and every guard still sees it.";
+				+ "It runs unsandboxed from the pi host process; the call is audited and every guard still sees it."
+				+ mandateNote;
 			// "No" first: a stray Enter, from a human or another agent's key press, declines.
 			const choice = await ctx.ui.select(message, ["No", "Allow once"], { timeout: 120_000 });
-			if (choice === "Allow once") return { kind: "dialog" };
+			if (choice === "Allow once") return { kind: "dialog", mandateMiss };
 			if (choice === undefined) {
 				return {
 					kind: "refusal",
@@ -449,6 +687,8 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 				reason: Type.String({ minLength: 3 }),
 				cwd: Type.Optional(Type.String()),
 				timeout: Type.Optional(Type.Number({ minimum: 1, maximum: 1800 })),
+				// false asks for the human even when the mandate would pass.
+				useMandate: Type.Optional(Type.Boolean()),
 			},
 			{ additionalProperties: false },
 		),
@@ -475,7 +715,23 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 				decision: decision.kind,
 				...(decision.kind === "delegation" ? { delegationId: decision.id } : {}),
 				...(decision.kind === "skill" ? { skill: decision.name } : {}),
+				...(decision.kind === "dialog" && decision.mandateMiss !== undefined ? { mandateMiss: decision.mandateMiss } : {}),
+				...(decision.kind === "mandate"
+					? {
+							classes: [...decision.classes],
+							repo: decision.repo,
+							mandateSha256: decision.mandateSha256,
+							...(decision.snapshot !== undefined ? { snapshotSha256: decision.snapshot.sha256 } : {}),
+							model: ctx.model === undefined ? undefined : `${ctx.model.provider}/${ctx.model.id}`,
+						}
+					: {}),
 			};
+		// A passed script copy exists for exactly this one run: every way out —
+		// completion, failure, a fence that cannot start or throws, a spawn
+		// error, an audit line that cannot be written — deletes it here.
+		const snapshotCopy = decision.kind === "mandate" ? decision.snapshot?.file : undefined;
+		let run: RunResult;
+		try {
 			// The audit line must land before the command runs: a call whose record
 			// cannot be written never executes.
 			try {
@@ -483,7 +739,18 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 			} catch (error) {
 				return refuse(params, resolvedCwd, `run_outside_sandbox: the audit line could not be written (${errorMessage(error)}); NEEDS_HUMAN`);
 			}
-			const run = await runOutside(params.command, resolvedCwd, timeoutSeconds, signal);
+			run = decision.kind === "mandate"
+				? await runMandateFenced(params, resolvedCwd, decision, timeoutSeconds, signal)
+				: await runOutside(params.command, resolvedCwd, timeoutSeconds, signal);
+		} finally {
+			if (snapshotCopy !== undefined) {
+				try {
+					fs.rmSync(snapshotCopy, { force: true });
+				} catch {
+					// Best effort: the session-start sweep is the backstop.
+				}
+			}
+		}
 			const firstLine =
 				run.error !== undefined
 					? `error: ${run.error}\n`
@@ -492,7 +759,18 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 						: `exit ${run.exitCode}\n`;
 			// A stdout without a trailing newline must not merge into the first stderr line.
 			const separator = run.stdout !== "" && !run.stdout.endsWith("\n") && run.stderr !== "" ? "\n" : "";
-			const text = firstLine + run.stdout + separator + run.stderr;
+			// git can exit 0 after the fence refused its write, with HEAD moved and
+			// files missing: the refusal itself marks the failure, so the note lands
+			// on its own line and the result is an error even at exit 0.
+			const fenceDenied = decision.kind === "mandate" && run.stderr.includes(FENCE_DENIED_TEXT);
+			const denialLine =
+				fenceDenied && run.stderr !== "" && !run.stderr.endsWith("\n") ? "\n" : "";
+			const text =
+				firstLine +
+				run.stdout +
+				separator +
+				run.stderr +
+				(fenceDenied ? `${denialLine}${FENCE_DENIAL_NOTE}\n` : "");
 			const details = {
 				decision: decision.kind,
 				...(decision.kind === "delegation" ? { delegationId: decision.id } : {}),
@@ -521,34 +799,52 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 					at: new Date().toISOString(),
 					exitCode: run.exitCode,
 					timedOut: run.timedOut,
+					...(fenceDenied ? { fenceDenied: true } : {}),
 				});
 			} catch {
 				// Best effort: the run already happened and is already recorded in the session.
 			}
-			return { content: [{ type: "text", text }], details };
+			if (decision.kind === "mandate") {
+				// Every pass is shown and counted, in memory only.
+				ctx.ui.notify(`mandate ran: ${cut(params.command, 120)} (${resolvedCwd})`, "warning");
+				mandateRecord(params.command, fenceDenied);
+				ctx.ui.setWidget(
+					"mandate",
+					[`Mandate on · ${mandateRuns} runs · last${mandateLastDenied ? " (denied)" : ""}: ${cut(mandateLast, 60)}`],
+				);
+			}
+			return { content: [{ type: "text", text }], details, ...(fenceDenied ? { isError: true } : {}) };
 		},
 	});
 
-	// Separation of duties: the delegation and audit files are human-owned, so the
-	// agent's file tools are vetoed on them with no dialog — even an approving human
-	// cannot hand the agent its own leash to cut. Fail closed on any internal error.
+	// Separation of duties: the delegation, audit and mandate files are
+	// human-owned, so the agent's file tools are vetoed on them with no dialog
+	// — even an approving human cannot hand the agent its own leash to cut. The
+	// mandate file grants unsandboxed runs and the snapshot copies record what
+	// ran, so they belong in the same veto. Fail closed on any internal error.
 	pi.on("tool_call", async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
 		try {
 			const targets = vetoTargets(event.toolName, event.input);
 			if (targets.length === 0) return undefined;
-			const storeDir = resolvePathWithRealAncestor(delegationsDir());
-			const storeAudit = resolvePathWithRealAncestor(auditFile());
+			// Every guard resolves per call: the env overrides move the stores, and
+			// the veto must follow them the same call that wrote them.
+			const guarded = [
+				{ at: resolvePathWithRealAncestor(auditFile()), kind: "delegation/audit store" },
+				{ at: resolvePathWithRealAncestor(delegationsDir()), kind: "delegation/audit store" },
+				{ at: resolvePathWithRealAncestor(mandateFile()), kind: "mandate file" },
+				{ at: resolvePathWithRealAncestor(snapshotFolder()), kind: "snapshot folder" },
+			];
 			for (const target of targets) {
 				const resolved = resolveInputPath(target, ctx.cwd);
 				// Case-insensitive on purpose: a store folder that does not exist yet
 				// keeps the caller's spelling, and the disk treats a different case
 				// as the same folder.
-				const hit = within(resolved, storeAudit) ? storeAudit : within(resolved, storeDir) ? storeDir : undefined;
+				const hit = guarded.find((guard) => within(resolved, guard.at));
 				if (hit !== undefined) {
 					return {
 						block: true,
 						reason: (
-							`run_outside_sandbox: ${resolved} is inside the human-owned delegation/audit store (${hit}); `
+							`run_outside_sandbox: ${resolved} is inside the human-owned ${hit.kind} (${hit.at}); `
 							+ "only the human writes it by hand in a terminal; NEEDS_HUMAN"
 						),
 					};
@@ -561,5 +857,41 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 				reason: `run_outside_sandbox: internal error (${errorMessage(error)}); blocked to stay safe; NEEDS_HUMAN`,
 			};
 		}
+	});
+
+	// The mandate command reports and answers on/off; the pass decision runs
+	// inside decide(). Everything is re-read per call, so a file or proof the
+	// human changes takes effect on the next look.
+	pi.registerCommand("mandate", {
+		description: "Orchestrator mandate state (status | on | off)",
+		handler: async (args: string, ctx: ExtensionContext) => {
+			const requested = args.trim().toLowerCase();
+			if (requested === "off") {
+				mandateSession.off();
+				ctx.ui.notify("mandate: paused until /mandate on", "warning");
+				return;
+			}
+			if (requested === "on") {
+				// Re-arm only when the proof minus the latch passes for the current model.
+				const proof = proofFor(ctx, { ignoreLatch: true });
+				mandateSession.on(proof.ok);
+				ctx.ui.notify(
+						proof.ok ? "mandate: on" : `mandate: still off (${proof.missing})`,
+						proof.ok ? "info" : "warning",
+					);
+				return;
+			}
+			if (requested !== "" && requested !== "status") {
+				ctx.ui.notify(`mandate: unknown subcommand "${args.trim()}" (status, on, off)`, "warning");
+				return;
+			}
+			const loaded = loadMandate(mandateFile(), { home: os.homedir() });
+			const fileLine = loaded.ok
+				? `mandate: file ok (${loaded.sha256.slice(0, 12)})`
+				: `mandate: off (${loaded.reason})`;
+			const proof = proofFor(ctx);
+			const proofLine = proof.ok ? "proof ok" : `proof: ${proof.missing}`;
+			ctx.ui.notify(`${fileLine}\n${proofLine}`, loaded.ok && proof.ok ? "info" : "warning");
+		},
 	});
 }
