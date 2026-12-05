@@ -8,12 +8,15 @@ import { createFakePi } from "./helpers/fake-pi.ts";
 // The fixture the guard reads: the same four roles as .pi/model-roles.json in the current
 // shape, so the allowed set matches a synced global agent dir without ever touching the real
 // ~/.pi/agent. The lead role pins zai/glm-5.3 to high so a level check has something to refuse.
+// implementation's second fallback also pins iqRouter/grunt to low, so the union allows low
+// on grunt while lead's own option allows only high: a role-scoped option check has something
+// to refuse that the union check lets through.
 const ROLES_FIXTURE = JSON.stringify({
 	roles: {
 		lead: { description: "Owns the brief.", model: "claude-bridge/claude-opus-5-5", thinking: ["medium", "high"], alternatives: [{ model: "zai/glm-5.3", thinking: "high" }, { model: "iqRouter/grunt", thinking: "high" }] },
 		// the old fallback spelling, still read as one alternative
 		review: { description: "Reviews the diff.", model: "claude-bridge/claude-opus-5-5", thinking: "medium", fallback: { model: "iqRouter/grunt", thinking: "high" } },
-		implementation: { description: "Writes the code.", model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }] },
+		implementation: { description: "Writes the code.", model: "openrouter/z-ai/glm-5.3", thinking: "medium", fallback: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }, { model: "iqRouter/grunt", thinking: "low" }] },
 		research: { description: "Reads and reports.", model: "openrouter/z-ai/glm-5.3-flash", thinking: ["low", "medium"], fallback: { model: "claude-bridge/claude-haiku-5-5", thinking: "low" } },
 	},
 });
@@ -248,5 +251,185 @@ describe("model roles guard", () => {
 
 		expect(result?.block).toBe(true);
 		expect(result?.reason).toMatch(/model-roles\.json/);
+	});
+
+	it("fills the role's default model and thinking when the subagent type names a role", async () => {
+		const handler = registeredHandler();
+		const input: Record<string, unknown> = { subagent_type: "research", prompt: "find the entry points" };
+
+		const result = await callAgent(handler, input);
+
+		expect(result).toBeUndefined();
+		expect(input.model).toBe("openrouter/z-ai/glm-5.3-flash");
+		expect(input.thinking).toBe("low");
+	});
+
+	it("fills an alternative's pinned thinking when the model names the role's alternative", async () => {
+		const handler = registeredHandler();
+		const input: Record<string, unknown> = { subagent_type: "implementation", model: "iqRouter/grunt" };
+
+		const result = await callAgent(handler, input);
+
+		expect(result).toBeUndefined();
+		expect(input.model).toBe("iqRouter/grunt");
+		// the fixture pins grunt to low on implementation, so the fill proves the pin won
+		expect(input.thinking).toBe("low");
+	});
+
+	it("blocks a role-named call whose model belongs to another role, naming the role and its options", async () => {
+		const handler = registeredHandler();
+		const input: Record<string, unknown> = { subagent_type: "research", model: "claude-bridge/claude-opus-5-5" };
+
+		const result = await callAgent(handler, input);
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/is not an option of role research/);
+		expect(result?.reason).toContain("openrouter/z-ai/glm-5.3-flash");
+		expect(result?.reason).toContain("claude-bridge/claude-haiku-5-5");
+		// the listing carries the option levels, not only the ids
+		expect(result?.reason).toMatch(/medium/);
+		// a blocked call is never filled
+		expect(input.model).toBe("claude-bridge/claude-opus-5-5");
+		expect(input.thinking).toBeUndefined();
+	});
+
+	it("blocks a thinking level the named role's option does not allow, naming the role and the option's levels", async () => {
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, {
+			subagent_type: "research",
+			model: "openrouter/z-ai/glm-5.3-flash",
+			thinking: "high",
+		});
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/thinking high is not allowed for openrouter\/z-ai\/glm-5\.3-flash/);
+		expect(result?.reason).toMatch(/in role research/);
+		expect(result?.reason).toMatch(/allowed: low, medium/);
+	});
+
+	it("blocks a level the roles union allows when the named role's option does not", async () => {
+		const handler = registeredHandler();
+
+		// grunt runs at low on implementation and high on lead, so the union allows low
+		// while lead's own option does not: only the role-scoped check refuses it
+		const result = await callAgent(handler, { subagent_type: "lead", model: "iqRouter/grunt", thinking: "low" });
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/in role lead/);
+		expect(result?.reason).toMatch(/allowed: high/);
+
+		// without a role type the same call keeps the union verdict
+		const union = await callAgent(handler, { model: "iqRouter/grunt", thinking: "low" });
+		expect(union?.block).not.toBe(true);
+	});
+
+	it("fills the role default model when only a thinking is given, and blocks a level the role does not allow", async () => {
+		const handler = registeredHandler();
+		const input: Record<string, unknown> = { subagent_type: "research", thinking: "medium" };
+
+		const result = await callAgent(handler, input);
+
+		expect(result).toBeUndefined();
+		expect(input.model).toBe("openrouter/z-ai/glm-5.3-flash");
+		expect(input.thinking).toBe("medium");
+
+		const blocked = await callAgent(handler, { subagent_type: "research", thinking: "max" });
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toMatch(/thinking max/);
+	});
+
+	it("fills a local-only role from the local roles file", async () => {
+		writeLocal({ roles: { scribe: { model: "zai/glm-5.4", thinking: "high" } } });
+		const handler = registeredHandler();
+		const input: Record<string, unknown> = { subagent_type: "scribe", prompt: "note it down" };
+
+		const result = await callAgent(handler, input);
+
+		expect(result).toBeUndefined();
+		expect(input.model).toBe("zai/glm-5.4");
+		expect(input.thinking).toBe("high");
+	});
+
+	it("blocks a core role type with no model when the roles file is invalid, and still passes a generic type", async () => {
+		fs.writeFileSync(rolesFile, "{ not json");
+		const handler = registeredHandler();
+
+		for (const type of ["orchestrator", "lead", "review", "implementation", "research"]) {
+			const result = await callAgent(handler, { subagent_type: type, prompt: "delegate something" });
+			expect(result?.block, type).toBe(true);
+			expect(result?.reason, type).toMatch(/invalid/);
+			expect(result?.reason, type).toMatch(/model-roles\.json/);
+		}
+
+		const generic = await callAgent(handler, { subagent_type: "generic-readonly", prompt: "delegate something" });
+		expect(generic?.block).not.toBe(true);
+	});
+
+	it("leaves non-role types exactly as today: no fill, no mutation, the union check still applies", async () => {
+		const handler = registeredHandler();
+
+		const cases: Array<{ input: Record<string, unknown>; blocked: boolean }> = [
+			{ input: { subagent_type: "generic-readonly", prompt: "delegate something" }, blocked: false },
+			{ input: { subagent_type: "general-purpose", model: "zai/glm-5.3" }, blocked: false },
+			{ input: { subagent_type: "constructor", model: "zai/glm-5.3" }, blocked: false },
+			{ input: { subagent_type: 5, model: "zai/glm-5.3" }, blocked: false },
+			{ input: { model: "zai/glm-5.3" }, blocked: false },
+			{ input: { subagent_type: "generic-worker", model: "openrouter/no-such-model" }, blocked: true },
+		];
+		for (const { input, blocked } of cases) {
+			const before = structuredClone(input);
+			const result = await callAgent(handler, input);
+			expect(input, JSON.stringify(input)).toStrictEqual(before);
+			expect(Boolean(result?.block), JSON.stringify(input)).toBe(blocked);
+			if (blocked) expect(result?.reason, JSON.stringify(input)).toMatch(/not in/);
+		}
+	});
+
+	it("fills a role-named spawn the same when the subagent type is capitalised or padded", async () => {
+		const handler = registeredHandler();
+
+		// pi-subagents trims and case-folds the type before dispatch, so every spelling
+		// of a role name must reach the same fill
+		for (const type of ["Research", " research "]) {
+			const input: Record<string, unknown> = { subagent_type: type, prompt: "find the entry points" };
+			const result = await callAgent(handler, input);
+			expect(result, JSON.stringify(type)).toBeUndefined();
+			expect(input.model, JSON.stringify(type)).toBe("openrouter/z-ai/glm-5.3-flash");
+			expect(input.thinking, JSON.stringify(type)).toBe("low");
+			// the caller's spelling is left as the caller wrote it
+			expect(input.subagent_type, JSON.stringify(type)).toBe(type);
+		}
+	});
+
+	it("blocks a capitalised or padded core role name with no model when the roles file is invalid", async () => {
+		fs.writeFileSync(rolesFile, "{ not json");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: " Research ", prompt: "delegate something" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/invalid/);
+		expect(result?.reason).toMatch(/model-roles\.json/);
+	});
+
+	it("leaves a capitalised non-role type untouched", async () => {
+		const handler = registeredHandler();
+		const input: Record<string, unknown> = { subagent_type: "Generic-Readonly", prompt: "delegate something" };
+
+		const result = await callAgent(handler, input);
+
+		expect(result).toBeUndefined();
+		expect(input).toStrictEqual({ subagent_type: "Generic-Readonly", prompt: "delegate something" });
+	});
+
+	it("treats an empty-string model on a role type as no model and fills the default", async () => {
+		const handler = registeredHandler();
+		const input: Record<string, unknown> = { subagent_type: "research", model: "" };
+
+		const result = await callAgent(handler, input);
+
+		expect(result).toBeUndefined();
+		expect(input.model).toBe("openrouter/z-ai/glm-5.3-flash");
+		expect(input.thinking).toBe("low");
 	});
 });
