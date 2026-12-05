@@ -7,6 +7,7 @@ import { policy } from "../../security/policy.ts";
 import { expandProfilePath, isWithinRoot, type PiLocalGrants } from "./extension-helpers.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "./protected-config.ts";
 import { ancestorsOf, linkedLocalPackages } from "./skill-audit-gate.ts";
+import { isError, readConfig } from "./skill-import.ts";
 
 // The pi-local.json and read-reach helpers live in extension-helpers.ts, which the global read
 // guard shares; this project-only file re-exports them so callers keep one import.
@@ -631,11 +632,54 @@ const agent = pathRegex(agentDir);
 	}
 	// Two linked packages can share ancestors; one rule per folder is enough.
 	for (const rule of new Set(linked)) rules.push(rule);
+	// The session folder and the library repo with its worktrees are trusted by path (the
+	// project approval list); none of them may be moved away and replaced.
+	const library = libraryTrustFolders(agentDir);
+	if (!library) return null;
+	const swap = folderSwapRules([realCwd, ...library]);
+	if (!swap) return null;
+	for (const rule of swap) if (!rules.includes(rule)) rules.push(rule);
 	return rules;
+}
+
+// The folders the project approval list trusts by their path: the library repo named by the
+// human-owned skill-import.json plus each worktree registered under its .git. A repo that is
+// missing or unreadable lists nothing; a git entry that is not a folder (the library itself is
+// a worktree, or a plain folder) has no worktree records of its own; an unreadable worktree
+// record list is unknown, so null.
+function libraryTrustFolders(agentDir: string): string[] | null {
+	const config = readConfig(agentDir);
+	if (isError(config)) return [];
+	if (!fs.existsSync(config.libraryRepo)) return [];
+	const library = canonicalPath(config.libraryRepo);
+	const gitEntry = path.join(library, ".git");
+	// Reading records under a .git file fails with ENOTDIR, which would block bash in every
+	// session on the machine: a library that is itself a worktree still counts, with no records.
+	if (!isRealDirectory(gitEntry)) return [library];
+	const records = gitPointerLiterals(gitEntry);
+	if (!records) return null;
+	return [library, ...records.filter((record) => path.basename(record) === ".git").map((record) => path.dirname(record))];
 }
 
 function writeDeny(regex: string): string {
 	return `(deny file-write* (regex #"^${regex}$"))`;
+}
+
+/**
+ * Exact-path write denies on each folder and every folder above it (not `/`): Seatbelt checks a
+ * rename's source and target paths, never the parent, so a granted folder can otherwise be moved
+ * away and a forged one moved in. Files inside stay writable. Null when a path cannot be a rule.
+ */
+export function folderSwapRules(folders: readonly string[]): string[] | null {
+	const out = new Set<string>();
+	for (const folder of folders) {
+		for (const target of ancestorsOf(folder)) {
+			if (target === path.parse(target).root) continue;
+			if (/["\r\n\0]/.test(target)) return null;
+			out.add(writeDeny(pathRegex(target)));
+		}
+	}
+	return [...out];
 }
 
 /**
@@ -661,7 +705,11 @@ export function gitWriteDenyRules(input: { top: string; common: string; main: bo
 		writeDeny(`${t}${input.main ? "/.+" : "(/.+)?"}/${pathRegex(".git")}${subtree}`),
 		...input.literals.map((lit) => writeDeny(pathRegex(lit))),
 	];
-	return [...new Set(rules)];
+	// The checkout and each worktree folder: a pointer-file deny alone lets bash move the folder.
+	const folders = [input.top, ...input.literals.filter((lit) => path.basename(lit) === ".git").map((lit) => path.dirname(lit))];
+	const swap = folderSwapRules(folders);
+	if (!swap) return null;
+	return [...new Set([...rules, ...swap])];
 }
 
 // ---- the per-session profile ----

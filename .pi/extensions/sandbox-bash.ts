@@ -659,8 +659,11 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		let auditRules: string[] = [];
 		if (process.platform === "darwin") {
 			const rules = auditSeatbeltRules(canonicalPath(ctx.cwd), canonicalPath(getAgentDir()));
-			if (rules) auditRules = rules;
-			else warnings.push(`skill-audit seatbelt rules skipped: ${ctx.cwd} or the agent dir holds a quote or line break; the gate's token rule still guards the trust store`);
+			if (!rules)
+				return blocked(
+					`NEEDS_HUMAN: the trust-store rules cannot be built (a quote or line break in ${ctx.cwd}, the agent dir or the library repo path, or an unreadable library worktree list); bash stays off`,
+				);
+			auditRules = rules;
 		}
 
 		// A rule over Seatbelt's string limit would fail inside nono with "Error reading string"; say why, here.
@@ -767,6 +770,10 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 				const rules = gitWriteDenyRules({ top: current.top!, common: current.common!, main: current.main, literals: next });
 				if (!rules) return fail("a new git pointer path holds a quote or line break, which a Seatbelt rule cannot carry");
 				gitRules = rules;
+				// A rule over Seatbelt's string limit would fail inside nono with "Error reading string":
+				// refuse here, naming the start folder, before the live profile is rewritten.
+				const limit = seatbeltRuleLimitProblem([...gitRules, ...(current.input.auditRules ?? [])], { label: "start folder", path: canonicalPath(current.cwd) });
+				if (limit) return fail(limit);
 			}
 			const input = { ...current.input, gitRules };
 			writeProfile(current.profilePath, current.base, input);
