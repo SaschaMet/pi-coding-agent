@@ -50,6 +50,8 @@ import {
 	SEATBELT_SAFE_PATH_CHARS,
 	SEATBELT_STRING_MAX,
 } from "../.pi/extensions/lib/sandbox-bash.ts";
+// Namespace import: a missing named export would stop the whole suite from loading.
+import * as lib from "../.pi/extensions/lib/sandbox-bash.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "../.pi/extensions/lib/protected-config.ts";
 import { parseAllowlist } from "../.pi/security/git-write-allowlist.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
@@ -64,6 +66,19 @@ beforeEach(() => {
 afterEach(() => {
 	fs.rmSync(scratch, { recursive: true, force: true });
 });
+
+// The exact-path write deny every folder-swap rule uses: `.` escaped, letter case ignored.
+// None of the fixture paths below holds another Seatbelt regex metacharacter.
+const exactDeny = (p: string): string => `(deny file-write* (regex #"^${anyCase(p.replace(/\./g, "\\."))}$"))`;
+
+// One shared matcher for the write-deny rule lists: parse a rule's Seatbelt regex, test a
+// path against it. One copy for the whole file instead of one per describe.
+function rx(rule: string): RegExp {
+	const m = rule.match(/^\(deny file-write\* \(regex #"(.*)"\)\)$/);
+	if (!m) throw new Error(`not a write-deny regex rule: ${rule}`);
+	return new RegExp(m[1]);
+}
+const denied = (rules: string[], p: string) => rules.some((r) => rx(r).test(p));
 
 describe("shellQuote", () => {
 	const awkward = [
@@ -213,12 +228,6 @@ describe("pi-local.json (grants only, AC23)", () => {
 });
 
 describe("gitWriteDenyRules (macOS)", () => {
-	function rx(rule: string): RegExp {
-		const m = rule.match(/^\(deny file-write\* \(regex #"(.*)"\)\)$/);
-		if (!m) throw new Error(`not a write-deny regex rule: ${rule}`);
-		return new RegExp(m[1]);
-	}
-	const denied = (rules: string[], p: string) => rules.some((r) => rx(r).test(p));
 	const top = "/Users/h/Projects/app";
 	const common = `${top}/.git`;
 
@@ -242,6 +251,111 @@ describe("gitWriteDenyRules (macOS)", () => {
 
 	it("returns null for a path a Seatbelt string cannot hold", () => {
 		expect(gitWriteDenyRules({ top: '/x/a"b', common: '/x/a"b/.git', main: true, literals: [] })).toBeNull();
+	});
+
+	it("denies the checkout folder, its worktree folders and the folders above them, keeping every rule from before", () => {
+		const rules = gitWriteDenyRules({ top, common, main: true, literals: [`${top}/.worktrees/a/.git`] })!;
+		// Renaming the checkout, its worktrees folder or a worktree away (and moving a forged
+		// folder into its place) must fail; a folder above the checkout leaves the write reach.
+		for (const p of [`${top}/.worktrees/a`, `${top}/.worktrees`, top, "/Users/h/Projects"]) {
+			expect(denied(rules, p), p).toBe(true);
+		}
+		// Exact-path anchor: files inside those folders keep working.
+		expect(denied(rules, `${top}/.worktrees/a/child`)).toBe(false);
+		expect(denied(rules, `${top}/src/a.ts`)).toBe(false);
+		// No rule the builder returned before the folder denies may disappear.
+		const pr = (p: string) => anyCase(p.replace(/\./g, "\\."));
+		const wd = (regex: string) => `(deny file-write* (regex #"^${regex}$"))`;
+		const c = pr(common);
+		expect(rules).toEqual(
+			expect.arrayContaining([
+				wd(c),
+				wd(`${c}/${anyCase("config")}`),
+				wd(`${c}/${anyCase("hooks")}(/.*)?`),
+				wd(`${c}/${anyCase("commondir")}`),
+				wd(`${c}/${pr("config.worktree")}`),
+				wd(`${c}/${anyCase("modules")}(/.*)?`),
+				wd(`${c}/${anyCase("worktrees")}/[^/]+/(${anyCase("commondir")}|${anyCase("gitdir")}|${pr("config.worktree")})`),
+				wd(`${pr(top)}/.+/${pr(".git")}(/.*)?`),
+				wd(pr(`${top}/.worktrees/a/.git`)),
+			]),
+		);
+	});
+
+	// PR #67 review: only the record FILES were denied — a session could move a complete
+	// forged record folder into `.git/worktrees/` and later sessions would trust its list.
+	it("denies the worktree-record folders too, but nothing below a record, in any letter case", () => {
+		const rules = gitWriteDenyRules({ top, common, main: true, literals: [] })!;
+		for (const p of [`${common}/worktrees`, `${common}/worktrees/evil`, `${common}/WorkTrees/evil`, `${common}/worktrees/evil/gitdir`]) {
+			expect(denied(rules, p), p).toBe(true);
+		}
+		// git writes a linked worktree's HEAD, index and logs inside its record folder, and a
+		// second segment below `worktrees` is not a record at all.
+		for (const p of [`${common}/worktrees/evil/HEAD`, `${common}/worktrees/evil/index`, `${common}/worktrees/evil/logs/HEAD`, `${common}/worktrees/a/b`]) {
+			expect(denied(rules, p), p).toBe(false);
+		}
+	});
+});
+
+describe("gitRecordDenyRules", () => {
+	const top = "/Users/h/Projects/app";
+	const common = `${top}/.git`;
+
+	it("denies the common dir, the worktrees folder, one-segment record folders and the record files, not a record's children", () => {
+		const rules = lib.gitRecordDenyRules(common)!;
+		for (const p of [common, `${common}/worktrees`, `${common}/worktrees/evil`, `${common}/WorkTrees/evil`, `${common}/worktrees/evil/gitdir`]) {
+			expect(denied(rules, p), p).toBe(true);
+		}
+		for (const p of [`${common}/worktrees/evil/HEAD`, `${common}/worktrees/evil/index`, `${common}/worktrees/evil/logs/HEAD`, `${common}/worktrees/a/b`]) {
+			expect(denied(rules, p), p).toBe(false);
+		}
+	});
+
+	it("returns null when the path cannot be carried in a Seatbelt string", () => {
+		for (const bad of ['/x/a"b', "/x/a\nb", "/x/a\rb", "/x/a\0b"]) expect(lib.gitRecordDenyRules(bad)).toBeNull();
+	});
+});
+
+describe("folderSwapRules", () => {
+
+	it("denies the folder and every ancestor except the filesystem root, exactly, in any letter case", () => {
+		const rules = lib.folderSwapRules(["/Users/h/Projects/p"])!;
+		expect(rules).toHaveLength(4);
+		expect(rules).toEqual(
+			expect.arrayContaining([
+				exactDeny("/Users/h/Projects/p"),
+				exactDeny("/Users/h/Projects"),
+				exactDeny("/Users/h"),
+				exactDeny("/Users"),
+			]),
+		);
+		expect(rules).not.toContain(exactDeny("/"));
+		for (const p of ["/Users/h/Projects/p", "/Users/h/Projects", "/Users/h", "/Users", "/USERS/H/PROJECTS/P"]) {
+			expect(denied(rules, p), p).toBe(true);
+		}
+		// Exact-path anchor: creating files inside a protected folder stays allowed.
+		for (const p of ["/Users/h/Projects/p/child", "/Users/h/Projects/other", "/Users/h/Projects/px"]) {
+			expect(denied(rules, p), p).toBe(false);
+		}
+	});
+
+	it("returns one rule per folder when folders share ancestors", () => {
+		const rules = lib.folderSwapRules(["/Users/h/Projects/a", "/Users/h/Projects/b"])!;
+		expect(rules).toHaveLength(5);
+		expect(new Set(rules).size).toBe(5);
+		expect(rules).toEqual(
+			expect.arrayContaining([
+				exactDeny("/Users/h/Projects/a"),
+				exactDeny("/Users/h/Projects/b"),
+				exactDeny("/Users/h/Projects"),
+				exactDeny("/Users/h"),
+				exactDeny("/Users"),
+			]),
+		);
+	});
+
+	it("returns null when a path holds a character a Seatbelt string cannot carry", () => {
+		for (const bad of ['/x/a"b', "/x/a\nb", "/x/a\rb", "/x/a\0b"]) expect(lib.folderSwapRules([bad])).toBeNull();
 	});
 });
 
@@ -520,24 +634,39 @@ describe("buildSessionProfile", () => {
 			const deniedBy = (set: string[], op: string, p: string): boolean =>
 				set.filter((r) => r.startsWith(`(deny ${op} `)).some((r) => regexOf(r).test(p));
 
-			it("denies the package and each ancestor at or below the cwd, none above it, when the cwd is a parent", () => {
+			it("adds exactly the in-reach folder denies (a/b and pkg) when the cwd is a parent", () => {
 				const parent = path.join(scratch, "a");
 				const rules = auditSeatbeltRules(parent, linkedAgent) as string[];
 				for (const p of [parent, path.join(scratch, "a", "b"), pkg]) {
 					expect(deniedBy(rules, "file-write*", p), p).toBe(true);
 				}
-				// The folder above the cwd is outside the session's write reach: no rule for it.
-				expect(deniedBy(rules, "file-write*", scratch)).toBe(false);
 				// Exact-path anchor: creating files inside the package stays allowed.
 				expect(deniedBy(rules, "file-write*", path.join(pkg, "child"))).toBe(false);
+				// The session-folder rules deny every ancestor of the cwd on their own, so what the
+				// linked config itself adds is fully observable by subtracting an unlinked agent
+				// dir's rules: exactly the exact-path denies for the in-reach folders a/b and pkg.
+				fs.rmSync(path.join(linkedAgent, "settings.json"));
+				const bare = auditSeatbeltRules(parent, linkedAgent) as string[];
+				fs.writeFileSync(path.join(linkedAgent, "settings.json"), JSON.stringify({ packages: [pkg] }));
+				const linked = rules.filter((rule) => !bare.includes(rule));
+				expect([...new Set(linked)].sort()).toEqual([exactDeny(path.join(scratch, "a", "b")), exactDeny(pkg)].sort());
 			});
 
-			it("denies only the package itself when the cwd is the package", () => {
+			it("adds no rule of its own when the cwd is the package: the session rules already deny it", () => {
 				const rules = auditSeatbeltRules(pkg, linkedAgent) as string[];
 				expect(deniedBy(rules, "file-write*", pkg)).toBe(true);
-				// Ancestors above the cwd are outside the session's write reach.
-				expect(deniedBy(rules, "file-write*", path.join(scratch, "a", "b"))).toBe(false);
-				expect(deniedBy(rules, "file-write*", path.join(scratch, "a"))).toBe(false);
+				// Every ancestor of the cwd is denied by the session-folder rules already, so a
+				// linked package at the cwd contributes nothing an unlinked agent dir's rules lack.
+				fs.rmSync(path.join(linkedAgent, "settings.json"));
+				const bare = auditSeatbeltRules(pkg, linkedAgent) as string[];
+				fs.writeFileSync(path.join(linkedAgent, "settings.json"), JSON.stringify({ packages: [pkg] }));
+				const linked = rules.filter((rule) => !bare.includes(rule));
+				expect(linked).toEqual([]);
+			});
+
+			it("emits no duplicate rule strings", () => {
+				const rules = auditSeatbeltRules(path.join(scratch, "a"), linkedAgent) as string[];
+				expect(new Set(rules).size).toBe(rules.length);
 			});
 
 			it("adds no linked rule when the cwd is unrelated to the package", () => {
@@ -571,6 +700,215 @@ describe("buildSessionProfile", () => {
 				expect(deniedBy(withoutSettings, "file-write*", pkg)).toBe(false);
 				expect(deniedBy(bare, "file-write*", pkg)).toBe(false);
 				expect(linked).not.toEqual(bare);
+			});
+		});
+
+		// The folders a session trusts by their path — the session folder, the library repo and
+		// its worktrees — get exact-path denies, so none of them can be moved away and replaced.
+		describe("session folder and library repo folder denies", () => {
+			const regexOf = (rule: string): RegExp => new RegExp(rule.match(/regex #"(.*)"\)\)$/)![1]!);
+			const deniedBy = (set: string[], p: string) => set.some((r) => regexOf(r).test(p));
+
+			it("denies the session folder and each folder above it, keeping the trust-store rules from before", () => {
+				const agent = path.join(scratch, "agent");
+				fs.mkdirSync(agent);
+				const cwd = "/Users/me/Projects/app";
+				const rules = auditSeatbeltRules(cwd, agent) as string[];
+				for (const p of [cwd, "/Users/me/Projects", "/Users/me"]) expect(deniedBy(rules, p), p).toBe(true);
+				expect(deniedBy(rules, `${cwd}/child`)).toBe(false);
+				for (const p of [
+					`${cwd}/.pi`,
+					`${cwd}/sub/.pi`,
+					`${cwd}/.pi/skill-audit/ledger.json`,
+					`${cwd}/.agents`,
+					`${cwd}/.pi/skill-library/x/SKILL.md`,
+					`${agent}/skill-import.json`,
+					`${agent}/skills/a/SKILL.md`,
+				]) expect(deniedBy(rules, p), p).toBe(true);
+			});
+
+			it("denies the library repo and its registered worktree named by the agent dir's skill-import.json", () => {
+				const agent = path.join(scratch, "agent");
+				const library = path.join(scratch, "library");
+				fs.mkdirSync(agent);
+				fs.mkdirSync(path.join(library, ".git", "worktrees", "wt1"), { recursive: true });
+				fs.writeFileSync(path.join(library, ".git", "worktrees", "wt1", "gitdir"), `${library}/.worktrees/wt1/.git\n`);
+				fs.mkdirSync(path.join(library, ".worktrees", "wt1"), { recursive: true });
+				fs.writeFileSync(path.join(library, ".worktrees", "wt1", ".git"), `gitdir: ${library}/.git/worktrees/wt1\n`);
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: library }));
+				// The session starts in the library's parent folder.
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				expect(deniedBy(rules, library), library).toBe(true);
+				expect(deniedBy(rules, path.join(library, ".worktrees", "wt1")), "worktree").toBe(true);
+				expect(deniedBy(rules, path.join(library, ".worktrees", "wt1", "child"))).toBe(false);
+			});
+
+			it("returns null when the library's worktree records cannot be listed", () => {
+				const agent = path.join(scratch, "agent");
+				const library = path.join(scratch, "library");
+				fs.mkdirSync(agent);
+				fs.mkdirSync(path.join(library, ".git"), { recursive: true });
+				// A file where git's worktree records live: listing it fails with ENOTDIR, not ENOENT.
+				fs.writeFileSync(path.join(library, ".git", "worktrees"), "not a folder\n");
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: library }));
+				expect(gitPointerLiterals(path.join(library, ".git"))).toBeNull();
+				expect(auditSeatbeltRules(scratch, agent)).toBeNull();
+			});
+
+			it("counts a library repo that is itself a git worktree as the library, with no worktree records", () => {
+				const agent = path.join(scratch, "agent");
+				const library = path.join(scratch, "library");
+				fs.mkdirSync(agent);
+				fs.mkdirSync(library);
+				// The library repo is itself a linked worktree, so its git entry is a pointer file: listing
+				// `<library>/.git/worktrees` fails with ENOTDIR. The repo itself is still a trusted folder.
+				fs.writeFileSync(path.join(library, ".git"), "gitdir: /elsewhere/repo/.git/worktrees/library\n");
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: library }));
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				expect(rules).not.toBeNull();
+				expect(deniedBy(rules, library), library).toBe(true);
+				// No worktree record was read, so the folder the pointer names gains no deny.
+				expect(deniedBy(rules, "/elsewhere/repo/.git/worktrees/library")).toBe(false);
+			});
+
+			// PR #67 review: a session started above the library repo got no rule on the
+			// library's `.git` at all, so bash could forge or steal a worktree record there.
+			it("denies the library's git record folders and files when the session runs in a parent of the library", () => {
+				const agent = path.join(scratch, "agent");
+				const library = path.join(scratch, "library");
+				fs.mkdirSync(agent);
+				fs.mkdirSync(path.join(library, ".git", "worktrees", "real"), { recursive: true });
+				fs.writeFileSync(path.join(library, ".git", "worktrees", "real", "gitdir"), `${library}/.worktrees/real/.git\n`);
+				fs.mkdirSync(path.join(library, ".worktrees", "real"), { recursive: true });
+				fs.writeFileSync(path.join(library, ".worktrees", "real", ".git"), `gitdir: ${library}/.git/worktrees/real\n`);
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: library }));
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				for (const p of [`${library}/.git`, `${library}/.git/worktrees`, `${library}/.git/worktrees/evil`, `${library}/.git/worktrees/real/gitdir`]) {
+					expect(deniedBy(rules, p), p).toBe(true);
+				}
+				// git keeps writing below a record and in the object store during commits.
+				for (const p of [`${library}/.git/worktrees/real/HEAD`, `${library}/.git/objects/ab/cd`]) {
+					expect(deniedBy(rules, p), p).toBe(false);
+				}
+			});
+
+			it("still builds rules when the library's git entry is a file, not a folder", () => {
+				const agent = path.join(scratch, "agent");
+				const library = path.join(scratch, "library");
+				fs.mkdirSync(agent);
+				fs.mkdirSync(library);
+				fs.writeFileSync(path.join(library, ".git"), "gitdir: /elsewhere/repo/.git/worktrees/library\n");
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: library }));
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				expect(rules).not.toBeNull();
+				expect(deniedBy(rules, library), library).toBe(true);
+			});
+
+			// PR #67 review (F2): the configured spelling of a missing library must be denied by
+			// path too, or a folder moved into its place later inherits trust silently.
+			it("denies a missing library folder and its parent by the configured path", () => {
+				const agent = path.join(scratch, "agent");
+				fs.mkdirSync(agent);
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: path.join(scratch, "missing", "lib") }));
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				expect(rules).not.toBeNull();
+				for (const p of [path.join(scratch, "missing", "lib"), path.join(scratch, "missing")]) {
+					expect(deniedBy(rules, p), p).toBe(true);
+				}
+				expect(deniedBy(rules, path.join(scratch, "missing", "lib", "child"))).toBe(false);
+			});
+
+			// PR #67 review (F2): rules match real paths, but the spelling the human configured
+			// can run through a symlink — both must be denied.
+			it("denies the configured symlinked library path as well as the real one it names", () => {
+				const agent = path.join(scratch, "agent");
+				const real = path.join(scratch, "real", "lib");
+				fs.mkdirSync(agent);
+				fs.mkdirSync(real, { recursive: true });
+				fs.symlinkSync(path.join(scratch, "real"), path.join(scratch, "link"));
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: path.join(scratch, "link", "lib") }));
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				for (const p of [path.join(scratch, "link", "lib"), path.join(scratch, "link"), real]) {
+					expect(deniedBy(rules, p), p).toBe(true);
+				}
+				expect(deniedBy(rules, path.join(scratch, "link", "lib", "child"))).toBe(false);
+			});
+
+			// PR #67 review (W2): an unreadable worktree list blocks bash in every session, so the
+			// problem text must name the failing path, not just say rules cannot be built. Real
+			// file modes; root ignores them.
+			it.skipIf(process.getuid?.() === 0)("names the unreadable library worktree list in the rules problem", () => {
+				const agent = path.join(scratch, "agent");
+				const library = path.join(scratch, "library");
+				fs.mkdirSync(agent);
+				fs.mkdirSync(path.join(library, ".git", "worktrees", "wt1"), { recursive: true });
+				fs.writeFileSync(path.join(library, ".git", "worktrees", "wt1", "gitdir"), `${library}/.worktrees/wt1/.git\n`);
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: library }));
+				const worktrees = path.join(library, ".git", "worktrees");
+				fs.chmodSync(worktrees, 0o000);
+				try {
+					expect(auditSeatbeltRules(scratch, agent)).toBeNull();
+					expect(lib.trustStoreRulesProblem(scratch, agent)).toContain(`${library}/.git/worktrees`);
+				} finally {
+					fs.chmodSync(worktrees, 0o755);
+				}
+			});
+
+			// When no cause matches, the phrase must still point the human at the config that
+			// names the library, instead of echoing the message head.
+			it("falls back to naming the skill-import.json path when no cause matches", () => {
+				const agent = path.join(scratch, "agent");
+				fs.mkdirSync(agent);
+				// No skill-import.json: readConfig fails and no path holds a bad character.
+				expect(lib.trustStoreRulesProblem(scratch, agent)).toContain("skill-import.json");
+			});
+
+			// Round 2 (R1): a library whose .git is a file — or missing — got no record denies:
+			// bash could delete the pointer file (or create .git), then move a forged record into
+			// .git/worktrees/ and stage a checkout isWorktreeOf trusts.
+			it("denies the library's record folders when its git entry is a file", () => {
+				const agent = path.join(scratch, "agent");
+				const library = path.join(scratch, "library");
+				fs.mkdirSync(agent);
+				fs.mkdirSync(library);
+				fs.writeFileSync(path.join(library, ".git"), "gitdir: /elsewhere/repo/.git/worktrees/library\n");
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: library }));
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				expect(rules).not.toBeNull();
+				for (const p of [`${library}/.git`, `${library}/.git/worktrees`, `${library}/.git/worktrees/evil`]) {
+					expect(deniedBy(rules, p), p).toBe(true);
+				}
+			});
+
+			it("denies the library's record folders when it has no .git at all", () => {
+				const agent = path.join(scratch, "agent");
+				const library = path.join(scratch, "library");
+				fs.mkdirSync(agent);
+				fs.mkdirSync(library);
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: library }));
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				expect(rules).not.toBeNull();
+				for (const p of [`${library}/.git`, `${library}/.git/worktrees`, `${library}/.git/worktrees/evil`]) {
+					expect(deniedBy(rules, p), p).toBe(true);
+				}
+			});
+
+			// Round 2 (R3): a missing library configured through a symlinked folder can be created
+			// at the real spelling Seatbelt matches — the deny must cover that path too, records
+			// included, or a forged repo appears where the link points.
+			it("denies a missing library through a symlinked folder at its real spelling too", () => {
+				const agent = path.join(scratch, "agent");
+				fs.mkdirSync(agent);
+				fs.mkdirSync(path.join(scratch, "real"), { recursive: true });
+				fs.symlinkSync(path.join(scratch, "real"), path.join(scratch, "link"));
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: path.join(scratch, "link", "lib") }));
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				expect(rules).not.toBeNull();
+				for (const p of [path.join(scratch, "real", "lib"), `${path.join(scratch, "real", "lib")}/.git/worktrees/evil`]) {
+					expect(deniedBy(rules, p), p).toBe(true);
+				}
+				// The configured spelling keeps its deny from before.
+				expect(deniedBy(rules, path.join(scratch, "link", "lib"))).toBe(true);
 			});
 		});
 
@@ -1350,6 +1688,19 @@ describe("sandbox-bash extension (nono)", () => {
 		await expect(s.run("echo hi")).rejects.toThrow(/base profile .*missing\.json/);
 	});
 
+	it.skipIf(process.platform !== "darwin")("blocks bash with NEEDS_HUMAN when the start folder's name holds a quote, instead of only warning", async () => {
+		installFakeNono();
+		const quoted = path.join(scratch, 'quo"te');
+		fs.mkdirSync(quoted);
+		const s = setup({ cwd: quoted, flags: { "no-sandbox-runner": true } });
+		await s.start();
+		await expect(s.run("echo hi")).rejects.toThrow(/NEEDS_HUMAN/);
+		expect(s.lastStatus()).toBe("bash blocked: nono unavailable");
+		expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/NEEDS_HUMAN/), "error");
+		// The warning-only path is gone: no notice may carry the old "rules skipped" text.
+		for (const call of s.ui.notify.mock.calls) expect(String(call[0])).not.toMatch(/seatbelt rules skipped/);
+	});
+
 	it("gives no project access, but keeps bash, when pi starts in the home folder (AC17b)", async () => {
 		installFakeNono();
 		const s = setup({ cwd: os.homedir() });
@@ -1595,6 +1946,86 @@ describe("sandbox-bash extension (nono)", () => {
 			await withPlatform("darwin", async () => s.run("true"));
 			const text = (s.profile().unsafe_macos_seatbelt_rules as string[]).join("\n");
 			expect(text).toMatch(/\[wW\]\[tT\]1\/\\\.\[gG\]\[iI\]\[tT\]\$/);
+		});
+
+		it("blocks bash with the Seatbelt limit reason when a refreshed worktree rule is over-long", async () => {
+			installFakeNono();
+			const r = repo();
+			const s = setup({ cwd: r.top, git: { stdout: r.stdout, code: 0 } });
+			await withPlatform("darwin", () => s.start());
+			// Every letter costs 4 chars in a case-insensitive rule, so this letters-only worktree
+			// folder (~390 chars of path) crosses the 1023-char string limit — but only at refresh:
+			// at start the repo has no worktree records, so every rule is still short.
+			const long = path.join(scratch, "w".repeat(200), "t".repeat(120));
+			fs.mkdirSync(long, { recursive: true });
+			fs.mkdirSync(path.join(r.common, "worktrees", "wt-long"), { recursive: true });
+			fs.writeFileSync(path.join(r.common, "worktrees", "wt-long", "gitdir"), `${long}/.git\n`);
+			const outcome = await withPlatform("darwin", async () =>
+				s.run("true").then(
+					() => "ran",
+					(error: Error) => error.message,
+				),
+			);
+			// The refresh must fail closed with the direct limit reason, shaped like start()'s check:
+			// not the generic "cannot refresh git pointer protection" wrap, and naming the start folder.
+			expect(outcome).toMatch(
+				/bash blocked: nono unavailable \(a Seatbelt rule is \d+ chars; macOS accepts at most 1023\. The start folder \S+ is \d+ chars\./,
+			);
+			expect(s.lastStatus()).toBe("bash blocked: nono unavailable");
+		});
+	});
+
+	describe("audit rules refresh (library worktrees added mid-session)", () => {
+		// Round 2 (R2): a session whose cwd is not a repo got no refresh at all, so worktrees
+		// git_worktree adds to the library under it stayed unprotected until a restart. The
+		// refresh must rebuild the audit rules before every command — never dropping a rule,
+		// failing closed on a null.
+		function parentSessionWithLibrary() {
+			installFakeNono();
+			const parent = path.join(scratch, "parent");
+			const library = path.join(parent, "L");
+			fs.mkdirSync(parent);
+			fs.mkdirSync(path.join(scratch, "agent"), { recursive: true });
+			fs.mkdirSync(path.join(library, ".git", "worktrees", "wt1"), { recursive: true });
+			fs.writeFileSync(path.join(library, ".git", "worktrees", "wt1", "gitdir"), `${library}/.worktrees/wt1/.git\n`);
+			fs.mkdirSync(path.join(library, ".worktrees", "wt1"), { recursive: true });
+			fs.writeFileSync(path.join(library, ".worktrees", "wt1", ".git"), `gitdir: ${library}/.git/worktrees/wt1\n`);
+			fs.writeFileSync(path.join(scratch, "agent", "skill-import.json"), JSON.stringify({ libraryRepo: library }));
+			const s = setup({ cwd: parent });
+			return { s, library };
+		}
+
+		const addWorktree = (library: string, id: string) => {
+			fs.mkdirSync(path.join(library, ".git", "worktrees", id), { recursive: true });
+			fs.writeFileSync(path.join(library, ".git", "worktrees", id, "gitdir"), `${library}/.worktrees/${id}/.git\n`);
+			fs.mkdirSync(path.join(library, ".worktrees", id), { recursive: true });
+			fs.writeFileSync(path.join(library, ".worktrees", id, ".git"), `gitdir: ${library}/.git/worktrees/${id}\n`);
+		};
+
+		it("covers a library worktree added mid-session before the next command, never dropping a rule", async () => {
+			const { s, library } = parentSessionWithLibrary();
+			await withPlatform("darwin", () => s.start());
+			const before = (s.profile().unsafe_macos_seatbelt_rules as string[]).slice();
+			addWorktree(library, "wt2");
+			await withPlatform("darwin", () => s.run("true"));
+			const after = s.profile().unsafe_macos_seatbelt_rules as string[];
+			expect(after).toContain(exactDeny(path.join(library, ".worktrees", "wt2")));
+			expect(after).toEqual(expect.arrayContaining(before));
+		});
+
+		it.skipIf(process.getuid?.() === 0)("blocks bash when the library records become unreadable mid-session", async () => {
+			const { s, library } = parentSessionWithLibrary();
+			await withPlatform("darwin", () => s.start());
+			const worktrees = path.join(library, ".git", "worktrees");
+			fs.chmodSync(worktrees, 0o000);
+			try {
+				await expect(withPlatform("darwin", () => s.run("true"))).rejects.toThrow(
+					/NEEDS_HUMAN: the trust-store rules cannot be built \(cannot read the library worktree list [^)]+\/\.git\/worktrees\); bash stays off/,
+				);
+				expect(s.lastStatus()).toBe("bash blocked: nono unavailable");
+			} finally {
+				fs.chmodSync(worktrees, 0o755);
+			}
 		});
 	});
 
