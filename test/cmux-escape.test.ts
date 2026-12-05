@@ -152,6 +152,50 @@ describe("parseProcessTable", () => {
     });
 });
 
+describe("parseProcessTable: PIDs shared between surfaces", () => {
+    const row = (...cols: string[]) => cols.join("\t");
+    // Shaped like the captured table behind task 348: two surfaces report the same tty, so cmux
+    // lists the same login → zsh → node tree under both, and the node row a third time under a
+    // workspace tag parent.
+    const sharedTree = [
+        row("0.1", "10", "1", "surface", "surface:5", "pane:1", "stale copy"),
+        row("0.0", "0", "1", "process", "100", "surface:5", "login"),
+        row("0.0", "1", "1", "process", "101", "100", "zsh"),
+        row("11.6", "500", "1", "process", "102", "101", "node"),
+        row("0.0", "0", "0", "tag", "workspace:1000150000:tag:pi.01a23b46-3b15-7489-9d1a-7ce806f0799b", "workspace:1000150000", ""),
+        row("11.6", "500", "1", "process", "102", "workspace:1000150000:tag:pi.01a23b46-3b15-7489-9d1a-7ce806f0799b", "node"),
+        row("0.1", "10", "1", "surface", "surface:6", "pane:2", "worker"),
+        row("0.0", "0", "1", "process", "100", "surface:6", "login"),
+        row("0.0", "1", "1", "process", "101", "100", "zsh"),
+        row("11.6", "500", "1", "process", "102", "101", "node"),
+    ];
+    // String() keeps the assertion compiling before "ambiguous" joins the SurfaceKind union.
+    const kindOf = (table: string, surface: string): string => String(parseProcessTable(table).get(surface));
+    const orders: Array<[string, string]> = [
+        ["as captured", sharedTree.join("\n")],
+        ["reversed", [...sharedTree].reverse().join("\n")],
+    ];
+
+    it.each(orders)("reads both surfaces as ambiguous, rows %s", (_label, table) => {
+        expect(kindOf(table, "surface:5"), "surface:5").toBe("ambiguous");
+        expect(kindOf(table, "surface:6"), "surface:6").toBe("ambiguous");
+    });
+
+    it("keeps agent for a surface whose agent PID no other surface lists, and shell for one without", () => {
+        const table = [
+            row("0.1", "10", "1", "surface", "surface:5", "pane:1", "worker"),
+            row("0.0", "0", "1", "process", "100", "surface:5", "login"),
+            row("0.0", "1", "1", "process", "101", "100", "zsh"),
+            row("0.1", "10", "1", "process", "102", "101", "node"),
+            row("0.1", "10", "1", "surface", "surface:6", "pane:2", "shell"),
+            row("0.0", "0", "1", "process", "200", "surface:6", "login"),
+            row("0.0", "1", "1", "process", "201", "200", "zsh"),
+        ].join("\n");
+        expect(kindOf(table, "surface:5")).toBe("agent");
+        expect(kindOf(table, "surface:6")).toBe("shell");
+    });
+});
+
 describe("findEscapes: commands cmux starts", () => {
     it("flags --command text that is not a boot line", () => {
         const findings = findEscapes('cmux new-split right --command "touch /tmp/x"', NONE);
@@ -613,6 +657,14 @@ describe("findEscapes: text typed into a pane", () => {
     it("uses --panel for send-panel", () => {
         expect(kinds('cmux send-panel --panel surface:5 "ls"', { "surface:5": "shell" })).toEqual(["typed-shell"]);
         expect(kinds('cmux send-panel --panel surface:5 "ls"', { "surface:5": "agent" })).toEqual([]);
+    });
+
+    it("counts an ambiguous surface as a shell for typed text (fail closed)", () => {
+        // The probe will hand the guard an "ambiguous" kind once shared PIDs are detected; typed
+        // prose must find, a boot line must pass, exactly as for a shell.
+        const ambiguous = kindsOf({ "surface:5": "ambiguous" as unknown as SurfaceKind });
+        expect(kinds(send("ls -la"), ambiguous)).toEqual(["typed-shell"]);
+        expect(kinds(send("CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model zai/glm-5.3"), ambiguous)).toEqual([]);
     });
 });
 

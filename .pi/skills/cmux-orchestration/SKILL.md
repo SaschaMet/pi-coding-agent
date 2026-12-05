@@ -31,11 +31,11 @@ Every call is `cmux_orchestrate` with a `verb` and that verb's fields. A field t
 | `read-screen` | `surface`, `lines` (1 to 2000), `scrollback` | Returns the pane's text |
 | `split` | `direction` (`right` or `down`), `anchor` (a surface ref) | New bare-shell surface in your workspace; returns its ref |
 | `boot` | `surface`, `agent` (`pi`, `claude`, `codex`, `gemini`), `model` or `modelRole`, `alternative`, `thinking`, `private`, `lead`, `cwd` | Types the validated boot line into a split surface and presses Enter |
-| `send` | `surface`, `text` | Types prose into an agent pane (does not press Enter) |
+| `send` | `surface`, `text` | Pastes prose into an agent pane, presses Enter once and verifies the input box emptied (`submitted`, `unsent`, `unverified`) |
 | `send-key` | `surface`, `key` (`enter`, `escape`, `ctrl+c`) | Presses one key |
 | `close` | `surface`, `force` | Closes one surface you spawned |
 | `signal` | `token` | Signals a rendezvous token (`[A-Za-z0-9._-]+`) |
-| `wait` | `surface`, `token`, `timeoutSeconds` (max 600) | Blocks until the token is signalled, or reports why not (below) |
+| `wait` | `targets` (1–8 `{surface, token}` pairs) or `surface` + `token`, `timeoutSeconds` (30, 60 or 90) | Watches every target at once; returns the first signal, prompt, sandbox stop or idle, with the target named (below) |
 | `pane` | `command`, `reason`, `direction` | New pane running a command outside the sandbox; always asks the human (Logs pane, one-shots) |
 
 There is no field for a shell command, a workspace, a window, or a sandbox flag: `--no-sandbox` and every permission-bypass flag cannot be expressed. Workers live in your workspace; the tool never creates or closes a workspace, because that would close the user's own pane.
@@ -43,26 +43,26 @@ There is no field for a shell command, a workspace, a window, or a sandbox flag:
 ## The 4-Verb Loop
 
 ```text
-cmux_orchestrate {verb: "send", surface: "surface:3", text: "<prose task>"}   # types text, does NOT press Enter
-cmux_orchestrate {verb: "send-key", surface: "surface:3", key: "enter"}       # submits
+cmux_orchestrate {verb: "send", surface: "surface:3", text: "<prose task>"}   # pastes, submits and verifies (status: submitted)
 cmux_orchestrate {verb: "read-screen", surface: "surface:3", scrollback: true, lines: 200}
+cmux_orchestrate {verb: "wait", surface: "surface:3", token: "<task>-done", timeoutSeconds: 60}
 cmux_orchestrate {verb: "close", surface: "surface:3"}                        # stop / tear down one agent
 ```
 
-`send` takes one line of prose: never put a newline in it, because a newline acts as Enter. Interrupt a running agent with `send-key` `ctrl+c`. Use `close` only as **Fail-Safe Teardown** allows. `close` with `force: true` ends a pane whose agent still runs (a lead with no follow-up task).
+`send` pastes the text and submits it itself: multi-line prose is fine (a paste is one action, not one Enter per line), and the tool presses Enter exactly once, then verifies. Interrupt a running agent with `send-key` `ctrl+c`. Use `close` only as **Fail-Safe Teardown** allows. `close` with `force: true` ends a pane whose agent still runs (a lead with no follow-up task).
 
-**What the tool refuses.** `send` goes only to a pane that runs an agent (`node`, `pi`, `claude`, `codex`, `gemini`, `opencode`): a plain shell pane is refused, and the reason names the `boot` verb. A line that starts with `!` or with a `/` command other than `/clear`, `/compact` or `/skill:`, a control character, and a `\x` or octal byte escape are refused too, because an agent would run them. Every `/model` line is refused: pi ignores a `:level` suffix and opens a fuzzy picker for a near match, so no checked model switch exists — close the pane and `boot` again with `modelRole`, `alternative` and `thinking`. A failed pane check refuses the send (fail closed). `boot` refuses a surface that already runs an agent, a model value with shell syntax, a literal model outside the role file, a thinking level the role file does not allow, a `pi` `modelRole` boot whose resolution prints no thinking level, and a literal `pi` boot without `thinking`. A worker session (marker `CMUX_PI_HOOKS_DISABLED=1`) may only `signal` and `ping`; a human dialog is never offered to a worker.
+**What the tool refuses.** `send` goes only to a pane that runs an agent (`node`, `pi`, `claude`, `codex`, `gemini`, `opencode`): a plain shell pane is refused, and the reason names the `boot` verb. A pane whose process rows another pane also lists (they share one terminal device) reads as `ambiguous`: it is accepted only when this session booted it and its screen shows an agent input box; otherwise split again and boot the agent on the fresh pane (the refusal says so). A line that starts with `!` or with a `/` command other than `/clear`, `/compact` or `/skill:`, a control character, and a `\x` or octal byte escape are refused too, because an agent would run them. Every `/model` line is refused: pi ignores a `:level` suffix and opens a fuzzy picker for a near match, so no checked model switch exists — close the pane and `boot` again with `modelRole`, `alternative` and `thinking`. A failed pane check refuses the send (fail closed). `boot` refuses a surface that already runs an agent, an `ambiguous` surface (split again and boot the fresh pane), a model value with shell syntax, a literal model outside the role file, a thinking level the role file does not allow, a `pi` `modelRole` boot whose resolution prints no thinking level, and a literal `pi` boot without `thinking`. A worker session (marker `CMUX_PI_HOOKS_DISABLED=1`) may only `signal` and `ping`; a human dialog is never offered to a worker.
 
 ### Boot verification (run once per worker)
 
 First answer any project MCP prompts. Pi's built-in MCP reads the project `.pi/mcp.json` only in trusted projects, so the prompt `Allow project MCP server "<name>"?` may not appear at all; the loop below is harmless then. The default `Don't allow` is the safe answer: workers and leads use the main session's tools only, and the task must name any MCP server it needs. Report every answered prompt to the user in one line.
 
-Loop, up to 10 rounds, 2 seconds apart (use a `sleep 2` bash call between rounds):
+Loop, up to 10 rounds, paced by the tool itself (no bash `sleep`):
 
 1. `read-screen` the worker's surface with `lines: 25`.
-2. The screen shows `Allow project MCP server "<name>"?`: `send-key` `enter` (the default option is "Don't allow"), note the name, wait 4 seconds, go back to step 1.
+2. The screen shows `Allow project MCP server "<name>"?`: `send-key` `enter` (the default option is "Don't allow"), note the name, pace with one `wait` (30 s on a dummy token nobody signals; it returns `timeout` or `idle` when nothing happened), go back to step 1.
 3. The screen shows a model line of the form `provider/model:level` and no prompt: pi is up; stop.
-4. Otherwise wait and read again.
+4. Otherwise pace with `wait` (30 s, dummy token) and read again.
 
 After a worker reports ready, read its model line once (`read-screen`, `lines: 60`, `scrollback: true`) and report it to the user. Silent model fallback (a requested id that the backend swaps for another model at another level) is otherwise visible only in the pane footer. Compare against the requested model. On mismatch: report it, do not silently accept. Apply the fallback rule under **Boot the Team**.
 
@@ -70,7 +70,7 @@ After a worker reports ready, read its model line once (`read-screen`, `lines: 6
 
 **Worker boot: `boot` with `agent: "pi"`.** It works in any repo. The tool types `CMUX_PI_HOOKS_DISABLED=1 pi --no-session --model $WORKER_MODEL` and presses Enter (`$WORKER_MODEL` stands for the model id the tool validated or resolved; you never type it). `CMUX_PI_HOOKS_DISABLED=1` turns off cmux's own pi hook for the worker: otherwise a worker whose last message ends in `?` shows "Needs input" in the shared workspace while the orchestrator still runs. The worker's `cmux-status` pill still shows working / needs input / agents (N) / done / failed / idle. `--no-session` keeps the worker's session unsaved, so it cannot resume the orchestrator's session. `npm run agent` and `--new-session` exist only in the pi-coding-agent repo: elsewhere npm fails with `ENOENT` and `pi` rejects `--new-session`.
 
-**Model default: each worker boots on its role model from **Model roles** in `SYSTEM.md`, unless the user or the repo's `AGENTS.md` names another model.** Pass `modelRole` and the tool resolves it with `model-role` itself, including the role's thinking level; `alternative: n` boots alternative n, `thinking` picks an allowed level:
+**Model default: each worker boots on its role model from **Model roles** in `SYSTEM.md`, unless the user or the repo's `AGENTS.md` names another model.** Pass `modelRole` and the tool resolves it with `model-role` itself, including the role's thinking level; `alternative: n` boots alternative n, `thinking` picks an allowed level. With `modelRole` on a `pi` pane, the worker's tab names the role: the boot line carries `CMUX_PI_ROLE=<role>` and the tab title reads `role · <topic>`:
 
 ```text
 cmux_orchestrate {verb: "boot", surface: "surface:41", agent: "pi", modelRole: "implementation"}
@@ -120,16 +120,14 @@ Interactive exception: a named multi-step case (e.g. `gh auth login`) runs `CMUX
 
 **Time signal:** workers pace their work to an elapsed-time budget. At fleet boot, note the start time (`date +%s` in bash) and a budget of about 1.5× your estimate in seconds. Leave the budget out when you cannot estimate. End every task, Green-dispatch, and steer message with `[time: <elapsed>s elapsed of <budget>s budget]` (or `[time: <elapsed>s elapsed]` with no budget), computed fresh from `date +%s`. Keep it on the same line as the text. The brackets keep workers from reading the tag as part of a trailing token such as the signal token.
 
-**Broadcast (fan-out):** one `send` and one `send-key` `enter` per worker. Each call carries its own literal surface ref, so no variable has to survive between calls:
+**Broadcast (fan-out):** one `send` per worker — it pastes, submits and verifies, so no `send-key` follows. Each call carries its own literal surface ref, so no variable has to survive between calls:
 
 ```text
 cmux_orchestrate {verb: "send", surface: "surface:41", text: "You are a cmux worker. <task> [time: 0s elapsed of 1200s budget]"}
-cmux_orchestrate {verb: "send-key", surface: "surface:41", key: "enter"}
 cmux_orchestrate {verb: "send", surface: "surface:42", text: "You are a cmux worker. <task> [time: 0s elapsed of 1200s budget]"}
-cmux_orchestrate {verb: "send-key", surface: "surface:42", key: "enter"}
 ```
 
-**Confirm every dispatch (mandatory).** A task typed into a pane whose terminal is still starting, or whose pi is still loading, can lose its Enter: the text sits in the input box and the worker never starts (verified: a grill worker idled 25 minutes while the orchestrator waited on its token). Boot first and wait until the pane footer shows the model line; then send the task; then, within 15 seconds, `read-screen` with `lines: 15` and confirm the worker is busy (`Working…` or `Thinking…`). If it is not, `send-key` `enter` once and check again; still idle → report to the user. Never start `wait` before this check passes.
+**Confirm every dispatch (mandatory).** A task typed into a pane whose terminal is still starting, or whose pi is still loading, can lose its Enter: the text sits in the input box and the worker never starts (verified: a grill worker idled 25 minutes while the orchestrator waited on its token). Boot first and wait until the pane footer shows the model line, then send the task: `send` verifies the submission itself and returns `status: submitted` (input box emptied), `unsent` (the text still sits in the box after one extra Enter) or `unverified` (no readable input box). On `unsent` or `unverified`, read the screen once (`read-screen` with `lines: 15`) and press `send-key` `enter` at most once, then confirm the worker is busy (`Working…` or `Thinking…`); still idle → report to the user. Never start `wait` before this check passes.
 
 **Completion: pick one.** Default: rendezvous.
 
@@ -151,10 +149,10 @@ cmux_orchestrate {verb: "send-key", surface: "surface:42", key: "enter"}
 
 - orchestrator `wait` with the token and the worker's surface ⇄ worker `signal` with that token.
 - **Report contract:** For long-output tasks (reports, reviews), put three requirements in the task prompt: the worker (1) writes its full report to `$TMPDIR/pi-reports/<task>.md`, (2) prints a one-line sentinel as its last chat line, (3) calls `cmux_orchestrate` with `verb: "signal"` and the token when done. The orchestrator waits on the token, then reads the report file. When the task serves a spec or plan, the task prompt names that document, and the orchestrator copies the report to `docs/specs/<name>/reports/<task>.md` or `docs/plans/<name>/reports/<task>.md` (see **Artifact folder** in [../create-spec/SKILL.md](../create-spec/SKILL.md)). Workers never write into a document folder. Never parse a long report from screen scrollback: the TUI wraps lines at pane width and truncates scrollback (verified: a 400-line read-screen captured a wrapped, incomplete report). Bounded `read-screen` marker polling stays the fallback only when the worker cannot signal.
-- **Never wait blind — watch for approval prompts.** A worker blocked on an approval prompt can never signal, so a bare wait hangs until its timeout (verified: a pi review sat on "Allow write outside current directory?" for its report file while the orchestrator waited). `wait` is the tool's own loop: it waits in 15-second slices (never longer than 30 seconds blind) and reads the worker's screen between slices, so it returns on a prompt. Never wait with your own `sleep` loop.
+- **Never wait blind — watch for approval prompts.** A worker blocked on an approval prompt can never signal, so a bare wait hangs until its timeout (verified: a pi review sat on "Allow write outside current directory?" for its report file while the orchestrator waited). `wait` is the tool's own loop: 5-second slices, every target's `wait-for` in the slice together, each target's screen read after each slice, so it returns on a prompt. Never wait with your own `sleep` loop, and never sleep in bash while your workers run: the sleep rule refuses a bash sleep over 30 seconds, so `wait` (`timeoutSeconds` 30, 60 or 90, repeated) is the only way to pause — or close the workers first.
 
 ```text
-cmux_orchestrate {verb: "wait", surface: "surface:41", token: "<task>-done", timeoutSeconds: 600}
+cmux_orchestrate {verb: "wait", surface: "surface:41", token: "<task>-done", timeoutSeconds: 60}
 ```
 
 `wait` returns `status: <name>`, plus the screen tail unless it was signalled:
@@ -165,7 +163,7 @@ cmux_orchestrate {verb: "wait", surface: "surface:41", token: "<task>-done", tim
 | `timeout` | the budget ran out with no signal | call `wait` again |
 | `prompt` | the worker waits on an approval prompt | show the prompt to the user at once and let them decide; do not answer a permission prompt for them unless they have said to. Standing exception: a grill worker's start prompt (see below) |
 | `sandbox-stop` | the worker printed a stop line | follow **Unsandboxed one-shot** (`NEEDS_UNSANDBOXED:`) or relay the line to the user (`NEEDS_HUMAN:`, `NEEDS_DOMAIN:`, `bash blocked`) |
-| `idle` | four slices in a row showed no work | read the screen: an unsent task in the input box → `send-key` `enter` and wait again; a finished worker that forgot to signal → read its report file |
+| `idle` | three consecutive non-working screen reads, at least 10 s of watching | read the screen: an unsent task in the input box → `send-key` `enter` and wait again; a finished worker that forgot to signal → read its report file |
 
 A call with a bad token, a bad surface ref, or outside cmux is refused before anything runs. Keep the task file and the report file on different paths (`<task>.task.md` vs `<task>.md`) — verified: a shared path made workers overwrite their own task file with the report.
 

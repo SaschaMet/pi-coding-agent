@@ -14,7 +14,9 @@ import {
     type EscapeFinding,
     type SurfaceKind,
 } from "./lib/cmux-escape.ts";
+import { probeWithRetry } from "./lib/cmux-orchestrate.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { sleepRefusal } from "./lib/sleep-guard.ts";
 import {
     callKey,
     checkRepeat,
@@ -35,17 +37,24 @@ const STOP_REASON = "[LOOP] Repeated a blocked call. The run is aborted so the u
 
 const PROBE_ARGS = ["top", "--all", "--processes", "--format", "tsv"];
 const DIALOG_TIMEOUT_MS = 120_000;
+/** The open-worker registry cmux-orchestrate.ts owns: surfaces this session booted and has not closed. Only the count is read here. */
+const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
 
-/** Which surfaces run an agent. Any failure gives an empty map, so every pane counts as a plain shell; `failed` marks that the map came from a failed probe, not a real reading. */
+/** How many worker panes this session booted and has not closed; a missing or non-Map registry counts as none. */
+function openWorkerCount(): number {
+    // SAFETY: globalThis carries no symbol index signature in TypeScript, and only cmux-orchestrate.ts writes this key; anything but a Map reads as zero, never as a wrong count.
+    const registry = (globalThis as unknown as Record<symbol, unknown>)[OPEN_WORKERS];
+    return registry instanceof Map ? registry.size : 0;
+}
+
+/** One pause between pane probe attempts: `cmux top` flakes once in a while (task 349d). */
+const probePause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Which surfaces run an agent. A probe failure after three attempts gives an empty map, so every pane counts as a plain shell; `failed` marks that the map came from a failed probe, not a real reading. */
 async function probeSurfaceKinds(pi: ExtensionAPI): Promise<{ kinds: Map<string, SurfaceKind>; failed: boolean }> {
-    try {
-        const result = await pi.exec("cmux", PROBE_ARGS, { timeout: 3000 });
-        if (result.code !== 0) return { kinds: new Map(), failed: true };
-        const kinds = parseProcessTable(result.stdout);
-        return { kinds, failed: kinds.size === 0 };
-    } catch {
-        return { kinds: new Map(), failed: true };
-    }
+    const probe = await probeWithRetry(() => pi.exec("cmux", PROBE_ARGS, { timeout: 3000 }), probePause);
+    if (probe.failed) return { kinds: new Map(), failed: true };
+    return { kinds: parseProcessTable(probe.stdout), failed: false };
 }
 
 function escapeReason(pi: ExtensionAPI, findings: EscapeFinding[], ending: string, probeFailed = false): string {
@@ -115,6 +124,9 @@ export default function toolGuards(pi: ExtensionAPI): void {
         const input = event.input as { command?: unknown; cmd?: unknown };
         const command = input.command ?? input.cmd;
         if (event.toolName === "bash" || event.toolName === OUTSIDE_TOOL) {
+            // The sleep rule comes first: a lead that sleeps in bash misses worker dialogs, which close after about 120 s (task 349c).
+            const sleep = typeof command === "string" ? sleepRefusal(command, openWorkerCount()) : undefined;
+            if (sleep) return { block: true, reason: sleep };
             if (isReadonlySession(pi.getActiveTools())) {
                 // A command that is not a string cannot be checked, so it fails closed.
                 const denied =

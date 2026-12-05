@@ -6,6 +6,7 @@
  */
 import fs from "node:fs";
 import { Type } from "typebox";
+import { parseProcessTable } from "./cmux-escape.ts";
 
 /** Refs the tool accepts: literal surface:N, never an index, UUID or variable. */
 export const SURFACE_REF = /^surface:\d+$/;
@@ -70,9 +71,15 @@ export const VERB_PARAMETERS = Type.Union(
         Type.Object(
             {
                 verb: Type.Literal("wait"),
-                surface: Type.String(),
-                token: Type.String({ minLength: 1 }),
-                timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 600 })),
+                surface: Type.Optional(Type.String()),
+                token: Type.Optional(Type.String({ minLength: 1 })),
+                targets: Type.Optional(
+                    Type.Array(
+                        Type.Object({ surface: Type.String(), token: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+                        { minItems: 1, maxItems: 8 },
+                    ),
+                ),
+                timeoutSeconds: Type.Optional(Type.Union([Type.Literal(30), Type.Literal(60), Type.Literal(90)])),
             },
             { additionalProperties: false },
         ),
@@ -100,7 +107,7 @@ export const VERB_NAMES = ["ping", "tree", "read-screen", "split", "boot", "send
 export const TOOL_PARAMETERS = Type.Object(
     {
         verb: Type.Union(VERB_NAMES.map((name) => Type.Literal(name)), { description: "The action; each verb takes only its own fields" }),
-        surface: Type.Optional(Type.String({ description: "Literal surface:N (read-screen, boot, send, send-key, close, wait)" })),
+        surface: Type.Optional(Type.String({ description: "Literal surface:N (read-screen, boot, send, send-key, close; wait in the single-target form)" })),
         lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "read-screen" })),
         scrollback: Type.Optional(Type.Boolean({ description: "read-screen" })),
         direction: Type.Optional(Type.Union([Type.Literal("right"), Type.Literal("down")], { description: "split (required), pane" })),
@@ -126,11 +133,19 @@ export const TOOL_PARAMETERS = Type.Object(
         private: Type.Optional(Type.Boolean({ description: "boot" })),
         lead: Type.Optional(Type.Boolean({ description: "boot: a handsoff lead that may spawn its own workers (pi only)" })),
         cwd: Type.Optional(Type.String({ description: "boot" })),
-        text: Type.Optional(Type.String({ minLength: 1, description: "send (required)" })),
+        text: Type.Optional(Type.String({ minLength: 1, description: "send (required): pasted into the pane's input box and submitted with one Enter" })),
         key: Type.Optional(Type.Union([Type.Literal("enter"), Type.Literal("escape"), Type.Literal("ctrl+c")], { description: "send-key (required)" })),
         force: Type.Optional(Type.Boolean({ description: "close" })),
-        token: Type.Optional(Type.String({ minLength: 1, description: "signal, wait (required)" })),
-        timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 600, description: "wait" })),
+        token: Type.Optional(Type.String({ minLength: 1, description: "signal, wait (required; a wait target carries its own)" })),
+        targets: Type.Optional(
+            Type.Array(
+                Type.Object({ surface: Type.String(), token: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+                { minItems: 1, maxItems: 8, description: "wait: 1-8 {surface, token} pairs instead of the single surface and token; the first answer wins" },
+            ),
+        ),
+        timeoutSeconds: Type.Optional(
+            Type.Union([Type.Literal(30), Type.Literal(60), Type.Literal(90)], { description: "wait: 30, 60 or 90 s (default 60)" }),
+        ),
         command: Type.Optional(Type.String({ minLength: 1, description: "pane (required); always asks the human" })),
         reason: Type.Optional(Type.String({ minLength: 3, description: "pane (required)" })),
     },
@@ -281,6 +296,8 @@ export interface BootInput {
     thinking?: string;
     private?: boolean;
     lead?: boolean;
+    /** The tab-title role; display only, never read for a permission. */
+    role?: string;
     cwd?: string;
 }
 
@@ -288,10 +305,12 @@ export interface BootInput {
 export function buildBootLine(input: BootInput): string {
     // Single quotes expand nothing; PLAIN_PATH holds no quote, so the path cannot close them. `cd -P` resolves links physically.
     if (input.cwd !== undefined && !(input.cwd.startsWith("/") && PLAIN_PATH.test(input.cwd))) throw new Error("boot cwd is not a plain path");
+    // No caller text reaches the line unvalidated: the role name is checked the same way as the model id.
+    if (input.role !== undefined && !new RegExp(ROLE_NAME_SOURCE).test(input.role)) throw new Error("boot role is not a plain role name");
     const cd = input.cwd ? `cd -P -- '${input.cwd}' && ` : "";
     switch (input.agent) {
         case "pi":
-            return `${cd}CMUX_PI_HOOKS_DISABLED=1${input.lead ? " CMUX_PI_LEAD=1" : ""} pi --no-session --model ${input.model}${input.thinking ? ` --thinking ${input.thinking}` : ""}${input.private ? " --private" : ""}`;
+            return `${cd}CMUX_PI_HOOKS_DISABLED=1${input.lead ? " CMUX_PI_LEAD=1" : ""}${input.role ? ` CMUX_PI_ROLE=${input.role}` : ""} pi --no-session --model ${input.model}${input.thinking ? ` --thinking ${input.thinking}` : ""}${input.private ? " --private" : ""}`;
         case "claude":
             return `${cd}claude --permission-mode auto --model ${input.model}`;
         case "codex":
@@ -362,6 +381,72 @@ export function screenTail(screen: string): string {
     return screen.split("\n").slice(-15).join("\n").trim();
 }
 
+// A select marker: a highlighted option row, or the navigation hint a select prints.
+const SELECT_ROW = /^\s*[→❯]/;
+const NAVIGATE_HINT = /↑↓ navigate/;
+
+/**
+ * Whether a screen shows a human-only dialog that send must refuse. Two signals, one per
+ * family: pi's selector replaces the editor's bottom box, so a navigation hint between
+ * the last two `─` rules is a dialog whatever its title says (the escape dialog's title
+ * matches no prompt pattern). For the rest, a worker can print the dialog wording as
+ * plain output (a grep hit), so a prompt-pattern line alone is not a dialog — a select
+ * marker must be on screen too. wait keeps classifyScreen, which may fire on quoted text.
+ */
+export function screenShowsDialog(screen: string): boolean {
+    const lines = screen.split("\n");
+    // The last two `─` rules frame pi's bottom box, the same frame inputBoxState reads.
+    const rules = lines.flatMap((line, index) => (line.startsWith("─") ? [index] : []));
+    if (rules.length >= 2 && lines.slice(rules.at(-2)! + 1, rules.at(-1)!).some((line) => NAVIGATE_HINT.test(line))) {
+        return true;
+    }
+    if (!lines.some((line) => PROMPT_PATTERN.test(line))) return false;
+    return lines.some((line) => SELECT_ROW.test(line) || NAVIGATE_HINT.test(line));
+}
+
+/** The input-box states the send verify loop decides on: the box emptied, the box kept the sent text, or no box we can read. */
+export type InputBoxState = "empty" | "holds-text" | "unknown";
+
+/**
+ * What an agent pane's input box holds. The box is the only place the pane's own TUI takes
+ * typed text, so the verify loop trusts it and nothing else: pi draws the box between the
+ * last two lines starting with `─` (the upper one ends with the model id), claude between a
+ * `╭` and a `╰` row. The prompt marker (`>` row) and the box borders are chrome, not content.
+ */
+export function inputBoxState(screen: string, text: string): InputBoxState {
+    const lines = screen.split("\n");
+    const rules = lines.flatMap((line, index) => (line.startsWith("─") ? [index] : []));
+    if (rules.length >= 2) return boxState(lines.slice(rules.at(-2)! + 1, rules.at(-1)!), text);
+    // claude: the input box is the last box on screen — a welcome banner above it is a
+    // box too, so the last `╭` row with a later `╰` is the one that takes typed text.
+    let boxTop = -1;
+    let boxBottom = -1;
+    for (let index = lines.length - 1; index >= 0 && boxTop === -1; index--) {
+        if (!(lines[index] ?? "").startsWith("╭")) continue;
+        const close = lines.findIndex((line, lineIndex) => lineIndex > index && line.startsWith("╰"));
+        if (close !== -1) {
+            boxTop = index;
+            boxBottom = close;
+        }
+    }
+    if (boxTop !== -1) return boxState(lines.slice(boxTop + 1, boxBottom), text);
+    return "unknown";
+}
+
+/** A paste marker: pi's editor replaces a paste of more than 10 lines or 1000 characters with it. */
+const PASTE_MARKER = /^\[paste #\d+( \+\d+ lines| \d+ chars)?\]$/;
+
+/** One box's state after its chrome is stripped: whitespace is empty; the sent text (whitespace collapsed, because the editor wraps long rows) or a paste marker is held; other text is unreadable. */
+function boxState(rows: string[], text: string): InputBoxState {
+    const content = rows.map((row) => row.replace(/^\s*│?\s*>\s?/, "").replace(/│?\s*$/, "").trim()).join("\n").trim();
+    if (content === "") return "empty";
+    // A large paste never shows as the text itself: the box holds the marker in its place.
+    if (PASTE_MARKER.test(content)) return "holds-text";
+    // The editor wraps long rows, so the box holds a line break where the text has a space.
+    const collapse = (value: string): string => value.replace(/\s+/g, "");
+    return collapse(content).includes(collapse(text)) ? "holds-text" : "unknown";
+}
+
 /** The argv one single-exec verb runs, or the refusal reason. Pure: env carries the caller workspace. */
 export function argvFor(verb: string, params: VerbParams, env: NodeJS.ProcessEnv): { argv: string[] } | { refused: string } {
     if (verb === "ping") return { argv: ["ping"] };
@@ -425,7 +510,12 @@ export function argvFor(verb: string, params: VerbParams, env: NodeJS.ProcessEnv
         if (!workspace) {
             return { refused: "CMUX_WORKSPACE_ID is not set; restart the session inside a cmux pane and call again" };
         }
-        return { argv: ["send", "--workspace", workspace, "--surface", params.surface as string, "--", params.text as string] };
+        // --paste goes through the same path as Cmd+V: escape sequences stay text, so a
+        // multi-line task is one paste instead of a per-line Enter.
+        const argv = ["send"];
+        if (params.paste === true) argv.push("--paste");
+        argv.push("--workspace", workspace, "--surface", params.surface as string, "--", params.text as string);
+        return { argv };
     }
     if (verb === "signal") {
         const token = tokenProblem(params.token);
@@ -463,4 +553,43 @@ export function argvFor(verb: string, params: VerbParams, env: NodeJS.ProcessEnv
         return { refused: "wait is a composite verb; the extension layer runs the polling loop" };
     }
     return { refused: `unknown verb "${verb}"; the verb set is closed: ${VERB_NAMES.join(", ")}` };
+}
+
+/** One pane probe attempt: the result of one `cmux top` exec. */
+export interface ProbeAttempt {
+    stdout: string;
+    stderr?: string;
+    code: number;
+    killed?: boolean;
+}
+
+/** The probe's answer: the table on success, or why the last of up to three attempts failed. */
+export type ProbeResult = { failed: false; stdout: string } | { failed: true; problem: string };
+
+/** One pause before the second attempt, a longer one before the third. */
+const PROBE_BACKOFF_MS = [250, 500] as const;
+
+/**
+ * Runs the pane probe up to three times (0, 250, 500 ms back-off); the last failure is the
+ * answer. An attempt failed when it threw, exited non-zero, was killed, or printed a table
+ * with no surfaces: `cmux top` flakes once in a while, and a flaky or empty read must not
+ * make every pane count as a plain shell.
+ */
+export async function probeWithRetry(run: () => Promise<ProbeAttempt>, pause: (ms: number) => Promise<void>): Promise<ProbeResult> {
+    let problem = "cmux top failed";
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        const outcome: ProbeResult = await run().then(
+            (exec): ProbeResult => {
+                if (exec.code !== 0) return { failed: true, problem: `cmux top exited ${exec.code}${exec.stderr ? `: ${exec.stderr.trim()}` : ""}` };
+                if (exec.killed) return { failed: true, problem: "cmux top was killed before it answered" };
+                if (parseProcessTable(exec.stdout).size === 0) return { failed: true, problem: "cmux top printed a table with no surfaces" };
+                return { failed: false, stdout: exec.stdout };
+            },
+            (error: unknown): ProbeResult => ({ failed: true, problem: `cmux top threw: ${error instanceof Error ? error.message : String(error)}` }),
+        );
+        if (!outcome.failed) return outcome;
+        problem = `${outcome.problem} after ${attempt} attempts`;
+        if (attempt < 3) await pause(PROBE_BACKOFF_MS[attempt - 1]);
+    }
+    return { failed: true, problem };
 }

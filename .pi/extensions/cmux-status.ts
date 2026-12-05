@@ -126,6 +126,20 @@ const withTicket = (ticket: string | undefined, topic: string): string => {
     return [ticket, ...words].join(" ");
 };
 
+/** A well-formed role name, else undefined: a hand-set variable must not shape the title. */
+const validRole = (value: string | undefined): string | undefined =>
+    value !== undefined && /^[a-z][a-z0-9-]{0,31}$/.test(value) ? value : undefined;
+
+/** "review" + "ABC-123 Fix login" → "review · ABC-123 Fix login"; the role stays whole, the title loses whole words. */
+const withRole = (role: string | undefined, title: string): string => {
+    if (!role) return title;
+    const words = title.split(" ").filter(Boolean);
+    while (words.length > 0 && Array.from([role, words.join(" ")].join(TAB_SEPARATOR)).length > MAX_TITLE_CHARS) {
+        words.pop();
+    }
+    return words.length === 0 ? role : [role, words.join(" ")].join(TAB_SEPARATOR);
+};
+
 type CmuxTree = {
     windows?: Array<{
         workspaces?: Array<{
@@ -287,6 +301,11 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
     // The subject without a ticket ID; the tab is renamed only once it exists.
     let topic: string | undefined;
     let lastTitle = "";
+    // Display only: the boot verb of cmux_orchestrate exports the worker's
+    // model role here so the tab can name it. Anyone starting pi by hand can
+    // set the variable too, so it grants nothing: no permission, tool set,
+    // model or sandbox decision may ever read it.
+    let role: string | undefined;
 
     // force: another pi session in this workspace may have cleared the shared
     // pill on its shutdown, so an unchanged text still has to be re-sent.
@@ -344,10 +363,14 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
         refreshTabs();
     };
 
-    // No subject yet (first turn, or after /reload): keep the tab as it is.
+    // The tab text: the ticketed subject, prefixed with the role when one is
+    // set. With a role but no subject yet, the role alone names the tab; with
+    // neither, the tab stays as it is (first turn, or after /reload).
+    const fullTitle = (): string =>
+        withRole(role, topic === undefined ? "" : withTicket(promptTicket ?? branchTicket, topic));
+
     const render = (): void => {
-        if (!topic) return;
-        const title = withTicket(promptTicket ?? branchTicket, topic);
+        const title = fullTitle();
         if (!title || title === lastTitle) return;
         lastTitle = title;
         applyTitle(title);
@@ -378,6 +401,9 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
     pi.on("session_start", (event, ctx) => {
         if (!active(ctx)) return;
         uiActive = true;
+        // Read per bind, not at import: a reload or fresh bind picks up the
+        // current role instead of freezing the import-time value.
+        role = validRole(process.env.CMUX_PI_ROLE);
         // A fresh bind starts the pill over: agents and failures tracked by
         // the previous bind must not leak into this one.
         runningSubagents.clear();
@@ -421,8 +447,7 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
                 titlePinned = true;
                 topic = subject;
                 render();
-                const title = withTicket(promptTicket ?? branchTicket, subject);
-                return { content: [{ type: "text", text: `Title requested: ${title}` }], details: undefined };
+                return { content: [{ type: "text", text: `Title requested: ${fullTitle()}` }], details: undefined };
             },
         });
     });
