@@ -386,7 +386,8 @@ export default function runOutsideSandboxExtension(pi: ExtensionAPI): void {
 				+ `folder: ${resolvedCwd}\n`
 				+ `reason: ${params.reason}\n\n`
 				+ "It runs unsandboxed from the pi host process; the call is audited and every guard still sees it.";
-			const choice = await ctx.ui.select(message, ["Allow once", "No"], { timeout: 120_000 });
+			// "No" first: a stray Enter, from a human or another agent's key press, declines.
+			const choice = await ctx.ui.select(message, ["No", "Allow once"], { timeout: 120_000 });
 			if (choice === "Allow once") return { kind: "dialog" };
 			if (choice === undefined) {
 				return {

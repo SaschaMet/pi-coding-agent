@@ -193,6 +193,24 @@ export function surfaceProblem(value: unknown, field = "surface"): string | unde
     return undefined;
 }
 
+/**
+ * Why a public boot, send, send-key or close is refused for a surface the session does not
+ * own (did not split, open or boot itself): a lead shares the orchestrator's workspace, so
+ * a boot line, typed prose, a key press or a close on a pane it did not create could feed a
+ * prompt there, answer or kill that pane's approval dialog, or read as a human turn. The
+ * surfaces this session owns are the line; undefined for one of them.
+ */
+export function bootedProblem(
+    verb: "boot" | "send" | "send-key" | "close",
+    surface: string,
+    booted: { has(ref: string): boolean },
+): string | undefined {
+    if (booted.has(surface)) return undefined;
+    // boot reads "created": a marked session types boot lines only onto panes it split itself.
+    const line = verb === "boot" ? "a surface this session created" : "a surface this session booted";
+    return `${verb} goes only to ${line}; ${surface} is not one`;
+}
+
 export type VerbParams = Record<string, unknown>;
 
 /** Model ids the boot line accepts: the model-role charset, no shell metacharacters or spaces. */

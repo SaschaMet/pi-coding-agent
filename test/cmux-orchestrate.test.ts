@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import cmuxOrchestrateExtension from "../.pi/extensions/cmux-orchestrate.ts";
+import { createdSurfaces } from "../.pi/extensions/cmux-orchestrate.ts";
 import { argvFor, bootInputProblem, buildBootLine, classifyScreen, insideCmux, paneTextProblem, screenShowsDialog, SURFACE_REF, textRisk, tokenProblem } from "../.pi/extensions/lib/cmux-orchestrate.ts";
 import * as cmuxOrchestrateLib from "../.pi/extensions/lib/cmux-orchestrate.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
@@ -469,18 +470,27 @@ describe("cmux_orchestrate fleet verbs", () => {
         expect(result.details.status).toBe("submitted");
     });
 
-    it("send-key presses exactly the allowed keys on the target surface", async () => {
+    it("send-key presses exactly the allowed keys on a surface this session booted", async () => {
+        writeRoles();
         for (const key of ["enter", "escape", "ctrl+c"]) {
-            const s = setup();
-            await s.run({ verb: "send-key", surface: "surface:7", key });
-            expect(s.calls[0]?.args, key).toEqual(["send-key", "--workspace", WORKSPACE, "--surface", "surface:7", "--", key]);
+            const s = setup({ exec: fleetExec() });
+            await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" });
+            await s.run({ verb: "send-key", surface: "surface:6", key });
+            const keys = s.calls.filter((c) => c.args[0] === "send-key");
+            // boot pressed one Enter to submit its own line; the verb adds exactly one more
+            expect(keys, key).toHaveLength(2);
+            expect(keys[1]?.args, key).toEqual(["send-key", "--workspace", WORKSPACE, "--surface", "surface:6", "--", key]);
         }
     });
 
-    it("close targets the surface and forwards force", async () => {
-        const s = setup();
-        await s.run({ verb: "close", surface: "surface:7", force: true });
-        expect(s.calls[0]?.args).toEqual(["close-surface", "--workspace", WORKSPACE, "--surface", "surface:7", "--force"]);
+    it("close targets a booted surface and forwards force", async () => {
+        writeRoles();
+        const s = setup({ exec: fleetExec() });
+        await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" });
+        await s.run({ verb: "close", surface: "surface:6", force: true });
+        expect(s.calls.filter((c) => c.args[0] === "close-surface")).toEqual([
+            { command: "cmux", args: ["close-surface", "--workspace", WORKSPACE, "--surface", "surface:6", "--force"] },
+        ]);
     });
 });
 
@@ -921,7 +931,11 @@ describe("cmux_orchestrate second review fixes", () => {
     it("a marked session (lead) may boot pi only", async () => {
         writeRoles();
         const table = [["0", "0", "1", "process", "20", "surface:6", "zsh"]].map((row) => row.join("\t")).join("\n");
-        const s = setup({ env: { CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" }, exec: (c) => (c.args[0] === "top" ? { stdout: table } : undefined) });
+        const s = setup({
+            env: { CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" },
+            exec: (c) => (c.args[0] === "new-split" ? { stdout: '{"surface_ref":"surface:6"}' } : c.args[0] === "top" ? { stdout: table } : undefined),
+        });
+        await s.run({ verb: "split", direction: "right" });
         await expect(s.run({ verb: "boot", surface: "surface:6", agent: "claude", model: "claude-opus-5-5" })).rejects.toThrow(/pi workers only/);
         expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([]);
         await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" });
@@ -1159,10 +1173,12 @@ describe("textRisk (prose rules for the send verb)", () => {
 // test's boot must not feed the next test's ambiguous rule, and fake timers must not
 // leak past the test that enabled them.
 const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
+const CREATED_SURFACES = Symbol.for("pi.extensions.cmux-orchestrate.created-surfaces");
 const registryOf = globalThis as unknown as Record<symbol, unknown>;
 
 afterEach(() => {
     delete registryOf[OPEN_WORKERS];
+    delete registryOf[CREATED_SURFACES];
     vi.useRealTimers();
 });
 
@@ -1280,6 +1296,206 @@ describe("cmux_orchestrate open-worker registry", () => {
         const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:6", text: "hi" }));
         expect(outcome.message).toMatch(/refused/i);
         expect(openWorkers()?.has("surface:6")).toBe(false);
+    });
+});
+
+describe("cmux_orchestrate send-key and close go only to a booted surface", () => {
+    // A lead shares the orchestrator's workspace and may use every verb, so the booted
+    // registry is the line between them: an Enter on a pane this session did not boot
+    // could answer that pane's approval dialog, and close tears down a pane the session
+    // never owned. Every refusal must fire before any key reaches a pane.
+
+    const bootOn = (s: ReturnType<typeof setup>, surface: string) =>
+        s.run({ verb: "boot", surface, agent: "pi", model: "zai/glm-5.3", thinking: "medium" });
+
+    it("a lead is refused send-key on a surface it did not boot, and no key is pressed", async () => {
+        const s = setup({ env: { CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" } });
+        await expect(s.run({ verb: "send-key", surface: "surface:9", key: "enter" })).rejects.toThrow(/a surface this session booted/);
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("a lead is refused close on a surface it did not boot, and no surface is closed", async () => {
+        const s = setup({ env: { CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" } });
+        await expect(s.run({ verb: "close", surface: "surface:9" })).rejects.toThrow(/a surface this session booted/);
+        expect(s.calls.filter((c) => c.args[0] === "close-surface")).toEqual([]);
+    });
+
+    it("a session without the worker marker is refused the same way for both verbs", async () => {
+        const s = setup();
+        await expect(s.run({ verb: "send-key", surface: "surface:5", key: "ctrl+c" })).rejects.toThrow(/a surface this session booted/);
+        await expect(s.run({ verb: "close", surface: "surface:5" })).rejects.toThrow(/a surface this session booted/);
+        expect(s.calls.filter((c) => c.args[0] === "send-key" || c.args[0] === "close-surface")).toEqual([]);
+    });
+
+    it("a ref spelled differently from the booted one is not the booted surface", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ tables: [BOOT_SHELL_TABLE] }) });
+        await bootOn(s, "surface:7");
+        expect(openWorkers()?.get("surface:7")).toMatchObject({ agent: "pi" });
+        await expect(s.run({ verb: "send-key", surface: "surface:07", key: "enter" })).rejects.toThrow(/a surface this session booted/);
+        expect(s.calls.filter((c) => c.args.includes("surface:07"))).toEqual([]);
+        // the exact booted spelling still works
+        await s.run({ verb: "send-key", surface: "surface:7", key: "enter" });
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toHaveLength(2);
+        expect(s.calls.at(-1)?.args).toEqual(["send-key", "--workspace", WORKSPACE, "--surface", "surface:7", "--", "enter"]);
+    });
+
+    it("after close removed a booted surface, send-key on it is refused again", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ tables: [BOOT_SHELL_TABLE] }) });
+        await bootOn(s, "surface:7");
+        await s.run({ verb: "close", surface: "surface:7" });
+        expect(openWorkers()?.has("surface:7")).toBe(false);
+        const keys = s.calls.filter((c) => c.args[0] === "send-key").length;
+        await expect(s.run({ verb: "send-key", surface: "surface:7", key: "enter" })).rejects.toThrow(/a surface this session booted/);
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toHaveLength(keys);
+    });
+
+    it("a second session is refused a surface only the first session booted", async () => {
+        writeRoles();
+        const first = setup({ exec: sendExec({ tables: [BOOT_SHELL_TABLE] }) });
+        await bootOn(first, "surface:7");
+        expect(openWorkers()?.get("surface:7")).toMatchObject({ agent: "pi" });
+        // a second session is a second pi process: its registries hold nothing the first saved
+        delete registryOf[OPEN_WORKERS];
+        delete registryOf[CREATED_SURFACES];
+        const second = setup({ exec: sendExec({ tables: [BOOT_SHELL_TABLE] }) });
+        await expect(second.run({ verb: "send-key", surface: "surface:7", key: "enter" })).rejects.toThrow(/a surface this session booted/);
+        await expect(second.run({ verb: "close", surface: "surface:7" })).rejects.toThrow(/a surface this session booted/);
+        expect(second.calls.filter((c) => c.args[0] === "send-key" || c.args[0] === "close-surface")).toEqual([]);
+    });
+});
+
+describe("cmux_orchestrate a lead's send goes only to a surface this session owns", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    // A lead shares the orchestrator's workspace: prose pasted into the orchestrator's
+    // own pane reads there as a human turn, so a marker session may type only to a
+    // surface it booted or created itself. An unmarked session keeps today's send.
+
+    it("a lead is refused send to an agent pane it did not boot, and nothing is typed", async () => {
+        const s = setup({ env: { CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" }, exec: sendExec() });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello from the lead" }));
+        expect(outcome.message ?? "").toMatch(/a surface this session booted/);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("a lead's send to a surface it split and booted works as today", async () => {
+        writeRoles();
+        const base = sendExec({ tables: [BOOT_SHELL_TABLE, KINDS_TABLE] });
+        const s = setup({
+            env: { CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" },
+            exec: (c) => (c.args[0] === "new-split" ? { stdout: '{"surface_ref":"surface:7"}' } : base(c)),
+        });
+        await runWithTimers(s.run({ verb: "split", direction: "right" }));
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        expect(openWorkers()?.get("surface:7")).toMatchObject({ agent: "pi" });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
+        expect(outcome.result?.details.status).toBe("submitted");
+        expect(s.calls.filter((c) => c.args[1] === "--paste")).toEqual([
+            { command: "cmux", args: ["send", "--paste", "--workspace", WORKSPACE, "--surface", "surface:7", "--", "build the feature now"] },
+        ]);
+    });
+});
+
+describe("cmux_orchestrate surfaces this session split or opened count as owned", () => {
+    // A split surface whose boot failed, and a terminal pane the pane verb opened, are
+    // this session's own leftovers: closing them must not be refused for never having
+    // booted. They count as owned for close and send-key without entering the
+    // open-worker registry, whose size the sleep guard reads as running agents.
+
+    it("close on a surface this session split runs close-surface without a boot", async () => {
+        const s = setup({
+            exec: (c) => (c.args[0] === "new-split" ? { stdout: '{"surface_ref":"surface:5"}' } : { stdout: "" }),
+        });
+        await s.run({ verb: "split", direction: "right" });
+        await s.run({ verb: "close", surface: "surface:5" });
+        expect(s.calls.filter((c) => c.args[0] === "close-surface")).toEqual([
+            { command: "cmux", args: ["close-surface", "--workspace", WORKSPACE, "--surface", "surface:5"] },
+        ]);
+        // the first close removed the surface from the created set, so a second close is refused
+        await expect(s.run({ verb: "close", surface: "surface:5" })).rejects.toThrow(/a surface this session booted/);
+    });
+
+    it("a pane this session opened with the pane verb is owned: send-key and close work", async () => {
+        const s = setup({
+            hasUI: true,
+            exec: (c) => (c.args[0] === "new-pane" ? { stdout: '{"surface_ref":"surface:8"}' } : { stdout: "" }),
+        });
+        s.ui.select.mockResolvedValue("Allow once");
+        await s.run({ verb: "pane", command: "tail -f /tmp/log", reason: "watch the build log" });
+        await s.run({ verb: "send-key", surface: "surface:8", key: "enter" });
+        await s.run({ verb: "close", surface: "surface:8" });
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toEqual([
+            { command: "cmux", args: ["send-key", "--workspace", WORKSPACE, "--surface", "surface:8", "--", "enter"] },
+        ]);
+        expect(s.calls.filter((c) => c.args[0] === "close-surface")).toHaveLength(1);
+    });
+
+    it("a split surface does not enter the open-worker registry", async () => {
+        const s = setup({
+            exec: (c) => (c.args[0] === "new-split" ? { stdout: '{"surface_ref":"surface:5"}' } : { stdout: "" }),
+        });
+        await s.run({ verb: "split", direction: "right" });
+        expect(openWorkers()?.size ?? 0).toBe(0);
+    });
+});
+
+describe("cmux_orchestrate a failed create owns nothing, and a lead boots only its own split", () => {
+    // surfaceRefFromOutput falls back to the first surface:N anywhere in the output, so a
+    // failed split that echoes the anchor ref would hand the caller the anchor's pane; and
+    // a lead may type a boot line into any shell pane it did not split, feeding a prompt
+    // that reads stdin. Both fail closed: register only a successful create, and gate a
+    // marked session's boot on the created set.
+
+    it("a failed split owns nothing: its echoed anchor ref gains no key or close", async () => {
+        const s = setup({
+            exec: (c) => (c.args[0] === "new-split" ? { stdout: "error: cannot split surface:9", code: 1 } : { stdout: "" }),
+        });
+        await s.run({ verb: "split", direction: "right", anchor: "surface:9" });
+        await expect(s.run({ verb: "send-key", surface: "surface:9", key: "enter" })).rejects.toThrow(/a surface this session booted/);
+        await expect(s.run({ verb: "close", surface: "surface:9" })).rejects.toThrow(/a surface this session booted/);
+        expect(s.calls.filter((c) => c.args[0] === "send-key" || c.args[0] === "close-surface")).toEqual([]);
+        expect(createdSurfaces().size).toBe(0);
+    });
+
+    it("a failed pane open owns nothing: its echoed ref cannot be closed", async () => {
+        const s = setup({
+            hasUI: true,
+            exec: (c) => (c.args[0] === "new-pane" ? { stdout: "could not create surface:8", code: 1 } : { stdout: "" }),
+        });
+        s.ui.select.mockResolvedValue("Allow once");
+        await s.run({ verb: "pane", command: "tail -f /tmp/log", reason: "watch the build log" });
+        await expect(s.run({ verb: "close", surface: "surface:8" })).rejects.toThrow(/a surface this session booted/);
+        expect(s.calls.filter((c) => c.args[0] === "close-surface")).toEqual([]);
+    });
+
+    it("a lead boots only onto its own split; the split surface then boots", async () => {
+        writeRoles();
+        const table = [
+            ["0", "0", "1", "process", "20", "surface:6", "zsh"],
+            ["0", "0", "1", "process", "21", "surface:11", "zsh"],
+        ]
+            .map((row) => row.join("\t"))
+            .join("\n");
+        const s = setup({
+            env: { CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" },
+            exec: (c) => {
+                if (c.args[0] === "new-split") return { stdout: '{"surface_ref":"surface:11"}' };
+                if (c.args[0] === "top") return { stdout: table };
+                return { stdout: "" };
+            },
+        });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" })).rejects.toThrow(
+            /a surface this session created/,
+        );
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+        await s.run({ verb: "split", direction: "right" });
+        await s.run({ verb: "boot", surface: "surface:11", agent: "pi", model: "zai/glm-5.3", thinking: "medium" });
+        expect(openWorkers()?.get("surface:11")).toMatchObject({ agent: "pi" });
+        expect(s.calls.some((c) => c.args[0] === "send")).toBe(true);
     });
 });
 
