@@ -5,6 +5,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { Check } from "typebox/value";
 import {
     argvFor,
+    bootedProblem,
     bootInputProblem,
     resolveBootCwd,
     isThinkingLevel,
@@ -62,12 +63,15 @@ function errorMessage(error: unknown): string {
 }
 
 const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
+const CREATED_SURFACES = Symbol.for("pi.extensions.cmux-orchestrate.created-surfaces");
 
 /**
  * Surfaces this session booted and has not closed, as `Map<surfaceRef, {agent}>`. It lives on
  * globalThis because the sleep guard in tool-guards.ts — a separate extension instance —
- * reads the open count; only this file writes it. A stale entry can only make that rule
- * stricter, never weaker, and every probe prunes entries whose surface left the table.
+ * reads the open count; only this file writes it. Every probe prunes entries whose surface
+ * left the table. The registry now also grants send-key and close, so a stale entry is no
+ * longer harmless: it could grant a key press to a ref cmux reused for another pane. cmux
+ * refs observed so far are increasing counters, so reuse is not expected (unverified).
  */
 export function openWorkers(): Map<string, { agent: string }> {
     // SAFETY: the registry holds only what this file put there — a Map keyed by surface ref —
@@ -80,6 +84,28 @@ export function openWorkers(): Map<string, { agent: string }> {
     }
     return workers as Map<string, { agent: string }>;
 }
+
+/**
+ * Surfaces this session created with split or pane and has not closed, as `Set<surfaceRef>`.
+ * Kept apart from openWorkers(): the sleep guard counts that map as running agents, and the
+ * ambiguous-pane rule in send reads it. Only this file writes the set.
+ */
+export function createdSurfaces(): Set<string> {
+    // SAFETY: the set holds only what this file put there — surface refs — so the double
+    // cast reads back our own shape; anything else is replaced below.
+    const holder = globalThis as unknown as Record<symbol, unknown>;
+    let created = holder[CREATED_SURFACES];
+    if (!(created instanceof Set)) {
+        created = new Set<string>();
+        holder[CREATED_SURFACES] = created;
+    }
+    return created as Set<string>;
+}
+
+/** The surfaces this session owns: those it booted plus those its split or pane created. */
+const ownedSurfaces = {
+    has: (ref: string) => openWorkers().has(ref) || createdSurfaces().has(ref),
+};
 
 // An ambiguous pane's refusal and the way out: two panes share one tty, so neither the
 // probe nor the registry alone proves which pane runs the agent this session booted.
@@ -270,14 +296,23 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         return { model: parsed.model, thinking: parsed.thinking };
     }
 
-    /** close tears a pane down; the registry entry goes when the pane is gone for good. */
+    /** close tears a pane down; the registry entries go when the pane is gone for good. */
     async function closeVerb(params: VerbParams): Promise<CliToolResult> {
+        // A lead shares the orchestrator's workspace, so closing a pane this session did not
+        // boot or create could tear down the orchestrator's own pane; the owned check gates it.
+        const surface = surfaceProblem(params.surface);
+        if (surface) throw new Error(`cmux_orchestrate refused: ${surface}`);
+        const booted = bootedProblem("close", params.surface as string, ownedSurfaces);
+        if (booted) throw new Error(`cmux_orchestrate refused: ${booted}`);
         const built = argvFor("close", params, process.env);
         if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
         const result = await runCli("close", built.argv);
         const gone = result.details.exitCode === 0 || /not exist|not found|no such|unknown surface/i.test(result.content[0]?.text ?? "");
         // exit 0, or cmux saying the surface is already gone: no worker runs there either way.
-        if (gone) openWorkers().delete(params.surface as string);
+        if (gone) {
+            openWorkers().delete(params.surface as string);
+            createdSurfaces().delete(params.surface as string);
+        }
         return result;
     }
 
@@ -286,6 +321,11 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
         const result = await runCli("split", built.argv);
         const surfaceRef = surfaceRefFromOutput(result.content[0]?.text ?? "");
+        // The fresh pane is this session's own even when its boot later fails: close must not
+        // be refused for the boot that never happened. Only a successful create counts — the
+        // ref parse falls back to any surface:N in the text, so a failed split that echoes the
+        // anchor must not hand this session the anchor's pane.
+        if (surfaceRef && result.details.exitCode === 0 && result.details.killed !== true) createdSurfaces().add(surfaceRef);
         const note = surfaceRef
             ? `new surface: ${surfaceRef}`
             : "the reply names no surface ref; call the tree verb to find the new pane's ref";
@@ -311,6 +351,13 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         }
         if (process.env.CMUX_PI_HOOKS_DISABLED === "1" && params.agent !== "pi") {
             throw new Error("cmux_orchestrate refused: a lead may boot pi workers only; claude, codex and gemini panes carry no worker marker and no pi sandbox");
+        }
+        // A marked session (a lead) shares the orchestrator's workspace: a boot line typed
+        // into a shell pane it did not split would feed any prompt reading stdin there, and
+        // a successful boot would then own that pane. Only the lead's own splits qualify.
+        if (process.env.CMUX_PI_HOOKS_DISABLED === "1") {
+            const created = bootedProblem("boot", params.surface as string, createdSurfaces());
+            if (created) throw new Error(`cmux_orchestrate refused: ${created}`);
         }
         const cwdProblem = bootInputProblem(params, ctx.cwd, os.tmpdir(), isDir);
         if (cwdProblem) throw new Error(`cmux_orchestrate refused: ${cwdProblem}`);
@@ -405,6 +452,14 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
     async function sendVerb(params: VerbParams): Promise<CliToolResult> {
         const surface = surfaceProblem(params.surface);
         if (surface) throw new Error(`cmux_orchestrate refused: ${surface}`);
+        // A marker session (a lead) shares the orchestrator's workspace: prose it pastes into
+        // a pane it did not boot or create reads there as a human turn, so its send goes only
+        // to a surface it owns, before any screen read or paste. An unmarked session's send
+        // keeps today's reach (any probe-agent pane, needed after a pi restart).
+        if (process.env.CMUX_PI_HOOKS_DISABLED === "1") {
+            const owned = bootedProblem("send", params.surface as string, ownedSurfaces);
+            if (owned) throw new Error(`cmux_orchestrate refused: ${owned}`);
+        }
         const text = params.text as string;
         const probe = await probeSurfaceKinds();
         if (probe.problem) {
@@ -656,7 +711,13 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         }
         const built = argvFor("pane", params, process.env);
         if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
-        return await runCli("pane", built.argv);
+        const result = await runCli("pane", built.argv);
+        // The pane the human allowed is this session's own. Only a successful create counts:
+        // the ref parse falls back to any surface:N in the text, so a failed open must not
+        // hand this session a ref the error merely echoes.
+        const surfaceRef = surfaceRefFromOutput(result.content[0]?.text ?? "");
+        if (surfaceRef && result.details.exitCode === 0 && result.details.killed !== true) createdSurfaces().add(surfaceRef);
+        return result;
     }
 
     pi.registerTool({
@@ -688,6 +749,16 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             if (verb === "wait") return await waitVerb(params as VerbParams, signal);
             if (verb === "close") return await closeVerb(params as VerbParams);
             if (verb === "pane") return await paneVerb(params as VerbParams, ctx);
+            if (verb === "send-key") {
+                // A lead shares the orchestrator's workspace, so an Enter on a pane this session
+                // did not boot or create could answer that pane's approval dialog. The owned
+                // check gates the verb here — boot and send press their own Enter on their own
+                // surfaces and never pass through this check.
+                const surface = surfaceProblem(params.surface);
+                if (surface) throw new Error(`cmux_orchestrate refused: ${surface}`);
+                const booted = bootedProblem("send-key", params.surface as string, ownedSurfaces);
+                if (booted) throw new Error(`cmux_orchestrate refused: ${booted}`);
+            }
             const built = argvFor(verb, params as VerbParams, process.env);
             if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
             return await runCli(verb, built.argv);

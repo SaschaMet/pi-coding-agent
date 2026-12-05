@@ -124,6 +124,17 @@ describe("run_outside_sandbox extension", () => {
         expect(message).toContain("run the printf fixture");
     });
 
+    it("interactive: the dialog lists No first, so a stray Enter declines", async () => {
+        // No is the first option: a stray Enter — a human's, or a key pressed into the
+        // pane — then declines instead of allowing the unsandboxed run.
+        const s = setup({ hasUI: true });
+        s.ui.select.mockResolvedValue("Allow once");
+        await s.run({ command: "printf ok", reason: "check the dialog option order" });
+        expect(s.ui.select).toHaveBeenCalledTimes(1);
+        const options = s.ui.select.mock.calls[0][1] as string[];
+        expect(options).toEqual(["No", "Allow once"]);
+    });
+
     it("interactive: No declines the call", async () => {
         const s = setup({ hasUI: true });
         s.ui.select.mockResolvedValue("No");
