@@ -9,7 +9,7 @@ import { policy } from "../../security/policy.ts";
 import { isWithinRoot, resolvePathWithRealAncestor } from "./extension-helpers.ts";
 import { leadEvidence, type LeadFacts } from "./sandbox-bash.ts";
 import { defaultLocalRolesPath, defaultModelRolesPath, loadModelRoles, rolesForModel, type ModelRoles } from "./model-roles.ts";
-import { GIT_NO_VALUE_OPTIONS, GIT_OPTIONS_WITH_VALUE, gitRemoteOperands } from "./command-effects.ts";
+import { GH_MERGE_PATH, gitRemoteOperands, gitSubcommandAt } from "./command-effects.ts";
 import { HARD_CLASSES, SOFT_CLASSES, snapshotFolder, type Mandate } from "./mandate-file.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "./protected-config.ts";
 
@@ -411,7 +411,6 @@ function writeSnapshot(
 }
 
 const PR_JSON_FIELDS = "url,labels,files,changedFiles,headRefOid,baseRefName";
-const GH_MERGE_PATH = /^repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/merge$/;
 const GITHUB_PR_URL = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/\d+$/;
 // A git object id: hex, long enough not to be a flag or a word. The value is
 // pasted into the command the fence runs, so anything else is a refusal, not
@@ -781,17 +780,13 @@ export function mandateDecision(input: {
 		const argv = segment.argv ?? [];
 		if (argv[0] !== "git" || !argv.includes("push")) continue;
 		// Find push the way the classifier does, past the options git itself takes.
-		let at = 1;
-		while (at < argv.length && argv[at].startsWith("-") && argv[at] !== "--") {
-			const option = argv[at];
-			// A value option git adds later would leave its value to be read as
-			// the subcommand and misplace push, so an option not known to take
-			// no value fails closed.
-			if (!GIT_OPTIONS_WITH_VALUE.has(option) && !option.includes("=") && !GIT_NO_VALUE_OPTIONS.has(option)) {
-				return { kind: "miss", reason: "default-push (a git option the push check cannot place)" };
-			}
-			at += GIT_OPTIONS_WITH_VALUE.has(option) ? 2 : 1;
+		// A value option git adds later would leave its value to be read as
+		// the subcommand and misplace push, so an unplaceable option fails closed.
+		const walk = gitSubcommandAt(argv, 1);
+		if (walk.unplaceableOption) {
+			return { kind: "miss", reason: "default-push (a git option the push check cannot place)" };
 		}
+		const at = walk.at;
 		if (argv[at] !== "push") {
 			return { kind: "miss", reason: "default-push (the push check cannot place the push subcommand)" };
 		}

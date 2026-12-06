@@ -8,6 +8,7 @@
 // - per-subcommand flag tables: an unknown flag or subcommand refuses.
 // Pure functions only.
 import { normalizeRepo, type WriteAllowlist } from "./git-write-allowlist.ts";
+import { isApproveFlag } from "../extensions/lib/command-effects.ts";
 
 /** `repo`: the owner/repo the call targets, when known; gh-guard picks that owner's gh account. */
 export type GhDecision = { allow: true; argv: string[]; kind: "read" | "write"; repo?: string } | { allow: false; reason: string };
@@ -106,7 +107,6 @@ const URL_TARGET = /:\/\/|^(www\.)?github\.com\//i;
 
 // A merge or review submission on a PR: the two REST forms of merging or approving.
 const PR_MERGE_REVIEW_PATH = /^repos\/[^/]+\/[^/]+\/pulls\/[^/]+\/(merge|reviews)(\/|$)/i;
-const isApproveFlag = (arg: string): boolean => arg === "--approve" || arg === "-a" || arg.startsWith("--approve=");
 
 interface Flag {
 	long: string;

@@ -2,6 +2,7 @@ import path from "node:path";
 import { HARD_CLASSES, SOFT_CLASSES, trustStorePaths } from "./mandate-file.ts";
 import { protectedConfigEntry } from "./protected-config.ts";
 import { splitShellWords, type ShellWord } from "../../security/guard-core.ts";
+import { policy } from "../../security/policy.ts";
 
 // The effect classifier: sorts one shell text into the mandate's effect classes.
 // Pure on purpose — string and path math only, no fs, no process, no env — so the
@@ -64,7 +65,9 @@ export const GIT_NO_VALUE_OPTIONS = new Set([
 	"--no-literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
 	"--no-optional-locks", "--no-advice", "--no-lazy-fetch",
 ]);
+// Separate from guard-core.ts's same-named set: its walk skips option values for deny-matching, this walk decides which words are refspecs.
 export const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source", "--shallow-file"]);
+// Separate from guard-core.ts's copy; --repo is deliberately absent so the configured-remote check sees the destination repository (fix 12a).
 const PUSH_OPTIONS_WITH_VALUE = new Set(["-o", "--push-option", "--receive-pack", "--exec"]);
 const KNOWN_GIT = new Set([
 	"status", "log", "diff", "add", "commit", "fetch", "pull", "push", "merge", "rebase", "branch",
@@ -398,9 +401,10 @@ function trustStoreHit(resolved: string, home: string): string | undefined {
 function isProtectedRef(ref: string): boolean {
 	// git resolves a destination that misses refs/ against the remote's refs, so
 	// heads/main can still name the default branch: both prefixes strip before
-	// the compare.
+	// the compare. The branch list is the machine-wide policy's, not a copy.
 	const name = ref.replace(/^refs\//, "").replace(/^heads\//, "");
-	return name === "main" || name === "master" || name === "production" || name.startsWith("release/");
+	return policy.protectedBranches.some((pattern) =>
+		pattern.endsWith("/*") ? name.startsWith(pattern.slice(0, -1)) : name === pattern);
 }
 
 interface Unwrapped {
@@ -501,10 +505,10 @@ function hasUnquotedRedirectChar(word: ShellWord): boolean {
 
 // An approval comes as the long flag, the short flag or the =value form; all
 // three are a pull-request merge from the mandate's point of view.
-const isApproveFlag = (arg: string): boolean => arg === "--approve" || arg === "-a" || arg.startsWith("--approve=");
+export const isApproveFlag = (arg: string): boolean => arg === "--approve" || arg === "-a" || arg.startsWith("--approve=");
 
-/** The gh api path of a PR merge endpoint, the one write form that is only pr-merge. */
-const GH_MERGE_PATH = /^repos\/[^/]+\/[^/]+\/pulls\/\d+\/merge$/;
+/** The gh api path of a PR merge endpoint, the one write form that is only pr-merge. Capture groups name owner, repo and PR number for the mandate's merge view. */
+export const GH_MERGE_PATH = /^repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/merge$/;
 
 // A file argument on a gh subcommand uploads that file's content.
 function ghFileUpload(args: string[], classes: Map<EffectClass, string>): void {
@@ -831,16 +835,54 @@ function gitOptionWalk(sub: string, args: readonly string[], classes: Map<Effect
 	return operands;
 }
 
+/**
+ * Walks past the global options git takes and reports where the subcommand sits.
+ * One walk serves the three callers that need it — the remote-operand picker, the
+ * mandate push check and the classifier's git case — each reading the signals it
+ * needs:
+ * - `at`: the subcommand index (argv.length when the argv ends inside options).
+ * - `sawOpaqueOption` / `cdTarget`: a global option that can set config, programs
+ *   or the git dir, and the first -C's target.
+ * - `unplaceableOption`: an option not known to take no value and not a known
+ *   value option; git would read its value as the subcommand, so the word after
+ *   it cannot be trusted (the mandate push check fails closed on it).
+ */
+export function gitSubcommandAt(argv: readonly string[], from = 1): {
+	at: number;
+	sawOpaqueOption: boolean;
+	cdTarget: string | undefined;
+	unplaceableOption: boolean;
+} {
+	let at = from;
+	let sawOpaqueOption = false;
+	let cdTarget: string | undefined;
+	let unplaceableOption = false;
+	while (at < argv.length && argv[at].startsWith("-") && argv[at] !== "--") {
+		const opt = argv[at];
+		if (GIT_OPTIONS_WITH_VALUE.has(opt)) {
+			if (opt === "-C") {
+				if (cdTarget !== undefined) sawOpaqueOption = true;
+				else cdTarget = argv[at + 1];
+			} else {
+				sawOpaqueOption = true;
+			}
+			at += 2;
+		} else {
+			if (!GIT_NO_VALUE_OPTIONS.has(opt)) sawOpaqueOption = true;
+			if (!opt.includes("=") && !GIT_NO_VALUE_OPTIONS.has(opt)) unplaceableOption = true;
+			at += 1;
+		}
+	}
+	return { at, sawOpaqueOption, cdTarget, unplaceableOption };
+}
+
 // The subcommands whose first operand names a repository. The decision reads the
 // configured remote names itself; this only picks the operands out of a git argv,
 // past the global options git takes, the way the classifier finds the subcommand.
 // An empty list means the command names no remote and git would default.
 export function gitRemoteOperands(argv: readonly string[]): readonly string[] | undefined {
 	if (argv[0] !== "git") return undefined;
-	let at = 1;
-	while (at < argv.length && argv[at].startsWith("-") && argv[at] !== "--") {
-		at += GIT_OPTIONS_WITH_VALUE.has(argv[at]) ? 2 : 1;
-	}
+	const { at } = gitSubcommandAt(argv, 1);
 	const sub = argv[at] ?? "";
 	if (!REMOTE_SUBCOMMANDS.has(sub)) return undefined;
 	return gitOptionWalk(sub, argv.slice(at + 1), new Map<EffectClass, string>());
@@ -1262,25 +1304,16 @@ function classifyCommand(
 			let cdTarget: string | undefined;
 			for (let i = 0; i < argv.length; i++) {
 				if (baseName(argv[i]) !== "git") continue;
-				let j = i + 1;
-				while (j < argv.length && argv[j].startsWith("-") && argv[j] !== "--") {
-					const opt = argv[j];
-					if (GIT_OPTIONS_WITH_VALUE.has(opt)) {
-						// Only -C is understood; every other value option can point git at
-						// agent-chosen config, programs or git dirs.
-						if (opt === "-C") {
-							if (cdTarget !== undefined) sawOpaqueOption = true;
-							else cdTarget = argv[j + 1];
-						} else {
-							sawOpaqueOption = true;
-						}
-						j += 2;
-					} else {
-						// An unlisted option may take a value or run code; only the no-value list is clean.
-						if (!GIT_NO_VALUE_OPTIONS.has(opt)) sawOpaqueOption = true;
-						j++;
-					}
+				const walk = gitSubcommandAt(argv, i + 1);
+				// Only -C is understood among value options; every other one can point
+				// git at agent-chosen config, programs or git dirs, and an unlisted
+				// option may take a value or run code.
+				if (walk.sawOpaqueOption) sawOpaqueOption = true;
+				if (walk.cdTarget !== undefined) {
+					if (cdTarget !== undefined) sawOpaqueOption = true;
+					else cdTarget = walk.cdTarget;
 				}
+				const j = walk.at;
 				const sub = argv[j] ?? "";
 				const rest = argv.slice(j + 1);
 				// The fence opens credentials for network calls, so a global option that

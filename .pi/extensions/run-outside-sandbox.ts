@@ -589,9 +589,11 @@ export default function runOutsideSandboxExtension(
 		// dialog with cmux send-key: it takes the delegation route like a subagent.
 		const worker = process.env.CMUX_PI_HOOKS_DISABLED === "1";
 		const subagent = isSubagentContext(ctx);
+		// The interactive lead session: a UI, not a subagent, not a cmux worker.
+		const interactive = ctx.hasUI && !subagent && !worker;
 		// A loaded skill's approved permissions cover its listed commands, in an
 		// interactive lead session only; anything they do not cover asks as before.
-		if (ctx.hasUI && !subagent && !worker) {
+		if (interactive) {
 			const skill = matchActiveSkillGrant(ctx.sessionManager, {
 				command: params.command,
 				realCwd: resolvePathWithRealAncestor(resolvedCwd),
@@ -600,11 +602,11 @@ export default function runOutsideSandboxExtension(
 		}
 		let mandateNote = "";
 		let mandateMiss: string | undefined;
-		if (ctx.hasUI && !subagent && !worker && params.useMandate === false) {
+		if (interactive && params.useMandate === false) {
 			// The caller asked for the human: nothing of the mandate runs.
 			mandateNote = "\nmandate: skipped by caller\n";
 			mandateMiss = "skipped by caller";
-		} else if (ctx.hasUI && !subagent && !worker) {
+		} else if (interactive) {
 			const mandate = mandateDecide(params, resolvedCwd, ctx);
 				if (mandate.kind === "pass") {
 				return {
@@ -630,7 +632,7 @@ export default function runOutsideSandboxExtension(
 				mandateMiss = mandate.reason;
 			}
 		}
-		if (ctx.hasUI && !subagent && !worker) {
+		if (interactive) {
 			// Dialog always wins in an interactive lead session: the delegation files
 			// are never even read on this route.
 			const message =
