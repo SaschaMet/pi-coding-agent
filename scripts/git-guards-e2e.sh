@@ -345,6 +345,24 @@ else
 	fail "nono-probe --git-creds: $(grep -E '^FAIL' "$WORK/probe.txt" | head -3 | tr '\n' ' ')"
 fi
 
+# The owner folder deny is proven at the kernel level: `nono why` on the rendered profile must answer
+# DENIED (filesystem_deny) for a file inside the folder and for the owner.sock connect. `nono why` is a
+# query, not a sandboxed run, so it runs directly here. The folder itself is never touched.
+echo "== owner folder deny (nono why)"
+OWNER_DIR="$HOME/.local/state/software-factory/owner"
+owner_why() {
+	local name=$1 out
+	shift
+	out=$(nono why --profile "$(profile_for "$d")" "$@" 2>&1)
+	if printf '%s' "$out" | grep -q DENIED && printf '%s' "$out" | grep -q filesystem_deny; then
+		pass "$name"
+	else
+		fail "$name (nono why did not answer DENIED/filesystem_deny): $(printf '%s' "$out" | tail -1 | cut -c1-200)"
+	fi
+}
+owner_why "owner deny: a file inside the owner folder is denied (read)" --path "$OWNER_DIR/token" --op read
+owner_why "owner deny: the owner.sock Unix-socket connect is denied" --unix-socket "$OWNER_DIR/owner.sock"
+
 [ "$TOKEN_SEEN" = 1 ] && fail "a token pattern appeared in some output (redacted above)"
 echo "== result: $PASSES PASS, $WARNS WARN, $FAILS FAIL, $SKIPS SKIP"
 if [ "$FAILS" != 0 ]; then

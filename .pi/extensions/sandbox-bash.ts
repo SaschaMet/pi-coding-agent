@@ -47,6 +47,7 @@ import {
 	type SessionProfileInput,
 	sameRealPath,
 	cmuxSocketDeny,
+	factoryOwnerDeny,
 	sshAgentAccess,
 	sshPublicKeys,
 	ghConfigDirs,
@@ -687,6 +688,8 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			platform: process.platform,
 			// The cmux socket is denied: bash never drives cmux; the cmux_orchestrate tool does.
 			cmuxDeny: cmuxSocketDeny(process.env),
+			// The software-factory owner folder is denied: its socket and token would let a step agent approve its own work.
+			factoryOwnerDeny: factoryOwnerDeny(home),
 			local,
 			extraAllow,
 			gitRules,

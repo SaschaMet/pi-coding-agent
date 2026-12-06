@@ -22,6 +22,7 @@ import {
 	plainEnvFiles,
 	profileWritableRoots,
 	cmuxSocketDeny,
+	factoryOwnerDeny,
 	startFolderAccess,
 	tmpDotenvRule,
 	tmpDotenvDir,
@@ -179,6 +180,75 @@ describe("cmuxSocketDeny", () => {
 		expect(cmuxSocketDeny({ CMUX_SOCKET_PATH: "/tmp/link.sock" }, (p: string) => (p === "/tmp/link.sock" ? "/real/cmux.sock" : p))).toEqual([canonical, "/tmp/link.sock", "/real/cmux.sock"]);
 		// A realpath that fails falls back to the literal path, never to no deny at all.
 		expect(cmuxSocketDeny({ CMUX_SOCKET_PATH: "/tmp/gone.sock" }, (p: string) => p)).toEqual([canonical, "/tmp/gone.sock"]);
+	});
+});
+
+describe("factoryOwnerDeny", () => {
+	const home = "/Users/h";
+	const canonical = path.join(home, ".local", "state", "software-factory", "owner");
+
+	it("denies the canonical owner folder alone when the real path matches the literal one", () => {
+		expect(factoryOwnerDeny(home, (p: string) => p)).toEqual([canonical]);
+	});
+
+	it("denies the real path of a symlinked owner folder as well as the literal one", () => {
+		expect(factoryOwnerDeny(home, (p: string) => (p === canonical ? "/real/state/software-factory/owner" : p))).toEqual([
+			canonical,
+			"/real/state/software-factory/owner",
+		]);
+	});
+
+	it("resolves a symlinked ancestor when the owner folder itself is missing (realpath throws below it)", () => {
+		// The owner folder does not exist yet, but ~/.local is a symlink: realpath resolves the
+		// ancestor and throws for anything below the missing folder. The deny must carry the real
+		// ancestor spelling with the missing tail reattached, not just the literal.
+		const partial = (p: string): string => {
+			if (p === path.join(home, ".local")) return "/real/.local";
+			throw new Error("ENOENT");
+		};
+		expect(factoryOwnerDeny(home, partial)).toEqual([canonical, "/real/.local/state/software-factory/owner"]);
+	});
+
+	it("denies the real spelling of a symlinked ancestor with the default realpath, no injected one", () => {
+		// No second argument: the default realpath must be fs.realpathSync, which THROWS for a missing
+		// folder, so the ancestor walk-up runs. A default that swallows its own error returns the literal
+		// alone and lets `write` to the real path through the hard refusal.
+		const fakeHome = path.join(scratch, "fake-home");
+		fs.mkdirSync(fakeHome, { recursive: true });
+		const realLocal = path.join(scratch, "real-local");
+		fs.mkdirSync(realLocal, { recursive: true });
+		fs.symlinkSync(realLocal, path.join(fakeHome, ".local"));
+		const literal = path.join(fakeHome, ".local", "state", "software-factory", "owner");
+		const real = path.join(realLocal, "state", "software-factory", "owner");
+		// The owner folder does not exist yet: realpath can only resolve the symlinked ancestor.
+		expect(fs.existsSync(literal)).toBe(false);
+		expect(factoryOwnerDeny(fakeHome)).toEqual([literal, real]);
+	});
+
+	it("always keeps the literal spelling and dedupes the list", () => {
+		// Real path equals the literal: one entry, the literal.
+		expect(factoryOwnerDeny(home, (p: string) => p)).toEqual([canonical]);
+		// The ancestor walk lands on the literal spelling: still one entry.
+		const literalAncestor = (p: string): string => {
+			if (p === path.join(home, ".local")) return path.join(home, ".local");
+			throw new Error("ENOENT");
+		};
+		expect(factoryOwnerDeny(home, literalAncestor)).toEqual([canonical]);
+		// Literal and real differ: both, deduped.
+		const result = factoryOwnerDeny(home, (p: string) => (p === canonical ? "/real/state/software-factory/owner" : p));
+		expect(result).toEqual([canonical, "/real/state/software-factory/owner"]);
+		expect(new Set(result).size).toBe(result.length);
+	});
+
+	it("falls back to the literal when the folder is missing (realpath throws), never to no deny", () => {
+		const throwing = (p: string): string => {
+			throw new Error("ENOENT");
+		};
+		expect(factoryOwnerDeny(home, throwing)).toEqual([canonical]);
+		// The default realpath resolves through fs.realpathSync with the same literal fallback, so a
+		// missing folder still yields the literal deny (no personal path is asserted here).
+		expect(factoryOwnerDeny(home).length).toBeGreaterThanOrEqual(1);
+		expect(factoryOwnerDeny(home)[0]).toBe(canonical);
 	});
 });
 
@@ -369,7 +439,7 @@ describe("buildSessionProfile", () => {
 		command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["$WORKDIR"] } } } } } },
 		platform_overrides: { linux: { command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["/usr/lib/docker"] } } } } } } } },
 	};
-	const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, cmuxDeny: [], extraAllow: [], gitRules: [] };
+	const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, cmuxDeny: [], factoryOwnerDeny: [], extraAllow: [], gitRules: [] };
 
 	it("keeps the base, names the session profile and never mutates the base", () => {
 		const before = JSON.stringify(base);
@@ -402,11 +472,12 @@ describe("buildSessionProfile", () => {
 			...input,
 			local: { filesystem: { read: ["/data"], allow: ["/srv/c"] } },
 			cmuxDeny: ["/tmp/cmux.sock"],
+			factoryOwnerDeny: ["/h/.local/state/software-factory/owner"],
 			extraAllow: ["/repo/.git/worktrees/w"],
 		}) as any;
 		expect(out.filesystem.read).toEqual(["$HOME/x", "/data"]);
 		expect(out.filesystem.allow).toEqual(["$TMPDIR", "/srv/c", "/repo/.git/worktrees/w"]);
-		expect(out.filesystem.deny).toEqual(["/tmp/cmux.sock"]);
+		expect(out.filesystem.deny).toEqual(["/tmp/cmux.sock", "/h/.local/state/software-factory/owner"]);
 		expect(out.filesystem.unix_socket).toBeUndefined();
 	});
 
@@ -1020,7 +1091,7 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 	// nono does not expand "$HOME" in set_vars: the launcher then missed ~/.nvm and ran a node that aborts.
 	it("sets the real HOME for the gh and ssh command sandboxes, next to the agent socket", () => {
 		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
-		const profile = buildSessionProfile(base, { access: "readwrite", platform: "darwin", cmuxDeny: [], extraAllow: [], gitRules: [], sshAgent: { socket: "/s.sock", deny: [] } }) as any;
+		const profile = buildSessionProfile(base, { access: "readwrite", platform: "darwin", cmuxDeny: [], factoryOwnerDeny: [], extraAllow: [], gitRules: [], sshAgent: { socket: "/s.sock", deny: [] } }) as any;
 		const commands = profile.platform_overrides.macos.command_policies.commands;
 		expect(commands.ssh.from.session.sandbox.environment.set_vars).toEqual({ HOME: os.userInfo().homedir, SSH_AUTH_SOCK: "/s.sock" });
 		expect(commands.gh.from.session.sandbox.environment.set_vars).toEqual({ HOME: os.userInfo().homedir });
@@ -1029,7 +1100,7 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 	// A per-owner gh config sits where session bash could read it (a project's .gh): only gh may.
 	it("lets only the gh command sandbox read each mapped gh config folder", () => {
 		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
-		const input = { access: "readwrite" as const, cmuxDeny: [], extraAllow: [], gitRules: [], ghConfigDirs: ["/p/shop/.gh"] };
+		const input = { access: "readwrite" as const, cmuxDeny: [], factoryOwnerDeny: [], extraAllow: [], gitRules: [], ghConfigDirs: ["/p/shop/.gh"] };
 		const mac = buildSessionProfile(base, { ...input, platform: "darwin" }) as any;
 		const commands = mac.platform_overrides.macos.command_policies.commands;
 		expect(commands.gh.from.session.sandbox.fs_read).toContain("/p/shop/.gh");
@@ -1064,7 +1135,7 @@ describe("buildSessionProfile and the guard command sandboxes", () => {
 	// ssh picks the agent key for an IdentityFile by its .pub; without it a per-host key is never offered.
 	it("lets only the ssh command sandbox read the public keys, on macOS only", () => {
 		const base = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", ".pi", "nono", "pi-bash.json"), "utf8"));
-		const input = { access: "readwrite", platform: "darwin", cmuxDeny: [], extraAllow: [], gitRules: [], sshPublicKeys: ["/Users/me/.ssh/id_x.pub"] } as const;
+		const input = { access: "readwrite", platform: "darwin", cmuxDeny: [], factoryOwnerDeny: [], extraAllow: [], gitRules: [], sshPublicKeys: ["/Users/me/.ssh/id_x.pub"] } as const;
 		const profile = buildSessionProfile(base, input) as any;
 		const commands = profile.platform_overrides.macos.command_policies.commands;
 		expect(commands.ssh.from.session.sandbox.fs_read_file).toEqual(["$HOME/.ssh/config", "$HOME/.ssh/known_hosts", "$HOME/.config/nono/pi-git-write.json", "/Users/me/.ssh/id_x.pub"]);
@@ -2235,7 +2306,7 @@ describe("lead grant rules", () => {
 		const file = path.join(dir, "f.txt");
 		fs.writeFileSync(file, "x");
 		const base = { filesystem: { read: ["$HOME/x"] } };
-		const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, cmuxDeny: [], extraAllow: [], gitRules: [], local: { filesystem: { read: ["/data"] } } };
+		const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, cmuxDeny: [], factoryOwnerDeny: [], extraAllow: [], gitRules: [], local: { filesystem: { read: ["/data"] } } };
 		const out = buildSessionProfile(base, { ...input, leadGrants: [{ path: dir, reason: "a", access: "read" }, { path: file, reason: "b", access: "read" }] }) as any;
 		expect(out.filesystem.read).toEqual(["$HOME/x", "/data", dir]);
 		expect(out.filesystem.read_file).toEqual([file]);
@@ -2351,7 +2422,7 @@ describe("lead grant rules", () => {
 		it("the profile gets the folder in filesystem.allow plus one deny rule on macOS, none without a write grant", () => {
 			const co = checkout("Projects", "app");
 			const base = { filesystem: { read: ["$HOME/x"] } };
-			const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, cmuxDeny: [], extraAllow: [], gitRules: [] };
+			const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, cmuxDeny: [], factoryOwnerDeny: [], extraAllow: [], gitRules: [] };
 			const plain = buildSessionProfile(base, input);
 			const out = buildSessionProfile(base, { ...input, leadGrants: [{ path: co, reason: "w", access: "write" }] }) as any;
 			expect(out.filesystem.allow).toEqual([co]);
@@ -2505,7 +2576,7 @@ describe("lead grant rules", () => {
 
 			it("the profile holds a Linux write grant in filesystem.allow and no Seatbelt rule", () => {
 				const app = sub("app");
-				const input = { access: "readwrite" as const, platform: "linux" as NodeJS.Platform, cmuxDeny: [], extraAllow: [], gitRules: [] };
+				const input = { access: "readwrite" as const, platform: "linux" as NodeJS.Platform, cmuxDeny: [], factoryOwnerDeny: [], extraAllow: [], gitRules: [] };
 				const out = buildSessionProfile({ filesystem: {} }, { ...input, leadGrants: [{ path: app, reason: "w", access: "write" }] }) as any;
 				expect(out.filesystem.allow).toEqual([app]);
 				expect(out.unsafe_macos_seatbelt_rules).toBeUndefined();
@@ -3930,6 +4001,7 @@ describe("Seatbelt string limit (macOS)", () => {
 			access: "readwrite" as const,
 			platform: "darwin" as NodeJS.Platform,
 			cmuxDeny: [],
+			factoryOwnerDeny: [],
 			extraAllow: [],
 			gitRules: [],
 			leadGrants: [{ path: grant, reason: "test", access: "write" as const }],

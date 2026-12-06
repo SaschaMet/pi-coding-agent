@@ -22,6 +22,11 @@ export {
 	validatePiLocal,
 } from "./extension-helpers.ts";
 
+// factoryOwnerDeny lives in the leaf module lib/factory-owner.ts (node builtins only) so the
+// read-boundary guard does not depend on this file's heavy load graph; re-exported here so the
+// profile callers and tests keep importing it from lib/sandbox-bash.ts.
+export { factoryOwnerDeny } from "./factory-owner.ts";
+
 // Folders any sandboxed command may write: a git dir below one could be forged, so it gets no extra write.
 // /tmp is listed because tests in this repo create files there on purpose.
 const SHARED_WRITE_ROOTS = [".", "$TMPDIR", "/tmp", "~/.npm"];
@@ -313,6 +318,15 @@ export function startFolderAccess(cwd: string, home: string): { access: WorkdirA
 	return reason ? { access: "none", reason } : { access: "readwrite" };
 }
 
+/** The realpath default every socket deny uses: the real path, or the literal when realpath fails. */
+const literalFallbackRealpath: (p: string) => string = (p) => {
+	try {
+		return fs.realpathSync(p);
+	} catch {
+		return p;
+	}
+};
+
 /**
  * The cmux control socket, denied to the session's bash: cmux runs whatever a socket client asks
  * (new-split --command, typed shell lines), so bash must never reach it. Orchestration goes through
@@ -324,13 +338,7 @@ export function startFolderAccess(cwd: string, home: string): { access: WorkdirA
  */
 export function cmuxSocketDeny(
 	env: NodeJS.ProcessEnv,
-	realpath: (p: string) => string = (p) => {
-		try {
-			return fs.realpathSync(p);
-		} catch {
-			return p;
-		}
-	},
+	realpath: (p: string) => string = literalFallbackRealpath,
 ): string[] {
 	const canonical = path.join(os.userInfo().homedir, ".local", "state", "cmux");
 	// The literal path and its real path: a symlinked ~/.local must not let the socket through.
@@ -839,6 +847,8 @@ export interface SessionProfileInput {
 	platform: NodeJS.Platform;
 	/** Paths denied to session bash: the cmux control socket (cmuxSocketDeny). */
 	cmuxDeny: readonly string[];
+	/** Paths denied to session bash: the software-factory owner folder (factoryOwnerDeny). */
+	factoryOwnerDeny: readonly string[];
 	local?: PiLocalGrants;
 	/** Canonical git paths a linked worktree needs (its index and branch tips live in the main repo). */
 	extraAllow: readonly string[];
@@ -1065,6 +1075,7 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	for (const [field, entries] of Object.entries(input.local?.filesystem ?? {})) appendList(filesystem, field, entries ?? []);
 	appendList(filesystem, "allow", input.extraAllow);
 	appendList(filesystem, "deny", input.cmuxDeny);
+	appendList(filesystem, "deny", input.factoryOwnerDeny);
 	if (input.platform === "darwin") addGuardHome(profile);
 	if (input.platform === "darwin" && input.sshAgent) addSshAgent(profile, filesystem, input.sshAgent);
 	if (input.platform === "darwin" && input.sshPublicKeys?.length) addSshPublicKeys(profile, input.sshPublicKeys);

@@ -11,6 +11,7 @@ import {
 	buildSessionProfile,
 	canonicalPath,
 	cmuxSocketDeny,
+	factoryOwnerDeny,
 	gitPointerLiterals,
 	gitWriteDenyRules,
 	linkedWorktreeGitWrites,
@@ -50,6 +51,8 @@ function main(): void {
 		platform: process.platform,
 		// The cmux socket is denied to session bash in real renders; the e2e profile matches that.
 		cmuxDeny: cmuxSocketDeny(process.env),
+		// The software-factory owner folder is denied to session bash in real renders too.
+		factoryOwnerDeny: factoryOwnerDeny(home),
 		local: loadPiLocal(defaultPiLocalPath()),
 		...(access === "readwrite" ? gitInputs(cwd, home) : { extraAllow: [], gitRules: [] }),
 		realTmpdir: tmpDotenvDir(process.platform, canonicalPath(os.tmpdir()), canonicalPath(cwd)),
