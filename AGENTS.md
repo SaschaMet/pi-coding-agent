@@ -43,7 +43,7 @@ Durable rules (communication, safety, research, the 10-step coding workflow, com
 ## Verification
 
 - `npm run typecheck` — fast `tsc --noEmit` type check.
-- `npm test` — vitest unit + integration.
+- `npm test` — vitest unit + integration; a full run takes a machine-wide lock so parallel sessions take turns (`PI_TEST_LOCK=off` skips it).
 - `npm run test:coverage` — vitest with v8 coverage.
 - `npm run smoke` — extension/resource discovery smoke check.
 - `npm run gate` — typecheck + test + smoke in one run; every check runs, each exit code printed, non-zero if any failed. `-- --expect-drift` forwards to smoke only.

@@ -1,41 +1,15 @@
-import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkGitPointers } from "../.pi/extensions/lib/git-worktree.ts";
-
-let scratch: string;
-let main: string;
-let common: string;
-
-function git(cwd: string, ...args: string[]): string {
-	return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-}
+import { common, git, main, setupGitPointerRepo, scratch, teardownGitPointerRepo } from "./helpers/git-pointer-check.ts";
 
 beforeEach(() => {
-	scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gpc-")));
-	main = path.join(scratch, "main");
-	fs.mkdirSync(main);
-	git(main, "init", "-q", "-b", "main");
-	git(main, "config", "user.email", "t@example.com");
-	git(main, "config", "user.name", "t");
-	fs.writeFileSync(path.join(main, "f.txt"), "x\n");
-	git(main, "add", "f.txt");
-	git(main, "commit", "-q", "-m", "init");
-	git(main, "worktree", "add", "-q", "-b", "handsoff/t/a", path.join(main, ".worktrees", "a"), "HEAD");
-	git(main, "worktree", "add", "-q", "-b", "handsoff/t/b", path.join(main, ".worktrees", "b"), "HEAD");
-	common = path.join(main, ".git");
+	setupGitPointerRepo();
 });
 
 afterEach(() => {
-	const lock = path.join(common, "worktrees", "a", "commondir");
-	try {
-		fs.chmodSync(lock, 0o600);
-	} catch {
-		// file may not exist in this fixture
-	}
-	fs.rmSync(scratch, { recursive: true, force: true });
+	teardownGitPointerRepo();
 });
 
 function expectProblem(fragment: string) {
@@ -178,61 +152,5 @@ describe("checkGitPointers", () => {
 			result = checkGitPointers(path.join(scratch, "does-not-exist"));
 		}).not.toThrow();
 		expect(result.length).toBeGreaterThan(0);
-	});
-});
-
-describe("git-pointer-check script", () => {
-	const repoRoot = path.resolve(import.meta.dirname, "..");
-	const scriptPath = path.join(repoRoot, "scripts", "git-pointer-check.ts");
-
-	function run(args: string[], env: NodeJS.ProcessEnv = process.env) {
-		return spawnSync(path.join(repoRoot, "node_modules", ".bin", "tsx"), [scriptPath, ...args], {
-			cwd: repoRoot,
-			encoding: "utf8",
-			env,
-		});
-	}
-
-	function fakeGitEnv() {
-		const fakeBin = fs.mkdtempSync(path.join(scratch, "fakebin-"));
-		const marker = path.join(fakeBin, "marker");
-		const gitPath = path.join(fakeBin, "git");
-		fs.writeFileSync(gitPath, `#!/bin/sh\ntouch "${marker}"\nexit 1\n`);
-		fs.chmodSync(gitPath, 0o755);
-		return { marker, env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` } };
-	}
-
-	it("prints the worktree count and exits 0 for a clean checkout", () => {
-		const result = run([main]);
-		expect(result.status).toBe(0);
-		expect(result.stdout).toMatch(/^ok 2 worktrees$/m);
-	});
-
-	it("prints bad lines and exits 1 for a poisoned checkout", () => {
-		fs.writeFileSync(path.join(common, "commondir"), "../elsewhere\n");
-		const result = run([main]);
-		expect(result.status).toBe(1);
-		const lines = result.stdout.split("\n");
-		expect(lines.some((line) => line.startsWith("bad ") && line.includes("commondir"))).toBe(true);
-	});
-
-	it("prints usage to stderr and exits 2 without an argument", () => {
-		const result = run([]);
-		expect(result.status).toBe(2);
-		expect(result.stderr.trim().length).toBeGreaterThan(0);
-	});
-
-	it("never runs git", () => {
-		const { marker, env } = fakeGitEnv();
-		expect(run([main], env).status).toBe(0);
-		expect(fs.existsSync(marker)).toBe(false);
-		fs.writeFileSync(path.join(common, "commondir"), "../elsewhere\n");
-		expect(run([main], env).status).toBe(1);
-		expect(fs.existsSync(marker)).toBe(false);
-	});
-
-	it("does not import process-spawning modules", () => {
-		const text = fs.readFileSync(scriptPath, "utf8");
-		expect(text).not.toMatch(/child_process|spawn|exec/);
 	});
 });

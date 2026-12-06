@@ -149,7 +149,7 @@ From `package.json`; all run from the repo root.
 | `smoke` | `scripts/smoke.ts` — extension and resource discovery check; collects every failure; `-- --expect-drift` (or `SMOKE_EXPECT_DRIFT=1`) turns global-copy drift into a warning | After sync or extension changes |
 | `gate` | `scripts/gate.ts` — typecheck, test and smoke in one run; every check runs even after a failure, each exit code is printed, non-zero if any failed; `-- --expect-drift` goes to smoke only | Quality gate (one command) |
 | `typecheck` | `tsc --noEmit` | Quality gate |
-| `test` / `test:coverage` | `vitest run --configLoader runner` (coverage adds `--coverage`; the loader flag lets vitest start in sandboxed linked worktrees); max 8 workers via `TEST_WORKERS` | Quality gate |
+| `test` / `test:coverage` | `scripts/test-run.ts` runs `vitest run --configLoader runner` (coverage adds `--coverage`; the loader flag lets vitest start in sandboxed linked worktrees); max 8 workers via `TEST_WORKERS`. A full-suite run (no test files named) first takes a machine-wide lock, so full runs from several sessions take turns; it prints the holder while waiting and gives up after 20 minutes. Runs that name test files never wait. `PI_TEST_LOCK=off` skips the lock; `PI_TEST_LOCK_DIR` moves the lock folder (default `$TMPDIR/pi-coding-agent-full-suite.lock`) | Quality gate |
 | `pi:patch-retry` | Re-apply the retry patch on demand | After global Pi updates |
 | `pi:package-patches` | `check`/`apply` the patches in `.pi/patches/` onto installed packages; exit 0 applied/absent, 1 needed, 2 conflict | After `pi update`, a reinstall, or a sync |
 | `pi:sync-global` | `scripts/sync-pi-config.ts push` — repo `.pi/` → `~/.pi/agent` (mirrors and deletes, never touching pi's own `install/` or `bin/pi`; `--dry-run`, `--allow-delete`). A push — real or `--dry-run` — prints a `Protected config changes (<n>)` list (one line per file) of the protected entries it makes live, before the change summary | After every repo config change; human step in a normal terminal |
@@ -170,6 +170,7 @@ Run from the repo root unless noted. Sync and container scripts are also reachab
 | `scripts/pi-package-patches.ts` | Package-patch check/apply CLI | Via `pi:package-patches` |
 | `scripts/smoke.ts` | Extension/resource discovery smoke check; `--expect-drift` turns extension-copy drift into a warning | Via `npm run smoke [-- --expect-drift]` |
 | `scripts/gate.ts` | Runs typecheck, test and smoke, all of them regardless of earlier failures; prints each exit code | Via `npm run gate [-- --expect-drift]` |
+| `scripts/test-run.ts` + `scripts/test-lock.ts` | Test wrapper and its full-suite lock: a folder made with `mkdir` holds the owner's pid, start time and cwd; a dead holder or one older than 30 minutes is taken over | Via `npm test` / `npm run test:coverage` |
 | `scripts/headroom-up.sh` | Ensure the Headroom proxy runs; `--quiet` for pre-hooks | Via npm scripts; health: `curl -fsS http://127.0.0.1:8788/health` |
 | `scripts/headroom-log-rotate.sh` | Rotate the proxy log inside the container | Automatic (weekly cron) |
 | `scripts/presidio-up.sh` | Ensure the Presidio analyzer runs (build if needed, wait for `/health`) | Via `presidio:up` / `agent:private` |

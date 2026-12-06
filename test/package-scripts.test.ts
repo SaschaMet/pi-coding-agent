@@ -23,12 +23,12 @@ describe("package scripts", () => {
         expect(readPackageJson().scripts.gate).toBe("tsx scripts/gate.ts");
     });
 
-    it("runs vitest with --configLoader runner so npm test starts in a sandboxed linked worktree", () => {
-        // The default loader bundles vitest.config.ts into node_modules/.vite-temp; in a
-        // sandboxed linked worktree that write goes through the node_modules symlink and fails.
+    it("routes both test scripts through the wrapper so parallel full runs take turns", () => {
+        // Several sessions running full suites at once overload the machine and fail
+        // on timeouts; the wrapper takes a machine-wide lock before starting vitest.
         const { scripts } = readPackageJson();
-        expect(scripts.test).toBe("vitest run --configLoader runner");
-        expect(scripts["test:coverage"]).toBe("vitest run --coverage --configLoader runner");
+        expect(scripts.test).toBe("tsx scripts/test-run.ts");
+        expect(scripts["test:coverage"]).toBe("tsx scripts/test-run.ts --coverage");
     });
 
     it("test/AGENTS.md says npm test works in a sandboxed worktree and names the subset command", () => {
