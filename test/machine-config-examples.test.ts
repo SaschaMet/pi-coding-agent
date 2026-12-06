@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
+import * as mandateFile from "../.pi/extensions/lib/mandate-file.ts";
 import * as modelRoles from "../.pi/extensions/lib/model-roles.ts";
 
 // The examples are copied by hand onto a second machine, so they must stay valid
@@ -36,6 +37,48 @@ describe("machine-config delegation example", () => {
         const readme = fs.readFileSync(README, "utf8");
         expect(readme).toContain("`pi-delegations/example.json`");
         expect(readme).toContain("~/.config/pi/delegations/");
+    });
+});
+
+describe("machine-config orchestrator mandate example", () => {
+    const MANDATE_EXAMPLE = path.join(ROOT, "examples/machine-config/pi/orchestrator-mandate.json");
+
+    // parseRoots checks the roots on disk, so `~` resolves against a temp home that
+    // carries a Projects folder; the real home is never touched.
+    function tempHome(): { home: string; cleanup: () => void } {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mandate-example-"));
+        fs.mkdirSync(path.join(home, "Projects"), { recursive: true });
+        return { home, cleanup: () => fs.rmSync(home, { recursive: true, force: true }) };
+    }
+
+    it("parses with the mandate loader", () => {
+        const { home, cleanup } = tempHome();
+        try {
+            const parsed = mandateFile.parseMandate(fs.readFileSync(MANDATE_EXAMPLE, "utf8"), { home });
+            expect(parsed).toHaveProperty("mandate");
+        } finally {
+            cleanup();
+        }
+    });
+
+    it("names no real path, repo or owner", () => {
+        const raw = JSON.parse(fs.readFileSync(MANDATE_EXAMPLE, "utf8")) as {
+            roots: string[];
+            repos: { path: string; github: string }[];
+        };
+        for (const value of [...raw.roots, ...raw.repos.map((repo) => repo.path)]) {
+            const rest = value.slice("~/Projects".length);
+            expect(rest === "" || rest.startsWith("/example-")).toBe(true);
+        }
+        for (const repo of raw.repos) {
+            expect(repo.github).toMatch(/^example-[^/\s]+\/example-[^/\s]+$/);
+        }
+    });
+
+    it("is listed in the examples README with its target path", () => {
+        const readme = fs.readFileSync(README, "utf8");
+        expect(readme).toContain("`pi/orchestrator-mandate.json`");
+        expect(readme).toContain("~/.config/pi/orchestrator-mandate.json");
     });
 });
 

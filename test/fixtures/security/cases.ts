@@ -97,6 +97,15 @@ export const pushCases: ToolCase[] = [
 	bash("git push -d origin master", "deny"),
 	bash("git push origin HEAD:main", "deny"),
 	bash("git push origin feature/x:refs/heads/main", "deny"),
+	// git resolves a destination the ref rules spell in more than one way:
+	// heads/main and refs/remotes/main must not slip under the branch list.
+	bash("git push origin x:heads/main", "deny"),
+	bash("git push origin x:heads/release/1", "deny"),
+	bash("git push origin x:refs/remotes/main", "deny"),
+	bash("git push origin x:feature/y", "allow"),
+	bash("git push origin x:refs/tags/v1", "allow"),
+	bash("git push origin v9:refs/tags/main", "allow"),
+	bash("git push origin refs/tags/release/1.2", "allow"),
 	bash("git push --force-if-includes origin feature/x", "deny"),
 	bash("git push", "deny", "main"),
 	bash("git push origin HEAD", "deny", "main"),
@@ -110,6 +119,12 @@ export const pushCases: ToolCase[] = [
 	bash("git push origin --delete feature/x", "allow"),
 	bash("git push origin main:feature/y", "allow"),
 	bash("git -C . push origin main", "deny"),
+	// git reads the next word as the value of --attr-source/--shallow-file, so the
+	// word after them is the value, not the subcommand: the real push follows.
+	bash("git --attr-source push push origin", "deny", "main"),
+	bash("git --shallow-file x push origin", "deny", "main"),
+	bash("git --shallow-file x push origin feature/x", "allow"),
+	bash("git --git-dir=x push origin main", "deny"),
 	bash("npm test && git push origin main", "deny"),
 	bash("git push origin $(echo main)", "deny"),
 	bash('git push origin "$BRANCH"', "deny"),
@@ -151,6 +166,10 @@ export const dangerousCommandCases: ToolCase[] = [
 	bash("git commit -n -m x", "deny"),
 	bash("git commit -anm x", "deny"),
 	bash("git -c core.hooksPath=/dev/null commit -m x", "deny"),
+	// --config-env names a variable whose value comes from the environment; it
+	// must be treated exactly like -c, in both the attached and separate form.
+	bash("git --config-env=core.hooksPath=PWD commit -m a", "deny"),
+	bash("git --config-env core.hooksPath=PWD commit -m a", "deny"),
 	bash("git config core.hooksPath /dev/null", "deny"),
 	bash("git config --global --unset core.hooksPath", "deny"),
 	bash("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x", "deny"),

@@ -179,51 +179,73 @@ function parseCached(file: string, stat: fs.Stats): { entry: DelegationEntry } |
 	return parsed;
 }
 
-// The per-file gauntlet: folder shape, file shape, ownership, mode, location,
-// parse, expiry, editPaths — in that order, each rejection naming the cause and
-// the fix. The content is first read at the parse step, never for a rejected file.
-function loadOne(
+/**
+ * The per-file gauntlet every human-owned file passes, reusable beyond the
+ * delegation store: the folder must be a plain, non-group-writable directory;
+ * the file a regular non-symlinked file owned by this uid with no group or
+ * other write, sitting outside every root the session can write and outside
+ * the session cwd. The reason is loadOne's problem text minus the leading
+ * "<file>: " prefix; loadOne adds that itself.
+ */
+export function readHumanOwnedFile(
 	file: string,
-	ctx: DelegationLoadContext,
-	dirStat: fs.Stats,
-	resolved: { roots: readonly string[]; realCwd: string; agentDir: string },
-): { entry: DelegationEntry } | { problem: string } {
+	opts: { dirStat: fs.Stats; roots: readonly string[]; realCwd: string },
+): { ok: true; stat: fs.Stats } | { ok: false; reason: string } {
 	// Whoever can write or swap the folder controls what gets read, so the
 	// folder itself must be a plain, non-group-writable directory.
-	if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
-		return { problem: `${file}: delegation dir is a symlink or not a directory` };
+	if (!opts.dirStat.isDirectory() || opts.dirStat.isSymbolicLink()) {
+		return { ok: false, reason: "delegation dir is a symlink or not a directory" };
 	}
-	if (dirStat.mode & 0o022) {
-		return { problem: `${file}: delegation dir ${ctx.dir} is group/other writable; run chmod go-w ${ctx.dir}` };
+	if (opts.dirStat.mode & 0o022) {
+		const dir = path.dirname(file);
+		return { ok: false, reason: `delegation dir ${dir} is group/other writable; run chmod go-w ${dir}` };
 	}
 
 	let fileStat: fs.Stats;
 	try {
 		fileStat = fs.lstatSync(file);
 	} catch (error) {
-		return { problem: `${file}: cannot stat (${errorMessage(error)})` };
+		return { ok: false, reason: `cannot stat (${errorMessage(error)})` };
 	}
 	if (!fileStat.isFile() || fileStat.isSymbolicLink()) {
-		return { problem: `${file}: is a symlink or not a regular file` };
+		return { ok: false, reason: "is a symlink or not a regular file" };
 	}
 	const uid = process.getuid?.();
 	if (uid !== undefined && fileStat.uid !== uid) {
-		return { problem: `${file}: owned by uid ${fileStat.uid}, not ${uid}` };
+		return { ok: false, reason: `owned by uid ${fileStat.uid}, not ${uid}` };
 	}
 	if (fileStat.mode & 0o022) {
-		return { problem: `${file}: mode ${(fileStat.mode & 0o777).toString(8)}; run chmod 600 ${file}` };
+		return { ok: false, reason: `mode ${(fileStat.mode & 0o777).toString(8)}; run chmod 600 ${file}` };
 	}
 
 	// The file must sit where only the human can write: outside every root the
-	// session can write and outside the session cwd.
+	// session can write and outside the session cwd. Real paths, so a symlinked
+	// path cannot pose as another.
 	const realFile = resolvePathWithRealAncestor(file);
-	const writableRoot = resolved.roots.find((root) => isWithinRoot(realFile, root));
+	const writableRoot = opts.roots
+		.map((root) => resolvePathWithRealAncestor(root))
+		.find((root) => isWithinRoot(realFile, root));
 	if (writableRoot !== undefined) {
-		return { problem: `${file}: sits under the agent-writable root ${writableRoot}` };
+		return { ok: false, reason: `sits under the agent-writable root ${writableRoot}` };
 	}
-	if (isWithinRoot(realFile, resolved.realCwd)) {
-		return { problem: `${file}: sits under the session cwd ${ctx.realCwd}` };
+	if (isWithinRoot(realFile, resolvePathWithRealAncestor(opts.realCwd))) {
+		return { ok: false, reason: `sits under the session cwd ${opts.realCwd}` };
 	}
+	return { ok: true, stat: fileStat };
+}
+
+// The per-file gauntlet, then parse, expiry and the agent-dir rule. The
+// gauntlet itself is shared (see readHumanOwnedFile); loadOne only adds the
+// file prefix to every problem and the entry-specific checks below.
+function loadOne(
+	file: string,
+	ctx: DelegationLoadContext,
+	dirStat: fs.Stats,
+	resolved: { roots: readonly string[]; agentDir: string },
+): { entry: DelegationEntry } | { problem: string } {
+	const checked = readHumanOwnedFile(file, { dirStat, roots: resolved.roots, realCwd: ctx.realCwd });
+	if (!checked.ok) return { problem: `${file}: ${checked.reason}` };
+	const fileStat = checked.stat;
 
 	const parsed = parseCached(file, fileStat);
 	if ("error" in parsed) return { problem: `${file}: ${parsed.error}` };
@@ -262,11 +284,10 @@ export function loadDelegations(
 		return { entries, problems: [`${ctx.dir}: cannot read (${errorMessage(error)})`] };
 	}
 
-	// Compare real paths: an unresolved root or cwd would let a symlinked path
-	// slip past the very check that exists to catch it.
+	// Compare real paths: an unresolved root would let a symlinked path slip past
+	// the very check that exists to catch it.
 	const resolved = {
 		roots: ctx.agentWritableRoots.map((root) => resolvePathWithRealAncestor(root)),
-		realCwd: resolvePathWithRealAncestor(ctx.realCwd),
 		agentDir: resolvePathWithRealAncestor(ctx.agentDir),
 	};
 

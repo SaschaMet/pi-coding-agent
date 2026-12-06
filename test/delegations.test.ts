@@ -415,3 +415,109 @@ describe("delegations library", () => {
         }
     });
 });
+
+describe("readHumanOwnedFile", () => {
+    // The per-file gauntlet leaves loadOne and becomes a reusable export, so the
+    // mandate loader can apply the same checks with the same problem texts. The
+    // caller supplies what loadOne's caller supplies today: the folder's lstat,
+    // the agent-writable roots, and the session cwd. The fixture under
+    // os.tmpdir() counts as human-owned because the roots list passed in
+    // excludes it; the tests that want a location rule to fire pass a root or a
+    // cwd that contains the file. The reason carries no "<file>: " prefix:
+    // loadOne adds that itself.
+
+    beforeEach(() => {
+        // The session cwd fixture: a folder that contains none of the files below.
+        fs.mkdirSync(path.join(base, "repo"), { mode: 0o700, recursive: true });
+    });
+
+    const writeText = (target: string, mode = 0o600): string => {
+        // chmod after the write: creation modes are filtered by the umask, and the
+        // group/other-write cases need the exact bits.
+        fs.writeFileSync(target, "human text\n", { mode });
+        fs.chmodSync(target, mode);
+        return target;
+    };
+
+    const read = (file: string, options: { dir?: string; roots?: readonly string[]; realCwd?: string } = {}) =>
+        delegations.readHumanOwnedFile(file, {
+            dirStat: fs.lstatSync(options.dir ?? dir),
+            roots: options.roots ?? [PI_SANDBOX],
+            realCwd: options.realCwd ?? fs.realpathSync(path.join(base, "repo")),
+        });
+
+    const off = (result: { ok: boolean; reason?: string }): string => {
+        if (result.ok) throw new Error("expected a refusal");
+        if (typeof result.reason !== "string") throw new Error("expected a reason");
+        return result.reason;
+    };
+
+    it("passes a regular human-owned file and returns its stat, not its text", () => {
+        const file = writeText(path.join(dir, "ok.json"));
+        const result = read(file);
+        expect(result.ok).toBe(true);
+        if (!result.ok) throw new Error("expected ok");
+        expect(result.stat.isFile()).toBe(true);
+        expect(result.stat.size).toBe("human text\n".length);
+    });
+
+    it("refuses a symlinked file with a reason naming it and no file prefix", () => {
+        const target = writeText(path.join(base, "target.json"));
+        fs.symlinkSync(target, path.join(dir, "link.json"));
+        const reason = off(read(path.join(dir, "link.json")));
+        expect(reason).toContain("symlink");
+        // loadOne adds the "<file>: " prefix itself, so the export's reason must
+        // not carry it.
+        expect(reason.startsWith(path.join(dir, "link.json"))).toBe(false);
+    });
+
+    it("refuses a group-writable file", () => {
+        const file = writeText(path.join(dir, "group.json"), 0o660);
+        expect(off(read(file))).toContain("chmod 600");
+    });
+
+    it("refuses an other-writable file", () => {
+        const file = writeText(path.join(dir, "other.json"), 0o602);
+        expect(off(read(file))).toContain("chmod 600");
+    });
+
+    it("refuses a file owned by another uid", () => {
+        const file = writeText(path.join(dir, "foreign.json"));
+        // The ownership check reads the caller's uid, so a raised uid fakes a
+        // foreign owner without needing root to create one.
+        const realUid = process.getuid?.() ?? 0;
+        const getuid = vi.spyOn(process, "getuid").mockReturnValue(realUid + 1);
+        const reason = off(read(file));
+        getuid.mockRestore();
+        expect(reason).toContain("uid");
+    });
+
+    it("refuses a file under an agent-writable root from the passed list", () => {
+        const file = writeText(path.join(dir, "in-root.json"));
+        // The root is passed in, exactly as loadOne gets it from its caller: no
+        // dependence on which roots the machine really has.
+        expect(off(read(file, { roots: [fs.realpathSync(dir)] }))).toContain("agent-writable root");
+    });
+
+    it("refuses a file under the session cwd", () => {
+        const file = writeText(path.join(dir, "in-cwd.json"));
+        expect(off(read(file, { realCwd: fs.realpathSync(dir) }))).toContain("session cwd");
+    });
+
+    it("refuses a group-writable folder", () => {
+        const looseDir = path.join(base, "loose-dir");
+        fs.mkdirSync(looseDir, { mode: 0o700 });
+        fs.chmodSync(looseDir, 0o777);
+        const file = writeText(path.join(looseDir, "a.json"));
+        expect(off(read(file, { dir: looseDir }))).toContain("chmod go-w");
+    });
+
+    it("refuses a symlinked folder", () => {
+        const realDir = fs.mkdtempSync(path.join(os.tmpdir(), "deleg-rhof-"));
+        extras.push(realDir);
+        writeText(path.join(realDir, "a.json"));
+        fs.symlinkSync(realDir, path.join(base, "link-dir"));
+        const file = path.join(base, "link-dir", "a.json");
+        expect(off(read(file, { dir: path.join(base, "link-dir") }))).toContain("symlink");
+    });
+});

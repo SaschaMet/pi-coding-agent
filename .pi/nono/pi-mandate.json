@@ -1,0 +1,39 @@
+{
+  "extends": "default",
+  "meta": {
+    "name": "pi-mandate",
+    "version": "1.0.0",
+    "description": "Write fence for orchestrator-mandate commands: sandboxed-bash reads and network; writes only in the call's git checkout and temp folders. No command policies: gh, ssh and docker run raw. Per-call parts (the checkout, git/audit/.claude denies, credentials, sockets, the agent socket) are added by runInFence."
+  },
+  "workdir": { "access": "readwrite" },
+  "security": { "capability_elevation": false, "signal_mode": "isolated" },
+  "groups": {
+    "include": ["git_config"],
+    "exclude": [
+      "dangerous_commands", "dangerous_commands_macos", "dangerous_commands_linux",
+      "user_caches_linux", "user_caches_macos"
+    ]
+  },
+  "filesystem": {
+    "allow": ["$TMPDIR", "/tmp", "/private/tmp"],
+    "read": [
+      { "path": "$HOME/Projects", "when": "macos" },
+      { "path": "$HOME/Library/Preferences", "when": "macos" }
+    ],
+    "deny": [
+      "$HOME/.pi/agent/auth.json",
+      "$HOME/.pi/agent/models.json",
+      "$HOME/.claude/.credentials.json"
+    ]
+  },
+  "environment": {
+    "case_insensitive_vars": true,
+    "deny_vars": ["*TOKEN*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*API_KEY*", "*_KEY", "*CREDENTIAL*", "*AUTH*"],
+    "set_vars": { "GRAPHIFY_SKIP_HOOK": "1" }
+  },
+  "network": { "block": false },
+  "unsafe_macos_seatbelt_rules": [
+    "(deny file-read-data file-write* (regex #\"/\\.env(\\.[^/]+)?$\"))",
+    "(allow file-read-data (regex #\"/\\.env\\.(example|sample|template|dist|defaults|vault)$\"))"
+  ]
+}

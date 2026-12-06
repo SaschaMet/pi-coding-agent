@@ -1,10 +1,12 @@
 import { spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { WriteAllowlist } from "../../security/git-write-allowlist.ts";
 import { policy } from "../../security/policy.ts";
-import { expandProfilePath, isWithinRoot, type PiLocalGrants } from "./extension-helpers.ts";
+import { defaultBaseProfilePath, expandProfilePath, isWithinRoot, type PiLocalGrants } from "./extension-helpers.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "./protected-config.ts";
 import { ancestorsOf, linkedLocalPackages } from "./skill-audit-gate.ts";
 import { isError, readConfig } from "./skill-import.ts";
@@ -63,6 +65,36 @@ export function gitMaintenanceOff(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 		next[`GIT_CONFIG_KEY_${start + i}`] = key;
 		next[`GIT_CONFIG_VALUE_${start + i}`] = value;
 	});
+	return next;
+}
+
+// Variables that point git at another dir, program or config: an earlier segment
+// of the same call can set them after the decision, and each one steers git away
+// from the call's checkout.
+const GIT_STEERING_VARS = [
+	"CDPATH", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS",
+	"GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_SSH",
+	"GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+	"GIT_CONFIG_NOSYSTEM",
+];
+
+// The fence's git env: an earlier segment of the call can turn a folder into a
+// git dir after the decision, and only git itself can refuse it at run time.
+// safe.bareRepository=explicit makes git refuse a bare repo it finds by walking
+// the cwd; git reads env config last, so the repo's own config cannot undo it.
+// The dropped variables point git at other dirs, programs or config. The old
+// config pairs are replaced: the fence sets exactly one, so a planted pair
+// cannot survive. Applied before any later GIT_CONFIG_* append, which then
+// lands after this pair.
+export function fenceGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const next: NodeJS.ProcessEnv = { ...env };
+	for (const name of GIT_STEERING_VARS) delete next[name];
+	for (const name of Object.keys(next)) {
+		if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/.test(name)) delete next[name];
+	}
+	next.GIT_CONFIG_COUNT = "1";
+	next.GIT_CONFIG_KEY_0 = "safe.bareRepository";
+	next.GIT_CONFIG_VALUE_0 = "explicit";
 	return next;
 }
 
@@ -551,7 +583,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 // ---- macOS git write protection ----
 
 // Seatbelt regex text for one literal path, matching any letter case (macOS disks ignore case).
-function seatbeltRegexEscape(p: string): string {
+export function seatbeltRegexEscape(p: string): string {
 	return p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
@@ -765,8 +797,12 @@ export function mergeRefreshedAuditRules(oldRules: readonly string[], rebuilt: r
 	return [...oldRules, ...rebuilt.filter((rule) => !oldRules.includes(rule))];
 }
 
-function writeDeny(regex: string): string {
+export function writeDeny(regex: string): string {
 	return `(deny file-write* (regex #"^${regex}$"))`;
+}
+
+export function readWriteDeny(regex: string): string {
+	return `(deny file-read-data file-write* (regex #"^${regex}$"))`;
 }
 
 /**
@@ -1442,6 +1478,240 @@ export function leadEvidence(f: LeadFacts): { ok: true } | { ok: false; missing:
 	if (f.systemPrompt.includes(SUBAGENT_TAG)) return no("subagent session (its system prompt carries the subagent tag)");
 	if (f.mode !== "tui") return no("neither a Pi TUI nor a human-driven lead session");
 	return { ok: true };
+}
+
+// ---- the write fence: one mandate command, writes only in its git checkout and temp folders ----
+
+export type FenceVariant = "net" | "plain";
+
+/**
+ * How the fence closes Unix sockets: "named" denies the control sockets by path (cmux, Docker, tmux,
+ * screen, and agent sockets other than the one a net call opens); "general" denies every connect and
+ * excepts the ssh agent. The live probe showed the general deny breaks gh (it could not connect to
+ * api.github.com), so the fence ships the named route; any other Unix socket stays reachable.
+ */
+export const FENCE_SOCKET_ROUTE: "general" | "named" = "named";
+
+export interface FenceProfileInput {
+	top: string;
+	cwd: string;
+	variant: FenceVariant;
+	env: NodeJS.ProcessEnv;
+	/** A private script copy the fence may read and never write; its folder is not granted. */
+	snapshotFile?: string;
+}
+
+export interface FenceInput extends FenceProfileInput {
+	command: string;
+}
+
+export interface FenceIo {
+	platform?: NodeJS.Platform;
+}
+
+export type FenceResult =
+	| { ok: true; shellCommand: string; env: NodeJS.ProcessEnv; profileSha256: string; cleanup(): void }
+	| { ok: false; reason: string };
+
+// Credential and control-socket homes beyond the policy lists; the fence reads the human's real home.
+const FENCE_EXTRA_CREDENTIAL_DIRS = [
+	".netrc",
+	".docker",
+	".git-credentials",
+	".config/nono",
+	".config/orca",
+	".orca",
+	".local/state/nono",
+	"Library/Keychains",
+	".pi/agent/sandbox-run",
+	".pi/agent/sessions",
+];
+
+const FENCE_SOCKET_HOMES = [".docker", ".orbstack", ".colima", ".screen"];
+
+/**
+ * Write deny for `.claude` at any depth under the checkout. The full grantWriteDenyRule also
+ * denies `.git` and `.pi` at any depth, which would close the refs, objects and index the
+ * fenced git commands must write.
+ */
+export function claudeWriteDenyRule(top: string): string {
+	return writeDeny(`${pathRegex(canonicalPath(top))}(/.+)?/${pathRegex(".claude")}(/.*)?`);
+}
+
+function fenceGit(top: string): { revParse: string; common: string; realTop: string } {
+	// A GIT_DIR in the pi process would point git at another repository.
+	const env = { ...process.env };
+	for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) delete env[name];
+	const run = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"], {
+		cwd: top,
+		encoding: "utf8",
+		timeout: 20_000,
+		env,
+	});
+	// A killed rev-parse reports partial output.
+	const lines = run.status === 0 && !run.error && run.signal === null ? run.stdout.trim().split("\n") : [];
+	if (lines.length < 3 || !lines[0] || !lines[1] || !lines[2]) throw new Error(`${top} is not a git checkout: git rev-parse failed`);
+	const realTop = canonicalPath(lines[2]);
+	if (realTop !== canonicalPath(top)) throw new Error(`${top} is not the top of its git checkout (git says ${realTop})`);
+	return { revParse: run.stdout, common: canonicalPath(lines[1]), realTop };
+}
+
+const asList = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+
+/**
+ * The profile one mandate command runs with: the base plus the call's checkout as the only
+ * writable project path, the in-checkout trust-store denies, credential and socket denies.
+ * No command policies and no `--allow-cwd`: gh, ssh and docker run raw, and the write reach
+ * is `filesystem.allow` alone. Throws on anything it cannot make safe; prepareFence turns that into a refusal.
+ * Rule order matters: Seatbelt lets a later rule beat an earlier one.
+ */
+export function buildFenceProfile(base: Json, input: FenceProfileInput): Json {
+	const { variant, env } = input;
+	const home = canonicalPath(env.HOME || os.homedir());
+	const top = canonicalPath(input.top);
+	const agentDir = canonicalPath(getAgentDir());
+	const tmpdir = env.TMPDIR || os.tmpdir();
+
+	const access = startFolderAccess(top, home);
+	if (access.access !== "readwrite") throw new Error(`the checkout ${top} is not a safe start folder (${access.reason})`);
+	const git = fenceGit(top);
+	const main = isRealDirectory(path.join(top, ".git")) && canonicalPath(path.join(top, ".git")) === git.common;
+	const literals = gitPointerLiterals(git.common);
+	if (!literals) throw new Error(`cannot list the git pointer files under ${git.common}`);
+	const gitRules = gitWriteDenyRules({ top, common: git.common, main, literals });
+	if (!gitRules) throw new Error(`a git path under ${top} holds a quote or line break, which a Seatbelt rule cannot carry`);
+	const auditRules = auditSeatbeltRules(top, agentDir);
+	if (!auditRules) throw new Error(`a quote or line break in the checkout or agent folder: ${trustStoreRulesProblem(top, agentDir)}`);
+	const linked = linkedWorktreeGitWrites(git.revParse, { cwd: input.cwd, home, tmpdir });
+
+	const rules: string[] = [];
+	const add = (...more: string[]) => {
+		for (const rule of more) if (!rules.includes(rule)) rules.push(rule);
+	};
+	add(...(asList(base.unsafe_macos_seatbelt_rules).filter((r): r is string => typeof r === "string")));
+	add(...gitRules, ...auditRules, claudeWriteDenyRule(top));
+
+	const homeRegex = pathRegex(home);
+	const homeDeny = (rel: string) => readWriteDeny(`${homeRegex}/${pathRegex(rel)}(/.*)?`);
+	// ~/.ssh and ~/.config/gh get their own rules below: net opens parts of them.
+	const separate = new Set([".ssh", ".config/gh"]);
+	for (const rel of [...policy.credentialHomeDirs, ...FENCE_EXTRA_CREDENTIAL_DIRS]) if (!separate.has(rel)) add(homeDeny(rel));
+	for (const rel of policy.credentialHomeFiles) add(homeDeny(rel));
+	add(readWriteDeny(`${homeRegex}/\\.${anyCase("ssh")}(/.*)?`));
+	if (variant === "net") {
+		// The deny above comes first, so these later allows win for exactly the two files ssh needs.
+		add(`(allow file-read-data (regex #"^${homeRegex}/\\.${anyCase("ssh")}/(${anyCase("config")}|${anyCase("known_hosts")})$"))`);
+		// gh reads its token here; a write would let a passed command swap the account.
+		add(writeDeny(`${homeRegex}/\\.${anyCase("config")}/${anyCase("gh")}(/.*)?`));
+		add(`(allow file-read-data (regex #"^${homeRegex}/\\.${anyCase("config")}/${anyCase("gh")}(/.*)?$"))`);
+	} else {
+		add(homeDeny(".config/gh"));
+	}
+
+	// Container, tmux and screen sockets by name, in every route.
+	for (const rel of FENCE_SOCKET_HOMES) add(homeDeny(rel));
+	add(readWriteDeny(`/(private/)?var/run/${pathRegex("docker.sock")}`));
+	const uid = process.getuid?.();
+	if (uid !== undefined) add(readWriteDeny(`/(private/)?tmp/${anyCase("tmux")}-${uid}(/.*)?`));
+	const tmuxTmp = env.TMUX_TMPDIR;
+	if (tmuxTmp && path.isAbsolute(tmuxTmp)) add(readWriteDeny(`${pathRegex(canonicalPath(tmuxTmp))}(/.*)?`));
+
+	const agent = sshAgentAccess(env);
+	const socket = agent.socket && !/["\r\n\0]/.test(agent.socket) ? agent.socket : undefined;
+	const covers = (entry: string, target: string) => target === entry || target.startsWith(entry.endsWith("/") ? entry : `${entry}/`);
+	// net keeps every agent deny except the entries that would also close the chosen socket.
+	const agentDeny = variant === "net" && agent.socket ? agent.deny.filter((entry) => !covers(entry, agent.socket as string)) : agent.deny;
+
+	if (FENCE_SOCKET_ROUTE === "general") {
+		add('(deny network-outbound (regex #"^/"))');
+		if (variant === "net" && socket) add(`(allow network-outbound (literal "${socket}"))`);
+	}
+	// connect needs the socket readable as well; it sits outside the home read reach.
+	if (variant === "net" && socket) add(`(allow file-read* (regex #"^${pathRegex(socket)}$"))`);
+
+	const limit = seatbeltRuleLimitProblem(rules, { label: "fence checkout", path: top });
+	if (limit) throw new Error(limit);
+
+	const profile = structuredClone(base);
+	profile.meta = { ...(isPlainObject(base.meta) ? base.meta : {}), name: `pi-mandate-fence-${variant}` };
+	const filesystem = isPlainObject(profile.filesystem) ? profile.filesystem : {};
+	profile.filesystem = filesystem;
+	filesystem.allow = [...asList(filesystem.allow), top, ...linked.allowWrite];
+	filesystem.deny = [...asList(filesystem.deny), ...cmuxSocketDeny(env), ...agentDeny];
+	if (variant === "net") {
+		// ~/.ssh is in nono's required credential group, so a read_file grant alone loses to the group
+		// deny; bypass_protection lifts it for exactly these two files and every key stays denied.
+		const sshFiles = [path.join(home, ".ssh", "config"), path.join(home, ".ssh", "known_hosts")];
+		filesystem.read = [...asList(filesystem.read), path.join(home, ".config", "gh"), path.join(home, ".local", "state", "gh")];
+		filesystem.read_file = [...asList(filesystem.read_file), ...sshFiles];
+		filesystem.bypass_protection = [...asList(filesystem.bypass_protection), ...sshFiles];
+	}
+	if (input.snapshotFile !== undefined) {
+		if (!path.isAbsolute(input.snapshotFile)) throw new Error(`the snapshot file ${input.snapshotFile} is not an absolute path`);
+		// Read only, the file alone: a write grant or the folder would let the command rewrite the script.
+		filesystem.read_file = [...asList(filesystem.read_file), canonicalPath(input.snapshotFile)];
+	}
+	const environment = isPlainObject(profile.environment) ? profile.environment : {};
+	profile.environment = environment;
+	const setVars = isPlainObject(environment.set_vars) ? { ...environment.set_vars } : {};
+	if (variant === "net" && socket) setVars.SSH_AUTH_SOCK = socket;
+	environment.set_vars = setVars;
+	profile.unsafe_macos_seatbelt_rules = rules;
+	return profile;
+}
+
+/** `exec nono -s run --profile <p> -- /bin/bash -c <command>`; no `--allow-cwd`, the profile is the whole grant. */
+function fenceRunLine(nonoPath: string, profilePath: string, command: string): string {
+	return `exec ${shellQuote(nonoPath)} -s run --profile ${shellQuote(profilePath)} -- /bin/bash -c ${shellQuote(command)}`;
+}
+
+/**
+ * Prepares one fenced run: renders the profile to a private file and returns the run line.
+ * Fails closed: every refusal and every throw returns `{ok:false}`, never a run without the fence.
+ */
+export function prepareFence(input: FenceInput, io: FenceIo = {}): FenceResult {
+	let profilePath: string | undefined;
+	try {
+		if ((io.platform ?? process.platform) !== "darwin") return { ok: false, reason: "the write fence needs macOS (nono with Seatbelt)" };
+		const basePath = path.join(path.dirname(defaultBaseProfilePath()), "pi-mandate.json");
+		const base = JSON.parse(fs.readFileSync(basePath, "utf8")) as unknown;
+		if (!isPlainObject(base)) return { ok: false, reason: `the fence base profile ${basePath} is not a JSON object` };
+		const profile = buildFenceProfile(base, input);
+
+		const home = canonicalPath(input.env.HOME || os.homedir());
+		const roots = profileWritableRoots(profile, { cwd: input.cwd, home, tmpdir: input.env.TMPDIR || os.tmpdir() }, "none");
+		const nonoPath = findNono(input.env.PATH ?? "", roots);
+		if (!nonoPath) return { ok: false, reason: `nono not found on PATH outside the fence's writable folders; install nono >= ${NONO_MIN_VERSION} (brew install nono)` };
+		const cleanEnv: NodeJS.ProcessEnv = {};
+		for (const [key, value] of Object.entries(input.env)) if (!/^NONO_/i.test(key)) cleanEnv[key] = value;
+		// The fence's env drops the git-steering variables and pins one config
+		// pair, so a folder an earlier segment filled with a git dir is refused
+		// by git itself at run time.
+		const fenceEnv = fenceGitEnv(cleanEnv);
+		const versionRun = spawnSync(nonoPath, ["--version"], { encoding: "utf8", timeout: 10_000, env: fenceEnv });
+		const version = parseNonoVersion(versionRun.stdout ?? "");
+		if (versionRun.status !== 0 || !version) return { ok: false, reason: `cannot read the nono version from ${nonoPath}` };
+		if (!versionAtLeast(version, NONO_MIN_VERSION)) return { ok: false, reason: `nono ${version} is older than ${NONO_MIN_VERSION}; upgrade it (brew upgrade nono)` };
+
+		// Outside every grant, so the command cannot rewrite its own profile.
+		const profileDir = path.join(getAgentDir(), "sandbox-run");
+		fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+		fs.chmodSync(profileDir, 0o700);
+		const file = path.join(profileDir, `${process.pid}-${randomBytes(6).toString("hex")}.json`);
+		const bytes = `${JSON.stringify(profile, null, 2)}\n`;
+		fs.writeFileSync(file, bytes, { mode: 0o600, flag: "wx" });
+		profilePath = file;
+		return {
+			ok: true,
+			shellCommand: fenceRunLine(nonoPath, file, input.command),
+			env: fenceEnv,
+			profileSha256: createHash("sha256").update(bytes).digest("hex"),
+			cleanup: () => fs.rmSync(file, { force: true }),
+		};
+	} catch (error) {
+		if (profilePath) fs.rmSync(profilePath, { force: true });
+		return { ok: false, reason: `the write fence cannot be prepared: ${error instanceof Error ? error.message : String(error)}` };
+	}
 }
 
 /** The `/sandbox` lines for a session's lead grants. */
