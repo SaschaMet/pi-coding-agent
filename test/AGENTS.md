@@ -20,8 +20,9 @@ Vitest unit + integration suites for guards, sync, delegation policy, spec scope
 
 ## Work Guidance
 
-- Canonical harness patterns: `test/sync-pi-config.test.ts` (`setupRoots` + `writeJson`) and `test/gates.test.ts` (`withGit` + `runAgent`).
+- Canonical harness patterns: `test/helpers/sync-pi-config.ts` (`setupRoots` + `writeJson`) and `test/gates.test.ts` (`withGit` + `runAgent`).
 - When you change a guard/extension, update its test in the same change (TDD per the root workflow).
+- Full-suite lock: `npm test` and `npm run test:coverage` run through `scripts/test-run.ts`. A full run (no test files named) takes a machine-wide lock, so full runs from several sessions take turns instead of overloading the machine. A waiting run prints a line naming the holder's pid, cwd and age, and fails after 20 minutes. Runs that name test files never wait. `PI_TEST_LOCK=off` skips the lock; `npx vitest run` bypasses it. Tests of the lock use a temp lock folder, never the real one.
 - Inner loop: while coding, run only the touched test files (`npx vitest run <files> --configLoader runner`) or the tests that import the changed sources (`npx vitest related <changed source files> --run --configLoader runner`). The full suite (`npm test`) runs once, in the gate. Why: the full suite takes about 45 s at 8 workers and over 2 minutes at 2 (measured 2026-12-03).
 
 ## Test speed
