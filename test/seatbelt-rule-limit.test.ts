@@ -44,6 +44,20 @@ describe("Seatbelt string limit", () => {
 		expect(seatbeltRuleLimitProblem([`(deny file-write* (subpath "${over}"))`])).toContain(`Seatbelt rule is ${SEATBELT_STRING_MAX + 1} chars`);
 		expect(seatbeltRuleLimitProblem([`(deny file-write* (subpath "${fits}"))`, `(deny file-write* (literal "${fits}"))`])).toBeUndefined();
 	});
+
+	// Follow-up review: the message used to name the start folder even when the library path was
+	// the long one. A list of subjects names the longest, so the fix advice points at the right folder.
+	it("seatbeltRuleLimitProblem names the longest folder when given a list of subjects", () => {
+		const rule = (n: number) => `(deny file-write* (regex #"^${"a".repeat(n - 2)}$"))`;
+		const library = allLetterPath(300);
+		const problem = seatbeltRuleLimitProblem([rule(SEATBELT_STRING_MAX + 1)], [
+			{ label: "start folder", path: "/short" },
+			{ label: "library repo", path: library },
+		]);
+		expect(problem).toContain(`The library repo ${library} is 300 chars.`);
+		expect(problem).not.toContain("start folder");
+		expect(problem).toContain("move the folder named above to a shorter path");
+	});
 });
 
 describe("real Seatbelt parser (macOS canary)", () => {

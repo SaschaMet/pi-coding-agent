@@ -205,15 +205,47 @@ export const SEATBELT_STRING_MAX = 1023;
 /** A path this long always fits, whatever its letters (4 chars each): the longest rule is the subagent-schedules deny. */
 export const SEATBELT_SAFE_PATH_CHARS = 230;
 
-/** Why the rules cannot be loaded, or undefined. `subject` names the path that made them long. */
-export function seatbeltRuleLimitProblem(rules: readonly string[], subject?: { label: string; path: string }): string | undefined {
+/** A folder a rule can be long because of: the label names it in the message, the path is measured. */
+export type LimitSubject = { label: string; path: string };
+
+/** Why the rules cannot be loaded, or undefined. `subject` names the path that made them long:
+ * one folder, or a list whose longest path is named — the longest rule comes from the longest
+ * path, so a list lets the caller offer every folder it knows and the message names the right one. */
+export function seatbeltRuleLimitProblem(rules: readonly string[], subject?: LimitSubject | readonly LimitSubject[]): string | undefined {
 	let longest = 0;
 	for (const rule of rules) {
 		for (const m of rule.matchAll(/#"([^"]*)"|\(\s*(?:literal|subpath|prefix)\s+"([^"]*)"/g)) longest = Math.max(longest, (m[1] ?? m[2] ?? "").length);
 	}
 	if (longest <= SEATBELT_STRING_MAX) return undefined;
-	const where = subject ? `The ${subject.label} ${subject.path} is ${subject.path.length} chars. ` : "";
-	return `a Seatbelt rule is ${longest} chars; macOS accepts at most ${SEATBELT_STRING_MAX}. ${where}Rules match every letter case, so each letter costs 4 chars. Paths up to ${SEATBELT_SAFE_PATH_CHARS} chars always fit. Start pi from a shorter path, for example a worktree at .worktrees/<short-name>.`;
+	const subjects = subject ? (Array.isArray(subject) ? [...subject] : [subject]) : [];
+	let where = "";
+	if (subjects.length) {
+		const longestSubject = subjects.reduce((a, b) => (b.path.length > a.path.length ? b : a));
+		where = `The ${longestSubject.label} ${longestSubject.path} is ${longestSubject.path.length} chars. `;
+	}
+	return `a Seatbelt rule is ${longest} chars; macOS accepts at most ${SEATBELT_STRING_MAX}. ${where}Rules match every letter case, so each letter costs 4 chars. Paths up to ${SEATBELT_SAFE_PATH_CHARS} chars always fit. Start pi from a shorter path, or move the folder named above to a shorter path, for example a worktree at .worktrees/<short-name>.`;
+}
+
+/** The folders whose paths can make a session rule long: the session folder, the extras the
+ * caller knows (the git top folder, the session repo's worktree folders), and the library repo
+ * named in skill-import.json. The longest of them names the long rule. */
+export function limitSubjects(cwd: string, agentDir: string, extras: readonly LimitSubject[] = []): LimitSubject[] {
+	const subjects: LimitSubject[] = [{ label: "start folder", path: cwd }, ...extras];
+	const config = readConfig(agentDir);
+	if (!isError(config)) subjects.push({ label: "library repo", path: path.resolve(config.libraryRepo) });
+	return subjects;
+}
+
+/** The limit subjects of a session: the session folder, the git top folder when the session is
+ * in a repo, the repo's worktree folders (the pointer literals named `.git`), and the library
+ * repo named in skill-import.json. */
+export function sessionLimitSubjects(cwd: string, agentDir: string, top: string | undefined, literals: readonly string[] = []): LimitSubject[] {
+	const extras: LimitSubject[] = [];
+	if (top) extras.push({ label: "git top folder", path: top });
+	for (const lit of literals) {
+		if (path.basename(lit) === ".git") extras.push({ label: "git worktree folder", path: path.dirname(lit) });
+	}
+	return limitSubjects(cwd, agentDir, extras);
 }
 
 function isRealDirectory(target: string): boolean {
@@ -748,6 +780,45 @@ function realSpelling(target: string): string {
 	return path.join(canonicalPath(existing), ...tail);
 }
 
+/**
+ * The spelling a path resolves to when one of its components is a symlink: the symlink is
+ * replaced by its readlink target (resolved against its own folder) and the walk continues
+ * there, so a missing library behind a dangling link is denied where the link points, not only
+ * at the link spelling — a forged repo created at the target would otherwise inherit the trust.
+ * Nested links follow recursively (bounded); undefined when no component is a symlink.
+ */
+function danglingSpelling(target: string, depth = 0): string | undefined {
+	if (depth > 20) return undefined;
+	let parts = target.split(path.sep).filter(Boolean);
+	let prefix = path.parse(target).root;
+	for (let steps = 0; steps < 200 && parts.length > 0; steps++) {
+		const candidate = path.join(prefix, parts[0]);
+		let stats: fs.Stats;
+		try {
+			stats = fs.lstatSync(candidate);
+		} catch {
+			parts = parts.slice(1); // a missing tail stays as written
+			continue;
+		}
+		if (!stats.isSymbolicLink()) {
+			prefix = candidate;
+			parts = parts.slice(1);
+			continue;
+		}
+		let link: string;
+		try {
+			link = fs.readlinkSync(candidate);
+		} catch {
+			return undefined;
+		}
+		const resolved = path.resolve(path.dirname(candidate), link);
+		const inner = danglingSpelling(resolved, depth + 1);
+		const rest = parts.slice(1);
+		return `${inner ?? resolved}${rest.length ? path.sep + rest.join(path.sep) : ""}`;
+	}
+	return undefined;
+}
+
 // The library repo the human named in skill-import.json, read once: the folders the project
 // approval list trusts by their path, and the common dir whose worktree records the record
 // denies must cover. The configured spelling always counts, a missing repo included:
@@ -780,6 +851,10 @@ function libraryTrust(agentDir: string): { folders: string[]; common?: string } 
 	// Missing: also deny where the folder would really land, records included.
 	const real = realSpelling(path.resolve(config.libraryRepo));
 	folders.add(real);
+	// A dangling symlink component points somewhere else: a forged repo created at the link's
+	// target would inherit the trust, so the target is denied too.
+	const dangling = danglingSpelling(path.resolve(config.libraryRepo));
+	if (dangling) folders.add(dangling);
 	return { folders: [...folders], common: path.join(real, ".git") };
 }
 

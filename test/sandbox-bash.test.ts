@@ -981,6 +981,36 @@ describe("buildSessionProfile", () => {
 				// The configured spelling keeps its deny from before.
 				expect(deniedBy(rules, path.join(scratch, "link", "lib"))).toBe(true);
 			});
+
+			// Follow-up review: a missing library behind a dangling symlink was denied only at the
+			// link spelling; a forged repo created at the link's target inherited the trust.
+			it("denies a missing library behind a dangling symlink at the link's target", () => {
+				const agent = path.join(scratch, "agent");
+				fs.mkdirSync(agent);
+				// The target does not exist: the link is dangling.
+				fs.symlinkSync(path.join(scratch, "target"), path.join(scratch, "link"));
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: path.join(scratch, "link", "lib") }));
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				expect(rules).not.toBeNull();
+				// The link spelling keeps its deny, and the resolved library path — the link target
+				// plus the remaining parts — is denied too, so a forged repo there cannot inherit trust.
+				expect(deniedBy(rules, path.join(scratch, "link", "lib"))).toBe(true);
+				expect(deniedBy(rules, path.join(scratch, "target", "lib"))).toBe(true);
+				// The bare target is denied as an ancestor of the resolved path; a sibling folder is not.
+				expect(deniedBy(rules, path.join(scratch, "target"))).toBe(true);
+				expect(deniedBy(rules, path.join(scratch, "target", "other"))).toBe(false);
+			});
+
+			it("denies a missing library behind a chain of dangling symlinks at the final target", () => {
+				const agent = path.join(scratch, "agent");
+				fs.mkdirSync(agent);
+				fs.symlinkSync(path.join(scratch, "link2"), path.join(scratch, "link1"));
+				fs.symlinkSync(path.join(scratch, "target"), path.join(scratch, "link2"));
+				fs.writeFileSync(path.join(agent, "skill-import.json"), JSON.stringify({ libraryRepo: path.join(scratch, "link1", "lib") }));
+				const rules = auditSeatbeltRules(scratch, agent) as string[];
+				expect(rules).not.toBeNull();
+				expect(deniedBy(rules, path.join(scratch, "target"))).toBe(true);
+			});
 		});
 
 		it("returns null when the cwd or agent dir cannot be carried in a Seatbelt string", () => {
@@ -2038,9 +2068,10 @@ describe("sandbox-bash extension (nono)", () => {
 				),
 			);
 			// The refresh must fail closed with the direct limit reason, shaped like start()'s check:
-			// not the generic "cannot refresh git pointer protection" wrap, and naming the start folder.
+			// not the generic "cannot refresh git pointer protection" wrap, and naming the folder
+			// whose path is too long — here the over-long worktree folder, not the start folder.
 			expect(outcome).toMatch(
-				/bash blocked: nono unavailable \(a Seatbelt rule is \d+ chars; macOS accepts at most 1023\. The start folder \S+ is \d+ chars\./,
+				/bash blocked: nono unavailable \(a Seatbelt rule is \d+ chars; macOS accepts at most 1023\. The git worktree folder \S+ is \d+ chars\./,
 			);
 			expect(s.lastStatus()).toBe("bash blocked: nono unavailable");
 		});

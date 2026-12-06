@@ -207,7 +207,7 @@ Dispatch only after Steps 1-5. Both agents run read-only in the background; the 
 
 ```text
 Agent({
-  subagent_type: "generic-readonly",
+  subagent_type: "review",
   description: "unified code review pass",
   max_turns: 10,
   run_in_background: true,
@@ -235,7 +235,7 @@ files (context only; never file a finding against them): <names>`. Never pass an
 
 ```text
 Agent({
-  subagent_type: "generic-readonly",
+  subagent_type: "review",
   description: "security verification: <file>",
   max_turns: 8,
   run_in_background: true,

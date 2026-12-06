@@ -25,7 +25,7 @@ Output path: when the research serves a spec or plan, `docs/specs/<name>/researc
 
 Delegate the searching so the parent context stays clean:
 
-- Use the `generic-readonly` sub-agent for file discovery, call-path tracing, and summarization. Give it the specific question; keep only its returned summary. If you are yourself a subagent, search directly; do not spawn another.
+- Use the `research` role agent for file discovery, call-path tracing, and summarization. Give it the specific question; keep only its returned summary. If you are yourself a subagent, search directly; do not spawn another.
 - If `graphify-out/graph.json` exists at the repository root, query graphify first for architecture, ownership boundaries, dependency paths, and prior-art nodes. For architecture-heavy or cross-module questions with no graph, run `graphify <repo-root> --mode deep --no-viz` before reading files.
 - Work through [references/research-checklist.md](references/research-checklist.md).
 

@@ -68,7 +68,7 @@ This layout applies to specs created from now on. A spec that still has `## In P
    - `call`: external systems allowed to be invoked.
    - `forbid`: files/areas explicitly off-limits.
    - explicit out-of-scope list.
-3. **Acceptance Criteria**: objectively verifiable checklist items. Each behavioral criterion is written once as `Given / When / Then`; static checks stay one line.
+3. **Acceptance Criteria**: objectively verifiable checklist items. Each behavioral criterion is written once as `Given / When / Then`; static checks stay one line. Every criterion names how it is verified: the command that runs it, or the manual check a human performs.
 4. **Execution Steps**: implementation sequence and file targets, ordered as vertical slices (see below).
 5. **Invariants and Contracts**: org/domain rules that always apply, plus an optional `CARDS` line per point when it adds a constraint.
 6. **Architecture Impact & Data Flow Changes**: changed flows table, and blast radius with the dependency table; the before/after diagrams sit in Changes at a Glance. Required for Medium+ specs. Omit for Small.

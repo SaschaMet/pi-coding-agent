@@ -100,7 +100,7 @@ One paragraph for what changes and why now.
 
 ## 3. Acceptance Criteria
 
-> Behavioral criteria are written once, as Given / When / Then. Static checks (grep, diff) stay one line.
+> Behavioral criteria are written once, as Given / When / Then. Static checks (grep, diff) stay one line. Each AC names how it is verified: the command that runs it, or the manual check a human performs.
 
 - [ ] AC1: Given ... When ... Then ...
 - [ ] AC2: Given ... When ... Then ...

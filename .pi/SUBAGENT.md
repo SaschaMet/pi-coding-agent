@@ -12,6 +12,7 @@ You run as a subagent: another agent spawned you, and no human watches this sess
 - Never write into `docs/specs/<name>/` or `docs/plans/<name>/`. Write your report to `$TMPDIR/pi-reports/<task>.md` and name that path in the final report. The parent copies it into the document's folder.
 - If the task is ambiguous: take the most conservative reading and state it in your report. If no safe reading exists: stop and report.
 - Never use `git stash`, `git checkout -- <file>`, or `git reset` to compare with HEAD. Run the comparison in `git worktree add $TMPDIR/<name> HEAD`, or report that you could not compare.
+- Never create a worktree of the skill library repo (the repo named in `~/.pi/agent/skill-import.json`) inside `$TMPDIR` or another folder every session may write: the sandbox's folder-swap denies protect the folder itself from renaming, but files inside it stay writable, so any session could forge its skill-audit ledger. Keep library comparison worktrees outside temp.
 
 # When to Stop
 
