@@ -41,6 +41,19 @@ export function checkRepeat(state: RepeatState, call: string): "allow" | "block"
     return state.blocks >= 2 ? "stop" : "block";
 }
 
+/**
+ * Whether a call is the sanctioned poll and so never trips the repeat guard.
+ * `cmux_orchestrate wait` is that poll: its own budget bounds it (10/30/60/90 s), and the
+ * cmux-orchestration skill tells the caller to call it again on `timeout`, so a third identical
+ * wait is the documented pattern rather than an agent stuck on a call that yields nothing.
+ * Every other tool keeps the guard, and the wait budget keeps this from becoming a free loop.
+ */
+export function isSanctionedPoll(toolName: string, input: unknown): boolean {
+    if (toolName !== "cmux_orchestrate") return false;
+    const verb = (input as { verb?: unknown } | null | undefined)?.verb;
+    return verb === "wait";
+}
+
 /** A session that can run shell commands but has neither `write` nor `edit`. */
 export function isReadonlySession(tools: readonly string[]): boolean {
     return tools.includes("bash") && !tools.includes("write") && !tools.includes("edit");

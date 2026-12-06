@@ -18,6 +18,13 @@ const ROLE_NAME_SOURCE = "^[a-z][a-z0-9-]{0,31}$";
 /** The thinking levels a boot line may carry: the schema and the model-role check read this one list. */
 const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
+/**
+ * The wait budgets the schema allows, shortest first. 10 s serves a short check between two
+ * dispatches; 90 s is the longest, so one wait never outlives a worker dialog (~120 s).
+ */
+const WAIT_TIMEOUTS = [10, 30, 60, 90] as const;
+const WAIT_MAX_TIMEOUT_SECONDS = WAIT_TIMEOUTS[WAIT_TIMEOUTS.length - 1];
+
 /** The closed verb union; every member refuses unknown fields (a union-level option would break typebox Check). */
 export const VERB_PARAMETERS = Type.Union(
     [
@@ -79,7 +86,7 @@ export const VERB_PARAMETERS = Type.Union(
                         { minItems: 1, maxItems: 8 },
                     ),
                 ),
-                timeoutSeconds: Type.Optional(Type.Union([Type.Literal(30), Type.Literal(60), Type.Literal(90)])),
+                timeoutSeconds: Type.Optional(Type.Union(WAIT_TIMEOUTS.map((seconds) => Type.Literal(seconds)))),
             },
             { additionalProperties: false },
         ),
@@ -144,7 +151,9 @@ export const TOOL_PARAMETERS = Type.Object(
             ),
         ),
         timeoutSeconds: Type.Optional(
-            Type.Union([Type.Literal(30), Type.Literal(60), Type.Literal(90)], { description: "wait: 30, 60 or 90 s (default 60)" }),
+            Type.Union(WAIT_TIMEOUTS.map((seconds) => Type.Literal(seconds)), {
+                description: `wait: ${WAIT_TIMEOUTS.join(", ")} s (default 60, capped at ${WAIT_MAX_TIMEOUT_SECONDS})`,
+            }),
         ),
         command: Type.Optional(Type.String({ minLength: 1, description: "pane (required); always asks the human" })),
         reason: Type.Optional(Type.String({ minLength: 3, description: "pane (required)" })),
@@ -381,17 +390,35 @@ export type ScreenStatus = "working" | "prompt" | "sandbox-stop" | "idle";
 // Ported 1:1 from the deleted .pi/skills/cmux-orchestration/scripts/wait-or-prompt.sh, including
 // the check order: a prompt outranks a stop on the same screen. The stop patterns stay anchored to
 // line start after the TUI's left padding: this repo's own files quote the same phrases mid-line.
+// The prompt pattern is wording only; screenShowsDialog pairs it with the dialog's chrome before
+// anything calls it a prompt, so quoted wording stays ordinary output.
 const PROMPT_PATTERN = /Allow .*\?|Do you want to proceed|Trust project folder|→ Yes/;
 const SANDBOX_STOP_PATTERNS = [/^\s*(NEEDS_UNSANDBOXED|NEEDS_DOMAIN|NEEDS_HUMAN): /, /^\s*(bash blocked: (sandbox|nono) unavailable|Refusing to run with the built-in defaults)/];
 const BUSY_PATTERN = /Working…|Thinking…/;
 
-/** What a worker screen slice shows: busy, a prompt the human must answer, a sandbox stop, or idle. */
+/**
+ * What a worker screen slice shows: busy, a prompt the human must answer, a sandbox stop, or idle.
+ * The prompt branch reads the same dialog chrome send reads, so a transcript line that quotes
+ * "Allow …?" is no longer a prompt (task 376 item 3, seen twice as a false prompt).
+ */
 export function classifyScreen(screen: string): ScreenStatus {
     const lines = screen.split("\n");
-    if (lines.some((line) => PROMPT_PATTERN.test(line))) return "prompt";
+    if (screenShowsDialog(screen)) return "prompt";
     if (lines.some((line) => SANDBOX_STOP_PATTERNS.some((pattern) => pattern.test(line)))) return "sandbox-stop";
     if (lines.some((line) => BUSY_PATTERN.test(line))) return "working";
     return "idle";
+}
+
+/**
+ * Whether one screen read counts as work in progress. Two signals, because one is not enough:
+ * the busy line is the direct one, but a narrow pane cuts it off the screen while the worker
+ * runs (verified: a working lead read as idle while its token counters moved), so a screen that
+ * changed since the previous read of the same target counts too. Reading movement as work fails
+ * safe: it spends the wait budget instead of ending the wait early on a worker still going.
+ */
+export function readIsBusy(status: ScreenStatus, previous: string | undefined, screen: string): boolean {
+    if (status === "working") return true;
+    return previous !== undefined && previous !== screen;
 }
 
 /** The tail of a screen slice, as the deleted script printed it: the last 15 lines. */
@@ -404,20 +431,25 @@ const SELECT_ROW = /^\s*[→❯]/;
 const NAVIGATE_HINT = /↑↓ navigate/;
 
 /**
- * Whether a screen shows a human-only dialog that send must refuse. Two signals, one per
- * family: pi's selector replaces the editor's bottom box, so a navigation hint between
- * the last two `─` rules is a dialog whatever its title says (the escape dialog's title
- * matches no prompt pattern). For the rest, a worker can print the dialog wording as
- * plain output (a grep hit), so a prompt-pattern line alone is not a dialog — a select
- * marker must be on screen too. wait keeps classifyScreen, which may fire on quoted text.
+ * Whether a screen shows a human-only dialog that send must refuse, and that wait reports as
+ * `prompt`. Three signals, each tied to the dialog's own chrome rather than to its wording:
+ * a navigation hint inside the frame, a navigation hint with no complete frame (a dialog taller
+ * than the screen read loses its top rule), or a prompt-pattern line plus a select marker.
+ * A worker can print the dialog wording as plain output (a grep hit, a transcript line quoting
+ * "Allow …?"), so wording alone is never a dialog: the chrome is what a quote cannot fake.
  */
 export function screenShowsDialog(screen: string): boolean {
     const lines = screen.split("\n");
     // The last two `─` rules frame pi's bottom box, the same frame inputBoxState reads.
     const rules = lines.flatMap((line, index) => (line.startsWith("─") ? [index] : []));
-    if (rules.length >= 2 && lines.slice(rules.at(-2)! + 1, rules.at(-1)!).some((line) => NAVIGATE_HINT.test(line))) {
-        return true;
-    }
+    const framed = rules.length >= 2 ? lines.slice(rules.at(-2)! + 1, rules.at(-1)!) : undefined;
+    // pi's selector replaces the editor's bottom box, so a navigation hint between the last two
+    // `─` rules is a dialog whatever its title says (the escape dialog's title matches no prompt pattern).
+    if (framed !== undefined && framed.some((line) => NAVIGATE_HINT.test(line))) return true;
+    // A dialog taller than the screen read scrolls its top rule away, leaving one rule and no
+    // frame. With no frame there is no editor box to hold the hint, so the hint is the dialog's
+    // own: without this a tall dialog slips the check and send's Enter would pick its default.
+    if (framed === undefined && lines.some((line) => NAVIGATE_HINT.test(line))) return true;
     if (!lines.some((line) => PROMPT_PATTERN.test(line))) return false;
     return lines.some((line) => SELECT_ROW.test(line) || NAVIGATE_HINT.test(line));
 }

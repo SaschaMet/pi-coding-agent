@@ -16,6 +16,7 @@ import {
     inputBoxState,
     MODEL_LITERAL,
     probeWithRetry,
+    readIsBusy,
     screenShowsDialog,
     screenTail,
     surfaceProblem,
@@ -54,6 +55,9 @@ const VERIFY_READS = 3;
 // three idle reads are enough to call a worker idle inside a 30 s budget.
 const WAIT_SLICE_SECONDS = 5;
 const WAIT_IDLE_READS = 3;
+// The longest single wait, in code as well as in the schema: a caller that loops on wait must
+// not outrun a worker's ~120 s dialog life, so the reaction time stays under one dialog.
+const WAIT_MAX_SECONDS = 90;
 
 type CliToolResult = { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> };
 type ExecResult = { stdout: string; stderr: string; code: number; killed: boolean };
@@ -613,7 +617,10 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
 
     /** The wait loop: 5-second slices, every target's wait-for concurrent, one screen read per target after each slice. */
     async function waitVerb(params: VerbParams, signal: AbortSignal | undefined): Promise<CliToolResult> {
-        const timeoutSeconds = typeof params.timeoutSeconds === "number" ? params.timeoutSeconds : 60;
+        // The cap holds in code as well as in the schema, so a caller that reaches waitVerb
+        // without the schema still cannot set a budget longer than one worker dialog life.
+        const requested = typeof params.timeoutSeconds === "number" ? params.timeoutSeconds : 60;
+        const timeoutSeconds = Math.min(Math.max(requested, WAIT_SLICE_SECONDS), WAIT_MAX_SECONDS);
         const targets = waitTargets(params);
         const statusOf = (
             status: string,
@@ -646,6 +653,8 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         let waited = 0;
         let slices = 0;
         const idleReads = new Map<string, number>();
+        // The previous read per target, so a screen that moved reads as work in progress.
+        const lastScreens = new Map<string, string>();
         while (waited < timeoutSeconds) {
             // The abort signal is honored between slices; a stopped wait can be called again with the same token.
             if (signal?.aborted) {
@@ -679,8 +688,13 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
                 const status = classifyScreen(screen);
                 if (status === "prompt") return statusOf("prompt", target, slices, screenTail(screen));
                 if (status === "sandbox-stop") return statusOf("sandbox-stop", target, slices, screenTail(screen));
+                // Two busy signals, because one is not enough: a narrow pane cuts the busy line
+                // off the screen while the worker runs, and its token counters still move.
+                const previous = lastScreens.get(target.token);
+                lastScreens.set(target.token, screen);
+                const busy = readIsBusy(status, previous, screen);
                 // Three consecutive non-working reads make an idle worker, even inside a 30 s budget.
-                const idle = status === "working" ? 0 : (idleReads.get(target.token) ?? 0) + 1;
+                const idle = busy ? 0 : (idleReads.get(target.token) ?? 0) + 1;
                 idleReads.set(target.token, idle);
                 if (idle >= WAIT_IDLE_READS) return statusOf("idle", target, slices, screenTail(screen));
             }
@@ -728,7 +742,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             "Drive the cmux terminal app: split panes, boot agent workers, send tasks, read screens, wait for results, tear down. "
             + "Runs in the pi process, outside the bash sandbox, with a closed verb set. Sandboxed bash cannot reach the cmux socket. "
             + "send pastes the text and presses Enter itself, then verifies the pane's input box emptied (status submitted, unsent or unverified). "
-            + "wait takes 30, 60 or 90 s (default 60), can watch up to 8 surfaces at once, and returns the first answer.",
+            + "wait takes 10, 30, 60 or 90 s (default 60, capped at 90), can watch up to 8 surfaces at once, and returns the first answer.",
         parameters: TOOL_PARAMETERS,
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
             const problem = paramsProblem(params);

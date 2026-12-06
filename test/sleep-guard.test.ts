@@ -75,7 +75,7 @@ describe("sleepRefusal", () => {
         expect(reason ?? "").toMatch(/^\[SLEEP\]/);
         expect(reason ?? "").toContain("120");
         expect(reason ?? "").toContain("cmux_orchestrate wait");
-        expect(reason ?? "").toContain("30, 60 or 90");
+        expect(reason ?? "").toContain("10, 30, 60 or 90");
     });
 
     it("refuses an unbounded sleep while worker panes are open", () => {
@@ -231,5 +231,36 @@ describe("blockingSeconds: N2 — a countable brace range bounds the loop", () =
         ["a range with a variable bound {1..$n}", "for i in {1..$n}; do sleep 1; done"],
     ])("%s stays unbounded", (_label, command) => {
         expect(blockingSeconds(command)).toBe(Infinity);
+    });
+});
+
+// Task 376 item 7 reported the rule refusing a `for` loop that holds no sleep. Not reproducible
+// on current main across the shapes below, so they are pinned here: a loop that sleeps on
+// nothing is never refused, and the word "sleep" anywhere else in it does not make it sleep.
+describe("blockingSeconds: task 376 item 7 — a for loop that sleeps on nothing is not refused", () => {
+    const quiet: Array<[string, string]> = [
+        ["a glob loop", "for f in *.md; do echo \"$f\"; done"],
+        ["a literal list", "for i in 1 2 3; do npm test -- \"$i\"; done"],
+        ["a brace range", "for i in {1..3}; do echo hi; done"],
+        ["a command substitution", "for f in $(ls); do cat \"$f\"; done"],
+        ["a seq range", "for i in $(seq 1 60); do echo \"$i\"; done"],
+        ["a multi-line body", "for i in 1 2 3\ndo\n  git add -A\ndone"],
+        ["a nested loop", "for i in 1 2 3; do for j in a b; do echo \"$i$j\"; done; done"],
+        ["a case body", "for i in 1 2 3; do case \"$i\" in 1) echo a;; esac; done"],
+        ["a heredoc body", "for i in 1 2 3; do cat <<E\nhi\nE\ndone"],
+        ["a subshell body", "for d in */; do (cd \"$d\" && git status); done"],
+        ["a busy while inside", "for i in 1 2 3; do while :; do :; done; done"],
+        ["sleep as an iteration value", "for s in sleep stop go; do echo \"$s\"; done"],
+        ["sleep inside a quoted echo", "for i in 1 2 3; do echo 'sleep 600'; done"],
+        ["sleep in a comment", "for i in 1 2 3; do\n  # sleep later\n  echo \"$i\"\ndone"],
+        ["sleep as a grep pattern", "for f in *.md; do grep -l sleep \"$f\"; done"],
+        ["a wrapper without a duration", "for i in 1 2 3; do timeout 5 curl -s x; done"],
+        ["a repeater without a sleep", "for i in 1 2 3; do xargs -I{} echo {} < list; done"],
+        ["the same loop behind bash -c", "bash -c 'for i in 1 2 3; do echo \"$i\"; done'"],
+    ];
+
+    it.each(quiet)("%s sleeps 0 s", (_label, command) => {
+        expect(blockingSeconds(command)).toBe(0);
+        expect(sleepRefusal(command, 3)).toBeUndefined();
     });
 });

@@ -51,6 +51,27 @@ const SPLIT_LOOP_COMMAND = SPLIT_LOOP_RECORDED.replace("workspace:1000110016", '
 const SPLIT_LOOP_RESULT = "Error: new-split requires a direction\n\n\nCommand exited with code 1";
 
 describe("tool-guards: repeat guard", () => {
+    it("item 6: never blocks the sanctioned poll, however often it repeats", async () => {
+        // The skill tells the caller to call `wait` again on a timeout, so a third identical
+        // wait is the documented polling pattern, not a loop. Every other tool still blocks.
+        const { run } = setup();
+        const wait = { verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds: 60 };
+        for (let attempt = 1; attempt <= 5; attempt++) {
+            expect(await run("cmux_orchestrate", wait, "status: timeout"), `wait ${attempt}`).toBeUndefined();
+        }
+        // Alternating the poll with another verb stays allowed too.
+        expect(await run("cmux_orchestrate", { verb: "read-screen", surface: "surface:6" }, "Working…")).toBeUndefined();
+        expect(await run("cmux_orchestrate", wait, "status: timeout")).toBeUndefined();
+    });
+
+    it("item 6: a non-wait cmux verb keeps the guard", async () => {
+        const { run } = setup();
+        const read = { verb: "read-screen", surface: "surface:6" };
+        expect(await run("cmux_orchestrate", read, "same")).toBeUndefined();
+        expect(await run("cmux_orchestrate", read, "same")).toBeUndefined();
+        expect((await run("cmux_orchestrate", read, "same"))?.block).toBe(true);
+    });
+
     it("blocks the third identical call after two identical results, without aborting", async () => {
         const { ctx, run } = setup();
         expect(await run("bash", { command: "ls" }, "a")).toBeUndefined();
