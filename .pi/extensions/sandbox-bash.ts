@@ -58,6 +58,7 @@ import {
 	trustStoreRulesProblem,
 	mergeRefreshedAuditRules,
 	seatbeltRuleLimitProblem,
+	sessionLimitSubjects,
 	startFolderAccess,
 	versionAtLeast,
 	type WorkdirAccess,
@@ -676,7 +677,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 
 		// A rule over Seatbelt's string limit would fail inside nono with "Error reading string"; say why, here.
 		if (process.platform === "darwin") {
-			const limit = seatbeltRuleLimitProblem([...gitRules, ...auditRules], { label: "start folder", path: canonicalPath(ctx.cwd) });
+			const limit = seatbeltRuleLimitProblem([...gitRules, ...auditRules], sessionLimitSubjects(canonicalPath(ctx.cwd), getAgentDir(), top));
 			if (limit) return blocked(limit);
 		}
 
@@ -799,8 +800,11 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 				gitRules = rules;
 			}
 			// A rule over Seatbelt's string limit would fail inside nono with "Error reading string":
-			// refuse here, naming the start folder, before the live profile is rewritten.
-			const limit = seatbeltRuleLimitProblem([...gitRules, ...auditRules], { label: "start folder", path: canonicalPath(current.cwd) });
+			// refuse here, naming the folder whose path is too long, before the live profile is rewritten.
+			const limit = seatbeltRuleLimitProblem(
+				[...gitRules, ...auditRules],
+				sessionLimitSubjects(canonicalPath(current.cwd), getAgentDir(), current.top, literals),
+			);
 			if (limit) return fail(limit);
 			const input = { ...current.input, gitRules, auditRules };
 			writeProfile(current.profilePath, current.base, input);
