@@ -65,7 +65,7 @@ export const GIT_NO_VALUE_OPTIONS = new Set([
 	"--no-optional-locks", "--no-advice", "--no-lazy-fetch",
 ]);
 export const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source", "--shallow-file"]);
-const PUSH_OPTIONS_WITH_VALUE = new Set(["--repo", "-o", "--push-option", "--receive-pack", "--exec"]);
+const PUSH_OPTIONS_WITH_VALUE = new Set(["-o", "--push-option", "--receive-pack", "--exec"]);
 const KNOWN_GIT = new Set([
 	"status", "log", "diff", "add", "commit", "fetch", "pull", "push", "merge", "rebase", "branch",
 	"checkout", "restore", "switch", "stash", "tag", "remote", "worktree", "clean", "reset", "reflog",
@@ -129,7 +129,7 @@ const GIT_SUBCOMMAND_OPTIONS: Record<string, GitSubOptions> = {
 	checkout: { flags: ["-f", "--force", "-q", "--quiet", "--track", "--no-track", "-t", "--ours", "--theirs", "--merge", "--ignore-other-worktrees", "--ignore-skip-worktree-bits", "--no-overlay", "--progress", "--no-progress", "--detach", "--patch", "-p"], values: ["-b", "-B", "--conflict"], attached: [] },
 	fetch: { flags: ["--all", "-f", "--force", "-p", "--prune", "--tags", "--no-tags", "--unshallow", "--refetch", "-v", "--verbose", "-q", "--quiet"], values: ["--depth", "--jobs", "--filter"], attached: [] },
 	pull: { flags: ["--ff-only", "--ff", "--no-ff", "--rebase", "--no-rebase", "-f", "--force", "--stat", "--summary", "--no-stat", "--no-verify", "--verify", "-v", "--verbose", "-q", "--quiet", "--no-color"], values: [], attached: [] },
-	push: { flags: ["-v", "--verbose", "-q", "--quiet", "--porcelain", "-u", "--set-upstream", "-f", "--force", "--force-with-lease", "--no-force", "-d", "--delete", "--mirror", "--all", "--tags", "-n", "--dry-run", "--no-verify", "--signed", "--thin", "--no-thin"], values: ["-o", "--push-option", "--repo"], attached: [] },
+	push: { flags: ["-v", "--verbose", "-q", "--quiet", "--porcelain", "-u", "--set-upstream", "-f", "--force", "--force-with-lease", "--no-force", "-d", "--delete", "--mirror", "--all", "--tags", "-n", "--dry-run", "--no-verify", "--signed", "--thin", "--no-thin"], values: ["-o", "--push-option"], attached: [] },
 	merge: { flags: ["--ff-only", "--ff", "--no-ff", "--squash", "--no-commit", "--no-edit", "--edit", "--no-verify", "--verify", "-q", "--quiet", "-v", "--verbose", "--stat", "--summary", "--no-stat", "--no-log", "--progress", "--no-progress", "--no-ff", "--allow-empty-message"], values: ["-m", "--message", "-F", "--file"], attached: [] },
 	add: { flags: ["-A", "--all", "-n", "--dry-run", "-f", "--force", "-u", "--update", "-v", "--verbose", "-q", "--quiet", "--renormalize", "--ignore-errors", "--sparse", "--chmod-x", "--no-ignore-errors", "--intent-to-add"], values: ["--chmod"], attached: [] },
 	commit: { flags: ["-a", "--all", "--amend", "--allow-empty", "--allow-empty-message", "-s", "--signoff", "-q", "--quiet", "-v", "--verbose", "--no-empty"], values: ["-m", "--message", "-F", "--file", "--cleanup", "--author", "--date"], attached: [] },
@@ -703,6 +703,13 @@ function gitPushClasses(args: string[], classes: Map<EffectClass, string>): void
 	}
 	if (flags.includes("-d") || flags.includes("--delete")) {
 		addClass(classes, "unrecoverable", "push deletes a remote ref");
+		return;
+	}
+	// --repo aims the push at a repository the text does not verify; the option
+	// walk already marks it opaque, so stop here and do not read the remaining
+	// words as refspecs of a repository we cannot name.
+	if (flags.some((f) => f === "--repo" || f.startsWith("--repo="))) {
+		addClass(classes, "opaque", "push --repo aims at a repository the text does not verify");
 		return;
 	}
 	const forced = flags.some((f) => f === "-f" || f.startsWith("--force"))

