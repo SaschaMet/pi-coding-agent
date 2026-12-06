@@ -14,7 +14,7 @@ const REQUIRED_ROLES = ["implementation", "lead", "research", "review"];
 const LEAD_DESCRIPTION =
 	"Owns one delegated brief end to end: writes the spec or plan, dispatches implementation, research and review workers, verifies their output, runs the gate and reports. It never implements or reviews itself. Use high for cross-module or security work; pick an alternative for routine work or when the default is unavailable.";
 const ORCHESTRATOR_DESCRIPTION =
-	"Plans the goal, writes delegated briefs, boots lead agents, tracks their done signals, verifies each report against its evidence, and escalates decisions to the human. It never implements, researches or reviews itself.";
+	"An Orchestrator plans the goal, writes delegated briefs, boots lead agents, tracks their done signals, verifies each report against its evidence. It never implements, researches or reviews itself. It takes a task and completes it end to end without human intervention unless absolutely necessary.";
 
 let tmpDirs: string[] = [];
 
@@ -55,7 +55,7 @@ function tmpDir(): string {
  * The four required roles as plain objects in the current shape of `.pi/model-roles.json`.
  * Every validator fixture starts from a deep copy of this and breaks one thing.
  */
-type Alt = { model: string; thinking?: string };
+type Alt = { model: string; thinking?: string | string[] };
 type RoleShape =
 	| { description: string; model: string; thinking: string | string[]; alternatives?: Alt[]; fallback?: Alt | Alt[] }
 	| Alt[];
@@ -134,9 +134,9 @@ function arrayFile(): { roles: Record<string, any> } {
 }
 
 describe("model-roles", () => {
-	it("the committed file defines the five shared roles, each with a description, and nothing personal", () => {
+	it("the committed file defines the six shared roles, each with a description, and nothing personal", () => {
 		const roles = lib.loadModelRoles(PROJECT);
-		expect(lib.roleNames(roles)).toEqual(["orchestrator", "lead", "review", "implementation", "research"]);
+		expect(lib.roleNames(roles)).toEqual(["orchestrator", "lead", "review", "implementation", "research", "adversarial"]);
 		expect(roles.roles.writer).toBeUndefined();
 		for (const role of lib.roleNames(roles)) {
 			expect(roles.roles[role].description, role).toBeTruthy();
@@ -203,13 +203,21 @@ describe("model-roles", () => {
 		expect(pinnedAlt.levels).toEqual(["high"]);
 	});
 
-	it("an alternative thinking must be a single known level", () => {
+	it("an alternative thinking pins one level or a list of them, the first the default", () => {
 		const listAlt = baseFile();
-		listAlt.roles.lead.alternatives = [{ model: "iqRouter/grunt", thinking: ["high"] }];
-		expect(() => lib.validateModelRoles(listAlt, "f.json")).toThrow(/lead.*thinking/i);
+		listAlt.roles.lead.alternatives = [{ model: "iqRouter/grunt", thinking: ["high", "xhigh"] }];
+		const listed = lib.validateModelRoles(listAlt, "f.json").roles.lead.alternatives[0];
+		expect(listed.thinking).toBe("high");
+		expect(listed.levels).toEqual(["high", "xhigh"]);
+
 		const unknownAlt = baseFile();
 		unknownAlt.roles.lead.alternatives = [{ model: "iqRouter/grunt", thinking: "sideways" }];
 		expect(() => lib.validateModelRoles(unknownAlt, "f.json")).toThrow(/lead.*thinking/i);
+
+		// a level listed twice is the same mistake as a model listed twice in one chain
+		const repeated = baseFile();
+		repeated.roles.lead.alternatives = [{ model: "iqRouter/grunt", thinking: ["high", "high"] }];
+		expect(() => lib.validateModelRoles(repeated, "f.json")).toThrow(/lead.*thinking/i);
 	});
 
 	it("the old fallback key reads exactly like alternatives, in object and array form", () => {
@@ -628,7 +636,7 @@ describe("model-roles", () => {
 		expect(lib.allowedLevels(roles, "zai/glm-5.3")).toEqual(["medium", "high"]);
 		expect(lib.allowedLevels(roles, "zai/glm-5.4")).toEqual(["medium", "high"]);
 		expect(lib.allowedLevels(roles, "claude-bridge/claude-opus-5-5")).toEqual(["medium", "high"]);
-		expect(lib.allowedLevels(roles, "claude-bridge/claude-sonnet-5-5")).toEqual(["medium"]);
+		expect(lib.allowedLevels(roles, "claude-bridge/claude-sonnet-5-5")).toEqual(["medium", "high"]);
 		expect(lib.allowedLevels(roles, "nope/nope")).toEqual([]);
 	});
 
@@ -648,6 +656,7 @@ describe("model-roles", () => {
 			"review",
 			"implementation",
 			"research",
+			"adversarial",
 		]);
 		const lead = described.find((d) => d.role === "lead")!;
 		expect(lead.description).toBe(LEAD_DESCRIPTION);
@@ -726,11 +735,14 @@ describe("model-role command", () => {
 
 		const json = run("--file", PROJECT, "implementation", "--json");
 		expect(json.status).toBe(0);
-		expect(JSON.parse(json.stdout)).toEqual({ model: "zai/glm-5.3", thinking: "medium", levels: ["medium"] });
+		expect(JSON.parse(json.stdout)).toEqual({ model: "zai/glm-5.3", thinking: "medium", levels: ["medium", "high"] });
 
-		const override = run("--file", PROJECT, "research", "--thinking", "medium");
+		const override = run("--file", PROJECT, "research", "--thinking", "low");
 		expect(override.status).toBe(0);
-		expect(override.stdout).toBe("zai/glm-5.3-flash:medium\n");
+		expect(override.stdout).toBe("iqRouter/grunt:low\n");
+		const refused = run("--file", PROJECT, "research", "--thinking", "medium");
+		expect(refused.status).toBe(1);
+		expect(refused.stderr).toMatch(/research: thinking medium is not allowed/);
 
 		const unknown = run("--file", PROJECT, "nope");
 		expect(unknown.status).toBe(2);
@@ -763,9 +775,9 @@ describe("model-role command", () => {
 		expect(dashed.status).toBe(0);
 		expect(dashed.stdout).toBe("zai/glm-5.3:medium\n");
 
-		const dashedOverride = run("--", "research", "--thinking", "medium", "--file", PROJECT);
+		const dashedOverride = run("--", "research", "--thinking", "low", "--file", PROJECT);
 		expect(dashedOverride.status).toBe(0);
-		expect(dashedOverride.stdout).toBe("zai/glm-5.3-flash:medium\n");
+		expect(dashedOverride.stdout).toBe("iqRouter/grunt:low\n");
 	});
 });
 
@@ -780,6 +792,28 @@ describe("model-role against the committed roles file", () => {
 		expect(run("--", "lead", "--fallback", "2").stdout).toBe("zai/glm-5.3:high\n");
 		expect(run("--", "lead", "--fallback", "3").stdout).toBe("iqRouter/grunt:high\n");
 		expect(run("--", "lead").stdout).toBe("claude-bridge/claude-opus-5-5:medium\n");
+	});
+
+	// One model may offer several levels in one chain position, so a role can reach a
+	// deeper level without repeating the model — a repeat would be a dead fallback link.
+	it("an alternative may offer a level list: the first is the default, a deeper one is selectable", () => {
+		expect(run("--", "implementation", "--fallback", "1").stdout).toBe("iqRouter/grunt:high\n");
+		expect(run("--", "implementation", "--fallback", "1", "--thinking", "xhigh").stdout).toBe("iqRouter/grunt:xhigh\n");
+		expect(run("--", "review", "--fallback", "3", "--thinking", "xhigh").stdout).toBe("iqRouter/grunt:xhigh\n");
+		const refused = run("--", "review", "--fallback", "3", "--thinking", "medium");
+		expect(refused.status).toBe(1);
+		expect(refused.stderr).toMatch(/review: thinking medium is not allowed for iqRouter\/grunt; allowed: high, xhigh/);
+	});
+
+	// The shared file must keep a claude-bridge id in every chain, so adversarial's grunt
+	// primary carries pinned fallbacks rather than inheriting the role's levels.
+	it("the adversarial role runs grunt at high or xhigh and keeps a claude-bridge fallback", () => {
+		expect(run("--", "adversarial").stdout).toBe("iqRouter/grunt:high\n");
+		expect(run("--", "adversarial", "--thinking", "xhigh").stdout).toBe("iqRouter/grunt:xhigh\n");
+		expect(run("--", "adversarial", "--chain").stdout).toBe(
+			"iqRouter/grunt:high\nzai/glm-5.3:high\nclaude-bridge/claude-sonnet-5-5:high\n",
+		);
+		expect(run("--", "adversarial", "--thinking", "medium").status).toBe(1);
 	});
 
 	it("refuses a --thinking the chosen option does not allow, naming the allowed levels", () => {
@@ -835,8 +869,9 @@ describe("model-role against the committed roles file", () => {
 		// a role with no alternatives has no alt lines
 		expect(text.stdout).not.toMatch(/claude-fable-5-2  medium\n  alt/);
 		expect(text.stdout).toContain("  default  zai/glm-5.3  medium");
-		expect(text.stdout).toContain("  default  zai/glm-5.3-flash  low|medium");
-		expect(text.stdout).toContain("  alt 1    claude-bridge/claude-haiku-5-5  low|medium");
+		expect(text.stdout).toContain("  default  iqRouter/grunt  low");
+		expect(text.stdout).toContain("  alt 1    claude-bridge/claude-haiku-5-5  low");
+		expect(text.stdout).toContain("  alt 2    zai/glm-5.3-flash  low");
 		// roles appear in the canonical order
 	  const at = ["orchestrator", "lead", "review", "implementation", "research"].map((role) => text.stdout.indexOf(`${role}:`));
 		for (const pos of at) expect(pos).toBeGreaterThanOrEqual(0);
@@ -848,7 +883,7 @@ describe("model-role against the committed roles file", () => {
 		expect(json.status).toBe(0);
 		const described = JSON.parse(json.stdout);
 		expect(Array.isArray(described)).toBe(true);
-		expect(described.map((d: any) => d.role)).toEqual(["orchestrator", "lead", "review", "implementation", "research"]);
+		expect(described.map((d: any) => d.role)).toEqual(["orchestrator", "lead", "review", "implementation", "research", "adversarial"]);
 		const lead = described.find((d: any) => d.role === "lead");
 		expect(lead.description).toBe(LEAD_DESCRIPTION);
 		expect(lead.levels).toEqual(["medium", "high"]);

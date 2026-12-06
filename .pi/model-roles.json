@@ -1,46 +1,106 @@
 {
     "roles": {
         "orchestrator": {
-            "description": "Plans the goal, writes delegated briefs, boots lead agents, tracks their done signals, verifies each report against its evidence, and escalates decisions to the human. It never implements, researches or reviews itself.",
+            "description": "An Orchestrator plans the goal, writes delegated briefs, boots lead agents, tracks their done signals, verifies each report against its evidence. It never implements, researches or reviews itself. It takes a task and completes it end to end without human intervention unless absolutely necessary.",
             "model": "claude-bridge/claude-fable-5-2",
             "thinking": "medium"
         },
         "lead": {
             "description": "Owns one delegated brief end to end: writes the spec or plan, dispatches implementation, research and review workers, verifies their output, runs the gate and reports. It never implements or reviews itself. Use high for cross-module or security work; pick an alternative for routine work or when the default is unavailable.",
             "model": "claude-bridge/claude-opus-5-5",
-            "thinking": ["medium", "high"],
+            "thinking": [
+                "medium",
+                "high"
+            ],
             "alternatives": [
-                { "model": "zai/glm-5.4" },
-                { "model": "zai/glm-5.3", "thinking": "high" },
-                { "model": "iqRouter/grunt", "thinking": "high" }
+                {
+                    "model": "zai/glm-5.4"
+                },
+                {
+                    "model": "zai/glm-5.3",
+                    "thinking": "high"
+                },
+                {
+                    "model": "iqRouter/grunt",
+                    "thinking": "high"
+                }
             ]
         },
         "review": {
             "description": "Reviews a diff, spec or plan with fresh context and returns a verdict with only the findings that affect correctness, security or stated requirements. It never edits code. Use high for security boundaries and large diffs, medium otherwise.",
             "model": "claude-bridge/claude-opus-5-5",
-            "thinking": ["medium", "high"],
+            "thinking": [
+                "medium",
+                "high"
+            ],
             "alternatives": [
-                { "model": "zai/glm-5.3", "thinking": "high" },
-                { "model": "zai/glm-5.4" },
-                { "model": "iqRouter/grunt", "thinking": "high" }
+                {
+                    "model": "zai/glm-5.3",
+                    "thinking": "high"
+                },
+                {
+                    "model": "zai/glm-5.4"
+                },
+                {
+                    "model": "iqRouter/grunt",
+                    "thinking": [
+                        "high",
+                        "xhigh"
+                    ]
+                }
             ]
         },
         "implementation": {
             "description": "Writes code, tests and docs inside an approved plan, test first, and reports the commands it ran with their output. It never widens scope or approves its own work. Pick the Claude alternative for subtle TypeScript or a task the default failed twice.",
             "model": "zai/glm-5.3",
-            "thinking": "medium",
+            "thinking": [
+                "medium",
+                "high"
+            ],
             "alternatives": [
-                { "model": "claude-bridge/claude-sonnet-5-5" },
-                { "model": "iqRouter/grunt", "thinking": "medium" }
+                {
+                    "model": "iqRouter/grunt",
+                    "thinking": [
+                        "high",
+                        "xhigh"
+                    ]
+                },
+                {
+                    "model": "claude-bridge/claude-sonnet-5-5"
+                }
             ]
         },
         "research": {
-            "description": "Reads code, docs and the web and returns a cited summary. It never edits files. Use low for lookups and medium when the result feeds a document; pick the Claude alternative for long or ambiguous sources.",
-            "model": "zai/glm-5.3-flash",
-            "thinking": ["low", "medium"],
+            "description": "Reads code, docs and the web and returns a cited summary. It never edits files. Use low for lookups; pick the Claude alternative for long or ambiguous sources.",
+            "model": "iqRouter/grunt",
+            "thinking": [
+                "low"
+            ],
             "alternatives": [
-                { "model": "claude-bridge/claude-haiku-5-5" },
-                { "model": "iqRouter/grunt" }
+                {
+                    "model": "claude-bridge/claude-haiku-5-5"
+                },
+                {
+                    "model": "zai/glm-5.3-flash"
+                }
+            ]
+        },
+        "adversarial": {
+            "description": "Judges a spec, code quality of a diff or implementation: duplication, DRY, KISS, architecture, performance and so on. Never edits.",
+            "model": "iqRouter/grunt",
+            "thinking": [
+                "high",
+                "xhigh"
+            ],
+            "alternatives": [
+                {
+                    "model": "zai/glm-5.3",
+                    "thinking": "high"
+                },
+                {
+                    "model": "claude-bridge/claude-sonnet-5-5",
+                    "thinking": "high"
+                }
             ]
         }
     }
