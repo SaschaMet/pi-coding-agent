@@ -9,7 +9,7 @@ import { policy } from "../../security/policy.ts";
 import { isWithinRoot, resolvePathWithRealAncestor } from "./extension-helpers.ts";
 import { leadEvidence, type LeadFacts } from "./sandbox-bash.ts";
 import { defaultLocalRolesPath, defaultModelRolesPath, loadModelRoles, rolesForModel, type ModelRoles } from "./model-roles.ts";
-import { GIT_NO_VALUE_OPTIONS, GIT_OPTIONS_WITH_VALUE } from "./command-effects.ts";
+import { GIT_NO_VALUE_OPTIONS, GIT_OPTIONS_WITH_VALUE, gitRemoteOperands } from "./command-effects.ts";
 import { HARD_CLASSES, SOFT_CLASSES, snapshotFolder, type Mandate } from "./mandate-file.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "./protected-config.ts";
 
@@ -222,6 +222,8 @@ export interface MandateDecisionDeps {
 	prView?: MandatePrView;
 	/** The remote's default branch as git records it, or undefined when it cannot be read. */
 	defaultBranchOf?: (cwd: string, remote: string) => string | undefined;
+	/** The remote names this checkout configures, or undefined when the read fails. */
+	configuredRemotesOf?: (cwd: string) => readonly string[] | undefined;
 }
 
 /** One read-only `gh pr view`: the argv after the gh binary, and the parsed `--json` fields or the failure. */
@@ -250,6 +252,9 @@ export type MandateDecisionResult =
 		};
 
 const HOUR_MS = 60 * 60 * 1000;
+
+// The remote git uses when a command names none.
+const DEFAULT_REMOTE = "origin";
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -742,6 +747,29 @@ export function mandateDecision(input: {
 		const segCheckout = checkoutAt(resolvePathWithRealAncestor(segment.cwd));
 		if (segCheckout === undefined || segCheckout.top !== checkout.top || segCheckout.commonDir !== checkout.commonDir) {
 			return { kind: "miss", reason: "opaque (git would run outside the call's checkout)" };
+		}
+	}
+
+	// 9b. A remote operand must name a remote this checkout configures. git reads a
+	// word that is not a configured remote as a path, so it would run inside another
+	// repository whose config and hooks then apply. The names are read once per call
+	// and compared as strings: a case-folding disk answers a ref of the other
+	// remote, so no file-system read may decide this. A command that names no remote
+	// defaults to `origin`, so that name has to be configured too. An unreadable
+	// list is unknown, not safe, so it asks too.
+	const remoteCache = new Map<string, readonly string[] | undefined>();
+	for (const segment of segments) {
+		const operands = gitRemoteOperands(segment.argv ?? []);
+		if (operands === undefined) continue;
+		const cwd = resolvePathWithRealAncestor(segment.cwd);
+		if (!remoteCache.has(cwd)) remoteCache.set(cwd, input.deps.configuredRemotesOf?.(cwd));
+		const configured = remoteCache.get(cwd);
+		if (configured === undefined) {
+			return { kind: "miss", reason: "opaque (the configured remotes cannot be read)" };
+		}
+		const wanted = operands[0] ?? DEFAULT_REMOTE;
+		if (!configured.includes(wanted)) {
+			return { kind: "miss", reason: `opaque (the git remote ${wanted} is not configured)` };
 		}
 	}
 

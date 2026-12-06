@@ -95,9 +95,18 @@ const GIT_SUBCOMMAND_ALLOW = new Set([
 	"ls-files", "merge-base",
 ]);
 
+// The subcommands whose first operand names a repository git would open.
+const REMOTE_SUBCOMMANDS = new Set(["fetch", "pull", "push", "ls-remote"]);
+
 // Per allowed subcommand, the options daily work needs in their exact spelling.
-// `flags` take no value; `values` take one, accepted as `--opt=value`, `--opt value`,
-// `-ovalue` or `-o value`. Any other `-` word is opaque, which kills abbreviations
+// Every entry sits in exactly one of three lists, because git does not read a
+// value the same way from every option and the walk must not swallow a word git
+// would read as an option of its own:
+//   `flags`    take no value at all, so the word after them is read on.
+//   `values`   take a separate value: `--opt value`, `--opt=value`, `-ovalue`.
+//   `attached` take their value only glued to them (`--opt=value`) or none at
+//     all; git refuses a separate word, so the word after them is read on.
+// Any other `-` word is opaque, which kills abbreviations
 // (`--upl`), attached short values (`-xCMD`) and unknown options structurally.
 // Options that can run or name a program are simply not listed: `--upload-pack`,
 // `--receive-pack`, `--exec`, `-x`, `--extcmd`, `-c`, `--config`, `--config-env`,
@@ -107,29 +116,30 @@ const GIT_SUBCOMMAND_ALLOW = new Set([
 interface GitSubOptions {
 	flags: readonly string[];
 	values: readonly string[];
+	attached: readonly string[];
 }
 const GIT_SUBCOMMAND_OPTIONS: Record<string, GitSubOptions> = {
-	status: { flags: ["-s", "--short", "-b", "--branch", "--porcelain", "-u", "--untracked-files", "-v", "--verbose", "-z", "--ignored", "--column", "--no-ahead-behind", "--show-stash"], values: [] },
-	log: { flags: ["--oneline", "--stat", "--graph", "--decorate", "--all", "--branches", "--tags", "--remotes", "--no-merges", "--reverse", "--first-parent", "--follow", "--left-right", "--boundary", "--name-only", "--name-status", "--patch", "-p", "--no-pager", "--abbrev-commit", "--no-abbrev-commit", "--date-order", "--topo-order", "--no-color", "--color"], values: ["--format", "--pretty", "-n", "--max-count", "--author", "--grep", "--since", "--until", "--after", "--before", "--abbrev", "--skip"] },
-	diff: { flags: ["--stat", "--cached", "--staged", "--name-only", "--name-status", "--patch", "-p", "--summary", "--shortstat", "--dirstat", "--numstat", "-w", "--ignore-all-space", "--ignore-space-change", "--ignore-blank-lines", "--exit-code", "--quiet", "--minimal", "--histogram", "--patience", "--function-context", "--word-diff", "--no-color", "--color", "--no-ext-diff", "--no-textconv"], values: ["--unified"] },
-	show: { flags: ["--stat", "--name-only", "--name-status", "--oneline", "--patch", "-p", "--no-pager", "--no-color", "--abbrev-commit"], values: ["--format", "--pretty"] },
-	"rev-parse": { flags: ["--verify", "--quiet", "--short", "--symbolic", "--abbrev-ref", "--is-bare-repository", "--show-toplevel", "--show-prefix", "--show-cdup", "--no-color"], values: ["--git-path", "--abbrev"] },
-	branch: { flags: ["-d", "--delete", "-D", "--force", "-f", "--force-delete", "-a", "--all", "-r", "--remotes", "-v", "--verbose", "-l", "--list", "--show-current", "--merged", "--no-merged", "--color", "--no-color", "-q", "--quiet"], values: ["-m", "-M", "-c", "-C", "--move", "--copy", "--contains", "--no-contains", "-t", "--track", "--set-upstream-to"] },
-	switch: { flags: ["-f", "--force", "-q", "--quiet", "--track", "--no-track", "-t", "--guess", "--no-guess", "--discard-changes", "--no-discard-changes", "-m", "--merge", "--no-warn"], values: ["-c", "-C", "-d", "--detach", "--conflict"] },
-	checkout: { flags: ["-f", "--force", "-q", "--quiet", "--track", "--no-track", "-t", "--ours", "--theirs", "--merge", "--ignore-other-worktrees", "--ignore-skip-worktree-bits", "--no-overlay", "--progress", "--no-progress"], values: ["-b", "-B", "--detach", "--conflict", "--patch", "-p"] },
-	fetch: { flags: ["--all", "-f", "--force", "-p", "--prune", "--tags", "--no-tags", "--unshallow", "--refetch", "-v", "--verbose", "-q", "--quiet"], values: ["--depth", "--jobs", "--filter"] },
-	pull: { flags: ["--ff-only", "--ff", "--no-ff", "--rebase", "--no-rebase", "-f", "--force", "--stat", "--summary", "--no-stat", "--no-verify", "--verify", "-v", "--verbose", "-q", "--quiet", "--no-color"], values: ["--into-name"] },
-	push: { flags: ["-v", "--verbose", "-q", "--quiet", "--porcelain", "-u", "--set-upstream", "-f", "--force", "--force-with-lease", "--no-force", "-d", "--delete", "--mirror", "--all", "--tags", "-n", "--dry-run", "--no-verify", "--signed", "--thin", "--no-thin"], values: ["-o", "--push-option", "--repo"] },
-	merge: { flags: ["--ff-only", "--ff", "--no-ff", "--squash", "--no-commit", "--no-edit", "--edit", "--no-verify", "--verify", "-q", "--quiet", "-v", "--verbose", "--stat", "--summary", "--no-stat", "--no-log", "--progress", "--no-progress", "--no-ff", "--allow-empty-message"], values: ["-m", "--message", "-F", "--file"] },
-	add: { flags: ["-A", "--all", "-n", "--dry-run", "-f", "--force", "-u", "--update", "-v", "--verbose", "-q", "--quiet", "--renormalize", "--ignore-errors", "--sparse", "--chmod-x", "--no-ignore-errors"], values: ["--chmod", "--intent-to-add"] },
-	commit: { flags: ["-a", "--all", "--amend", "--allow-empty", "--allow-empty-message", "-s", "--signoff", "-q", "--quiet", "-v", "--verbose", "--no-empty"], values: ["-m", "--message", "-F", "--file", "--cleanup", "--author", "--date"] },
-	restore: { flags: ["--staged", "--worktree", "--ours", "--theirs", "--quiet", "-q", "--progress", "--no-progress", "--ignore-skip-worktree-bits", "--no-overlay"], values: ["-s", "--source", "--conflict"] },
-	stash: { flags: ["-u", "--include-untracked", "-a", "--all", "--patch", "-p", "--keep-index", "--no-keep-index", "-q", "--quiet"], values: [] },
-	tag: { flags: ["-l", "--list", "-n", "--format", "--contains", "--no-contains", "--merged", "--no-merged", "-a", "--annotate", "-q", "--quiet"], values: [] },
-	remote: { flags: ["-v", "--verbose", "-q", "--quiet"], values: [] },
-	worktree: { flags: [], values: [] },
-	"ls-files": { flags: ["-c", "--cached", "-s", "--stage", "-m", "--modified", "-d", "--deleted", "--others", "--ignored", "--error-unmatch", "-z", "--full-name"], values: ["--exclude", "--exclude-per-directory"] },
-	"merge-base": { flags: ["--all", "--octopus", "--independent"], values: [] },
+	status: { flags: ["-s", "--short", "-b", "--branch", "--porcelain", "-u", "--untracked-files", "-v", "--verbose", "-z", "--ignored", "--column", "--no-ahead-behind", "--show-stash"], values: [], attached: [] },
+	log: { flags: ["--oneline", "--stat", "--graph", "--decorate", "--all", "--branches", "--tags", "--remotes", "--no-merges", "--reverse", "--first-parent", "--follow", "--left-right", "--boundary", "--name-only", "--name-status", "--patch", "-p", "--no-pager", "--abbrev-commit", "--no-abbrev-commit", "--date-order", "--topo-order", "--no-color", "--color"], values: ["-n", "--max-count", "--author", "--grep", "--since", "--until", "--after", "--before", "--skip"], attached: ["--format", "--pretty", "--abbrev"] },
+	diff: { flags: ["--stat", "--cached", "--staged", "--name-only", "--name-status", "--patch", "-p", "--summary", "--shortstat", "--dirstat", "--numstat", "-w", "--ignore-all-space", "--ignore-space-change", "--ignore-blank-lines", "--exit-code", "--quiet", "--minimal", "--histogram", "--patience", "--function-context", "--word-diff", "--no-color", "--color", "--no-ext-diff", "--no-textconv"], values: [], attached: ["--unified"] },
+	show: { flags: ["--stat", "--name-only", "--name-status", "--oneline", "--patch", "-p", "--no-pager", "--no-color", "--abbrev-commit"], values: [], attached: ["--format", "--pretty"] },
+	"rev-parse": { flags: ["--verify", "--quiet", "--short", "--symbolic", "--abbrev-ref", "--is-bare-repository", "--show-toplevel", "--show-prefix", "--show-cdup", "--no-color"], values: ["--git-path"], attached: ["--abbrev"] },
+	branch: { flags: ["-d", "--delete", "-D", "--force", "-f", "--force-delete", "-a", "--all", "-r", "--remotes", "-v", "--verbose", "-l", "--list", "--show-current", "--merged", "--no-merged", "--color", "--no-color", "-q", "--quiet", "-m", "-M", "-c", "-C", "--move", "--copy", "-t", "--track"], values: ["--contains", "--no-contains", "--set-upstream-to"], attached: [] },
+	switch: { flags: ["-f", "--force", "-q", "--quiet", "--track", "--no-track", "-t", "--guess", "--no-guess", "--discard-changes", "--no-discard-changes", "-m", "--merge", "--no-warn", "-d", "--detach"], values: ["-c", "-C", "--conflict"], attached: [] },
+	checkout: { flags: ["-f", "--force", "-q", "--quiet", "--track", "--no-track", "-t", "--ours", "--theirs", "--merge", "--ignore-other-worktrees", "--ignore-skip-worktree-bits", "--no-overlay", "--progress", "--no-progress", "--detach", "--patch", "-p"], values: ["-b", "-B", "--conflict"], attached: [] },
+	fetch: { flags: ["--all", "-f", "--force", "-p", "--prune", "--tags", "--no-tags", "--unshallow", "--refetch", "-v", "--verbose", "-q", "--quiet"], values: ["--depth", "--jobs", "--filter"], attached: [] },
+	pull: { flags: ["--ff-only", "--ff", "--no-ff", "--rebase", "--no-rebase", "-f", "--force", "--stat", "--summary", "--no-stat", "--no-verify", "--verify", "-v", "--verbose", "-q", "--quiet", "--no-color"], values: [], attached: [] },
+	push: { flags: ["-v", "--verbose", "-q", "--quiet", "--porcelain", "-u", "--set-upstream", "-f", "--force", "--force-with-lease", "--no-force", "-d", "--delete", "--mirror", "--all", "--tags", "-n", "--dry-run", "--no-verify", "--signed", "--thin", "--no-thin"], values: ["-o", "--push-option", "--repo"], attached: [] },
+	merge: { flags: ["--ff-only", "--ff", "--no-ff", "--squash", "--no-commit", "--no-edit", "--edit", "--no-verify", "--verify", "-q", "--quiet", "-v", "--verbose", "--stat", "--summary", "--no-stat", "--no-log", "--progress", "--no-progress", "--no-ff", "--allow-empty-message"], values: ["-m", "--message", "-F", "--file"], attached: [] },
+	add: { flags: ["-A", "--all", "-n", "--dry-run", "-f", "--force", "-u", "--update", "-v", "--verbose", "-q", "--quiet", "--renormalize", "--ignore-errors", "--sparse", "--chmod-x", "--no-ignore-errors", "--intent-to-add"], values: ["--chmod"], attached: [] },
+	commit: { flags: ["-a", "--all", "--amend", "--allow-empty", "--allow-empty-message", "-s", "--signoff", "-q", "--quiet", "-v", "--verbose", "--no-empty"], values: ["-m", "--message", "-F", "--file", "--cleanup", "--author", "--date"], attached: [] },
+	restore: { flags: ["--staged", "--worktree", "--ours", "--theirs", "--quiet", "-q", "--progress", "--no-progress", "--ignore-skip-worktree-bits", "--no-overlay"], values: ["-s", "--source", "--conflict"], attached: [] },
+	stash: { flags: ["-u", "--include-untracked", "-a", "--all", "--patch", "-p", "--keep-index", "--no-keep-index", "-q", "--quiet"], values: [], attached: [] },
+	tag: { flags: ["-l", "--list", "-n", "--format", "--contains", "--no-contains", "--merged", "--no-merged", "-a", "--annotate", "-q", "--quiet"], values: [], attached: [] },
+	remote: { flags: ["-v", "--verbose", "-q", "--quiet"], values: [], attached: [] },
+	worktree: { flags: [], values: [], attached: [] },
+	"ls-files": { flags: ["-c", "--cached", "-s", "--stage", "-m", "--modified", "-d", "--deleted", "--others", "--ignored", "--error-unmatch", "-z", "--full-name"], values: ["--exclude", "--exclude-per-directory"], attached: [] },
+	"merge-base": { flags: ["--all", "--octopus", "--independent"], values: [], attached: [] },
 };
 
 // The `set` forms that change no environment: they set shell options that
@@ -751,11 +761,11 @@ function gitRemoteReadForm(args: readonly string[]): boolean {
 }
 
 // Walk one allowed subcommand's arguments. A `-` word off the subcommand's
-// option list is opaque; a value option consumes its value so the value is not
-// read as an option or operand; after a bare `--` every word is an operand.
-// Returns the operands, so the remote rule can read the first one.
+// option list is opaque; a separate-value option consumes its value so the value
+// is not read as an option or operand; after a bare `--` every word is an
+// operand. Returns the operands, so the remote rule can read the first one.
 function gitOptionWalk(sub: string, args: readonly string[], classes: Map<EffectClass, string>): string[] {
-	const spec = GIT_SUBCOMMAND_OPTIONS[sub] ?? { flags: [], values: [] };
+	const spec = GIT_SUBCOMMAND_OPTIONS[sub] ?? { flags: [], values: [], attached: [] };
 	const operands: string[] = [];
 	let i = 0;
 	while (i < args.length) {
@@ -794,6 +804,16 @@ function gitOptionWalk(sub: string, args: readonly string[], classes: Map<Effect
 			}
 		}
 		if (consumed) continue;
+		// An attached-only option takes its value glued to it or none at all, so
+		// the word after it stays readable: git would read it as an option.
+		for (const value of spec.attached) {
+			if (word === value || word.startsWith(value + "=")) {
+				i++;
+				consumed = true;
+				break;
+			}
+		}
+		if (consumed) continue;
 		if (spec.flags.includes(word)) {
 			i++;
 			continue;
@@ -802,6 +822,21 @@ function gitOptionWalk(sub: string, args: readonly string[], classes: Map<Effect
 		i++;
 	}
 	return operands;
+}
+
+// The subcommands whose first operand names a repository. The decision reads the
+// configured remote names itself; this only picks the operands out of a git argv,
+// past the global options git takes, the way the classifier finds the subcommand.
+// An empty list means the command names no remote and git would default.
+export function gitRemoteOperands(argv: readonly string[]): readonly string[] | undefined {
+	if (argv[0] !== "git") return undefined;
+	let at = 1;
+	while (at < argv.length && argv[at].startsWith("-") && argv[at] !== "--") {
+		at += GIT_OPTIONS_WITH_VALUE.has(argv[at]) ? 2 : 1;
+	}
+	const sub = argv[at] ?? "";
+	if (!REMOTE_SUBCOMMANDS.has(sub)) return undefined;
+	return gitOptionWalk(sub, argv.slice(at + 1), new Map<EffectClass, string>());
 }
 
 // The default-deny gate inside git: an allowlisted subcommand with allowlisted

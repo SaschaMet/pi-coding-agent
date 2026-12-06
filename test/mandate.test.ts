@@ -827,6 +827,7 @@ describe("mandateDecision: PR merge checks", () => {
 						}),
 				defaultBranchOf: (_cwd: string, remote: string) =>
 					typeof options.defaultBranch === "object" ? options.defaultBranch[remote] : options.defaultBranch,
+				configuredRemotesOf: () => ["origin"],
 				...(options.snapshotDir !== undefined ? { snapshotDir: options.snapshotDir } : {}),
 			} as never,
 		});
@@ -1250,6 +1251,7 @@ describe("mandateDecision: git and gh segments run in the call's checkout", () =
 				platform: "darwin",
 				now: () => 1_000_000,
 				defaultBranchOf: () => options.defaultBranch,
+				configuredRemotesOf: () => ["origin"],
 			} as never,
 		});
 
@@ -1409,6 +1411,7 @@ describe("mandateDecision: only git and gh pass", () => {
 				platform: "darwin",
 				now: () => 1_000_000,
 				defaultBranchOf: () => "develop",
+				configuredRemotesOf: () => ["origin"],
 			} as never,
 		});
 
@@ -1508,6 +1511,7 @@ describe("mandateDecision: default-deny inside git", () => {
 				platform: "darwin",
 				now: () => 1_000_000,
 				defaultBranchOf: () => "develop",
+				configuredRemotesOf: () => ["origin"],
 			} as never,
 		});
 
@@ -1571,5 +1575,134 @@ describe("mandateDecision: default-deny inside git", () => {
 
 	it("git branch -d merged still reaches merged-cleanup, not opaque", () => {
 		expect(missReason(decide("git branch -d merged"))).toContain("merged-cleanup");
+	});
+});
+describe("mandateDecision: a remote operand must name a configured remote", () => {
+	// git reads a word that is not a configured remote as a path, so it would run
+	// inside another repository whose config and hooks then apply. The decision
+	// reads the configured names once per call and compares them as strings: a
+	// case-folding disk answers a ref of the other remote, so no file-system read
+	// may decide this. A command that names no remote defaults to `origin`, so
+	// that name has to be configured too. An unreadable list is unknown, not safe.
+
+	const REPO = "/h/Projects/repo";
+	const CALL_CHECKOUT = { top: REPO, commonDir: path.join(REPO, ".git") };
+
+	const mandateOf = (overrides: Partial<Mandate> = {}): Mandate => ({
+		version: 1,
+		enabled: true,
+		roots: ["/h/Projects"],
+		deny: ["delete", "merged-cleanup", "pr-merge"],
+		repos: [],
+		limits: { perHour: 30, perSession: 200 },
+		securityLabels: ["security"],
+		securityPaths: [],
+		...overrides,
+	});
+
+	const classifyDeps = (text: string, cwd: string) => {
+		const classified = classify(text, cwd, os.homedir());
+		return {
+			classes: [...classified.classes],
+			networkCreds: classified.networkCreds,
+			segments: classified.segments.map((segment) => ({
+				cwd: segment.cwd ?? cwd,
+				argv: segment.argv,
+				classes: [...segment.classes],
+				paths: segment.paths,
+			})),
+		};
+	};
+
+	const decide = (
+		command: string,
+		options: { remotes?: readonly string[] | null; defaultBranch?: string; withReader?: boolean } = {},
+	) =>
+		mandate.mandateDecision({
+			command,
+			cwd: REPO,
+			latch: { paused: false, switched: false },
+			rate: { passesAt: [] },
+			deps: {
+				loadMandate: () => ({ ok: true, mandate: mandateOf(), sha256: "abc" }),
+				proof: () => ({ ok: true }),
+				classify: classifyDeps,
+				checkout: () => CALL_CHECKOUT,
+				platform: "darwin",
+				now: () => 1_000_000,
+				defaultBranchOf: () => options.defaultBranch ?? "main",
+				...(options.withReader === false ? {} : { configuredRemotesOf: () => (options.remotes === null ? undefined : options.remotes ?? ["origin"]) }),
+			} as never,
+		});
+
+	const missReason = (result: ReturnType<typeof decide>): string => {
+		if (result.kind !== "miss") throw new Error(`expected a miss, got ${JSON.stringify(result)}`);
+		return result.reason ?? "";
+	};
+
+	// A remote whose name differs only in case is a different remote to git, and
+	// a case-folding disk answers a ref of the other remote for it.
+	it.each([
+		"git push Origin HEAD:z",
+		"git push Origin HEAD:x",
+		"git push -u Origin HEAD:c4",
+		"git -C . push Origin HEAD:c1",
+		"git --no-pager push Origin HEAD:c2",
+		"git fetch Origin && git push Origin HEAD:c3",
+	])("a push to a remote that is only a case fold misses naming opaque: %s", (command) => {
+		expect(missReason(decide(command))).toContain("opaque");
+	});
+
+	it.each([
+		"git fetch pl",
+		"git pull pl z",
+		"git pull --rebase pl z",
+		"git fetch pl z:refs/heads/fromplant",
+		"git fetch sub/plant",
+	])("a fetch or pull from a remote that is not configured misses naming opaque: %s", (command) => {
+		expect(missReason(decide(command))).toContain("opaque");
+	});
+
+	it.each(["git fetch", "git pull"])(
+		"a command that names no remote misses naming opaque when the default is not configured: %s",
+		(command) => {
+			expect(missReason(decide(command, { remotes: ["upstream"] }))).toContain("opaque");
+		},
+	);
+
+	// A bare push already carries the guarded default-branch class, so it misses
+	// whatever the remote list says; the remote check only adds to that.
+	it("a bare push misses when the default is not configured", () => {
+		expect(missReason(decide("git push", { remotes: ["upstream"] }))).toMatch(/default-push|opaque/);
+	});
+
+	it("an unreadable remote list misses naming opaque", () => {
+		expect(missReason(decide("git fetch origin", { remotes: null }))).toContain("opaque");
+	});
+
+	it("a missing remote reader misses naming opaque", () => {
+		expect(missReason(decide("git fetch origin", { withReader: false }))).toContain("opaque");
+	});
+
+	it.each([
+		"git fetch origin",
+		"git pull --ff-only",
+		"git push origin feature/x",
+		"git status",
+		"git log --oneline -5",
+	])("an everyday form with the default configured still passes: %s", (command) => {
+		expect(decide(command).kind).toBe("pass");
+	});
+
+	it("a branch delete still reaches merged-cleanup, not opaque", () => {
+		expect(missReason(decide("git branch -d merged"))).toContain("merged-cleanup");
+	});
+
+	it("a PR merge still reaches pr-merge, not opaque", () => {
+		expect(missReason(decide("gh pr merge 5 --squash"))).toContain("pr-merge");
+	});
+
+	it("a push to a configured remote still reaches the default-branch rule", () => {
+		expect(missReason(decide("git push origin main", { defaultBranch: "main" }))).toContain("default-push");
 	});
 });

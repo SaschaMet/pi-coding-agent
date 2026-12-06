@@ -1005,11 +1005,13 @@ describe("run_outside_sandbox: mandate decision", () => {
     });
 
     // A temp git repo inside a root: the fence's write reach and the repo
-    // entries match its real top.
+    // entries match its real top. It carries an `origin` remote, because a
+    // command that names a remote has to name one this checkout configures.
     const makeRepo = (): string => {
         const repo = path.join(base, "repo");
         fs.mkdirSync(repo, { mode: 0o700 });
         execSync("git init -q .", { cwd: repo, stdio: "ignore" });
+        execSync("git remote add origin ./upstream.git", { cwd: repo, stdio: "ignore" });
         return fs.realpathSync(repo);
     };
 
@@ -1449,6 +1451,41 @@ describe("run_outside_sandbox: mandate decision", () => {
         expect(readAudit().every((line) => line.decision !== "mandate")).toBe(true);
     });
 
+    // The configured-remote read is the production one: it runs `git remote` in
+    // the call's checkout and compares the operand with the names as strings. A
+    // case-folding disk answers a ref of the other remote, so the comparison may
+    // not go through the file system.
+    it("a fetch from a remote the checkout does not configure misses naming opaque", async () => {
+        const repo = makeRepo();
+        writeDecisionMandate(mandateRaw());
+        writeRoles();
+        const s = mandateSetup({ prepareFence: echoFence });
+        const message = await missDialog(s, { command: "git fetch pl", reason: "an unconfigured remote", cwd: repo });
+        expect(message).toContain("opaque");
+        expect(echoFence).not.toHaveBeenCalled();
+    });
+
+    it("a push to a remote that differs only in case misses naming opaque", async () => {
+        const repo = makeRepo();
+        writeDecisionMandate(mandateRaw());
+        writeRoles();
+        const s = mandateSetup({ prepareFence: echoFence });
+        const message = await missDialog(s, { command: "git push Origin HEAD:z", reason: "a case-folded remote", cwd: repo });
+        expect(message).toContain("opaque");
+        expect(echoFence).not.toHaveBeenCalled();
+    });
+
+    it("a checkout with no origin misses a bare fetch naming opaque", async () => {
+        const repo = path.join(base, "noremote");
+        fs.mkdirSync(repo, { mode: 0o700 });
+        execSync("git init -q .", { cwd: repo, stdio: "ignore" });
+        writeDecisionMandate(mandateRaw());
+        writeRoles();
+        const s = mandateSetup({ prepareFence: echoFence });
+        const message = await missDialog(s, { command: "git fetch", reason: "no default remote", cwd: repo });
+        expect(message).toContain("opaque");
+        expect(echoFence).not.toHaveBeenCalled();
+    });
     describe("script snapshots", () => {
         // Step 5 through the whole tool: the snapshot folder comes from the
         // PI_MANDATE_SNAPSHOT_DIR override (read per call, like

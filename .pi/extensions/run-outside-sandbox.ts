@@ -494,6 +494,21 @@ export default function runOutsideSandboxExtension(
 		}
 	};
 
+	// The remote names this checkout configures. The decision compares a remote
+	// operand with them as strings, because a case-folding disk answers a ref of
+	// the other remote; an unreadable list is unknown and fails closed.
+	const configuredRemotes = (cwd: string): readonly string[] | undefined => {
+		try {
+			// A capped read: a wedged filesystem makes the spawn time out, which
+			// reads as "cannot be read" and fails closed instead of hanging the call.
+			const out = spawnSync("git", ["-C", cwd, "remote"], { encoding: "utf8", timeout: 5000 });
+			if (out.status !== 0 || out.stdout === null) return undefined;
+			return out.stdout.split("\n").filter((line) => line !== "");
+		} catch {
+			return undefined;
+		}
+	};
+
 	const mandateDecide = (params: RunParams, resolvedCwd: string, ctx: ExtensionContext): MandateDecisionResult => {
 		// Fail closed: any error inside the decision is a miss that names it.
 		try {
@@ -524,6 +539,7 @@ export default function runOutsideSandboxExtension(
 					snapshotDir: () => snapshotFolder(),
 					prView: options.prView ?? ghPrView,
 					defaultBranchOf: remoteDefaultBranch,
+					configuredRemotesOf: configuredRemotes,
 				},
 			});
 		} catch (error) {
