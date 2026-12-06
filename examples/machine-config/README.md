@@ -50,7 +50,7 @@ cp -n examples/machine-config/pi-delegations/example.json ~/.config/pi/delegatio
 chmod 600 ~/.config/pi/delegations/worktree-prune.json
 ```
 
-The local model-roles file is optional; it adds roles or replaces shared ones, per role, for you only. A local role needs no `description` (the shared file requires one); its `thinking` is one level or a list of allowed levels (first is the default), and `alternatives` are ordered `{model, thinking?}` entries — an alternative's own `thinking` pins that level. The example shows both shapes: `research` as an object role allowing `low` and `medium` (so `thinking: "medium"` works when the result feeds a document), and `writer` in the old bare-array form — first entry primary, the rest alternatives, each at a fixed level. It must be your own regular file without group or other write, or no role resolves:
+The local model-roles file is optional; it adds roles or replaces shared ones, per role, for you only. A local role needs no `description` (the shared file requires one); its `thinking` is one level or a list of allowed levels (first is the default), and `alternatives` are ordered `{model, thinking?}` entries — an alternative's own `thinking` pins that level or a list of them (first is the default). The example shows both shapes: `research` as an object role allowing `low` and `medium` (so `thinking: "medium"` works when the result feeds a document), and `writer` in the old bare-array form — first entry primary, the rest alternatives, each at a fixed level. It must be your own regular file without group or other write, or no role resolves:
 
 ```bash
 mkdir -p ~/.config/pi

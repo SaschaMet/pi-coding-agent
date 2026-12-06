@@ -175,8 +175,8 @@ function checkRoleThinking(value: unknown, where: string): ThinkingLevel[] {
 
 /**
  * An alternative a role may run instead of its default: `model` plus optionally a
- * single pinned level. Without its own level it may run at any of the role's
- * levels, the default first.
+ * pinned level or list of levels. Without its own level it may run at any of the
+ * role's levels, the default first.
  */
 function checkAlternative(raw: unknown, where: string, roleLevels: ThinkingLevel[]): RoleOption {
 	if (!isPlainObject(raw)) throw new Error(`${where} must be an object`);
@@ -187,8 +187,11 @@ function checkAlternative(raw: unknown, where: string, roleLevels: ThinkingLevel
 	}
 	const model = checkModelId(raw.model, where);
 	if (raw.thinking === undefined) return { model, thinking: roleLevels[0], levels: [...roleLevels] };
-	const thinking = checkThinking(raw.thinking, where);
-	return { model, thinking, levels: [thinking] };
+	// A list lets one model offer several levels in one chain position, so a role can
+	// reach for a deeper level without repeating the model — a repeat would be a dead
+	// fallback link: the same provider fails together.
+	const levels = checkRoleThinking(raw.thinking, where);
+	return { model, thinking: levels[0], levels };
 }
 
 function checkAlternativeList(raw: unknown, where: string, roleLevels: ThinkingLevel[]): RoleOption[] {
