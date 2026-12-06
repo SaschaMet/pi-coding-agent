@@ -18,6 +18,15 @@ import {
 	resolveInputPath,
 	resolvePathWithRealAncestor,
 } from "./lib/extension-helpers.ts";
+// factoryOwnerDeny lives in the leaf module lib/factory-owner.ts (node builtins only): importing
+// lib/sandbox-bash.ts here would pull its heavy load graph (policy.ts, skill-audit-gate.ts,
+// skill-import.ts), and a throwing import there would skip this guard entirely — the read
+// boundary would fail open. The leaf keeps the load graph small; lib/sandbox-bash.ts re-exports
+// the same function for the profile callers.
+import { factoryOwnerDeny } from "./lib/factory-owner.ts";
+// Case-insensitive containment for darwin, where APFS ignores case: `~/.Local/...` is the same
+// folder as `~/.local/...` and must not slip through the owner deny.
+import { within } from "./lib/protected-config.ts";
 import type * as GuardCore from "../security/guard-core.ts";
 import type * as PolicyModule from "../security/policy.ts";
 
@@ -44,6 +53,11 @@ const READ_BOUNDARY_GUARD_REGISTERED = Symbol.for(
 	"pi.extensions.read-boundary-guard.registered",
 );
 const GUARDED_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls"]);
+// Tools that take one search root and recurse from it: rooted at an ancestor of the owner
+// folder they still reach its contents, so they must refuse ancestors too. `ls` lists one level
+// only and never reads the owner folder's contents, so it stays inside-rule only; the owner
+// folder itself is still blocked for `ls` by the inside check below.
+const RECURSIVE_TOOLS = new Set(["grep", "find"]);
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const MUTATING_TOOLS = new Set(["write", "edit"]);
 const ALLOW_ONCE = "Yes, once";
@@ -122,6 +136,36 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 
 			const currentCwd = ctx.cwd;
 			const resolvedTarget = resolveInputPath(inputPath, currentCwd);
+
+			// The software-factory owner folder is off limits to every file tool, before any other
+			// check can allow it first: it holds the owner process's Unix socket, its token and run
+			// history, so a step agent that reached it could approve its own work. The refusal is
+			// final: no dialog, with or without UI. Both the lexically resolved and the
+			// real-ancestor-resolved target are compared against the literal and real deny paths;
+			// on darwin the compare is case-insensitive, because APFS ignores case.
+			const ownerDeny = factoryOwnerDeny(os.homedir());
+			const lexicalTarget = path.resolve(currentCwd, inputPath);
+			const contains = process.platform === "darwin" ? within : isWithinRoot;
+			if (ownerDeny.some((root) => contains(resolvedTarget, root) || contains(lexicalTarget, root))) {
+				return {
+					block: true,
+					reason: `Blocked ${event.toolName}: '${inputPath}' is inside the software-factory owner folder (~/.local/state/software-factory/owner); no agent may read or write it.`,
+				};
+			}
+
+			// The recursive/directory tools take one root and descend from it, so a root that is an
+			// ANCESTOR of the owner folder reaches the owner contents just the same. Refuse that too,
+			// with the containment arguments swapped: contains(root, target) means "root inside
+			// target". Single-file tools (read/write/edit) keep the inside-only check above.
+			if (
+				RECURSIVE_TOOLS.has(event.toolName) &&
+				ownerDeny.some((root) => contains(root, resolvedTarget) || contains(root, lexicalTarget))
+			) {
+				return {
+					block: true,
+					reason: `Blocked ${event.toolName}: '${inputPath}' is an ancestor of the software-factory owner folder (~/.local/state/software-factory/owner); the tool would reach the owner folder from there.`,
+				};
+			}
 
 			if (isWithinRoot(resolvedTarget, globalPiReadOnlyRoot)) {
 				if (READ_ONLY_TOOLS.has(event.toolName)) return undefined;
