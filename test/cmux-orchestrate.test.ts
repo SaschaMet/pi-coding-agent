@@ -73,6 +73,14 @@ function setup(options: Setup = {}) {
 
 const textOf = (result: any): string => result.content[0].text as string;
 
+/**
+ * A pi approval dialog as the screen reader sees it: the frame, the title, the options and the
+ * navigation hint. Real dialogs carry that chrome, so a test screen that holds only the wording
+ * would no longer read as a dialog (task 376 item 3).
+ */
+const approvalDialog = (title: string, options: string[] = ["  → Yes", "    No"]): string =>
+    ["─".repeat(40), title, ...options, "↑↓ navigate  enter select  esc cancel", "─".repeat(40)].join("\n");
+
 // The fixture a literal-model boot is checked against in-process: the vitest setup
 // file's isolated agent dir holds it, so the check never reads the real ~/.pi/agent.
 const ROLES_FIXTURE = JSON.stringify({
@@ -658,7 +666,7 @@ describe("cmux_orchestrate rendezvous verbs", () => {
     });
 
     it("wait reports an approval prompt with the screen tail", async () => {
-        const s = setup({ exec: waitExec({ screen: "Allow write outside current directory?" }) });
+        const s = setup({ exec: waitExec({ screen: approvalDialog("Allow write outside current directory?") }) });
         const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
         expect(outcome.result?.details.status).toBe("prompt");
         const text = outcome.result ? textOf(outcome.result) : "";
@@ -683,6 +691,27 @@ describe("cmux_orchestrate rendezvous verbs", () => {
         }
     });
 
+    it("item 4: a working pane whose busy line is cut off still reads as work", async () => {
+        // A narrow pane hides "Working…"; the token counters in the footer still move, so the
+        // screen changes between reads. Without the movement signal this read as idle.
+        let read = 0;
+        const s = setup({
+            exec: (call: ExecCall): ExecResult | undefined => {
+                if (call.args[0] === "wait-for") return { code: 1 };
+                if (call.args[0] === "read-screen") return { stdout: `> ready\ntokens 1,${204_113 + read++ * 774}` };
+                return { stdout: "" };
+            },
+        });
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds: 90 }));
+        expect(outcome.result?.details.status).toBe("timeout");
+    });
+
+    it("item 4: a screen that stops moving still reports idle", async () => {
+        const s = setup({ exec: waitExec({ screen: "> ready" }) });
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds: 30 }));
+        expect(outcome.result?.details.status).toBe("idle");
+    });
+
     it("wait reports idle after three non-working reads", async () => {
         const s = setup({ exec: waitExec({ screen: "> ready" }) });
         const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
@@ -701,8 +730,8 @@ describe("cmux_orchestrate rendezvous verbs", () => {
         expect(s.calls.filter((c) => c.args[0] === "wait-for")).toHaveLength(12);
     });
 
-    it("refuses a budget outside 30, 60 and 90", async () => {
-        for (const timeoutSeconds of [601, 0, 12.5, "600"]) {
+    it("refuses a budget outside 10, 30, 60 and 90", async () => {
+        for (const timeoutSeconds of [601, 0, 12.5, "600", 45, 20, 100]) {
             const s = setup();
             await expect(s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds }), String(timeoutSeconds)).rejects.toThrow(
                 /refused/i,
@@ -808,11 +837,15 @@ describe("cmux_orchestrate human gate (pane dialog, worker rule)", () => {
 });
 
 describe("classifyScreen (ported from wait-or-prompt.sh)", () => {
+    // A pi selector: the frame, the title, the options, the hint. The chrome is what makes it a dialog.
+    const framed = (title: string, options: string[]): string =>
+        ["─".repeat(40), title, ...options, "↑↓ navigate  enter select  esc cancel", "─".repeat(40)].join("\n");
+
     it("keeps the script's regex order: prompt, then sandbox stop, then busy", () => {
-        expect(classifyScreen("Allow x?")).toBe("prompt");
-        expect(classifyScreen("Do you want to proceed")).toBe("prompt");
-        expect(classifyScreen("Trust project folder?")).toBe("prompt");
-        expect(classifyScreen("→ Yes")).toBe("prompt");
+        expect(classifyScreen(framed("Allow x?", ["  → Yes", "    No"]))).toBe("prompt");
+        expect(classifyScreen(framed("Do you want to proceed", ["  → Yes", "    No"]))).toBe("prompt");
+        expect(classifyScreen(framed("Trust project folder?", ["  → Yes", "    No"]))).toBe("prompt");
+        expect(classifyScreen(framed("Run outside the sandbox?", ["  → Allow once", "    No"]))).toBe("prompt");
         expect(classifyScreen("prose\n  NEEDS_HUMAN: fix")).toBe("sandbox-stop");
         expect(classifyScreen("  bash blocked: nono unavailable")).toBe("sandbox-stop");
         expect(classifyScreen("Working…")).toBe("working");
@@ -821,8 +854,21 @@ describe("classifyScreen (ported from wait-or-prompt.sh)", () => {
         expect(classifyScreen("")).toBe("idle");
         // A mid-line NEEDS_HUMAN is prose, not a stop: the anchor matters.
         expect(classifyScreen("the worker may print NEEDS_HUMAN: mid-line")).toBe("idle");
-        // Prompt wins over a stop line on the same screen.
-        expect(classifyScreen("Allow x?\n  NEEDS_HUMAN: fix")).toBe("prompt");
+    });
+
+    it("item 3: transcript text quoting the dialog wording is not a prompt", () => {
+        // Seen twice as a false prompt: a worker's own output printed "Allow …?".
+        expect(classifyScreen("the log says Allow write outside current directory?")).toBe("idle");
+        expect(classifyScreen("grep -rn 'Do you want to proceed' docs/\nWorking…")).toBe("working");
+        // Wording plus a sandbox stop is the stop, not a prompt: no dialog chrome is on screen.
+        expect(classifyScreen("Allow x?\n  NEEDS_HUMAN: fix")).toBe("sandbox-stop");
+    });
+
+    it("item 5: a dialog taller than the screen read is still a prompt", () => {
+        // The tall dialog scrolled its top rule away, leaving one rule and no frame.
+        const tall = ["  → Allow once", "    No", "↑↓ navigate  enter select  esc cancel", "─".repeat(40)].join("\n");
+        expect(classifyScreen(tall)).toBe("prompt");
+        expect(screenShowsDialog(tall)).toBe(true);
     });
 });
 
@@ -1860,7 +1906,7 @@ describe("cmux_orchestrate probe retry in the tool", () => {
     });
 });
 
-describe("cmux_orchestrate wait (30/60/90 s, 1-8 targets)", () => {
+describe("cmux_orchestrate wait (10/30/60/90 s, 1-8 targets)", () => {
     beforeEach(() => {
         vi.useFakeTimers();
     });
@@ -1886,8 +1932,8 @@ describe("cmux_orchestrate wait (30/60/90 s, 1-8 targets)", () => {
         };
     }
 
-    it("accepts 30, 60 and 90 s and slices wait-for at 5 s", async () => {
-        for (const [timeoutSeconds, slices] of [[30, 6], [60, 12], [90, 18]] as Array<[number, number]>) {
+    it("accepts 10, 30, 60 and 90 s and slices wait-for at 5 s", async () => {
+        for (const [timeoutSeconds, slices] of [[10, 2], [30, 6], [60, 12], [90, 18]] as Array<[number, number]>) {
             const s = setup({ exec: multiWaitExec() });
             const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds }));
             expect(outcome.result?.details.status, `${timeoutSeconds} s`).toBe("timeout");
@@ -1898,7 +1944,7 @@ describe("cmux_orchestrate wait (30/60/90 s, 1-8 targets)", () => {
     });
 
     it("refuses 45 and 600 through the closed verb contract", async () => {
-        for (const timeoutSeconds of [45, 600]) {
+        for (const timeoutSeconds of [45, 600, 100]) {
             const s = setup({ exec: multiWaitExec() });
             const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok", timeoutSeconds }));
             expect(outcome.message, `${timeoutSeconds} s`).toMatch(/refused/i);
@@ -2021,7 +2067,12 @@ describe("cmux_orchestrate wait (30/60/90 s, 1-8 targets)", () => {
 
     it("a prompt on a second target names that target", async () => {
         const s = setup({
-            exec: multiWaitExec({ screens: { "surface:6": ["Working…"], "surface:7": ["Allow write outside current directory?"] } }),
+            exec: multiWaitExec({
+                screens: {
+                    "surface:6": ["Working…"],
+                    "surface:7": [approvalDialog("Allow write outside current directory?")],
+                },
+            }),
         });
         const outcome = await runWithTimers(
             s.run({
@@ -2263,6 +2314,16 @@ describe("cmux_orchestrate send refuses pi's own select dialog (N3)", () => {
         const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
         expect(outcome.message ?? "").toMatch(/dialog/i);
         expect(outcome.message ?? "").toMatch(/human/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("item 5: a dialog taller than the screen read still refuses send (F1)", async () => {
+        // The tall dialog scrolled its top rule out of the 40-line read, leaving one rule.
+        // Without the frameless-hint rule the Enter would pick the dialog's highlighted default.
+        const tall = ["    No", "↑↓ navigate  enter select  esc cancel", "─".repeat(40)].join("\n");
+        const s = setup({ exec: sendExec({ screens: [tall] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
+        expect(outcome.message ?? "").toMatch(/dialog/i);
         expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
     });
 });

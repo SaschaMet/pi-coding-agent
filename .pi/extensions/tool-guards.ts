@@ -22,6 +22,7 @@ import {
     checkRepeat,
     emptyRepeatState,
     isReadonlySession,
+    isSanctionedPoll,
     readonlyBashViolation,
     recordResult,
     resultKey,
@@ -148,7 +149,11 @@ export default function toolGuards(pi: ExtensionAPI): void {
             const escape = await escapeVerdict(pi, ctx, command);
             if (escape) return escape;
         }
-        const verdict = checkRepeat(repeat, callKey(event.toolName, event.input));
+        // The sanctioned poll is never a loop: repeating `wait` is what the skill tells the
+        // caller to do on a timeout, and the wait budget bounds it.
+        const verdict = isSanctionedPoll(event.toolName, event.input)
+            ? "allow"
+            : checkRepeat(repeat, callKey(event.toolName, event.input));
         if (verdict === "allow") return undefined;
         if (verdict === "stop") {
             // After an abort the runtime reports "Operation aborted" instead of this reason, so the user hears it here.

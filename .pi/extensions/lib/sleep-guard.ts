@@ -350,6 +350,6 @@ export function sleepRefusal(command: string, openWorkers: number): string | und
     return (
         `[SLEEP] This command would block ${duration} on purpose while this session has ${openWorkers} open worker pane${openWorkers === 1 ? "" : "s"}. ` +
         "A worker dialog closes after about 120 s, so a longer sleep can make you miss it. " +
-        "Poll with cmux_orchestrate wait (timeoutSeconds 30, 60 or 90), repeated; or close the workers first."
+        "Poll with cmux_orchestrate wait (timeoutSeconds 10, 30, 60 or 90), repeated; or close the workers first."
     );
 }
