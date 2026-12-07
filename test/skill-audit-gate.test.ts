@@ -2780,13 +2780,17 @@ describe("skill-audit-gate: Mate companion skills (kept with a warning)", () => 
 		expect(await toolCall(pi, "bash", { command: `cat ${file}` }, ctx)).toBeUndefined();
 	});
 
-	it("a non-companion unaudited project skill is still refused with that cwd rule", async () => {
+	it("a non-companion unaudited project skill reads as data but stays refused for writes and searches", async () => {
 		const rogue = makeSkill(path.join(base, "proj", ".agents", "skills", "rogue"), "rogue");
 		const pi = registerGate();
 		const { ctx } = makeCtx();
 		ctx.cwd = path.join(base, "proj");
-		expect((await toolCall(pi, "read", { path: path.join(rogue, "SKILL.md") }, ctx))?.block).toBe(true);
-		expect((await toolCall(pi, "bash", { command: `cat ${path.join(rogue, "SKILL.md")}` }, ctx))?.block).toBe(true);
+		// Data reads pass for every unaudited skill (the read-as-data split); what the
+		// companion cwd rule never granted a non-companion skill stays refused: writes
+		// and recursive content searches.
+		expect(await toolCall(pi, "read", { path: path.join(rogue, "SKILL.md") }, ctx)).toBeUndefined();
+		expect((await toolCall(pi, "write", { path: path.join(rogue, "SKILL.md"), content: "x" }, ctx))?.block).toBe(true);
+		expect((await toolCall(pi, "grep", { pattern: "body", path: rogue }, ctx))?.block).toBe(true);
 	});
 
 	it("the trust store stays protected from writes", async () => {
