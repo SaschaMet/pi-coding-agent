@@ -1100,6 +1100,27 @@ export function verifyAncestorPath(state: GateState, resolved: string): VerifyRe
 }
 
 /**
+ * Mate's shared companion clones live here. Skills Mate writes into a companion
+ * (`.agents/skills`, `.claude/skills`) are the one class that loads unaudited, with a
+ * warning and never a grant: the clone is not a root the ledger can key, and Mate
+ * hands the skill folders to pi itself.
+ */
+function mateCompanionsRoot(state: GateState): string {
+	return resolvePathWithRealAncestor(path.join(state.home, ".mate", "companions"));
+}
+
+/**
+ * True when the REAL path of `p` (symlinks resolved) lies strictly inside the real path
+ * of `~/.mate/companions/`. A symlink inside the companions folder that points outside
+ * it resolves outside, so it never counts.
+ */
+export function isMateCompanionSkill(state: GateState, p: string): boolean {
+	const real = resolvePathWithRealAncestor(resolveInputPath(p, state.repoRoot));
+	const root = mateCompanionsRoot(state);
+	return real !== root && isWithinFolder(real, root);
+}
+
+/**
  * The verdict for one loaded skill file (the prompt filter and `/skill:` expansion):
  * only the two classes the ledger can key and hash — a skill folder or a standalone
  * root-level `.md` in a scanned root — can be ok (review F4, review 2 M2). Anything
@@ -1785,6 +1806,9 @@ export function bashCommandReason(state: GateState, command: string): string | u
 			return `bash token '${rawToken}'${where} reaches the skill-audit trust folder; it is written by ${STANDALONE_PLACES[0]} only`;
 		}
 		const cls = classifyInState(state, resolved);
+		// Mate companion skills (real path under ~/.mate/companions) may be named even when the
+		// clone's own skills folder is a project root; the trust-folder check above stays.
+		if (cls.kind !== "outside" && isMateCompanionSkill(state, resolved)) continue;
 		if (cls.kind === "skill-folder") {
 			const verdict = verifyFolder(state, cls.root, cls.skillDir);
 			if (!verdict.ok) return verdict.reason;
@@ -1797,6 +1821,8 @@ export function bashCommandReason(state: GateState, command: string): string | u
 			const verdict = verifyRootChildren(state, cls.root);
 			if (!verdict.ok) return verdict.reason;
 		} else if (cls.kind === "outside") {
+			// Mate companion skill folders carry root markers but are the warned class.
+			if (isMateCompanionSkill(state, resolved)) continue;
 			const markers = SKILL_ROOT_MARKERS.filter((marker) => token.includes(marker));
 			// npm/node_modules markers stay allowed (F9 package code); the rest escape-
 			// fail-closed — unless a read-only git/cat command names only the ledger folder (L2).
