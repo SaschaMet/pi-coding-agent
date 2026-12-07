@@ -666,7 +666,7 @@ describe("model-roles", () => {
 		expect(lead.alternatives.map((a) => [a.model, a.thinking, a.levels])).toEqual([
 			["zai/glm-5.4", "medium", ["medium", "high"]],
 			["zai/glm-5.3", "high", ["high"]],
-			["iqRouter/grunt", "high", ["high"]],
+			["iqRouter/grunt", "high", ["high", "xhigh"]],
 		]);
 		const orchestrator = described.find((d) => d.role === "orchestrator")!;
 		expect(orchestrator.description).toBe(ORCHESTRATOR_DESCRIPTION);
@@ -844,7 +844,7 @@ describe("model-role against the committed roles file", () => {
 			{ model: "claude-bridge/claude-opus-5-5", thinking: "medium", levels: ["medium", "high"] },
 			{ model: "zai/glm-5.4", thinking: "medium", levels: ["medium", "high"] },
 			{ model: "zai/glm-5.3", thinking: "high", levels: ["high"] },
-			{ model: "iqRouter/grunt", thinking: "high", levels: ["high"] },
+			{ model: "iqRouter/grunt", thinking: "high", levels: ["high", "xhigh"] },
 		]);
 	});
 

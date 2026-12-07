@@ -22,7 +22,10 @@
                 },
                 {
                     "model": "iqRouter/grunt",
-                    "thinking": "high"
+                    "thinking": [
+                        "high",
+                        "xhigh"
+                    ]
                 }
             ]
         },
