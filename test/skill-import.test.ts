@@ -10,6 +10,7 @@ import {
 	buildAuditPrompt,
 	buildInPlaceAuditPrompt,
 	parseArgs,
+	parseRiskTier,
 	parseVerdict,
 	readConfig,
 	readGitProvenance,
@@ -537,6 +538,24 @@ describe("skill-import: pure helpers", () => {
 			expect(parseArgs(args)).toEqual({ error: expect.stringContaining("Usage: /skill-import") });
 		}
 	});
+
+	it("parseRiskTier takes the last tier line and rejects malformed ones", () => {
+		expect(parseRiskTier("Report\nRisk tier: L1\nVerdict: PASS")).toBe("L1");
+		expect(parseRiskTier("Risk tier: L0\nmore\nRisk tier: L3\nVerdict: REVIEW")).toBe("L3");
+		expect(parseRiskTier("Risk tier: L3\nRisk tier: L9")).toBeUndefined();
+		expect(parseRiskTier("risk tier: l1")).toBeUndefined();
+		expect(parseRiskTier("Risk tier: L2 (elevated)")).toBeUndefined();
+		expect(parseRiskTier("risk_tier: L0\nVerdict: PASS")).toBeUndefined();
+		expect(parseRiskTier("Verdict: PASS")).toBeUndefined();
+	});
+
+	it.each([
+		["buildAuditPrompt", buildAuditPrompt("/tmp/stage", "demo-skill", "0".repeat(64))],
+		["buildInPlaceAuditPrompt", buildInPlaceAuditPrompt("/tmp/skill", "demo-skill", "0".repeat(64))],
+	])("%s asks for the risk tier line before the final verdict line", (_name, prompt) => {
+		expect(prompt).toContain("Risk tier: L0");
+		expect(prompt.indexOf("Risk tier:")).toBeLessThan(prompt.lastIndexOf("Verdict:"));
+	});
 });
 
 describe("skill-import: verdict and install", () => {
@@ -589,6 +608,7 @@ describe("skill-import: verdict and install", () => {
 	it.each([
 		["aborted", "Verdict: PASS", true],
 		["no verdict", "I looked around.", false],
+		["no verdict", "Risk tier: L0", false],
 		["no verdict", undefined, false],
 	])("rejects with reason %s", async (reason, text, aborted) => {
 		const env = await startAudit();
@@ -607,6 +627,14 @@ describe("skill-import: verdict and install", () => {
 		expect(parseVerdict("Verdict: BLOCK\nVerdict: PASS")).toBe("PASS");
 		expect(parseVerdict("Verdict: PASS\nVerdict: maybe")).toBeUndefined();
 		expect(parseVerdict("verdict: pass")).toBeUndefined();
+	});
+
+	it("install records the auditor's risk tier in the ledger entry", async () => {
+		const env = await startAudit();
+		await settle(env, "Report\nRisk tier: L1\nVerdict: PASS");
+		expect(env.confirm.mock.calls[0][1]).toContain("Risk tier: L1");
+		const ledger = JSON.parse(fs.readFileSync(path.join(lib, ".pi", "skill-audit", "ledger.json"), "utf8"));
+		expect(ledger.entries[0].riskTier).toBe("L1");
 	});
 
 	it.each(["PASS", "REVIEW"])("asks once on %s with the full summary", async (verdict) => {
@@ -914,6 +942,34 @@ describe("skill-import: reaudit", () => {
 		expect(auditTurnActive(env.ctx.sessionManager)).toBe(false);
 	});
 
+	it("reaudit writes the auditor's risk tier into the entry and shows it in the dialog", async () => {
+		const dir = setupReaudit();
+		const { staleHash } = makeSkillFolder(dir, "demo-skill");
+		writeStaleLedger("demo-skill", staleHash);
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+		await settle(env, "Report\nRisk tier: L2\nVerdict: PASS");
+		expect(env.confirm.mock.calls[0][1]).toContain("Risk tier: L2");
+		expect(readLedgerEntries()[0].riskTier).toBe("L2");
+	});
+
+	it.each([["no tier line", "Report\nVerdict: PASS"], ["a malformed tier line", "Risk tier: L7\nVerdict: PASS"]])(
+		"reaudit writes no risk tier on %s",
+		async (_name, text) => {
+			const dir = setupReaudit();
+			const { staleHash } = makeSkillFolder(dir, "demo-skill");
+			writeStaleLedger("demo-skill", staleHash);
+			const env = setup();
+			await run(env, "--reaudit demo-skill");
+			await settle(env, text);
+			expect(env.confirm).toHaveBeenCalledTimes(1);
+			expect(env.confirm.mock.calls[0][1]).toContain("Risk tier: none");
+			const ledger = readLedgerEntries();
+			expect(ledger).toHaveLength(1);
+			expect(ledger[0]).not.toHaveProperty("riskTier");
+		},
+	);
+
 	it("reaudit refuses when the folder changed after the audit", async () => {
 		const dir = setupReaudit();
 		const { staleHash } = makeSkillFolder(dir, "demo-skill");
@@ -1153,6 +1209,35 @@ describe("skill-import: audit-all", () => {
 		const state = loadGateState(cwd, agentDir, os.homedir());
 		expect(verifySkill(state, project).ok).toBe(true);
 		expect(verifySkill(state, library).ok).toBe(true);
+	});
+
+	it("audit-all: each entry carries its own turn's tier, and a reused verdict reuses the tier", async () => {
+		useCwdAsLibraryRepo();
+		const alpha = path.join(cwd, ".pi", "skills", "alpha");
+		const project = path.join(cwd, ".pi", "skills", "twin");
+		const library = path.join(cwd, ".pi", "skill-library", "twin");
+		plainSkill(alpha, "alpha");
+		plainSkill(project, "twin");
+		plainSkill(library, "twin");
+		const env = setup({ confirm: async () => true });
+		await run(env, "--audit-all");
+
+		// Turn 1 audits alpha; turn 2 audits the byte-identical twin copies once.
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+		expect(env.pi.sentUserMessages[0]).toContain(alpha);
+		await turn(env, "Verdict: PASS");
+		expect(env.pi.sentUserMessages).toHaveLength(2);
+		expect(env.pi.sentUserMessages[1]).toContain(project);
+		await turn(env, "Risk tier: L3\nVerdict: REVIEW");
+
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		const message = env.confirm.mock.calls[0][1] as string;
+		expect(message).toContain("tier:none");
+		expect(message).toContain("tier:L3");
+		const byKey = new Map(readLedgerEntries().map((entry) => [String(entry.key), entry]));
+		expect(byKey.get("project-skills:alpha")).not.toHaveProperty("riskTier");
+		expect(byKey.get("project-skills:twin")).toHaveProperty("riskTier", "L3");
+		expect(byKey.get("library:twin")).toHaveProperty("riskTier", "L3");
 	});
 
 	it("audit-all: cancel writes nothing and restores tools", async () => {
