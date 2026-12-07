@@ -4,6 +4,7 @@ Git-tracked config and runtime for the global PI runtime (`~/.pi/agent`). It add
 
 - Claude Code-style subagents (`@tintinweb/pi-subagents`)
 - Shared skills, agent roles, and an on-demand skill library
+- `/overlay`: link a personal overlay — a private repo of skills, agents and docs — for one project or globally
 - Quality-gate, boundary, and sandbox-guard extensions
 - Reversible PII redaction for every model request
 - A spec-gated coding workflow (see [Workflow and Guards](#workflow-and-guards))
@@ -86,6 +87,8 @@ These are intended. Do not work around them. Full rules, decision order, and how
 | `npm run pi:package-patches -- check` | Check the local patches on installed packages. |
 
 Bootstrap flags: `--private`, `--new-session`, `--model <provider>/<model>[:<level>]`, `--provider`. Both sync commands honor `PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Full command reference: [`docs/reference/commands.md`](docs/reference/commands.md).
+
+In pi, `/overlay list` shows the overlays linked for this project and globally and what each one loads; `/overlay link <path> --project` links one for this checkout (human sessions only — a worker, a subagent or a session with no UI is refused and prints the command to run).
 
 ## Keeping Config in Sync
 

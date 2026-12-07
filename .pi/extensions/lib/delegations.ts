@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expandHomePath, isWithinRoot, resolvePathWithRealAncestor, systemTempRoots } from "./extension-helpers.ts";
-import { SUBAGENT_TAG } from "./sandbox-bash.ts";
+import { SUBAGENT_TAG } from "./subagent-tag.ts";
 // Self-import on purpose: the internal calls below must resolve through the
 // module namespace so a vi.spyOn on this namespace's agentWritableRoots (or
 // delegationLoadContext) reaches them. A plain local call would bypass the spy,

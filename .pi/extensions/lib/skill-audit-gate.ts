@@ -9,7 +9,12 @@ import {
 	resolvePathWithRealAncestor,
 	toPosix,
 } from "./extension-helpers.ts";
-import { agentWritableRoots } from "./delegations.ts";
+import { isDirectory, linkedLocalPackages, realPathOrNull } from "./linked-packages.ts";
+// linkedLocalPackages and realPathOrNull live in the leaf module lib/linked-packages.ts
+// (node builtins only) so the overlay stack resolves without installed packages;
+// re-exported here so existing importers keep working.
+export { linkedLocalPackages, realPathOrNull } from "./linked-packages.ts";
+import { loadAgentPolicy } from "./agent-policy.ts";
 import {
 	DS_STORE_FILE,
 	isError,
@@ -203,14 +208,6 @@ function isWorktreeOf(repoRoot: string, realLibrary: string): boolean {
 		return realBack !== undefined && realBack === realEntry;
 	} catch {
 		return false;
-	}
-}
-
-export function realPathOrNull(p: string): string | undefined {
-	try {
-		return fs.realpathSync.native(p);
-	} catch {
-		return undefined;
 	}
 }
 /** The path itself and every ancestor up to the root, each resolved. */
@@ -626,56 +623,6 @@ function packageSkillRoots(npmModulesDir: string, ledgerPath: string): SkillRoot
 	return roots;
 }
 
-/**
- * A source in `<agentDir>/settings.json` `packages` that names a local path: absolute,
- * `~`-relative or starting with `./` or `../`. Pi also takes bare names and `file:` URLs as
- * local; the gate does not, because a trust root it cannot read off the spelling is not
- * one it should grow. Relative paths resolve from the settings file's folder, like Pi's.
- */
-function localPackagePath(entry: unknown, agentDir: string, home: string): string | undefined {
-	if (entry === null || Array.isArray(entry)) return undefined;
-	const source = typeof entry === "string" ? entry : (entry as { source?: unknown }).source;
-	if (typeof source !== "string") return undefined;
-	const trimmed = source.trim();
-	if (trimmed === "~" || trimmed.startsWith("~/")) return path.join(home, trimmed.slice(1));
-	if (path.isAbsolute(trimmed)) return trimmed;
-	if (trimmed.startsWith("./") || trimmed.startsWith("../")) return path.resolve(agentDir, trimmed);
-	return undefined;
-}
-
-/**
- * Real paths of the local package folders the human linked in `<agentDir>/settings.json`
- * (`pi install <folder>` writes them there). Only that file counts: a project settings
- * file, an env var or a flag never adds one. A folder inside a path the session can write
- * (temp folders, the sandbox home) is refused, because its ledger would be forgeable from
- * sandboxed bash. Any read or parse problem, a non-local source, a file, or a missing
- * folder contributes nothing; nothing here throws.
- */
-export function linkedLocalPackages(
-	agentDir: string,
-	home = os.homedir(),
-	writableRoots: readonly string[] = agentWritableRoots(),
-): string[] {
-	let packages: unknown;
-	try {
-		packages = (JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8")) as { packages?: unknown } | null)?.packages;
-	} catch {
-		return [];
-	}
-	if (!Array.isArray(packages)) return [];
-	const writable = writableRoots.map((root) => resolvePathWithRealAncestor(root));
-	const linked: string[] = [];
-	for (const entry of packages) {
-		const candidate = localPackagePath(entry, agentDir, home);
-		if (candidate === undefined) continue;
-		const real = realPathOrNull(candidate);
-		if (real === undefined || !isDirectory(real)) continue;
-		if (writable.some((root) => isWithinRoot(real, root))) continue;
-		if (!linked.includes(real)) linked.push(real);
-	}
-	return linked;
-}
-
 export function skillRoots(
 	repoRoot: string,
 	agentDir: string,
@@ -709,6 +656,32 @@ export function skillRoots(
 			ledgerPath: linkedLedgerPath(agentDir, pkgDir),
 			linked: true,
 		});
+	}
+	// A project overlay linked in the human-owned policy file adds its skill root
+	// only in the project it was linked for: the key matches when the cwd is the
+	// key or lies inside it, so a worktree of the project matches too. The file's
+	// own drop rules (session cwd, writable roots, agent dir) already ran when it
+	// loaded; the strictly-below rule stays because the parser judges the session
+	// cwd while this loop judges the repo root. A policy problem contributes
+	// nothing, like every other source here.
+	const policy = loadAgentPolicy(undefined, { home, agentDir, realCwd, agentWritableRoots: writableRoots });
+	if (policy.ok) {
+		for (const [key, project] of Object.entries(policy.policy.projects)) {
+			if (realCwd !== key && !isWithinRoot(realCwd, key)) continue;
+			for (const overlayDir of project.overlays ?? []) {
+				if (overlayDir !== realCwd && isWithinRoot(overlayDir, realCwd)) continue;
+				const dir = linkedPackageSkillRoot(overlayDir);
+				if (dir === undefined || linkedRoots.has(dir) || roots.some((existing) => existing.root === dir)) continue;
+				linkedRoots.add(dir);
+				roots.push({
+					root: dir,
+					kind: "project-skills",
+					scanned: true,
+					ledgerPath: linkedLedgerPath(agentDir, overlayDir),
+					linked: true,
+				});
+			}
+		}
 	}
 	const cwdSkills = resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skills"));
 	if (!linkedRoots.has(cwdSkills)) {
@@ -769,14 +742,6 @@ export function loadGateState(
 	writableRoots?: readonly string[],
 ): GateState {
 	return { repoRoot: path.resolve(repoRoot), agentDir: path.resolve(agentDir), home: path.resolve(home), cache, writableRoots };
-}
-
-function isDirectory(p: string): boolean {
-	try {
-		return fs.statSync(p).isDirectory();
-	} catch {
-		return false;
-	}
 }
 
 function fileExists(p: string): boolean {

@@ -654,4 +654,215 @@ describe("agent-policy library", () => {
             expect(withoutDir.problems).toEqual([]);
         });
     });
+
+    describe("project overlays key", () => {
+        // The new closed key `overlays` on a project entry: a list of overlay
+        // folders, each ~-expanded against the file's home, resolved with the
+        // real-ancestor call, and dropped with a reported problem when it is
+        // missing, inside the session cwd, inside an agent-writable root, the
+        // agent dir, or a trust store. An overlay link grants no mandate, no
+        // command and no edit path, so the drop narrows only the key.
+        const real = (p: string): string => fs.realpathSync(p);
+
+        it("parses a project's overlays list", () => {
+            // AC 1: a valid overlays list comes back as real paths, problems empty.
+            const overlay = path.join(home, "Projects", "my-overlay");
+            fs.mkdirSync(overlay, { mode: 0o700, recursive: true });
+            writePolicyText(
+                policyPath,
+                JSON.stringify({
+                    version: 1,
+                    projects: { "~/Projects/example-repo": { overlays: ["~/Projects/my-overlay"] } },
+                }),
+            );
+            const loaded = load(policyPath);
+            expect(loaded.ok).toBe(true);
+            if (!loaded.ok) throw new Error(loaded.reason);
+            const project = loaded.policy.projects[real(path.join(home, "Projects", "example-repo"))];
+            expect(project.overlays).toEqual([real(overlay)]);
+            expect(loaded.problems).toEqual([]);
+        });
+
+        it("drops a missing overlay folder and keeps the rest of the project", () => {
+            // AC 2: an entry naming a folder that does not exist is dropped and
+            // named; the project's other grants survive.
+            writePolicyText(
+                policyPath,
+                JSON.stringify({
+                    version: 1,
+                    projects: {
+                        "~/Projects/example-repo": {
+                            github: "example-org/example-repo",
+                            allow: ["pr-merge"],
+                            overlays: ["~/Projects/no-such-overlay"],
+                        },
+                    },
+                }),
+            );
+            const loaded = load(policyPath);
+            expect(loaded.ok).toBe(true);
+            if (!loaded.ok) throw new Error(loaded.reason);
+            expect(loaded.problems).toHaveLength(1);
+            expect(loaded.problems[0]).toMatch(/no-such-overlay|does not exist/);
+            const project = loaded.policy.projects[real(path.join(home, "Projects", "example-repo"))];
+            expect(project.github).toBe("example-org/example-repo");
+            expect(project.allow).toEqual(["pr-merge"]);
+            expect(project.overlays ?? []).toEqual([]);
+        });
+
+        it("drops an overlay folder the session can write", () => {
+            // AC 3: an entry inside a root the session can write is dropped and
+            // named; the loader treats the passed root list as the write reach.
+            const writableOverlay = path.join(elsewhere, "writable-overlay");
+            fs.mkdirSync(writableOverlay, { mode: 0o700, recursive: true });
+            writePolicyText(
+                policyPath,
+                JSON.stringify({
+                    version: 1,
+                    projects: {
+                        "~/Projects/example-repo": { overlays: [writableOverlay] },
+                    },
+                }),
+            );
+            const loaded = load(policyPath);
+            expect(loaded.ok).toBe(true);
+            if (!loaded.ok) throw new Error(loaded.reason);
+            expect(loaded.problems).toHaveLength(1);
+            expect(loaded.problems[0]).toMatch(/writable|writable-overlay/);
+            const project = loaded.policy.projects[real(path.join(home, "Projects", "example-repo"))];
+            expect(project.overlays ?? []).toEqual([]);
+        });
+
+        it("drops an overlay folder inside the session cwd", () => {
+            // AC 4: an entry inside the session cwd is dropped and named. The
+            // cwd folder holds the overlay but not the policy file, so the file
+            // itself still passes the gauntlet.
+            const cwdDir = path.join(base, "cwd-repo");
+            fs.mkdirSync(cwdDir, { mode: 0o700, recursive: true });
+            const inner = path.join(cwdDir, "overlay");
+            fs.mkdirSync(inner, { mode: 0o700, recursive: true });
+            writePolicyText(
+                policyPath,
+                JSON.stringify({
+                    version: 1,
+                    projects: { "~/Projects/example-repo": { overlays: [inner] } },
+                }),
+            );
+            // Typed as any like the file's `load` helper: the `overlays` key is
+            // not on AgentPolicyProject yet, and the runtime assertions below
+            // are the point.
+            const loaded: any = agentPolicy.loadAgentPolicy(policyPath, {
+                home,
+                agentDir,
+                agentWritableRoots: [elsewhere],
+                realCwd: cwdDir,
+            });
+            expect(loaded.ok).toBe(true);
+            if (!loaded.ok) throw new Error(loaded.reason);
+            expect(loaded.problems).toHaveLength(1);
+            expect(loaded.problems[0]).toMatch(/cwd|overlay/);
+            const project = loaded.policy.projects[real(path.join(home, "Projects", "example-repo"))];
+            expect(project.overlays ?? []).toEqual([]);
+        });
+
+        it("stores the resolved overlay path", () => {
+            // AC 5: an entry spelled through a symlink stores the resolved real
+            // path, so a later symlink change cannot redirect it silently.
+            const realOverlay = path.join(home, "Projects", "real-overlay");
+            fs.mkdirSync(realOverlay, { mode: 0o700, recursive: true });
+            const alias = path.join(home, "Projects", "alias-overlay");
+            fs.symlinkSync(realOverlay, alias);
+            writePolicyText(
+                policyPath,
+                JSON.stringify({
+                    version: 1,
+                    projects: { "~/Projects/example-repo": { overlays: ["~/Projects/alias-overlay"] } },
+                }),
+            );
+            const loaded = load(policyPath);
+            expect(loaded.ok).toBe(true);
+            if (!loaded.ok) throw new Error(loaded.reason);
+            const project = loaded.policy.projects[real(path.join(home, "Projects", "example-repo"))];
+            expect(project.overlays).toEqual([real(realOverlay)]);
+        });
+
+        it("drops an overlay folder whose spelling differs in case", () => {
+            // AC 52: a macOS disk treats two spellings of a folder as the same
+            // folder, so the containment test is the case-insensitive `within`,
+            // not `isWithinRoot`: an entry spelled with different case than the
+            // real folder is still dropped by the cwd and writable-root rules.
+            const realOverlay = path.join(home, "Projects", "my-overlay");
+            fs.mkdirSync(realOverlay, { mode: 0o700, recursive: true });
+            writePolicyText(
+                policyPath,
+                JSON.stringify({
+                    version: 1,
+                    projects: { "~/Projects/example-repo": { overlays: ["~/Projects/MY-OVERLAY"] } },
+                }),
+            );
+            // The cwd rule: the session cwd is the folder that contains the
+            // overlay, so the differently-spelled entry is dropped and named.
+            const loaded: any = agentPolicy.loadAgentPolicy(policyPath, {
+                home,
+                agentDir,
+                agentWritableRoots: [elsewhere],
+                realCwd: path.join(home, "Projects"),
+            });
+            expect(loaded.ok).toBe(true);
+            if (!loaded.ok) throw new Error(loaded.reason);
+            expect(loaded.problems).toHaveLength(1);
+            expect(loaded.problems[0]).toMatch(/MY-OVERLAY/);
+            expect(loaded.problems[0]).toMatch(/lies inside the session cwd/);
+            const project = loaded.policy.projects[real(path.join(home, "Projects", "example-repo"))];
+            expect(project.overlays ?? []).toEqual([]);
+
+            // The writable-root rule: the same case difference cannot smuggle an
+            // overlay past a root the session can write.
+            const writableOverlay = path.join(elsewhere, "writable-overlay");
+            fs.mkdirSync(writableOverlay, { mode: 0o700, recursive: true });
+            writePolicyText(
+                policyPath,
+                JSON.stringify({
+                    version: 1,
+                    projects: { "~/Projects/example-repo": { overlays: [path.join(elsewhere, "WRITABLE-OVERLAY")] } },
+                }),
+            );
+            const loadedWritable: any = agentPolicy.loadAgentPolicy(policyPath, {
+                home,
+                agentDir,
+                agentWritableRoots: [elsewhere],
+            });
+            expect(loadedWritable.ok).toBe(true);
+            if (!loadedWritable.ok) throw new Error(loadedWritable.reason);
+            expect(loadedWritable.problems).toHaveLength(1);
+            expect(loadedWritable.problems[0]).toMatch(/WRITABLE-OVERLAY/);
+            expect(loadedWritable.problems[0]).toMatch(/lies inside a folder the session can write/);
+            const writableProject = loadedWritable.policy.projects[real(path.join(home, "Projects", "example-repo"))];
+            expect(writableProject.overlays ?? []).toEqual([]);
+        });
+
+        it("drops an overlay entry inside a trust store", () => {
+            // The trust-store drop checks the HOME's stores — the same list
+            // parseProjectKey uses. Checking the agent dir's folders instead
+            // would never fire, and a hand-edited entry inside a real trust
+            // store would load.
+            const storeOverlay = path.join(home, ".ssh", "overlay");
+            fs.mkdirSync(storeOverlay, { mode: 0o700, recursive: true });
+            writePolicyText(
+                policyPath,
+                JSON.stringify({
+                    version: 1,
+                    projects: { "~/Projects/example-repo": { overlays: ["~/.ssh/overlay"] } },
+                }),
+            );
+            const loaded = load(policyPath);
+            expect(loaded.ok).toBe(true);
+            if (!loaded.ok) throw new Error(loaded.reason);
+            expect(loaded.problems).toHaveLength(1);
+            expect(loaded.problems[0]).toMatch(/\.ssh\/overlay|trust store/);
+            expect(loaded.problems[0]).toMatch(/trust store/);
+            const project = loaded.policy.projects[real(path.join(home, "Projects", "example-repo"))];
+            expect(project.overlays ?? []).toEqual([]);
+        });
+    });
 });

@@ -16,6 +16,7 @@ import {
 	hashSkillFolder,
 	isProtectedAuditPath,
 	ledgerLockSettings,
+	linkedLedgerPath,
 	loadGateState,
 	linkedLocalPackages,
 	loadLedger,
@@ -3125,5 +3126,68 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 		it("refuses a skill of an unlinked folder", () => {
 			expect(verifiedSkillEntry(freshState(), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
 		});
+});
+
+});
+
+describe("skill-audit-gate: project overlays from the policy file", () => {
+	let proj: string;
+	let overlay: string;
+	let overlaySkill: string;
+	let policyFile: string;
+	let previousPolicy: string | undefined;
+
+	beforeEach(() => {
+		// The policy parser requires a project key to be a real folder strictly
+		// inside the home, so the repo the overlay is linked for lives in the home.
+		proj = path.join(home, "proj");
+		fs.mkdirSync(proj, { recursive: true });
+		overlay = path.join(base, "overlay");
+		write(path.join(overlay, "package.json"), JSON.stringify({ name: "overlay", pi: { skills: ["./.pi/skills"] } }));
+		overlaySkill = makeSkill(path.join(overlay, ".pi", "skills", "ov-skill"), "ov-skill");
+		writeLedgerFile(linkedLedgerPath(agentDir, real(overlay)), [
+			entryFor("project-skills", "ov-skill", overlaySkill),
+		]);
+		policyFile = path.join(base, "policy.json");
+		fs.writeFileSync(policyFile, JSON.stringify({ version: 1, projects: {} }), { mode: 0o600 });
+		previousPolicy = process.env.PI_AGENT_POLICY;
+		process.env.PI_AGENT_POLICY = policyFile;
+	});
+
+	afterEach(() => {
+		if (previousPolicy === undefined) delete process.env.PI_AGENT_POLICY;
+		else process.env.PI_AGENT_POLICY = previousPolicy;
+	});
+
+	it("a project overlay adds a skill root only in its repo", () => {
+		// The policy file's project key for the repo links the overlay; the
+		// skill root appears with the agent-dir linked ledger in that repo, and
+		// in no other cwd.
+		fs.writeFileSync(policyFile, JSON.stringify({ version: 1, projects: { [proj]: { overlays: [overlay] } } }), { mode: 0o600 });
+		const roots = skillRoots(proj, agentDir, home, []);
+		const root = roots.find((entry) => entry.root === path.join(real(overlay), ".pi", "skills"));
+		expect(root).toMatchObject({
+			kind: "project-skills",
+			ledgerPath: linkedLedgerPath(agentDir, real(overlay)),
+			scanned: true,
+		});
+		expect(verifySkill(loadGateState(proj, agentDir, home, createGateCache(), []), overlaySkill).ok).toBe(true);
+
+		const otherRepo = path.join(base, "other-repo");
+		fs.mkdirSync(otherRepo, { recursive: true });
+		expect(skillRoots(otherRepo, agentDir, home, []).some((entry) => entry.root.startsWith(real(overlay) + path.sep))).toBe(false);
+		expect(verifiedSkillEntry(loadGateState(otherRepo, agentDir, home, createGateCache(), []), path.join(overlaySkill, "SKILL.md")).ok).toBe(false);
+	});
+
+	it("a project overlay strictly below the cwd adds no root", () => {
+		// The same drop rule the global loop applies: from a parent cwd, bash can
+		// rename the whole overlay folder away and move a forged one into place.
+		const inner = path.join(proj, "inner-overlay");
+		write(path.join(inner, "package.json"), JSON.stringify({ name: "inner", pi: { skills: ["./.pi/skills"] } }));
+		const innerSkill = makeSkill(path.join(inner, ".pi", "skills", "ov-skill"), "ov-skill");
+		writeLedgerFile(linkedLedgerPath(agentDir, real(inner)), [entryFor("project-skills", "ov-skill", innerSkill)]);
+		fs.writeFileSync(policyFile, JSON.stringify({ version: 1, projects: { [proj]: { overlays: [inner] } } }), { mode: 0o600 });
+		expect(skillRoots(proj, agentDir, home, []).some((entry) => entry.root.startsWith(real(inner) + path.sep))).toBe(false);
+		expect(verifiedSkillEntry(loadGateState(proj, agentDir, home, createGateCache(), []), path.join(innerSkill, "SKILL.md")).ok).toBe(false);
 	});
 });

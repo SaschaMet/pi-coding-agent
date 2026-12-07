@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isWithinRoot, resolvePathWithRealAncestor } from "./extension-helpers.ts";
+import { within } from "./protected-config.ts";
 import { SOFT_CLASSES, trustStorePaths, type Mandate, type MandateRepo } from "./mandate-file.ts";
 import {
 	agentWritableRoots,
@@ -25,7 +26,7 @@ import {
 const TOP_KEYS = new Set(["version", "defaults", "projects", "note"]);
 const DEFAULTS_KEYS = new Set(["mandate"]);
 const MANDATE_DEFAULT_KEYS = new Set(["enabled", "limits", "deny", "securityLabels", "securityPaths"]);
-const PROJECT_KEYS = new Set(["github", "allow", "subagents", "commands", "editPaths", "note"]);
+const PROJECT_KEYS = new Set(["github", "allow", "subagents", "commands", "editPaths", "overlays", "note"]);
 const COMMAND_KEYS = new Set(["exact", "prefixes", "expires"]);
 const GITHUB_PATTERN = /^[^/\s]+\/[^/\s]+$/;
 const ISO_PREFIX = /^\d{4}-\d{2}-\d{2}T/;
@@ -48,6 +49,8 @@ export interface AgentPolicyProject {
 	subagents: boolean;
 	commands?: AgentPolicyCommands;
 	editPaths?: readonly string[];
+	/** Real overlay folders the human linked for this project; a dropped entry is absent. */
+	overlays?: readonly string[];
 	note?: string;
 }
 
@@ -204,12 +207,64 @@ function parseProjectKey(
 	return { real };
 }
 
+// An overlay folder grants nothing on its own — no command, no edit path, no
+// mandate root — so a folder the session could forge is dropped with a reported
+// problem instead of failing the file: the human's other grants stay usable.
+// Containment is the case-insensitive `within`, because a macOS disk treats two
+// spellings of a folder as the same folder.
+//
+// Exported for the overlay view: the policy loader's rules decide which entries
+// are active, so the overlay view and the audit gate cannot disagree.
+export function parseOverlays(
+	raw: unknown,
+	key: string,
+	home: string,
+	agentDir: string,
+	realCwd: string,
+	writableRoots: readonly string[],
+): { values: string[]; problems: string[] } | { error: string } {
+	if (!Array.isArray(raw)) return { error: "overlays must be a list of paths" };
+	const realAgentDir = resolvePathWithRealAncestor(agentDir);
+	const realSessionCwd = resolvePathWithRealAncestor(realCwd);
+	const writable = writableRoots.map((root) => resolvePathWithRealAncestor(root));
+	// The trust stores live under the HOME, the same list parseProjectKey
+	// checks: the agent dir's folders are not stores, and checking them would
+	// never fire.
+	const realHome = resolvePathWithRealAncestor(home);
+	const stores = [...trustStorePaths(realHome), path.join(realHome, "Library")];
+	const values: string[] = [];
+	const problems: string[] = [];
+	for (const item of raw) {
+		if (typeof item !== "string") return { error: "overlays entries must be strings" };
+		const expanded = expandTilde(item, home);
+		if (!path.isAbsolute(expanded)) {
+			return { error: `overlays entries must be absolute paths (~/... allowed), got ${JSON.stringify(item)}` };
+		}
+		const real = resolvePathWithRealAncestor(expanded);
+		if (!fs.existsSync(real) || !fs.statSync(real).isDirectory()) {
+			problems.push(`project ${key}: overlay ${item} does not exist; dropped`);
+			continue;
+		}
+		const drop = (reason: string): void => {
+			problems.push(`project ${key}: overlay ${item} ${reason}; dropped`);
+		};
+		if (within(real, realSessionCwd)) drop("lies inside the session cwd");
+		else if (writable.some((root) => within(real, root))) drop("lies inside a folder the session can write");
+		else if (within(real, realAgentDir)) drop("lies inside the agent dir");
+		else if (stores.some((store) => within(real, store))) drop("lies inside a trust store");
+		else values.push(real);
+	}
+	return { values, problems };
+}
+
 function parseProject(
 	raw: unknown,
 	key: string,
 	home: string,
 	agentDir: string,
-): { project: AgentPolicyProject } | { error: string } {
+	realCwd: string,
+	writableRoots: readonly string[],
+): { project: AgentPolicyProject; problems: string[] } | { error: string } {
 	if (!isPlainObject(raw)) return { error: `project ${key} must be a JSON object` };
 	for (const field of Object.keys(raw)) {
 		if (!PROJECT_KEYS.has(field)) return { error: `"${field}" is not an allowed field` };
@@ -272,16 +327,27 @@ function parseProject(
 		}
 	}
 
+	let overlays: string[] = [];
+	const overlayProblems: string[] = [];
+	if (raw.overlays !== undefined) {
+		const parsed = parseOverlays(raw.overlays, key, home, agentDir, realCwd, writableRoots);
+		if ("error" in parsed) return parsed;
+		overlays = parsed.values;
+		overlayProblems.push(...parsed.problems);
+	}
+
 	if (raw.note !== undefined && (typeof raw.note !== "string" || raw.note.length > 200)) {
 		return { error: "note must be a string of at most 200 characters" };
 	}
 	return {
+		problems: overlayProblems,
 		project: {
 			github: raw.github,
 			allow: allow.values,
 			subagents: raw.subagents ?? false,
 			commands,
 			editPaths,
+			overlays,
 			note: raw.note,
 		},
 	};
@@ -298,20 +364,33 @@ function droppedProjectProblems(
 	real: string,
 	home: string,
 	agentDir: string,
+	realCwd: string,
+	writableRoots: readonly string[],
 ): { error: string } | { problems: string[] } {
 	if (isPlainObject(rawProject)) {
 		const allow = softClassList(rawProject.allow ?? [], "allow");
 		if ("error" in allow) return { error: allow.error };
 	}
-	const project = parseProject(rawProject, real, home, agentDir);
+	const project = parseProject(rawProject, real, home, agentDir, realCwd, writableRoots);
 	if ("error" in project) return { problems: [`project ${rawKey}: ${project.error}`] };
-	return { problems: [] };
+	return { problems: project.problems };
+}
+
+/**
+ * The session context the overlay drop rules need. Both default to the process
+ * cwd and the machine's real writable roots, so a caller that only cares about
+ * the file's shape keeps working; the write path must pass the session's own
+ * values, or a re-validation would bless a write the loader then drops.
+ */
+export interface AgentPolicySession {
+	realCwd: string;
+	writableRoots: readonly string[];
 }
 
 /** Parse and validate the file format; the sha256 is of these exact bytes. */
 export function parseAgentPolicy(
 	text: string,
-	opts: { home: string; agentDir: string },
+	opts: { home: string; agentDir: string; realCwd?: string; writableRoots?: readonly string[] },
 ): AgentPolicyLoadResult {
 	try {
 		return parseAgentPolicyChecked(text, opts);
@@ -324,8 +403,10 @@ export function parseAgentPolicy(
 
 function parseAgentPolicyChecked(
 	text: string,
-	opts: { home: string; agentDir: string },
+	opts: { home: string; agentDir: string; realCwd?: string; writableRoots?: readonly string[] },
 ): AgentPolicyLoadResult {
+	const realCwd = opts.realCwd ?? process.cwd();
+	const writableRoots = opts.writableRoots ?? agentWritableRoots();
 	const sha256 = crypto.createHash("sha256").update(text).digest("hex");
 	let raw: unknown;
 	try {
@@ -371,13 +452,22 @@ function parseAgentPolicyChecked(
 			// A missing folder cannot be a cwd, so the key grants nothing and the
 			// rest of the file stays usable.
 			problems.push(key.dropped);
-			const checked = droppedProjectProblems(rawProject, rawKey, key.real, opts.home, opts.agentDir);
+			const checked = droppedProjectProblems(
+				rawProject,
+				rawKey,
+				key.real,
+				opts.home,
+				opts.agentDir,
+				realCwd,
+				writableRoots,
+			);
 			if ("error" in checked) return { ok: false, reason: checked.error };
 			problems.push(...checked.problems);
 			continue;
 		}
-		const project = parseProject(rawProject, key.real, opts.home, opts.agentDir);
+		const project = parseProject(rawProject, key.real, opts.home, opts.agentDir, realCwd, writableRoots);
 		if ("error" in project) return { ok: false, reason: project.error };
+		problems.push(...project.problems);
 		projects[key.real] = project.project;
 	}
 
@@ -387,7 +477,12 @@ function parseAgentPolicyChecked(
 // The read re-opens with O_NOFOLLOW and compares the open fd with the stat the
 // gauntlet approved: a file swapped between the check and the read turns the
 // policy off instead of feeding the parser the swapped bytes.
-function readCheckedFile(file: string, stat: fs.Stats): { ok: true; text: string } | { ok: false; reason: string } {
+/**
+ * Exported for the gated command's write path: it re-reads the file through the
+ * same checked read the loader uses, so a swap between the gauntlet and the
+ * rename cannot be written over.
+ */
+export function readCheckedFile(file: string, stat: fs.Stats): { ok: true; text: string } | { ok: false; reason: string } {
 	let fd: number | undefined;
 	try {
 		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
@@ -444,7 +539,7 @@ export function loadAgentPolicy(
 		if (!checked.ok) return checked;
 		const text = readCheckedFile(file, checked.stat);
 		if (!text.ok) return text;
-		return parseAgentPolicy(text.text, { home, agentDir });
+		return parseAgentPolicy(text.text, { home, agentDir, realCwd, writableRoots: roots });
 	} catch (error) {
 		return { ok: false, reason: `policy error (${errorMessage(error)})` };
 	}

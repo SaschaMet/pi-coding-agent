@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "roles": {
+    "notes-writer": {
+      "model": "zai/glm-5.3",
+      "thinking": ["high", "xhigh"],
+      "description": "Long-form notes in the user's own voice",
+      "alternatives": [{ "model": "claude-bridge/claude-sonnet-5-5", "thinking": "high" }]
+    }
+  },
+  "settings": { "theme": "dark" },
+  "piSettings": {
+    "mateRepo": "~/Projects/mate",
+    "dashboards": ["work"],
+    "workflows": ["daily"]
+  }
+}
