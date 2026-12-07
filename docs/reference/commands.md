@@ -52,6 +52,7 @@ These register only from the **global** copy in `~/.pi/agent/extensions/` — ru
 | `/tools` | `tools.ts` | Interactively enable/disable registered tools | none |
 | `/context` | `context-analyzer.ts` | Context-usage overview and breakdown, or scrollable lists | none, or `skills` \| `tools` \| `files` |
 | `/sandbox` | `sandbox-bash.ts` | Show the bash sandbox state, the nono profile, sockets, project access, git guards | none |
+| `/quota` | `provider-quota.ts` | Show each provider's cached remaining quota and reset time from the snapshot files; makes no network call | none |
 | `/skill-import` | `skill-import.ts` | Stage, audit, and install a new skill; the only path into the ledger | `<path> [--target skills\|library]`, `--reaudit <name>`, `--audit-all [--only <names>]`; needs an interactive, idle session |
 | `/debug` | `debug.ts` | Start a root-cause-first debugging session (interactive mode only) | none |
 | `/fix-attempt` | `debug.ts` | Record a fix attempt (tracks count, warns at 3+) | none |

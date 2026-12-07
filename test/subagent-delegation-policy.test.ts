@@ -1,15 +1,52 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import delegationPolicyExtension from "../.pi/extensions/subagent-delegation-policy.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
+
+// The quota read is the one part of the turn a test must be able to break on its
+// own; every other test in this file gets the real reader.
+const quotaFault = vi.hoisted(() => ({ throwReads: false }));
+
+vi.mock("../.pi/extensions/lib/provider-quota.ts", async (importOriginal) => {
+    const actual = (await importOriginal()) as { readQuotaReadings: (now: number) => unknown } & Record<string, unknown>;
+    return {
+        ...actual,
+        readQuotaReadings: (now: number) => {
+            if (quotaFault.throwReads) throw new Error("snapshot folder unreadable");
+            return actual.readQuotaReadings(now);
+        },
+    };
+});
 
 const CMUX_VARS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH"] as const;
 const saved: Record<string, string | undefined> = {};
 let socketDir: string;
 let socketFile: string;
 let agentDir: string;
+let snapshotDir: string;
+let claudeSnapshotFile: string;
+
+// The snapshot's reset times are absolute instants, so the clock is pinned and a
+// run never depends on the wall clock it happens to run at.
+const NOW = Date.parse("2026-12-07T12:00:00.000Z");
+
+const writeClaudeSnapshot = (overrides: Record<string, unknown> = {}): void => {
+    fs.mkdirSync(path.dirname(claudeSnapshotFile), { recursive: true });
+    fs.writeFileSync(
+        claudeSnapshotFile,
+        JSON.stringify({
+            schema: 1,
+            updatedAt: NOW - 60 * 1000,
+            fiveHour: 93,
+            sevenDay: 41,
+            fiveHourResetAt: NOW + 2 * 60 * 60 * 1000,
+            sevenDayResetAt: NOW + 69 * 60 * 60 * 1000,
+            ...overrides,
+        }),
+    );
+};
 
 // The extension renders model ids from the global role file at render time,
 // located via PI_CODING_AGENT_DIR, so each test owns a private copy.
@@ -55,9 +92,22 @@ describe("subagent delegation policy extension", () => {
         // The real ~/.config/pi/model-roles.local.json must not change what renders.
         saved.PI_MODEL_ROLES_LOCAL = process.env.PI_MODEL_ROLES_LOCAL;
         process.env.PI_MODEL_ROLES_LOCAL = localRolesPath();
+        snapshotDir = fs.mkdtempSync(path.join(os.tmpdir(), "usage-bar-policy-"));
+        claudeSnapshotFile = path.join(snapshotDir, "usage-bar", "usage.json");
+        // Without an override the quota reader falls back to the developer's real
+        // ~/.claude/usage-bar/usage.json, which would make these tests machine-dependent.
+        saved.AGENT_USAGE_BAR_SNAPSHOT = process.env.AGENT_USAGE_BAR_SNAPSHOT;
+        process.env.AGENT_USAGE_BAR_SNAPSHOT = claudeSnapshotFile;
+        saved.CLAUDE_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR;
+        process.env.CLAUDE_CONFIG_DIR = path.join(snapshotDir, "claude-config");
+        quotaFault.throwReads = false;
+        vi.useFakeTimers({ toFake: ["Date"], now: NOW });
     });
 
     afterEach(() => {
+        quotaFault.throwReads = false;
+        vi.useRealTimers();
+        vi.restoreAllMocks();
         for (const key of CMUX_VARS) {
             if (saved[key] === undefined) delete process.env[key];
             else process.env[key] = saved[key];
@@ -66,8 +116,13 @@ describe("subagent delegation policy extension", () => {
         else process.env.PI_CODING_AGENT_DIR = saved.PI_CODING_AGENT_DIR;
         if (saved.PI_MODEL_ROLES_LOCAL === undefined) delete process.env.PI_MODEL_ROLES_LOCAL;
         else process.env.PI_MODEL_ROLES_LOCAL = saved.PI_MODEL_ROLES_LOCAL;
+        if (saved.CLAUDE_CONFIG_DIR === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = saved.CLAUDE_CONFIG_DIR;
+        if (saved.AGENT_USAGE_BAR_SNAPSHOT === undefined) delete process.env.AGENT_USAGE_BAR_SNAPSHOT;
+        else process.env.AGENT_USAGE_BAR_SNAPSHOT = saved.AGENT_USAGE_BAR_SNAPSHOT;
         fs.rmSync(socketDir, { recursive: true, force: true });
         fs.rmSync(agentDir, { recursive: true, force: true });
+        fs.rmSync(snapshotDir, { recursive: true, force: true });
     });
 
     it("injects delegation policy in before_agent_start", async () => {
@@ -257,5 +312,71 @@ describe("subagent delegation policy extension", () => {
             { hasUI: true, mode: "tui" },
         );
         expect(result?.action).toBe("continue");
+    });
+
+    const sectionsFor = async (ctx: Record<string, unknown> = { hasUI: false }): Promise<Record<string, string>> => {
+        const pi = createFakePi();
+        delegationPolicyExtension(pi as any);
+        const handlers = pi.handlers.get("before_agent_start") ?? [];
+        const event = newEvent();
+        await handlers[0](event, ctx);
+        return event.systemPromptOptions.sections as Record<string, string>;
+    };
+
+    it("keeps the do-not-spawn line and names no model when the role file is invalid at 93% Claude use", async () => {
+        fs.writeFileSync(modelRolesPath(), "{ not json");
+        writeClaudeSnapshot();
+
+        const sections = await sectionsFor();
+        expect(sections.delegation_policy).toContain(DO_NOT_SPAWN_LINE);
+        expect(sections.provider_quota).toContain("Claude (anthropic, claude-bridge)");
+        expect(sections.delegation_policy).not.toContain("--fallback");
+        expect(sections.provider_quota).not.toContain("--fallback");
+    });
+
+    it("renders provider_quota without a network call", async () => {
+        writeClaudeSnapshot();
+        const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+        const sections = await sectionsFor();
+
+        expect(sections.provider_quota).toContain("Claude (anthropic, claude-bridge)");
+        expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("states that provider quota is unavailable when the quota read throws", async () => {
+        writeClaudeSnapshot();
+        const withoutFault = await sectionsFor();
+        quotaFault.throwReads = true;
+
+        const sections = await sectionsFor();
+
+        expect(sections.provider_quota).toBe("Provider quota unavailable — treat provider quota as unknown, not as free.");
+        // A quota failure must never touch the policy assigned before it.
+        expect(sections.delegation_policy).toBe(withoutFault.delegation_policy);
+    });
+
+    it("writes provider_quota next to an unchanged delegation_policy", async () => {
+        const withoutSnapshot = await sectionsFor();
+        writeClaudeSnapshot();
+
+        const sections = await sectionsFor();
+
+        expect(Object.keys(sections).sort()).toEqual(["delegation_policy", "other", "provider_quota"]);
+        expect(sections.delegation_policy).toBe(withoutSnapshot.delegation_policy);
+        expect(sections.provider_quota).toContain("93% used");
+    });
+
+    // The section is removed by assigning nothing: Pi re-copies the sections every
+    // turn and emits the removal of a vanished one itself.
+    it("assigns no provider_quota section once the last snapshot is gone", async () => {
+        writeClaudeSnapshot();
+        expect((await sectionsFor()).provider_quota).toBeDefined();
+
+        fs.rmSync(claudeSnapshotFile);
+
+        const sections = await sectionsFor();
+        expect(sections.provider_quota).toBeUndefined();
+        expect(Object.keys(sections).sort()).toEqual(["delegation_policy", "other"]);
     });
 });
