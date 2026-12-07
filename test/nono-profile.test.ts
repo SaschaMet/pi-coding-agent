@@ -429,7 +429,7 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		const profile = loadProfile();
 		expect(profile.command_policies?.commands?.ssh).toBeUndefined();
 		const ssh = profile.platform_overrides?.macos?.command_policies?.commands?.ssh;
-		expect(ssh?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/ssh-guard"] } }]);
+		expect(ssh?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/guard", "ssh"] } }]);
 		const sandbox = (ssh?.from as Record<string, { sandbox: CommandSandbox }>).session.sandbox;
 		expect(sandbox.fs_read_file).toEqual(["$HOME/.ssh/config", "$HOME/.ssh/known_hosts", "$HOME/.config/nono/pi-git-write.json"]);
 		for (const p of sandbox.fs_read as string[]) expect(p).not.toMatch(/\.ssh|\.config/);
@@ -451,7 +451,7 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		const profile = loadProfile();
 		expect(profile.command_policies?.commands?.gh).toBeUndefined();
 		const gh = profile.platform_overrides?.macos?.command_policies?.commands?.gh;
-		expect(gh?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/gh-guard"] } }]);
+		expect(gh?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/guard", "gh"] } }]);
 		const sandbox = (gh?.from as Record<string, { sandbox: CommandSandbox }>).session.sandbox;
 		expect(sandbox.fs_read).toEqual(expect.arrayContaining(["$HOME/.config/gh", "$WORKDIR", "@git:common-dir", "$HOME/.pi/agent/bin", "$HOME/.pi/agent/security"]));
 		// @git:config-files expands to files (/opt/homebrew/etc/gitconfig, ~/.gitconfig): nono refuses every gh
@@ -477,7 +477,7 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		const profile = loadProfile();
 		expect(profile.command_policies?.commands?.glab).toBeUndefined();
 		const glab = profile.platform_overrides?.macos?.command_policies?.commands?.glab;
-		expect(glab?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/glab-guard"] } }]);
+		expect(glab?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/guard", "glab"] } }]);
 		const sandbox = (glab?.from as Record<string, { sandbox: CommandSandbox }>).session.sandbox;
 		expect(sandbox.fs_read).toEqual(expect.arrayContaining(["$HOME/.config/glab-cli", "$HOME/.pi/agent/bin", "$HOME/.pi/agent/security"]));
 		expect(sandbox.fs_read).not.toContain("$WORKDIR");
@@ -499,7 +499,7 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 	it("routes every docker invocation to docker-guard through an exec intercept", () => {
 		const docker = loadProfile().command_policies?.commands?.docker;
 		// No fixed args: nono refuses $WORKDIR there ("not set in the environment"); the guard uses its cwd.
-		expect(docker?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/docker-guard"] } }]);
+		expect(docker?.intercept).toEqual([{ args: [], action: { type: "exec", command: ["$HOME/.pi/agent/bin/guard", "docker"] } }]);
 	});
 
 	it("gives the docker command sandbox the project, ~/.docker and the checker", () => {
@@ -755,8 +755,11 @@ describe("scripts/git-guards-e2e.sh", () => {
 		}
 		expect(text).toMatch(/--render-docker-config --out "\$STAGE\/sandbox-run\/docker-config"/);
 		const deploy = text.slice(text.indexOf('if [ "$DEPLOY" = 1 ]'));
-		expect(deploy).toContain("bin/docker-guard");
+		expect(deploy).toContain("bin/guard");
 		expect(deploy).toContain("security/docker-guard-cli.ts");
+		// The new checkers load the shared harness, and glab no longer loads the gh checker: both must ship.
+		expect(deploy).toContain("security/guard-harness.ts");
+		expect(deploy).toContain("security/glab-guard-cli.ts");
 	});
 
 	// A per-owner gh config may sit in a project folder: gh-guard uses it, session bash must not read it.

@@ -12,7 +12,7 @@ Terms:
 
 1. Download the `.deb` for the pinned version from `https://github.com/nolabs-ai/nono/releases`. Install it with `sudo dpkg -i <file>.deb`.
 2. Check: `nono --version` prints `0.82.0` or newer, and `command -v nono` is outside every folder Pi can write (the extension refuses a `nono` found inside a writable folder).
-3. Pull this repo, then sync the Pi config (step 3 below), so `~/.pi/agent/nono/pi-bash.json`, `~/.pi/agent/bin/docker-guard` and the extension match the checkout.
+3. Pull this repo, then sync the Pi config (step 3 below), so `~/.pi/agent/nono/pi-bash.json`, `~/.pi/agent/bin/guard` and the extension match the checkout.
 4. Run the probe from the repo: `bash scripts/nono-probe.sh`. Expected: no `FAIL` line, last line `SUMMARY 0 failed`, exit 0. `INFO` lines about dot-env files inside allowed folders are the Landlock limit, not a failure.
 5. Optional speed check: `bash scripts/nono-probe.sh --time`. The limit is 500 ms median start-up (measured 242 ms on `Ionos`).
 6. Docker check: `bash scripts/nono-probe.sh --docker` (needs the daemon). Server rule: only `compose up -d/down/ps/logs/pull/restart/build` in the project and `ps`/`logs` pass; `exec`, `run`, `cp` and `--env-file` end with `NEEDS_HUMAN: … human-only on the server`.
@@ -32,7 +32,7 @@ If a step fails, bash stays blocked in Pi and the message names the reason. Do n
 Sync writes `~/.pi/agent`, which a sandboxed bash cannot. Run it in a normal terminal.
 
 1. `cd ~/server/pi-coding-agent && git pull`
-2. `npm run pi:sync-global -- --dry-run`. It writes nothing. Read the `Would update` and `Would delete` lists. The nono rollout adds `extensions/sandbox-bash.ts`, `extensions/lib/sandbox-bash.ts`, `nono/`, `bin/docker-guard` and `security/` files.
+2. `npm run pi:sync-global -- --dry-run`. It writes nothing. Read the `Would update` and `Would delete` lists. The nono rollout adds `extensions/sandbox-bash.ts`, `extensions/lib/sandbox-bash.ts`, `nono/`, `bin/guard` and `security/` files.
 3. If the `Would delete` list is empty or expected, run `npm run pi:sync-global`. A push with pending deletes stops until you rerun it with `--allow-delete`.
 4. Start Pi in a project and run `/sandbox`: expect the profile path, the cmux socket, `pi-local.json: not present` (or loaded, if you made one) and no `no project access`.
 5. Smoke check: `npm run smoke`. Drift against `~/.pi/agent` before the sync is expected; after it, none.

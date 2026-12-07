@@ -51,7 +51,7 @@ Sync leaves `sandbox-run/` files of crashed sessions behind. Files whose pid no 
 - The extension-directory pruning skips a local folder that holds one, even when the global folder carries `.pi-managed`.
 - Smoke's drift check skips them while no global copy exists. A global copy that differs is reported as `differ`, because the global copy shadows the project copy.
 - Matching is exact: `sandbox-bash-extra.ts` is a normal extension file.
-- Rollout: remove the entry; the next push copies the file globally. The nono profile and checker travel with the same push (`nono/`, `bin/docker-guard`, `security/`).
+- Rollout: remove the entry; the next push copies the file globally. The nono profile and checker travel with the same push (`nono/`, `bin/guard`, `security/`).
 
 ## File Modes
 

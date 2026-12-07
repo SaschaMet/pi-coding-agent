@@ -10,7 +10,7 @@ import { canSandboxExec, runWithUnstattableOutput } from "./helpers/unstattable-
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const cliPath = path.join(repoRoot, ".pi/security/gh-guard-cli.ts");
-const guardPath = path.join(repoRoot, ".pi/bin/gh-guard");
+const guardPath = path.join(repoRoot, ".pi/bin/guard");
 
 const LISTED = "SaschaMet/pi-coding-agent";
 const listed = () => parseAllowlist(JSON.stringify({ write: [LISTED] }));
@@ -307,6 +307,9 @@ describe("gh-guard-cli.ts and the launcher", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-guard-lone-"));
 		try {
 			fs.copyFileSync(cliPath, path.join(dir, "gh-guard-cli.ts"));
+			// The checker loads the shared harness next to it; copy it while it exists so only the policy is missing.
+			const harness = path.join(repoRoot, ".pi/security/guard-harness.ts");
+			if (fs.existsSync(harness)) fs.copyFileSync(harness, path.join(dir, "guard-harness.ts"));
 			const res = spawnSync(process.execPath, [path.join(dir, "gh-guard-cli.ts"), "--", "status"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: "/nonexistent-home" } });
 			expect(res.status).toBe(126);
 			expect(res.stderr.trim()).toMatch(/^gh refused: checker failed/);
@@ -318,7 +321,8 @@ describe("gh-guard-cli.ts and the launcher", () => {
 	// An agent can set HOME and PATH for the gh call; a fake home must not supply the allowlist, and gh must
 	// not find a planted git first. A fake gh binary records what it received.
 	it("ignores the caller's HOME for the allowlist and gives gh a fixed HOME and PATH", async () => {
-		const { childEnv, allowlistHome } = await import("../.pi/security/gh-guard-cli.ts");
+		const { childEnv } = await import("../.pi/security/gh-guard-cli.ts");
+		const { allowlistHome } = await import("../.pi/security/guard-harness.ts");
 		const env = childEnv({ HOME: "/tmp/fake", PATH: "/tmp/evil:/usr/bin", GH_TOKEN: "x", BASH_ENV: "/tmp/e", LANG: "C" });
 		expect(env.HOME).toBe(os.userInfo().homedir);
 		expect(env.PATH).toBe("/opt/homebrew/bin:/usr/bin:/bin");
@@ -350,7 +354,7 @@ describe("gh-guard-cli.ts and the launcher", () => {
 	});
 
 	it("knows it is the entry point even when realpath cannot resolve argv[1]", async () => {
-		const { isEntryPoint } = await import("../.pi/security/gh-guard-cli.ts");
+		const { isEntryPoint } = await import("../.pi/security/guard-harness.ts");
 		expect(isEntryPoint("/gone/security/gh-guard-cli.ts", "/agent/security/gh-guard-cli.ts")).toBe(true);
 		expect(isEntryPoint("/gone/vitest.mjs", "/agent/security/gh-guard-cli.ts")).toBe(false);
 		expect(isEntryPoint(undefined, "/agent/security/gh-guard-cli.ts")).toBe(false);
@@ -359,10 +363,10 @@ describe("gh-guard-cli.ts and the launcher", () => {
 	it("launcher is executable and runs the CLI with an empty PATH", () => {
 		expect(fs.statSync(guardPath).mode & 0o777).toBe(0o755);
 		const text = fs.readFileSync(guardPath, "utf8");
-		expect(text).toMatch(/security\/gh-guard-cli\.ts/);
+		expect(text).toMatch(/security\/\$tool-guard-cli\.ts/);
 		// The one capture is node's verdict line, a bash feature; any other $( could hide a coreutils call.
 		expect(text).not.toMatch(/dirname|command -v|\$\((?!"\$node" "\$cli")/);
-		const res = spawnSync("/bin/bash", [guardPath, "auth", "token"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+		const res = spawnSync("/bin/bash", [guardPath, "gh", "auth", "token"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
 		expect(res.status).toBe(126);
 		expect(res.stderr.trim()).toMatch(/^gh refused: /);
 	});
@@ -370,17 +374,17 @@ describe("gh-guard-cli.ts and the launcher", () => {
 	// node dies on uv_cwd when the sandbox cannot read the caller's folder, so it always starts in /; the
 	// CLI hands gh the caller's folder only if it can list it (gh needs it for `pr create`).
 	it("launcher starts node in / and passes the caller's folder on", () => {
-		const lines = fs.readFileSync(guardPath, "utf8").split("\n");
-		const pass = lines.findIndex((l) => l === 'export PI_GUARD_CWD="$PWD"');
-		const cd = lines.findIndex((l) => l === "cd / || exit 126");
-		expect(pass).toBeGreaterThan(-1);
-		expect(cd).toBeGreaterThan(pass);
-		expect(cd).toBeLessThan(lines.findIndex((l) => l.includes('"$node" "$cli" -- "$@"')));
+		const lines = fs.readFileSync(guardPath, "utf8").split("\n").map((l) => l.trim());
+		const branch = lines.indexOf("gh)");
+		expect(branch).toBeGreaterThan(-1);
+		expect(lines[branch + 1]).toBe('export PI_GUARD_CWD="$PWD"');
+		expect(lines[branch + 2]).toBe("cd / || exit 126");
+		expect(branch + 2).toBeLessThan(lines.findIndex((l) => l.includes('"$node" "$cli" -- "$@"')));
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-cwd-"));
 		try {
 			// Enter first, then drop all access: a spawn cannot start inside a folder it cannot enter.
 			const script = 'cd "$1" && /bin/chmod 0 "$1" && shift && exec /bin/bash "$@"';
-			const res = spawnSync("/bin/bash", ["-c", script, "_", dir, guardPath, "auth", "token"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+			const res = spawnSync("/bin/bash", ["-c", script, "_", dir, guardPath, "gh", "auth", "token"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
 			expect(res.status).toBe(126);
 			expect(res.stderr).toMatch(/gh refused: /);
 		} finally {
@@ -392,16 +396,17 @@ describe("gh-guard-cli.ts and the launcher", () => {
 	// node aborts at start-up (exit 134, no message) when fstat fails on fd 0-2 with anything but EBADF;
 	// the gh sandbox cannot stat a file the caller redirected output to (`gh api ... > out.json`).
 	it.skipIf(!canSandboxExec())("launcher works when the sandbox cannot stat the caller's output file", () => {
-		const res = runWithUnstattableOutput(["/bin/bash", guardPath, "auth", "token"], { PATH: "", HOME: process.env.HOME ?? "" });
+		const res = runWithUnstattableOutput(["/bin/bash", guardPath, "gh", "auth", "token"], { PATH: "", HOME: process.env.HOME ?? "" });
 		expect(res.output).not.toMatch(/Native stack trace/);
 		expect(res.status).toBe(126);
 		expect(res.output.trim()).toMatch(/^gh refused: /);
 	});
 
 	it("runs gh on the caller's stdio, which the launcher moved to fd 3-5", async () => {
-		const { callerStdio, childEnv } = await import("../.pi/security/gh-guard-cli.ts");
-		expect(callerStdio({ PI_GUARD_STDIO_MOVED: "1" })).toEqual({ stdio: [3, 4, 5], errFd: 5 });
-		expect(callerStdio({})).toEqual({ stdio: "inherit", errFd: 2 });
+		const { callerStdio } = await import("../.pi/security/guard-harness.ts");
+		const { childEnv } = await import("../.pi/security/gh-guard-cli.ts");
+		expect(callerStdio({ PI_GUARD_STDIO_MOVED: "1" })).toEqual({ stdio: [3, 4, 5], inFd: 3, outFd: 4, errFd: 5 });
+		expect(callerStdio({})).toEqual({ stdio: "inherit", inFd: 0, outFd: 1, errFd: 2 });
 		expect(childEnv({ PI_GUARD_STDIO_MOVED: "1" }).PI_GUARD_STDIO_MOVED).toBeUndefined();
 	});
 
@@ -420,7 +425,7 @@ describe("gh-guard-cli.ts and the launcher", () => {
 
 	it("launcher still refuses when the caller closed stdin, stdout or stderr", () => {
 		for (const close of ["<&-", ">&-", "2>&-"]) {
-			const res = spawnSync("/bin/bash", ["-c", `/bin/bash "$@" ${close}`, "_", guardPath, ...["auth", "token"]], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+			const res = spawnSync("/bin/bash", ["-c", `/bin/bash "$@" ${close}`, "_", guardPath, "gh", ...["auth", "token"]], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
 			expect(res.status, close).toBe(126);
 			// With stderr closed the exit code is all the caller gets.
 			if (close !== "2>&-") expect(res.stderr.trim(), close).toMatch(/^gh refused: /);
@@ -438,9 +443,9 @@ describe("gh-guard-cli.ts and the launcher", () => {
 		expect(String(res.output[5])).toMatch(/^gh refused: /);
 		expect(String(res.output[6])).toBe("decided\n");
 		const text = fs.readFileSync(cliPath, "utf8");
-		const run = text.indexOf("spawnSync(gh, decision.argv");
+		const run = text.indexOf("guard.run(gh, decision.argv");
 		expect(run).toBeGreaterThan(-1);
-		expect(text.lastIndexOf("markDecided();", run)).toBeGreaterThan(text.indexOf("function main("));
+		expect(run).toBeGreaterThan(text.indexOf("function main("));
 	});
 });
 

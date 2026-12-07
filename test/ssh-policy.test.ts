@@ -10,7 +10,7 @@ import { canSandboxExec, runWithUnstattableOutput } from "./helpers/unstattable-
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const cliPath = path.join(repoRoot, ".pi/security/ssh-guard-cli.ts");
-const guardPath = path.join(repoRoot, ".pi/bin/ssh-guard");
+const guardPath = path.join(repoRoot, ".pi/bin/guard");
 
 const listed = () => parseAllowlist(JSON.stringify({ write: ["SaschaMet/pi-coding-agent"] }));
 
@@ -308,6 +308,9 @@ describe("ssh-guard-cli.ts and the launcher", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ssh-guard-lone-"));
 		try {
 			fs.copyFileSync(cliPath, path.join(dir, "ssh-guard-cli.ts"));
+			// The checker loads the shared harness next to it; copy it while it exists so only the policy is missing.
+			const harness = path.join(repoRoot, ".pi/security/guard-harness.ts");
+			if (fs.existsSync(harness)) fs.copyFileSync(harness, path.join(dir, "guard-harness.ts"));
 			const res = spawnSync(process.execPath, [path.join(dir, "ssh-guard-cli.ts"), "--", "github.com", "git-upload-pack 'a/b'"], {
 				encoding: "utf8",
 				timeout: 20_000,
@@ -321,7 +324,8 @@ describe("ssh-guard-cli.ts and the launcher", () => {
 	});
 
 	it("ignores the caller's HOME for the allowlist and gives ssh a fixed HOME and PATH", async () => {
-		const { childEnv, allowlistHome } = await import("../.pi/security/ssh-guard-cli.ts");
+		const { childEnv } = await import("../.pi/security/ssh-guard-cli.ts");
+		const { allowlistHome } = await import("../.pi/security/guard-harness.ts");
 		const env = childEnv({ HOME: "/tmp/fake", PATH: "/tmp/evil", SSH_AUTH_SOCK: "/s", GIT_PROTOCOL: "version=2", BASH_ENV: "/tmp/e" });
 		expect(env).toEqual({ HOME: os.userInfo().homedir, PATH: "/usr/bin:/bin", SSH_AUTH_SOCK: "/s", GIT_PROTOCOL: "version=2" });
 		expect(allowlistHome()).toBe(os.userInfo().homedir);
@@ -331,32 +335,32 @@ describe("ssh-guard-cli.ts and the launcher", () => {
 	it("launcher is executable and runs the CLI with an empty PATH", () => {
 		expect(fs.statSync(guardPath).mode & 0o777).toBe(0o755);
 		const text = fs.readFileSync(guardPath, "utf8");
-		expect(text).toMatch(/security\/ssh-guard-cli\.ts/);
+		expect(text).toMatch(/security\/\$tool-guard-cli\.ts/);
 		// The one capture is node's verdict line, a bash feature; any other $( could hide a coreutils call.
 		expect(text).not.toMatch(/dirname|command -v|\$\((?!"\$node" "\$cli")/);
-		const res = spawnSync("/bin/bash", [guardPath, "github.com"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+		const res = spawnSync("/bin/bash", [guardPath, "ssh", "github.com"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
 		expect(res.status).toBe(126);
 		expect(res.stderr.trim()).toMatch(/^ssh refused: no remote command/);
 	});
 
 	it("launcher finds the CLI when started by a relative path", () => {
-		const res = spawnSync("/bin/bash", [path.relative(repoRoot, guardPath), "github.com"], { cwd: repoRoot, encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+		const res = spawnSync("/bin/bash", [path.relative(repoRoot, guardPath), "ssh", "github.com"], { cwd: repoRoot, encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
 		expect(res.status).toBe(126);
 		expect(res.stderr.trim()).toMatch(/^ssh refused: no remote command/);
 	});
 
 	// The ssh sandbox cannot read the caller's folder; node then dies on uv_cwd (EPERM) before the guard runs.
 	it("launcher leaves the caller's folder before starting node", () => {
-		const lines = fs.readFileSync(guardPath, "utf8").split("\n");
-		const cd = lines.findIndex((l) => /^cd \/ \|\| exit 126$/.test(l));
-		const exec = lines.findIndex((l) => l.includes('"$node" "$cli" -- "$@"'));
-		expect(cd).toBeGreaterThan(-1);
-		expect(cd).toBeLessThan(exec);
+		const lines = fs.readFileSync(guardPath, "utf8").split("\n").map((l) => l.trim());
+		const branch = lines.indexOf("glab | ssh)");
+		expect(branch).toBeGreaterThan(-1);
+		expect(lines[branch + 1]).toBe("cd / || exit 126");
+		expect(branch + 1).toBeLessThan(lines.findIndex((l) => l.includes('"$node" "$cli" -- "$@"')));
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ssh-cwd-"));
 		try {
 			// Enter first, then drop all access: a spawn cannot start inside a folder it cannot enter.
 			const script = 'cd "$1" && /bin/chmod 0 "$1" && shift && exec /bin/bash "$@"';
-			const res = spawnSync("/bin/bash", ["-c", script, "_", dir, guardPath, "github.com"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+			const res = spawnSync("/bin/bash", ["-c", script, "_", dir, guardPath, "ssh", "github.com"], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
 			expect(res.status).toBe(126);
 			expect(res.stderr).toMatch(/ssh refused: no remote command/);
 		} finally {
@@ -368,16 +372,16 @@ describe("ssh-guard-cli.ts and the launcher", () => {
 	// node aborts at start-up (exit 134, no message) when fstat fails on fd 0-2 with anything but EBADF.
 	// git hands ssh its stderr, and the ssh sandbox cannot stat a file the caller redirected it to.
 	it.skipIf(!canSandboxExec())("launcher works when the sandbox cannot stat the caller's output file", () => {
-		const res = runWithUnstattableOutput(["/bin/bash", guardPath, "github.com"], { PATH: "", HOME: process.env.HOME ?? "" });
+		const res = runWithUnstattableOutput(["/bin/bash", guardPath, "ssh", "github.com"], { PATH: "", HOME: process.env.HOME ?? "" });
 		expect(res.output).not.toMatch(/Native stack trace/);
 		expect(res.status).toBe(126);
 		expect(res.output.trim()).toMatch(/^ssh refused: no remote command/);
 	});
 
 	it("runs ssh on the caller's stdio, which the launcher moved to fd 3-5", async () => {
-		const { callerStdio } = await import("../.pi/security/ssh-guard-cli.ts");
-		expect(callerStdio({ PI_GUARD_STDIO_MOVED: "1" })).toEqual({ stdio: [3, 4, 5], errFd: 5 });
-		expect(callerStdio({})).toEqual({ stdio: "inherit", errFd: 2 });
+		const { callerStdio } = await import("../.pi/security/guard-harness.ts");
+		expect(callerStdio({ PI_GUARD_STDIO_MOVED: "1" })).toEqual({ stdio: [3, 4, 5], inFd: 3, outFd: 4, errFd: 5 });
+		expect(callerStdio({})).toEqual({ stdio: "inherit", inFd: 0, outFd: 1, errFd: 2 });
 		const { childEnv } = await import("../.pi/security/ssh-guard-cli.ts");
 		expect(childEnv({ PI_GUARD_STDIO_MOVED: "1" }).PI_GUARD_STDIO_MOVED).toBeUndefined();
 	});
@@ -397,7 +401,7 @@ describe("ssh-guard-cli.ts and the launcher", () => {
 
 	it("launcher still refuses when the caller closed stdin, stdout or stderr", () => {
 		for (const close of ["<&-", ">&-", "2>&-"]) {
-			const res = spawnSync("/bin/bash", ["-c", `/bin/bash "$@" ${close}`, "_", guardPath, ...["github.com"]], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+			const res = spawnSync("/bin/bash", ["-c", `/bin/bash "$@" ${close}`, "_", guardPath, "ssh", ...["github.com"]], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
 			expect(res.status, close).toBe(126);
 			// With stderr closed the exit code is all the caller gets.
 			if (close !== "2>&-") expect(res.stderr.trim(), close).toMatch(/^ssh refused: no remote command/);
@@ -415,8 +419,8 @@ describe("ssh-guard-cli.ts and the launcher", () => {
 		expect(String(res.output[5])).toMatch(/^ssh refused: no remote command/);
 		expect(String(res.output[6])).toBe("decided\n");
 		const text = fs.readFileSync(cliPath, "utf8");
-		const run = text.indexOf("spawnSync(REAL_SSH, decision.argv");
+		const run = text.indexOf("guard.run(REAL_SSH, decision.argv");
 		expect(run).toBeGreaterThan(-1);
-		expect(text.lastIndexOf("markDecided();", run)).toBeGreaterThan(text.indexOf("function main("));
+		expect(run).toBeGreaterThan(text.indexOf("function main("));
 	});
 });
