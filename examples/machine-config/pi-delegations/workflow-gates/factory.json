@@ -1,0 +1,8 @@
+{
+  "id": "factory-gates",
+  "expires": "<YYYY-MM-DDTHH:MM:SSZ, 30-90 days out>",
+  "note": "software-factory gate CLI only, on the owner route (cwd = the factory dir). Never add npm test or npm run here: that runs agent-written code on the host.",
+  "subagents": false,
+  "commandPrefixes": ["npm --prefix <factory dir> run --silent factory -- gate --run"],
+  "cwdRoots": ["<factory dir>"]
+}

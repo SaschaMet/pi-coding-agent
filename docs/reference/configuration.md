@@ -293,7 +293,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Paths**: `.pi/patches/<pkg>/*.patch` (tracked) → `~/.pi/agent/patches/<pkg>/`.
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. Each patch carries a `Reviewed-Version:` header naming the package version it was reviewed against.
-- **Contents**: `@tintinweb/pi-subagents/prompt-forwarding.patch`; `pi-compact-tools/{diff-tint, thinking-color, working-row}.patch`; `pi-lens/declaration-walk-ignore.patch`.
+- **Contents**: `@tintinweb/pi-subagents/{prompt-forwarding, spawn-role-model, workflow-gate-guard}.patch`; `pi-compact-tools/{diff-tint, thinking-color, working-row}.patch`; `pi-lens/declaration-walk-ignore.patch`.
 - **Behavior**: at TUI start the runtime auto-applies clean patches onto the installed packages and notifies "restart Pi"; conflicts warn. On demand: `npm run pi:package-patches -- check|apply` (exit 0 applied or absent, 1 needed, 2 conflict; a conflict means run the `package-patches` skill). After `pi update`, a reinstall, or a sync, run `check`.
 - **What breaks**: an unapplied patch silently reverts a UI or behavior tweak (e.g. `thinking-color`); a version drift conflicts and warns.
 

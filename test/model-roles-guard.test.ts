@@ -2,8 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import modelRolesGuardExtension from "../.pi/extensions/model-roles-guard.ts";
+import modelRolesGuardExtension, { decideSpawnModel } from "../.pi/extensions/model-roles-guard.ts";
+import { loadModelRoles, roleOptions } from "../.pi/extensions/lib/model-roles.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
+
+const SPAWN_MODEL_KEY = Symbol.for("pi.extensions.model-roles-guard.spawn-model");
 
 // The fixture the guard reads: the same four roles as .pi/model-roles.json in the current
 // shape, so the allowed set matches a synced global agent dir without ever touching the real
@@ -431,5 +434,130 @@ describe("model roles guard", () => {
 		expect(result).toBeUndefined();
 		expect(input.model).toBe("openrouter/z-ai/glm-5.3-flash");
 		expect(input.thinking).toBe("low");
+	});
+});
+
+type SpawnModelVerdict =
+	| { kind: "pass" }
+	| { kind: "fill"; model: string; thinking: string }
+	| { kind: "block"; reason: string };
+
+type SpawnModelDispatcher = (req: {
+	agentType?: string;
+	model?: string;
+	thinking?: string;
+	caller: "workflow" | "programmatic";
+}) => SpawnModelVerdict;
+
+describe("decideSpawnModel", () => {
+	it("fills a role-named spawn with the role's default model and thinking", () => {
+		expect(decideSpawnModel({ type: "research" }, "workflow agent")).toEqual({
+			kind: "fill",
+			model: "openrouter/z-ai/glm-5.3-flash",
+			thinking: "low",
+		});
+		// pi-subagents trims and case-folds the type, so every spelling fills the same.
+		expect(decideSpawnModel({ type: " Research " }, "workflow agent")).toEqual({
+			kind: "fill",
+			model: "openrouter/z-ai/glm-5.3-flash",
+			thinking: "low",
+		});
+	});
+
+	it("blocks a role-named spawn whose model belongs to another role", () => {
+		const verdict = decideSpawnModel({ type: "research", model: "claude-bridge/claude-opus-5-5" }, "workflow agent");
+		expect(verdict.kind).toBe("block");
+		if (verdict.kind === "block") {
+			expect(verdict.reason).toMatch(/workflow agent: model claude-bridge\/claude-opus-5-5 is not an option of role research/);
+		}
+	});
+
+	it("passes a non-role type with a union model and blocks one outside the union", () => {
+		expect(decideSpawnModel({ type: "general-purpose", model: "zai/glm-5.3" }, "spawn")).toEqual({ kind: "pass" });
+		const blocked = decideSpawnModel({ type: "general-purpose", model: "x/unknown" }, "spawn");
+		expect(blocked.kind).toBe("block");
+		if (blocked.kind === "block") expect(blocked.reason).toMatch(/spawn: model x\/unknown is not in/);
+	});
+
+	it("passes a spawn with no model and no type", () => {
+		expect(decideSpawnModel({}, "spawn")).toEqual({ kind: "pass" });
+		expect(decideSpawnModel({ type: "general-purpose" }, "spawn")).toEqual({ kind: "pass" });
+	});
+
+	it("blocks a core role with a broken roles file and passes a model-less generic spawn", () => {
+		fs.writeFileSync(rolesFile, "{ not json");
+		expect(decideSpawnModel({ type: "research" }, "workflow agent").kind).toBe("block");
+		expect(decideSpawnModel({ type: "research", model: "zai/glm-5.3" }, "workflow agent").kind).toBe("block");
+		expect(decideSpawnModel({ type: "general-purpose" }, "spawn")).toEqual({ kind: "pass" });
+		expect(decideSpawnModel({}, "spawn")).toEqual({ kind: "pass" });
+	});
+
+	it("factory carrier choices: every research option passes at low, a level-excluded model blocks", () => {
+		const repoRoles = loadModelRoles(path.resolve(import.meta.dirname, "../.pi/model-roles.json"), null);
+		const fixtureRoles = loadModelRoles(rolesFile, null);
+		for (const roles of [fixtureRoles, repoRoles]) {
+			for (const option of roleOptions(roles, "research")) {
+				// The carrier names a non-role type with an explicit model: the union
+				// check must pass each research option, at low and at the option's own level.
+				expect(decideSpawnModel({ type: "sf-check", model: option.model, thinking: "low" }, "spawn", () => roles)).toEqual({ kind: "pass" });
+				expect(decideSpawnModel({ type: "sf-check", model: option.model, thinking: option.thinking }, "spawn", () => roles)).toEqual({ kind: "pass" });
+			}
+		}
+		// claude-opus-5-5 runs at medium/high on lead and review, never at low.
+		expect(decideSpawnModel({ type: "sf-check", model: "claude-bridge/claude-opus-5-5", thinking: "low" }, "spawn", () => fixtureRoles).kind).toBe("block");
+	});
+});
+
+describe("spawn-model dispatcher", () => {
+	it("dispatcher survives a child session", async () => {
+		const pi1 = createFakePi();
+		modelRolesGuardExtension(pi1 as any);
+		const first = (globalThis as Record<symbol, unknown>)[SPAWN_MODEL_KEY];
+		expect(typeof first).toBe("function");
+
+		const descriptor = Object.getOwnPropertyDescriptor(globalThis, SPAWN_MODEL_KEY);
+		expect(descriptor?.configurable).toBe(false);
+		expect(descriptor?.writable).toBe(false);
+
+		const pi2 = createFakePi();
+		expect(() => modelRolesGuardExtension(pi2 as any)).not.toThrow();
+		expect((globalThis as Record<symbol, unknown>)[SPAWN_MODEL_KEY]).toBe(first);
+
+		// A child session's shutdown cannot remove the hook.
+		for (const handler of pi2.handlers.get("session_shutdown") ?? []) {
+			await handler({}, { hasUI: false, cwd: process.cwd() });
+		}
+		expect((globalThis as Record<symbol, unknown>)[SPAWN_MODEL_KEY]).toBe(first);
+	});
+
+	it("hook parity: the dispatcher returns the same verdict as the Agent path", async () => {
+		const dispatcher = (globalThis as Record<symbol, unknown>)[SPAWN_MODEL_KEY] as SpawnModelDispatcher;
+		expect(typeof dispatcher).toBe("function");
+
+		const cases: Array<Record<string, unknown>> = [
+			{ subagent_type: "research", prompt: "find the entry points" },
+			{ subagent_type: "research", model: "claude-bridge/claude-haiku-5-5" },
+			{ subagent_type: "research", model: "zai/glm-5.3" },
+			{ subagent_type: "research", model: "openrouter/z-ai/glm-5.3-flash", thinking: "high" },
+			{ subagent_type: "general-purpose", model: "zai/glm-5.3" },
+			{ subagent_type: "general-purpose", model: "x/unknown" },
+			{ prompt: "delegate something" },
+		];
+		for (const base of cases) {
+			const handler = registeredHandler();
+			const input: Record<string, unknown> = { ...base };
+			const toolResult = await callAgent(handler, input);
+			const verdict = dispatcher({
+				agentType: typeof base.subagent_type === "string" ? base.subagent_type : undefined,
+				model: typeof base.model === "string" ? base.model : undefined,
+				thinking: typeof base.thinking === "string" ? base.thinking : undefined,
+				caller: "workflow",
+			});
+			expect(Boolean(toolResult?.block), JSON.stringify(base)).toBe(verdict.kind === "block");
+			if (verdict.kind === "fill") {
+				expect(input.model, JSON.stringify(base)).toBe(verdict.model);
+				expect(input.thinking, JSON.stringify(base)).toBe(verdict.thinking);
+			}
+		}
 	});
 });

@@ -19,6 +19,7 @@ Anonymized templates for the per-machine files behind [docs/setup.md](../../docs
 | `nono/pi-local.json` | `~/.config/nono/pi-local.json` | the example read grant | no | 6.5 |
 | `nono/pi-git-write.json` | `~/.config/nono/pi-git-write.json` | repos, `.gh` path, `sshHosts` | no (tokens live in `.gh`) | 10 |
 | `pi-delegations/example.json` | `~/.config/pi/delegations/<name>.json` (optional) | `expires`, `cwdRoots`, the commands | no | 6.11 |
+| `pi-delegations/workflow-gates/factory.json` | `~/.config/pi/delegations/workflow-gates/factory.json` (optional) | `<factory dir>`, `expires` | no | — |
 | `pi/model-roles.local.json` | `~/.config/pi/model-roles.local.json` (optional) | the roles you add or replace | no | — |
 | `pi/agent-policy.json` | `~/.config/pi/agent-policy.json` (optional) | the project entries, `commands.expires` and `overlays` | no | 6.13 |
 | `ssh/config.snippet` | append to `~/.ssh/config` | key file names | no | 10 |
@@ -49,6 +50,14 @@ The delegation file is optional; copy it only when you want agents to run named 
 mkdir -p ~/.config/pi/delegations && chmod go-w ~/.config/pi/delegations
 cp -n examples/machine-config/pi-delegations/example.json ~/.config/pi/delegations/worktree-prune.json
 chmod 600 ~/.config/pi/delegations/worktree-prune.json
+```
+
+The workflow-gate entry is optional; copy it only when the software factory runs its gate CLI on the owner route and you want those gates to run on the host:
+
+```bash
+mkdir -p ~/.config/pi/delegations/workflow-gates && chmod go-w ~/.config/pi/delegations/workflow-gates
+cp -n examples/machine-config/pi-delegations/workflow-gates/factory.json ~/.config/pi/delegations/workflow-gates/factory.json
+chmod 600 ~/.config/pi/delegations/workflow-gates/factory.json
 ```
 
 The local model-roles file is optional; it adds roles or replaces shared ones, per role, for you only. A local role needs no `description` (the shared file requires one); its `thinking` is one level or a list of allowed levels (first is the default), and `alternatives` are ordered `{model, thinking?}` entries — an alternative's own `thinking` pins that level or a list of them (first is the default). The example shows both shapes: `research` as an object role allowing `low` and `medium` (so `thinking: "medium"` works when the result feeds a document), and `writer` in the old bare-array form — first entry primary, the rest alternatives, each at a fixed level. It must be your own regular file without group or other write, or no role resolves:
@@ -106,6 +115,9 @@ GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com 
 **`pi-delegations/example.json`** — One file is one delegation entry for the `run_outside_sandbox` tool. Sessions without a dialog (print mode) run a matching command outside nono; an interactive session always asks instead and never reads the file. Until you replace the `expires` placeholder with a real ISO-8601 date the file is ignored, so an unedited copy grants nothing. Keep entries narrow: prefer `exactCommands`, set a short `expires`, and limit `cwdRoots` to one checkout. Never delegate `bash`, `npm`, `npx`, `node` or `make` commands — they run files an agent can edit, which equals delegating arbitrary code. As shipped (`"subagents": false`) it covers print-mode runs only; `"subagents": true` also covers subagents and cmux workers, so set it only when you mean that. Every call is logged to `~/.config/pi/audit/run-outside-sandbox.jsonl`. Delete the file when the need ends. Rules: [gates-and-guards.md](../../docs/reference/gates-and-guards.md) ("Run outside sandbox").
 
 **`pi/agent-policy.json`** — The agent policy file: one file only you can edit that says what agents may do on their own, per project checkout. `defaults.mandate` arms the orchestrator mandate (a session started with `--orchestrator` passes `run_outside_sandbox` dialogs by itself; version 1 passes only `git` and `gh` calls, inside a write fence, except the denied classes — the hard classes always ask). Each project entry may add `commands` (exact commands that run outside the sandbox without a dialog on the no-UI route, and — exact entries only, in a proven orchestrator session — on the interactive route), `editPaths` (standing pre-approval for exact config writes inside those paths) and `overlays` (the private overlay repos whose skills, agents and docs load in that checkout only; `/overlay link <path> --project` writes this key and never creates a project key, because every key is a mandate root). Replace the project keys, the `github` entry and the `expires` placeholder with your own; until you do, the file is invalid and grants nothing. Leads, workers and subagents get nothing from the mandate; `"subagents": true` on a project extends its commands and editPaths to them. Turn it off by deleting the file, `defaults.mandate.enabled: false`, or `/mandate off`. Rules: [gates-and-guards.md](../../docs/reference/gates-and-guards.md) ("Agent policy file"), setup step 6.13.
+
+**`pi-delegations/workflow-gates/factory.json`** — One workflow-gate delegation entry: it lets the software factory's gate CLI (`npm --prefix <factory dir> run --silent factory -- gate …`) run on the host when a workflow script attaches it as a `gate:`, with every secret-named variable removed. Every other workflow gate runs in nono or is refused. Replace `<factory dir>` (the factory checkout the owner route uses as `factoryDir` and `--prefix`) and the `expires` placeholder; until you do, the file grants nothing. Never add `npm test` or `npm run …` here: that runs agent-written code on the host. The factory checkout is agent-writable for the file tools, so a steered lead can plant code there — an accepted risk, documented in [gates-and-guards.md](../../docs/reference/gates-and-guards.md) ("Workflow gates"). Delete the file when the factory no longer runs.
+
 
 **`repo/.cmux/cmux.json`** — Optional cmux preset that boots two worker panes. Copy it into a repo's `.cmux/` folder if you use cmux, and start it yourself from the cmux UI: its `npm run agent` command is not a boot line the cmux escape check accepts, so an agent that starts these panes gets a dialog (or a block without a screen). It works only in a clone of this repo (it runs `npm run agent`); in other repos replace each `command` with your own `pi` launch.
 

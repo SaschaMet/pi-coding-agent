@@ -40,6 +40,31 @@ describe("machine-config delegation example", () => {
     });
 });
 
+describe("machine-config workflow-gate delegation example", () => {
+    const GATE_EXAMPLE = path.join(ROOT, "examples/machine-config/pi-delegations/workflow-gates/factory.json");
+
+    const raw = JSON.parse(fs.readFileSync(GATE_EXAMPLE, "utf8")) as Record<string, unknown>;
+
+    it("grants nothing until the placeholders are replaced", () => {
+        expect(delegations.parseDelegationEntry(raw, GATE_EXAMPLE)).toHaveProperty("error");
+    });
+
+    it("parses once the placeholders are filled in", () => {
+        const filled = {
+            ...raw,
+            expires: "2099-01-01T00:00:00Z",
+            commandPrefixes: ["npm --prefix /factory run --silent factory -- gate --run"],
+            cwdRoots: ["/factory"],
+        };
+        const parsed = delegations.parseDelegationEntry(filled, GATE_EXAMPLE);
+        expect(parsed).toHaveProperty("entry");
+        if ("entry" in parsed) {
+            expect(parsed.entry.cwdRoots.length).toBeGreaterThan(0);
+            expect(parsed.entry.subagents).toBe(false);
+        }
+    });
+});
+
 describe("machine-config agent policy example", () => {
     const POLICY_EXAMPLE = path.join(ROOT, "examples/machine-config/pi/agent-policy.json");
 

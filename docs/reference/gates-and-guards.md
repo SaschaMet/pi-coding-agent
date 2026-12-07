@@ -425,6 +425,30 @@ One human-owned file — `~/.config/pi/agent-policy.json` (`PI_AGENT_POLICY` is 
 - Store veto: `write`, `edit` and the applied forms on this file are blocked in every session with no dialog, like the delegation store (Store veto above).
 - Example: `examples/machine-config/pi/agent-policy.json` (setup step 6.13: copy to `~/.config/pi/`, replace the placeholders, `chmod 600`). Until the placeholders are replaced the file is invalid and grants nothing.
 
+## Workflow gates (`workflow-guard.ts`)
+
+Every `gate:` command a `SubagentWorkflow` script attaches runs through this repo's gate policy before it executes. A workflow script can be written from injected text, so its gate is a host-execution route that must be guarded. The policy is a dispatcher on `globalThis` (first-writer-wins, non-configurable, never removed); the patched package (`@tintinweb/pi-subagents`, `workflow-gate-guard.patch`) routes `executeGate` through it and fails closed — no hook, a throw, a timeout or a malformed verdict refuses.
+
+- **The command guard runs first, on every gate.** A gate `guard-core` denies is refused, even when a human-owned entry covers its prefix.
+- **Delegated gates** (a valid, unexpired, human-owned entry under `~/.config/pi/delegations/workflow-gates/` matches) run on the host as `/usr/bin/env -u <secret names> /bin/sh -c <cmd>`: every variable whose name matches the secret patterns (plus `SANDBOX_RUNTIME`, `SANDBOX_GRANTS`) is removed, so the gate's stdout and stderr — which return to the script and the lead's context — never carry a provider key.
+- **Undelegated gates are refused.** Only a matching human-owned delegation entry may run a gate. The base nono profile carries only the base profile's rules, not the session profile's denies (`.git/hooks`, `.git/config`, the `.pi/` audit rules, `.claude`, the factory owner folder, the cmux socket), so an undelegated gate never runs; the refusal names the delegation route and ends in `NEEDS_HUMAN`.
+- **A command carrying `$` or a glob character (`* ? ~ { } [ ]`) is never delegated**, even when an entry's prefix covers it: gate commands are fixed strings, and the store's shell-syntax rule lets a plain `$VAR` and globs through, which would run as one shell program. Such commands are refused.
+- **An entry with empty `cwdRoots` covers nothing** (it would cover any project); the drop is reported.
+- **The switch is the store, not `subagents.json`.** A `<cwd>/.pi/subagents.json` with any content delegates nothing: the package's settings loader merges a project file over the global one, so a repo file could never be a trust anchor.
+- **Every decision is audited** to the existing vetoed `~/.config/pi/audit/run-outside-sandbox.jsonl` with `"source":"workflow-gate"` and `decision` `delegated` or `refused`.
+- **Near-expiry warning:** an entry expiring in under 7 days warns at `session_start`; an entry that expires mid-run fails the rest of a long run.
+- **Backstop:** while the gate patch's marker is missing (after `pi update` or a reinstall, before the patch is re-applied), the `SubagentWorkflow` tool is blocked — an unpatched gate runs unguarded, which fails open. A missing role-patch marker only warns.
+
+### The workflow-gate delegation file
+
+Location: `~/.config/pi/delegations/workflow-gates/*.json` — a subfolder of the delegation store, so the store veto, the ownership check, expiry and `cwdRoots` apply unchanged, and `loadDelegations` reads only top-level `*.json`, so a gate entry is never a `run_outside_sandbox` entry (granting a gate does not grant the same command outside the sandbox, and the reverse). Copy `examples/machine-config/pi-delegations/workflow-gates/factory.json` and fill in `<factory dir>` and the expiry. The intended use is only the software factory's gate CLI on the owner route (cwd = the factory dir). **Never delegate `npm test` or `npm run …` in a target repo:** that runs agent-written code on the host.
+
+### Accepted risk: the factory checkout is agent-writable
+
+A delegated factory gate runs `npm --prefix <factory dir> run --silent factory -- gate …` live from the factory checkout. `$HOME/Projects` is read-only for **bash** only (nono); the file tools and `sandbox_grant` can write a git checkout under `~/Projects`. A steered lead with a write grant or a file-tool "Yes" can plant code in the factory checkout, and the next delegated factory gate runs it on the host. **This risk is accepted** (orchestrator, 2026-12-07): the main threat — an undelegated arbitrary gate — is closed, and the factory residual needs the lead to already hold write access to the factory checkout (a separately accepted risk) plus a later factory run. What would close it: point the entry at a human-installed factory copy outside `~/Projects` (for example `~/.local/share/software-factory/`), which no write grant and no file-tool "Yes" reach. Until then, do not claim the factory checkout is safe from agent writes.
+
+Rollback: delete `.pi/extensions/workflow-guard.ts` and the two `@tintinweb/pi-subagents` patches, then `npm run pi:sync-global -- --dry-run` (show its `Would delete` list) and sync with `--allow-delete`, then reinstall the package and restart pi.
+
 ## Orchestrator mandate (`lib/agent-policy.ts`, `lib/mandate.ts`, `lib/command-effects.ts`)
 
 A mandate is a permission the human writes into a file only he can edit. It lets one kind of session — the orchestrator, the top session that plans and dispatches — pass the `run_outside_sandbox` dialog on its own, except for classes of commands the file denies. **Version 1 passes only `git` and `gh`:** a call passes only when every segment's program is `git` or `gh` and the segments are joined only by `&&`, `||`, `;` or a newline; everything else asks. Every other session (leads, workers, subagents) gets nothing from it; their routes are unchanged. Purpose: work keeps moving while the human is away, with the riskiest effects left to him. The classifier is pure (`lib/command-effects.ts`); the proof knows nothing of commands (`lib/mandate.ts`); the extension only wires them.
@@ -653,7 +677,8 @@ Rollback: delete `degenerate-output.ts` and `lib/degenerate-output.ts`, then `np
 
 - Runs on every `Agent` tool call. A named `model` must be an id the merged roles file lists (exact ids only), and a named `thinking` a level that id may run at (the union across roles, for calls that name no role).
 - Role agents: a call whose `subagent_type` names a role (shared or local-only) gets `model` and `thinking` filled in place from that role — the default option when no `model` is named, or the option whose `model` was named. A model outside the role's options or a thinking level outside that option's list is blocked. Calls that name no role keep the union checks above, unchanged.
-- Fail closed: with no readable roles file, a spawn whose `subagent_type` is a core role name (`orchestrator`, `lead`, `review`, `implementation`, `research`) is blocked with the invalid-file reason; any other no-model spawn still passes. Workflow `agent()` and cross-extension RPC spawns skip the guard entirely and inherit the parent model unless they pass `model`.
+- Fail closed: with no readable roles file, a spawn whose `subagent_type` is a core role name (`orchestrator`, `lead`, `review`, `implementation`, `research`) is blocked with the invalid-file reason; any other no-model spawn still passes.
+- The same decision (`decideSpawnModel`) covers the workflow and programmatic spawn routes, which the patched package routes through a spawn-model dispatcher: a workflow `agent({ agentType })` and a programmatic spawn (cross-extension RPC, `@handle` mention, manager registry) get the role's `model` and `thinking` filled, an out-of-role model or a fuzzy alias is refused, and a model `resolveModel` would turn into a different model is refused. A reopen keeps its session's model.
 
 ## Subagent rules injection (`subagent-rules-injection.ts`)
 
@@ -775,6 +800,8 @@ Each behavior above is pinned by a test. Change a guard only together with its t
 - `test/spec-scope.test.ts`
 - `test/subagent-delegation-policy.test.ts`
 - `test/model-roles-guard.test.ts`
+- `test/workflow-gate-guard.test.ts`
+- `test/workflow-guard-patch.test.ts`
 - `test/security-guard.test.ts`
 - `test/security-parity.test.ts`
 - `test/security-git-hook.test.ts`
