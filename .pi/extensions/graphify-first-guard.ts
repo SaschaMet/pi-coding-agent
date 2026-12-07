@@ -5,9 +5,12 @@ import type {
     ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { isShadowedProjectCopy, readLastCustomEntry } from "./lib/extension-helpers.ts";
-import { graphExists, hasBypassMarker, isGraphifyUse, isTextSearchCommand } from "./lib/graphify-first.ts";
+import { graphExists, hasBypassMarker, isGraphifyUse, isRepoToolSearch, isTextSearchCommand } from "./lib/graphify-first.ts";
 
 const GRAPHIFY_FIRST_REGISTERED = Symbol.for("pi.extensions.graphify-first.registered");
+
+/** The native tools that search text or names instead of running a shell command. */
+const SEARCH_TOOLS = new Set(["grep", "find"]);
 
 /** Session entry recording that this session already ran a real graphify query. */
 export const GRAPHIFY_USED_TYPE = "graphify-first-used";
@@ -67,7 +70,10 @@ export default function graphifyFirstGuard(pi: ExtensionAPI): void {
             }
             if (hasBypassMarker(command)) return undefined;
             if (!isTextSearchCommand(command, ctx.cwd)) return undefined;
-        } else if (event.toolName !== "grep" && event.toolName !== "find") {
+        } else if (SEARCH_TOOLS.has(event.toolName)) {
+            // The graph describes this repository only, so a search aimed elsewhere is plumbing.
+            if (!isRepoToolSearch(event.input, ctx.cwd)) return undefined;
+        } else {
             return undefined;
         }
         if (usedThisSession(ctx) || !graphExists(ctx.cwd)) return undefined;

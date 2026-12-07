@@ -1053,7 +1053,7 @@ describe("skill-import: reaudit", () => {
 		write(path.join(other, "SKILL.md"), skillMdFor("other"));
 		const after: unknown[] = [];
 		for (const handler of pi.handlers.get("tool_call") ?? []) {
-			after.push(await handler({ toolName: "read", input: { path: path.join(other, "SKILL.md") } }, ctx));
+			after.push(await handler({ toolName: "grep", input: { pattern: "name", path: path.join(other, "SKILL.md") } }, ctx));
 		}
 		expect(after.some((r) => (r as { block?: boolean } | undefined)?.block)).toBe(true);
 		expect(confirm).toHaveBeenCalledTimes(1);

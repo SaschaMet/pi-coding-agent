@@ -27,6 +27,7 @@ import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./
 	recordRunPrompt,
 	subagentSchedulingBlockReason,
 	verifyAncestorPath,
+	verifyDataReadPath,
 	verifyLoadedSkillFile,
 	verifyPath,
 	type AgentSpawnConfig,
@@ -37,6 +38,10 @@ import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./
 const SKILL_AUDIT_GATE_REGISTERED = Symbol.for("pi.extensions.skill-audit-gate.registered");
 const FILE_TOOLS = new Set(["read", "grep", "find", "ls", "write", "edit"]);
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
+// A tool that shows one file's bytes, or lists names, reads a skill as data: the load
+// control points hold the line. `grep` is not one — rg recurses and dumps every SKILL.md
+// below the path, so it keeps the full verdict and the ancestor rule.
+const DATA_READ_TOOLS = new Set(["read", "find", "ls"]);
 const WRITE_TOOLS = new Set(["write", "edit"]);
 const SHELL_TOOLS = new Set(["bash", "powershell", "run_outside_sandbox"]);
 // pi-subagents' own tool names (dist/agent-runner.js SUBAGENT_TOOL_NAMES): the Agent tool
@@ -368,9 +373,13 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 			}
 			if (READ_TOOLS.has(event.toolName) && auditTurnActive(ctx.sessionManager)) {
 				// AC11: this session's audit turn reads skill folders with read-only tools.
+				// The exemption predates the data-read split: `read`, `find` and `ls` pass
+				// whatever the turn is, so only `grep` depends on it.
 				return undefined;
 			}
-			const verdict: VerifyResult = verifyPath(state, inputPath);
+			const verdict: VerifyResult = DATA_READ_TOOLS.has(event.toolName)
+				? verifyDataReadPath(state, inputPath)
+				: verifyPath(state, inputPath);
 			// Mate companion skills stay readable (same real-path rule as the prompt filter); reads only.
 			const companionPath = READ_TOOLS.has(event.toolName) && isMateCompanionSkill(state, resolved);
 			if (!verdict.ok && !companionPath) return { block: true, reason: `skill-audit-gate: ${verdict.reason}` };
