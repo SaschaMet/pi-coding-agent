@@ -16,6 +16,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type * as AllowlistModule from "../security/git-write-allowlist.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { isSubagentContext } from "./lib/delegations.ts";
 import { runGitWorktree } from "./lib/git-worktree.ts";
 import { startRunner, type Runner } from "./lib/sandbox-runner.ts";
 import {
@@ -522,6 +523,10 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (bashRunning > 0) throw new Error("git_worktree refused: a sandboxed bash command is running");
+			// A subagent may hold this tool through a broad tool list; worktrees are the lead's or orchestrator's call.
+			if (isSubagentContext(ctx)) {
+				throw new Error("git_worktree refused: this session is a subagent; the lead or orchestrator creates and removes worktrees");
+			}
 			const realGit = findBinary("git", process.env.PATH ?? "", writableRoots(ctx.cwd));
 			if (!realGit) throw new Error("git_worktree: git not found on PATH outside writable folders");
 			const result = runGitWorktree(params, { cwd: ctx.cwd, realGit });

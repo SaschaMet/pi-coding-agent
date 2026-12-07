@@ -2,7 +2,7 @@
 description: Review role. Reviews a diff, spec or plan with fresh context and returns a verdict with only the findings that affect correctness, security or stated requirements; never edits. Model and thinking come from the review role in the roles file; pass `thinking` high for security boundaries and large diffs.
 display_name: review
 color: purple
-tools: read, bash, grep, find, ls, ext:sandbox-bash
+tools: read, bash, grep, find, ls, ext:sandbox-bash/bash
 exclude_extensions: builtin:mcp
 skills: false
 prompt_mode: replace

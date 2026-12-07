@@ -48,6 +48,8 @@ interface Setup {
     exec?: (call: ExecCall) => ExecResult | undefined;
     hasUI?: boolean;
     env?: Record<string, string | undefined>;
+    systemPrompt?: string;
+    systemPromptFn?: () => unknown;
 }
 
 function setup(options: Setup = {}) {
@@ -61,7 +63,16 @@ function setup(options: Setup = {}) {
     });
     cmuxOrchestrateExtension(asExtensionAPI(pi));
     const ui = createFakeUi();
-    const ctx = { cwd: process.cwd(), hasUI: options.hasUI ?? false, ui, mode: "tui" };
+    // A plain prompt by default: the production subagent check reads getSystemPrompt, and a
+    // lead session (no subagent tag) must keep every verb. systemPromptFn overrides it for
+    // the fail-closed cases (a prompt that throws or returns a non-string).
+    const ctx = {
+        cwd: process.cwd(),
+        hasUI: options.hasUI ?? false,
+        ui,
+        mode: "tui",
+        getSystemPrompt: options.systemPromptFn ?? (() => options.systemPrompt ?? "lead prompt"),
+    };
     for (const [key, value] of Object.entries(options.env ?? {})) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
@@ -2325,5 +2336,87 @@ describe("cmux_orchestrate send refuses pi's own select dialog (N3)", () => {
         const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
         expect(outcome.message ?? "").toMatch(/dialog/i);
         expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+});
+
+describe("subagentProblem", () => {
+    // Reached through the namespace import for the same reason as inputBoxStateOf: a static
+    // named import of a missing export would stop this whole file from loading, and every
+    // existing test with it.
+    const subagentProblemOf = (): ((verb: string) => string | undefined) => {
+        const fn = (cmuxOrchestrateLib as { subagentProblem?: unknown }).subagentProblem;
+        if (typeof fn !== "function") throw new Error("lib/cmux-orchestrate.ts does not export subagentProblem yet");
+        return fn as (verb: string) => string | undefined;
+    };
+
+    it("returns undefined for ping, the one verb an in-process subagent keeps", () => {
+        expect(subagentProblemOf()("ping")).toBeUndefined();
+    });
+
+    it("returns a non-empty reason for every other verb", () => {
+        const refused = ["signal", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "wait", "pane"];
+        const subagentProblem = subagentProblemOf();
+        for (const verb of refused) {
+            const reason = subagentProblem(verb);
+            expect(typeof reason, verb).toBe("string");
+            expect((reason as string).length, verb).toBeGreaterThan(0);
+        }
+    });
+});
+
+describe("cmux_orchestrate refuses in-process subagents", () => {
+    // A subagent shares the parent's process, env and owned-pane registries, so the worker
+    // marker and the owned check cannot tell it from its parent; its system prompt can. Only
+    // ping survives, so every other verb must refuse before any exec.
+    const SUBAGENT_PROMPT = '<active_agent name="research"> You are the research subagent.';
+    const SUBAGENT_REFUSAL = /cmux_orchestrate refused: this session is an in-process subagent/;
+
+    const refusedVerbs: Array<[string, Record<string, unknown>]> = [
+        ["signal", { token: "t1" }],
+        ["tree", {}],
+        ["read-screen", { surface: "surface:9" }],
+        ["split", { direction: "right" }],
+        ["boot", { surface: "surface:9", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }],
+        ["send", { surface: "surface:9", text: "hi" }],
+        ["send-key", { surface: "surface:9", key: "enter" }],
+        ["close", { surface: "surface:9" }],
+        ["wait", { surface: "surface:9", token: "t1" }],
+        ["pane", { command: "echo hi", reason: "verify the pane" }],
+    ];
+
+    for (const [verb, fields] of refusedVerbs) {
+        it(`${verb} is refused for a subagent before any exec`, async () => {
+            const s = setup({ systemPrompt: SUBAGENT_PROMPT });
+            await expect(s.run({ verb, ...fields })).rejects.toThrow(SUBAGENT_REFUSAL);
+            expect(s.calls).toEqual([]);
+        });
+    }
+
+    it("ping still runs for a subagent", async () => {
+        const s = setup({ systemPrompt: SUBAGENT_PROMPT });
+        await s.run({ verb: "ping" });
+        expect(s.calls).toEqual([{ command: "cmux", args: ["ping"] }]);
+    });
+
+    it("a getSystemPrompt that throws fails closed: close is refused, ping runs", async () => {
+        const s = setup({ systemPromptFn: () => {
+            throw new Error("prompt unreadable");
+        } });
+        await expect(s.run({ verb: "close", surface: "surface:9" })).rejects.toThrow(SUBAGENT_REFUSAL);
+        expect(s.calls).toEqual([]);
+        const p = setup({ systemPromptFn: () => {
+            throw new Error("prompt unreadable");
+        } });
+        await p.run({ verb: "ping" });
+        expect(p.calls).toEqual([{ command: "cmux", args: ["ping"] }]);
+    });
+
+    it("a getSystemPrompt that returns a non-string fails closed: close is refused, ping runs", async () => {
+        const s = setup({ systemPromptFn: () => 42 });
+        await expect(s.run({ verb: "close", surface: "surface:9" })).rejects.toThrow(SUBAGENT_REFUSAL);
+        expect(s.calls).toEqual([]);
+        const p = setup({ systemPromptFn: () => 42 });
+        await p.run({ verb: "ping" });
+        expect(p.calls).toEqual([{ command: "cmux", args: ["ping"] }]);
     });
 });
