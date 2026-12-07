@@ -1,9 +1,9 @@
 Purpose: the declaration-file walk skips folders that .gitignore or the pi-lens ignore setting exclude, so large ignored trees (theme builds) no longer push it past its 4,096-folder cap after every tool result.
 Requires: getProjectIgnoreMatcher(root) is in scope in walkDeclarations and returns a matcher with isIgnored(path, isDirectory).
-Reviewed-Version: 4.5.3
+Reviewed-Version: 4.6.0
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -149340,6 +149340,7 @@
+@@ -152360,6 +152360,7 @@
    const unreadable = [];
    const unreadableFiles = [];
    const queue = [root];
@@ -11,13 +11,13 @@ Reviewed-Version: 4.5.3
    let next = 0;
    let capped = false;
    const worker = async () => {
-@@ -149358,8 +149359,9 @@
+@@ -152378,8 +152379,9 @@
        }
        for (const entry of entries) {
          if (entry.isDirectory()) {
 -          if (!isExcludedDirName(entry.name))
--            queue.push(join120(dir, entry.name));
-+          const child = join120(dir, entry.name);
+-            queue.push(join121(dir, entry.name));
++          const child = join121(dir, entry.name);
 +          if (!isExcludedDirName(entry.name) && !ignoreMatcher.isIgnored(child, true))
 +            queue.push(child);
          } else if (entry.isFile() && (DECLARATION_FILE.test(entry.name) || // #5501 r3: a member manifest below the root. The root's own are
