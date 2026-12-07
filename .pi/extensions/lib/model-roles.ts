@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { activeOverlays, loadOverlayConfig } from "./overlay.ts";
 
 /** A role name is data: any name a roles file defines (see ROLE_NAME_PATTERN). */
 export type RoleName = string;
@@ -83,15 +84,19 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** A blank or blank-only override counts as unset so a stray export cannot point sessions at an empty path. */
+function defaultAgentDir(): string {
+	const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
+	return fromEnv || path.join(os.homedir(), ".pi", "agent");
+}
+
 /**
  * The agent dir's copy: the one file every session reads. An explicit dir wins,
  * then the environment override; an empty or blank override counts as unset so a
  * stray export cannot point sessions at an empty path.
  */
 export function defaultModelRolesPath(agentDir?: string): string {
-	const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
-	const base = agentDir ?? (fromEnv || undefined) ?? path.join(os.homedir(), ".pi", "agent");
-	return path.join(base, "model-roles.json");
+	return path.join(agentDir ?? defaultAgentDir(), "model-roles.json");
 }
 
 /**
@@ -267,6 +272,17 @@ function checkEntry(raw: unknown, where: string, needsBridge: boolean): RoleEntr
 }
 
 /**
+ * The role validator an overlay layer runs through: the shared file's rule that
+ * every role must run in a Claude Code session, without the shared file's two
+ * extra rules — the required role names and the mandatory description stay the
+ * shared file's business, so an overlay may define any role name and may leave
+ * the description out.
+ */
+export function checkRoleEntry(raw: unknown, where: string): RoleEntry {
+	return checkEntry(raw, where, true);
+}
+
+/**
  * Fail-closed validator: anything unknown or malformed throws naming the offending
  * key, so a broken file never silently picks a model. Returns a fresh object with
  * exactly the allowlisted fields.
@@ -371,22 +387,67 @@ function readLocalRoles(file: string): Record<string, unknown> | undefined {
 }
 
 /**
- * Reads the shared file and the user's local file and merges them per role, local
- * wins; a missing local file leaves the shared result unchanged. Any problem in
- * either file throws (fail-closed): no role resolves. `localFile: null` skips the
- * local layer.
+ * The overlay layers as loaded configs. The given `overlay.json` paths are each
+ * read, pin-checked and validated here; when the caller passes none, the layers
+ * resolve from the process cwd through the same active-overlay resolution the
+ * command uses, so every caller of loadModelRoles sees the same role set without
+ * passing layers. A layer that fails contributes its reason and no config.
  */
-export function loadModelRoles(file: string, localFile: string | null = defaultLocalRolesPath()): ModelRoles {
-	const shared = checkSharedRoles(readRolesFile(file), file);
-	if (localFile === null) return shared;
-	const local = readLocalRoles(localFile);
-	if (local === undefined) return shared;
-	const roles = { ...shared.roles };
-	for (const [role, entry] of Object.entries(local)) {
-		// A local replacement must still run in Claude Code wherever the shared role did.
-		roles[role] = checkEntry(entry, `${localFile}: roles.${role}`, shared.roles[role] !== undefined);
+function layerResults(layers: readonly string[] | undefined) {
+	if (layers !== undefined) {
+		return layers.map((layer) => loadOverlayConfig(path.dirname(layer), { agentDir: defaultAgentDir() }));
 	}
-	return { roles };
+	return activeOverlays(process.cwd()).map((overlay) => ({ config: overlay.config, problems: overlay.problems }));
+}
+
+/**
+ * The result carries `problems` as a non-enumerable property: the role data
+ * keeps its plain shape — callers that compare, spread or serialize the result
+ * see exactly what they saw before layers existed — while `result.problems`
+ * still reports what was dropped.
+ */
+function resultWithProblems(roles: ModelRoles["roles"], problems: string[]): ModelRoles & { problems: string[] } {
+	const result = { roles } as ModelRoles & { problems: string[] };
+	Object.defineProperty(result, "problems", { value: problems, enumerable: false });
+	return result;
+}
+
+/**
+ * Reads the shared file, the overlay layers and the user's local file and merges
+ * them per role: shared first, then the layers in order (later wins), then the
+ * local file wins last. Any problem in the shared or the local file throws
+ * (fail-closed): no role resolves. A layer that fails to read, validate or
+ * pin-check is skipped and its reason joins `problems` — a bad layer never
+ * throws, because one bad folder must not take away the shared baseline or the
+ * human's own file. `localFile: null` skips the local layer.
+ */
+export function loadModelRoles(
+	file: string,
+	localFile: string | null = defaultLocalRolesPath(),
+	layers?: readonly string[],
+): ModelRoles & { problems: string[] } {
+	const problems: string[] = [];
+	const shared = checkSharedRoles(readRolesFile(file), file);
+	const roles = { ...shared.roles };
+	for (const layer of layerResults(layers)) {
+		problems.push(...layer.problems);
+		if (layer.config?.roles === undefined) continue;
+		for (const [role, entry] of Object.entries(layer.config.roles)) {
+			// A layer's roles arrive validated by the same rule the shared file
+			// applies, so they merge as-is; a later layer replaces an earlier one.
+			roles[role] = entry as RoleEntry;
+		}
+	}
+	if (localFile !== null) {
+		const local = readLocalRoles(localFile);
+		if (local !== undefined) {
+			for (const [role, entry] of Object.entries(local)) {
+				// A local replacement must still run in Claude Code wherever the shared role did.
+				roles[role] = checkEntry(entry, `${localFile}: roles.${role}`, shared.roles[role] !== undefined);
+			}
+		}
+	}
+	return resultWithProblems(roles, problems);
 }
 
 /** The defined role names: core roles in canonical order, then extra roles sorted. */

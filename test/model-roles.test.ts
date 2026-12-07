@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -676,6 +677,8 @@ describe("model-roles", () => {
 });
 
 describe("model-role command", () => {
+	// Spawns the CLI 16 times through bash+node; on a loaded machine that alone
+	// runs past vitest's 5000 ms default.
 	it("model-role --fallback, --fallback <n>, --chain and flag order", () => {
 		const env = cliEnv();
 		const file = path.join(tmpDir(), "roles.json");
@@ -721,7 +724,7 @@ describe("model-role command", () => {
 		expect(chainRefused.stderr).toMatch(/thinking low is not allowed for/);
 		expect(run("nope", "--chain").status).toBe(2);
 		expect(run("research", "--fallback", "--chain").status).toBe(1);
-	});
+	}, 60_000);
 
 	it("model-role prints the resolved line and fails closed on bad input", () => {
 		// The --file path is the only input: the command must not read any global config.
@@ -1133,5 +1136,154 @@ describe("local roles file", () => {
 		const listed = r.stderr.match(/available: (.*)/)?.[1]?.split(", ").map((n) => n.trim()).sort();
 		expect(listed).toEqual(expect.arrayContaining(REQUIRED_ROLES));
 		expect(listed).not.toContain("prose");
+	});
+});
+
+describe("model-roles: overlay layers", () => {
+	// The four-layer merge: shared file, then the global overlays in link order,
+	// then the project overlay, then the human's local file (wins last). Each
+	// overlay layer is an overlay.json path; loadModelRoles reads, pins and
+	// validates it, and a layer that fails is skipped with a reported problem
+	// while the layers below it still apply.
+	let agentDir: string;
+	let savedAgentDir: string | undefined;
+
+	beforeEach(() => {
+		// The pin lives under the session's agent dir; the suite must not read or
+		// write the developer's real one.
+		savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+		agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-model-roles-agent-"));
+		tmpDirs.push(agentDir);
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+	});
+
+	afterEach(() => {
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+	});
+
+	/** A shared file on disk from `raw`. */
+	function sharedFile(raw: unknown = baseFile()): string {
+		const file = path.join(tmpDir(), "model-roles.json");
+		fs.writeFileSync(file, JSON.stringify(raw));
+		return file;
+	}
+
+	/** A local file on disk from `raw`, mode 0600 like the loader's gauntlet wants. */
+	function localFile(raw: unknown): string {
+		const file = path.join(tmpDir(), "model-roles.local.json");
+		fs.writeFileSync(file, JSON.stringify(raw));
+		fs.chmodSync(file, 0o600);
+		return file;
+	}
+
+	/**
+		* One overlay layer: a folder with an overlay.json and its pin, returned as
+		* the overlay.json path. The pin is the convention the spec fixes —
+		* <agentDir>/skill-audit/linked/<sha256 of the overlay's real path>.overlay.json
+		* holding the sha256 of the overlay.json bytes — written here so the merge
+		* tests pin the convention themselves and do not depend on the writer.
+		*/
+	function makeLayer(name: string, roles: Record<string, unknown>, raw?: string): string {
+		const dir = path.join(tmpDir(), name);
+		fs.mkdirSync(dir, { recursive: true });
+		const content = raw ?? JSON.stringify({ version: 1, roles });
+		fs.writeFileSync(path.join(dir, "overlay.json"), content);
+		const id = crypto.createHash("sha256").update(fs.realpathSync(dir).normalize("NFC")).digest("hex");
+		const pinDir = path.join(agentDir, "skill-audit", "linked");
+		fs.mkdirSync(pinDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(pinDir, `${id}.overlay.json`),
+			JSON.stringify({
+				version: 1,
+				configSha256: crypto.createHash("sha256").update(content).digest("hex"),
+				linkedAt: new Date().toISOString(),
+			}),
+		);
+		return path.join(dir, "overlay.json");
+	}
+
+	/** A layer role that a Claude Code session can run: a bridge alternative. */
+	const layerRole = (model: string) => ({
+		model,
+		thinking: "high",
+		alternatives: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "high" }],
+	});
+
+	// loadModelRoles does not accept the ordered `layers` parameter or return
+	// `problems` yet; the cast lets this suite compile and fail at runtime for
+	// the right reason (the layers are ignored, problems is undefined).
+	const loadWithLayers = (file: string, local: string | null, layers: string[]): any =>
+		(lib.loadModelRoles as any)(file, local, layers);
+
+	it("the human local file wins over every overlay layer", () => {
+		// AC 15: all four layers define `research`; the local file's value wins.
+		const shared = sharedFile();
+		const local = localFile({ roles: { research: layerRole("iqRouter/local-research") } });
+		const globalLayer = makeLayer("global", {
+			research: layerRole("zai/global-research"),
+			"notes-writer": layerRole("zai/notes-writer"),
+		});
+		const projectLayer = makeLayer("project", { research: layerRole("zai/project-research") });
+		const merged = loadWithLayers(shared, local, [globalLayer, projectLayer]);
+		expect(merged.roles.research.model).toBe("iqRouter/local-research");
+		// The layers were merged at all: a role only the global layer defines is present.
+		expect(lib.hasRole(merged, "notes-writer")).toBe(true);
+		expect(Array.isArray(merged.problems)).toBe(true);
+	});
+
+	it("a project overlay wins over a global overlay", () => {
+		// AC 16: a global and a project overlay both define `review`; the project wins.
+		const shared = sharedFile();
+		const globalLayer = makeLayer("global", { review: layerRole("zai/global-review") });
+		const projectLayer = makeLayer("project", { review: layerRole("zai/project-review") });
+		const merged = loadWithLayers(shared, null, [globalLayer, projectLayer]);
+		expect(merged.roles.review.model).toBe("zai/project-review");
+	});
+
+	it("global overlays merge in file order", () => {
+		// AC 17: two global overlays define `lead`; the later packages entry wins.
+		const shared = sharedFile();
+		const first = makeLayer("first", { lead: layerRole("zai/first-lead") });
+		const second = makeLayer("second", { lead: layerRole("zai/second-lead") });
+		const merged = loadWithLayers(shared, null, [first, second]);
+		expect(merged.roles.lead.model).toBe("zai/second-lead");
+	});
+
+	it("an invalid overlay layer is dropped, the rest still resolve", () => {
+		// AC 18: an overlay layer whose overlay.json is invalid is skipped with a
+		// reported problem; the shared and local layers still resolve.
+		const shared = sharedFile();
+		const local = localFile({ roles: { research: layerRole("iqRouter/local-research") } });
+		const bad = makeLayer("bad", {}, '{"version":1,"mcpServers":[]}');
+		const merged = loadWithLayers(shared, local, [bad]);
+		expect(merged.roles.research.model).toBe("iqRouter/local-research");
+		expect(merged.problems.length).toBeGreaterThan(0);
+		expect(merged.problems.join("\n")).toMatch(/mcpServers|invalid|bad/i);
+	});
+});
+
+// The contract at the top of lib/model-roles.ts: the file must also run from a plain
+// agent directory where no installed packages are resolvable. The probe copies the lib
+// folder to a temp folder with no node_modules above it and imports the module under
+// plain node, so any value import that reaches the pi package fails here, not at runtime.
+describe("package-free import graph", () => {
+	it("imports lib/model-roles.ts from a folder with no node_modules", () => {
+		const libSource = path.resolve(import.meta.dirname, "../.pi/extensions/lib");
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-model-roles-import-"));
+		tmpDirs.push(dir);
+		const libDir = path.join(dir, "lib");
+		fs.mkdirSync(libDir);
+		for (const name of fs.readdirSync(libSource)) {
+			if (name.endsWith(".ts")) fs.copyFileSync(path.join(libSource, name), path.join(libDir, name));
+		}
+		const script = `import(${JSON.stringify(path.join(libDir, "model-roles.ts"))})
+			.then((m) => { if (typeof m.loadModelRoles !== "function") throw new Error("loadModelRoles missing"); })
+			.catch((e) => { console.error(e); process.exit(1); });`;
+		const run = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], {
+			encoding: "utf8",
+			timeout: 30_000,
+		});
+		expect(run.status, run.stderr).toBe(0);
 	});
 });

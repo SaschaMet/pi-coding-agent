@@ -25,6 +25,7 @@
         "expires": "<YYYY-MM-DDTHH:MM:SSZ, a few hours or days ahead>"
       },
       "editPaths": ["~/Projects/example-project/.worktrees"],
+      "overlays": ["~/Projects/example-overlay"],
       "note": "Replace every placeholder and path before installing; until then the file grants nothing."
     }
   }

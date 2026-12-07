@@ -349,13 +349,67 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Who writes it**: you. Load one by adding `"./local-packages/<file>.ts"` to `packages` in `.pi/settings.json`; local packages run before npm packages.
 - **What breaks**: a local package that throws at load is skipped (and `sandbox-failsafe.ts` then blocks bash rather than let an unsandboxed bash through).
 
+## Overlay configuration
+
+An **overlay** is a private pi package — a repo holding the skills, agents and docs only you have — that pi loads in place, never copied into the public repo or into `~/.pi/agent`. Two files describe one: `overlay.json` inside the overlay, and the link that activates it. Example shape: `examples/personal-overlay/`.
+
+### `overlay.json` — the overlay's own config
+
+- **Path**: `overlay.json` at the overlay package's root. Optional: an overlay without it contributes its skills and agents and needs no pin.
+- **Who writes it**: you, inside the overlay. An agent working in the overlay can edit it, which is why a link pins it (below).
+- **Purpose**: the model roles, the theme and the named settings the overlay contributes while it is linked.
+- **Keys** — a closed set; any other key rejects the whole file and names the key that failed:
+
+| Key | Type | Rule |
+| --- | --- | --- |
+| `version` | number | must be `1` |
+| `roles` | object | one entry per role name matching `[a-z][a-z0-9-]{0,31}`; each value passes the same role check the shared roles file applies, so every role needs a `claude-bridge/` model or alternative. A `description` is optional here — the shared file's mandatory-description rule does not reach an overlay layer |
+| `settings` | object | only `theme` |
+| `settings.theme` | string | a theme **name** from pi's catalogue, never a path: non-empty, no `/`, no `..`, no leading `.` |
+| `piSettings` | object | only `mateRepo`, `dashboards`, `workflows` |
+| `piSettings.mateRepo` | string | `~`-relative or absolute, resolving strictly inside the home |
+| `piSettings.dashboards`, `piSettings.workflows` | string[] | names matching `[a-z][a-z0-9-]{0,31}` |
+
+```json
+{
+  "version": 1,
+  "roles": {
+    "notes-writer": {
+      "model": "zai/glm-5.3",
+      "thinking": "high",
+      "description": "Long-form notes in the user's own voice",
+      "alternatives": [{ "model": "claude-bridge/claude-sonnet-5-5", "thinking": "high" }]
+    }
+  },
+  "settings": { "theme": "dark" },
+  "piSettings": { "mateRepo": "~/Projects/mate", "dashboards": ["work"], "workflows": ["daily"] }
+}
+```
+
+- **What an overlay may NOT carry.** No MCP servers, no sandbox read grants, no model defaults (`defaultModel`, `defaultProvider`, `enabledModels`). An overlay adds skills, agents, roles, a theme and named values; it never widens what a session may run or read, and never changes which model a role runs. Those live in `~/.pi/agent/mcp.json` (per-server approval), `~/.config/nono/pi-local.json` (read grants) and your own settings and roles file.
+- **The pin.** At link time `/overlay` writes `<agentDir>/skill-audit/linked/<sha256 of the overlay's real path>.overlay.json` holding `{"version": 1, "configSha256": "<sha256 of the validated overlay.json bytes>", "linkedAt": "<ISO-8601>"}`. One hash covers the whole file. At load: no pin file, or a pin whose hash differs from the file's current hash, means the config is ignored and reported — the overlay's skills and agents still load. The skill approvals stay where they are: `<agentDir>/skill-audit/linked/`.
+- **One pin per folder, not per scope.** The same overlay may be linked globally and per project; both read the same `overlay.json`, so one pin serves both. `unlink` removes the pin only when no remaining link in either store names the path.
+- **Merge order** for roles: the shared `.pi/model-roles.json`, then global overlays in `packages` order, then the project overlay, then your `~/.config/pi/model-roles.local.json` — the human's own file wins last. A layer that fails validation is dropped and reported; the layers under it still apply, so one bad private repo never takes away the shared baseline.
+- **Theme.** Applied at session start only when your effective settings carry no `theme` of their own, and never persisted: `~/.pi/agent/settings.json` stays untouched, or one overlay's theme would apply in every repo.
+- **`piSettings` is not `piSettings.json`.** The `piSettings` bag above is a set of named values inside `overlay.json` that an extension reads (`mateRepo`, `dashboards`, `workflows`). It has nothing to do with [`piSettings.json`](#pi-settingsjson--per-repo-memory-opt-in), the per-repo Hindsight memory opt-in at a repository's top folder. Same words, unrelated files. An extension that reads the bag must treat every value as untrusted input: the path is checked to sit inside the home at parse time, but the extension decides whether to act on it.
+- **What breaks**: a file that cannot be parsed, is not a JSON object, or carries one forbidden key contributes nothing at all — the failure is reported with the key that failed, and the layers below it still apply.
+
+### `projects.<path>.overlays` — the policy file's overlay links
+
+- **Path**: `~/.config/pi/agent-policy.json`, inside a project entry. Per-machine and human-owned; the full schema, gauntlet and rules live in [gates-and-guards.md](gates-and-guards.md) ("Agent policy file").
+- **Who writes it**: you by hand, or `/overlay link <path> --project` — the one command that writes this file.
+- **Keys**: `overlays` is a list of overlay folders. Each entry is `~`-expanded and resolved to its real path, and the resolved path is what gets stored. An entry that is not a string, or a list that is not a list, invalidates the whole file. An entry whose folder does not exist, that lies inside the session's real cwd, inside any root the session can write, inside the agent dir, or inside a trust store is dropped with a reported problem — the project's other grants survive.
+- **Purpose**: a project-scoped link. The overlay's skills become a trust root in that one repo, and its roles, theme and `piSettings` join the merge for sessions in it. A project key matches the cwd when the cwd is the key or lies inside it; a worktree created outside the repo folder does not match, and `/overlay list` shows which overlays are active.
+- **A link never creates a project key.** Every project key is a mandate root, so a key created by a link command would silently arm the orchestrator mandate for that repo. `/overlay link --project` refuses when no key matches the cwd, and when two nested keys match, and prints the entry to add by hand.
+- **It grants nothing else**: an overlay link grants no command and no edit path.
+
 ## Other per-machine state (never synced)
 
 | Path | What it is |
 | --- | --- |
 | `~/.pi/agent/sessions/` | Session transcripts |
 | `~/.pi/agent/npm/` | Installed Pi packages (created by `pi install`; a fresh clone has no `.pi/npm` at all) |
-| a linked local package's folder (anywhere you own, e.g. `~/Projects/my-overlay`) | A personal overlay: skills and agents loaded in place — `pi.skills` must name `./.pi/skills`, the one skill root a linked package adds (a real folder, not a symlink; a session in a parent folder of it sees none) — linked by a `packages` entry in `~/.pi/agent/settings.json` (`pi install <folder>`); its skills verify against its ledger in the agent dir, `~/.pi/agent/skill-audit/linked/<sha256-of-its-real-path>.json` — [gates-and-guards.md](gates-and-guards.md) (Skill audit gate) |
+| a linked local package's folder (anywhere you own, e.g. `~/Projects/my-overlay`) | A personal overlay: skills and agents loaded in place — `pi.skills` must name `./.pi/skills`, the one skill root a linked package adds (a real folder, not a symlink; a session in a parent folder of it sees none) — linked globally by a `packages` entry in `~/.pi/agent/settings.json` (`pi install <folder>`) or for one project by a `projects.<path>.overlays` entry in `~/.config/pi/agent-policy.json` (`/overlay link <folder> --project`); its skills verify against its ledger in the agent dir, `~/.pi/agent/skill-audit/linked/<sha256-of-its-real-path>.json`, and its `overlay.json` is pinned next to it as `<same id>.overlay.json` — [configuration.md](configuration.md) ("Overlay configuration"), [gates-and-guards.md](gates-and-guards.md) (Skill audit gate) |
 | `~/.pi/agent/mcp-cache.json`, `models-store.json`, `mcp-project-approvals.json`, `mcp-auth.json`, `mcp.log`, `mcp-last-seen-version.json` | MCP and model-catalog runtime state |
 | `~/.pi/agent/claude-bridge.json`, `claude-bridge-diag.log`, `claude-bridge/` | claude-bridge provider state |
 | `~/.pi/agent/pi-cache-optimizer-stats.d/`, `compact-tools-notices/` | Package runtime state |

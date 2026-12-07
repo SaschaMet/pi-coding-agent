@@ -31,9 +31,34 @@ describe("quality gate docs", () => {
         expect(example).toContain('"cwdRoots"');
     });
 
-    it("no durable doc points at the npm-prefix pi binary", () => {
+    // /overlay is the only command that writes the human-owned policy file, so the
+    // reference must name it, its subcommands, and the rule that only a human may write.
+    it("documents /overlay in commands.md", () => {
+        const commands = fs.readFileSync(path.join(REPO_ROOT, "docs/reference/commands.md"), "utf8");
+        expect(commands).toContain("| `/overlay` | `overlay.ts` |");
+        expect(commands).toMatch(/`list`/);
+        expect(commands).toMatch(/link <path> --project/);
+        expect(commands).toMatch(/unlink <path> --project/);
+        // A link that guesses its scope writes a file the human did not choose.
+        expect(commands).toMatch(/the scope flag is required/);
+        expect(commands).toMatch(/human-only/);
+    });
+
+    // The overlay's own config and the policy key that links it are new configuration.
+    it("documents the overlay config and the policy key in configuration.md", () => {
+        const config = fs.readFileSync(path.join(REPO_ROOT, "docs/reference/configuration.md"), "utf8");
+        expect(config).toContain("`overlay.json`");
+        expect(config).toContain("`projects.<path>.overlays`");
+        // The two settings named `piSettings` are unrelated; a reader must not confuse them.
+        expect(config).toMatch(/piSettings[^\n]*is not `piSettings\.json`/);
+    });
+
+    it("no durable doc points at the npm-prefix pi binary or keeps the old overlay and role names", () => {
         for (const file of ["AGENTS.md", "docs/setup.md", "docs/reference/commands.md", "examples/personal-overlay/README.md"]) {
             expect(fs.readFileSync(path.join(REPO_ROOT, file), "utf8"), `${file} still points at $(npm prefix -g)/bin/pi`).not.toContain("npm prefix -g)/bin/pi");
+        }
+        for (const file of ["docs/setup.md", "docs/reference/configuration.md"]) {
+            expect(fs.readFileSync(path.join(REPO_ROOT, file), "utf8"), `${file} still names pi-personal or copywriter`).not.toMatch(/pi-personal|copywriter/);
         }
     });
 });

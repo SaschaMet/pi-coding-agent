@@ -320,11 +320,22 @@ launchctl setenv CMUX_CLAUDE_HOOK_SENTRY_DISABLED 1
 
 ### 6.13 Agent policy — `~/.config/pi/agent-policy.json` (optional)
 
-One file only you can edit says what agents may do on their own, per project checkout. Three grants live in it:
+One file only you can edit says what agents may do on their own, per project checkout. Four entries live in it:
 
 - **Orchestrator mandate** (`defaults.mandate`): a session you start yourself in a terminal with `--orchestrator`, on any model, passes `run_outside_sandbox` dialogs by itself while you are away. A passed command runs inside a write fence (writes only in the call's git checkout and temp folders, macOS only). **Version 1 passes only `git` and `gh`:** a call passes only when every segment is a `git` or `gh` command joined by `&&`, `||`, `;` or a newline, and a script passes only when every line is one. Everything else asks. Deletes, merged cleanup and PR merges are denied by default; a project entry can allow them for one repo, pinned to its `owner/repo`. Hard classes — a program other than `git` or `gh`, a pipe, a redirect, a background job, a shell keyword, trust stores, privilege, unrecoverable forms, default-branch pushes, uploads, security PR merges — always ask, and no file content can lift them. Leads, workers and subagents get nothing from it.
 - **Project commands** (`projects.<path>.commands`): exact commands that run outside the sandbox without a dialog on the no-UI route, and — exact entries only, in a proven orchestrator session — on the interactive route. That interactive route runs the command raw, outside the fence; an accepted risk bounded by the exact-only list, the orchestrator proof, the project path, the rate limit and the audit. Keep the list short.
 - **Config edit paths** (`projects.<path>.editPaths`): standing pre-approval for exact writes to protected config inside the named paths, so subagents and print-mode runs are not blocked on them.
+- **Overlay links** (`projects.<path>.overlays`): the private repos (overlays) whose skills, agents and docs load in this checkout only. `/overlay link <path> --project` writes this key; it never creates a project key, because every key is a mandate root. An overlay link grants no command and no edit path.
+
+```json
+{
+  "projects": {
+    "~/Projects/example-project": {
+      "overlays": ["~/Projects/example-overlay"]
+    }
+  }
+}
+```
 
 Absent `defaults.mandate`, the mandate is off — the file may carry commands and editPaths alone.
 

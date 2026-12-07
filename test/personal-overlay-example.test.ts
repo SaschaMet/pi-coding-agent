@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { parseOverlayConfig } from "../.pi/extensions/lib/overlay.ts";
 
 const exampleDir = path.resolve(import.meta.dirname, "..", "examples", "personal-overlay");
 const read = (rel: string) => fs.readFileSync(path.join(exampleDir, rel), "utf8");
@@ -52,5 +53,24 @@ describe("examples/personal-overlay", () => {
 		const lines = read("leak-terms.example.txt").split("\n").map((l) => l.trim()).filter(Boolean);
 		expect(lines.filter((l) => l.startsWith("#")).length).toBeGreaterThanOrEqual(1);
 		expect(lines.filter((l) => !l.startsWith("#"))).toHaveLength(2);
+	});
+
+	it("ships the overlay config example", () => {
+		// AC 43: the example folder ships overlay.json.example, shaped like the
+		// documented schema and parseable by it, with a neutral role name; the
+		// README names /overlay.
+		const text = read("overlay.json.example");
+		const parsed = parseOverlayConfig(text, { home: exampleDir, file: "overlay.json.example" });
+		expect(parsed.ok).toBe(true);
+		if (!parsed.ok) return;
+		expect(parsed.config.version).toBe(1);
+		expect(Object.keys(parsed.config.roles ?? {})).not.toContain("copywriter");
+		expect(typeof parsed.config.settings?.theme).toBe("string");
+		expect(parsed.config.piSettings).toBeDefined();
+		// The pinned doc tests ban these names in some files; the example must not
+		// carry them either.
+		expect(text).not.toContain("copywriter");
+		expect(text).not.toContain("pi-personal");
+		expect(read("README.md")).toContain("/overlay");
 	});
 });

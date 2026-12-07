@@ -58,8 +58,11 @@ These register only from the **global** copy in `~/.pi/agent/extensions/` — ru
 | `/end-debug` | `debug.ts` | Complete the debugging session and return to the original position | none |
 | `/trace` | `debug.ts` | Trace a value backwards through the call chain to its origin | a value or error text; prompts if omitted |
 | `/pii` | `.pi/local-packages/pii-redaction.ts` | PII redaction toggle and status (analyzer health, tag count) | `on` \| `off`; none reports status |
+| `/overlay` | `overlay.ts` | Manage overlays — private pi packages holding the skills, agents and docs only you have: list the links and what each loads, link one, unlink one | `list` (the default) \| `link <path> --project\|--global`, `unlink <path> --project\|--global`; the scope flag is required |
 
 Debug workflow detail: [.pi/docs/debug-extension-guide.md](../../.pi/docs/debug-extension-guide.md).
+
+Overlay detail: `list` runs in every session and writes nothing. `link` and `unlink` are **human-only** — a subagent, a cmux worker or a session with no UI is refused and gets the command or file edit to run instead. `link --project` adds one `overlays` entry under the repo's project key in the human-owned `~/.config/pi/agent-policy.json`; that key must already exist, because every project key is a mandate root and a link command must not create one. `link --global` validates the path, pins the overlay's config and prints `pi install <path>` instead of writing `~/.pi/agent/settings.json`: pi holds those settings in memory and rewrites the file on every settings change, so a link written from inside a session can be dropped by the next flush. Configuration and the overlay's own `overlay.json`: [configuration.md](configuration.md) ("Overlay configuration").
 
 Skill re-audit detail: `/skill-import --reaudit <name>` re-audits an installed skill after an edit, and a byte-identical `~/.pi/agent/skills/<name>` copy (the sync mirror) counts as the same skill — one audit, one dialog, one ledger entry under the project key. Copies that differ in bytes refuse as ambiguous. `--reaudit` and `--audit-all` run only inside the library repo or one of its git worktrees.
 
