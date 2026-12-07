@@ -124,16 +124,20 @@ function evaluatePathInput(value: string, call: ToolCall, policy: Policy): Decis
 }
 
 /**
- * A word with quotes removed. `unquoted[i]` is "1" when the shell would expand
- * `text[i]` as a glob or brace, else "0". A string, not an array: brace
- * expansion copies words, and string slices and joins stay cheap.
+ * A word with quotes removed. `unquoted[i]` is "1" when `text[i]` was typed outside
+ * quotes and not escaped, so the shell may expand it ($, glob, brace), else "0".
+ * `double[i]` is "1" when `text[i]` sat inside double quotes, where the shell still
+ * expands `$` and backticks; single quotes and escapes keep it "0" or absent.
+ * A string, not an array: brace expansion copies words, and string slices and joins stay cheap.
  */
 export interface ShellWord {
 	text: string;
 	unquoted: string;
+	double?: string;
 }
 
 const isUnquoted = (word: ShellWord, i: number): boolean => word.unquoted[i] === "1";
+const isDoubleQuoted = (word: ShellWord, i: number): boolean => word.double?.[i] === "1";
 
 /**
  * Splits a shell command into simple commands (on `; & | ( )` and newlines),
@@ -179,19 +183,20 @@ export function splitShellWords(command: string, tool = "bash"): SplitResult {
 	let prev = " ";
 	const commands: ShellWord[][] = [];
 	let words: ShellWord[] = [];
-	let word: ShellWord = { text: "", unquoted: "" };
+	let word: ShellWord = { text: "", unquoted: "", double: "" };
 	let inWord = false;
 	let quote: "'" | '"' | undefined;
 	let quoteAt = 0;
 	let blockComment = false;
-	const add = (char: string, unquoted: boolean) => {
+	const add = (char: string, unquoted: boolean, double = false) => {
 		word.text += char;
 		word.unquoted += unquoted ? "1" : "0";
+		word.double += double ? "1" : "0";
 		inWord = true;
 	};
 	const endWord = () => {
 		if (inWord) words.push(word);
-		word = { text: "", unquoted: "" };
+		word = { text: "", unquoted: "", double: "" };
 		inWord = false;
 	};
 	const endCommand = () => {
@@ -209,17 +214,23 @@ export function splitShellWords(command: string, tool = "bash"): SplitResult {
 				// `\` + newline inside double quotes is dropped as well; in single quotes it stays literal.
 				const continuation = continuationEnd(command, i, tool, quote);
 				// Inside double quotes bash drops the backslash only before these characters.
-				if (continuation !== -1) i = continuation, dropped = true;
+				if (continuation !== -1) {
+					i = continuation;
+					dropped = true;
+				}
 				else if (escape === "`" || /[$`"\\\n]/.test(command[i + 1] ?? "")) add(command[++i] ?? "", false);
 				else add(char, false);
-			} else add(char, false);
+			} else add(char, false, quote === '"');
 		} else if (char === "'" || char === '"') {
 			quote = char;
 			quoteAt = i;
 			inWord = true;
 		} else if (char === escape && i + 1 < command.length) {
 			const continuation = continuationEnd(command, i, tool);
-			if (continuation !== -1) i = continuation, dropped = true; // the word is not ended
+			if (continuation !== -1) {
+				i = continuation;
+				dropped = true;
+			} // the word is not ended
 			else add(command[++i], false);
 		} else if (char === "#" && !inWord && commentBefore.test(prev)) {
 			// Comment to the newline (the newline still ends the command). Not after `)`: `$(x)#a` is one word.
@@ -279,8 +290,13 @@ const CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "get"])
 const HOOKS_PATH_RE = /core\.hookspath/i;
 
 interface GitInvocation {
+	/** Index of the `git` word in the list parseGit read. */
+	start: number;
+	/** "" when no subcommand follows the options (`xargs git -c k=v` reads it from stdin). */
 	subcommand: string;
 	args: string[];
+	/** The global options between `git` and the subcommand, value words included. */
+	options: string[];
 }
 
 const MAX_GIT_WORDS = 16; // each invocation reads its own args: an unbounded count is quadratic
@@ -297,17 +313,17 @@ function findGits(words: string[]): { invocations: GitInvocation[]; tooMany: boo
 		if (starts.length === MAX_GIT_WORDS) return { invocations: [], tooMany: true };
 		starts.push(i);
 	}
-	return { invocations: starts.flatMap((start) => parseGit(words, start) ?? []), tooMany: false };
+	return { invocations: starts.map((start) => parseGit(words, start)), tooMany: false };
 }
 
-function parseGit(words: string[], start: number): GitInvocation | undefined {
+function parseGit(words: string[], start: number): GitInvocation {
 	let i = start + 1;
 	while (i < words.length && words[i].startsWith("-")) {
 		const option = words[i];
 		i += GIT_OPTIONS_WITH_VALUE.has(option) ? 2 : 1;
 	}
-	if (i >= words.length) return undefined;
-	return { subcommand: words[i], args: words.slice(i + 1) };
+	// No subcommand still counts: the options alone can make git run a program.
+	return { start, subcommand: words[i] ?? "", args: words.slice(i + 1), options: words.slice(start + 1, i) };
 }
 
 // These stash verbs consume a stash. Bare, each takes stash@{0}, the newest —
@@ -319,14 +335,14 @@ const STASH_OPTIONS_WITH_VALUE = new Set(["--conflict"]);
 // The two spellings that name one stash; a number alone, `HEAD`, a comment or a find `\;` do not.
 const STASH_REF = /^(?:refs\/)?stash@\{\d+\}$|^[0-9a-fA-F]{4,40}$/;
 // The rule is code without a setting; a human who wants it changed starts here.
-const STASH_RULE_HOME = "Rule: security guard in .pi/security/guard-core.ts (no setting; see docs/reference/gates-and-guards.md).";
+const GIT_RULE_HOME = "Rule: security guard in .pi/security/guard-core.ts (no setting; see docs/reference/gates-and-guards.md).";
 
 // `2>&1` reaches the guard as the word `2>`, `> file` as `>` then `file`, `ref>file` as one word.
 // Only an unquoted `<` or `>` redirects: a quoted one is text (`--author="A <a@b.c>"`), and dropping
 // it would hide `-n` from the commit rule or `push` from the push rule. A number before the operator
 // is the file descriptor; an operator that ends the word takes the next word as its target.
-function withoutRedirects(words: ShellWord[]): string[] {
-	const kept: string[] = [];
+function withoutRedirects(words: ShellWord[]): ShellWord[] {
+	const kept: ShellWord[] = [];
 	for (let i = 0; i < words.length; i++) {
 		const word = words[i];
 		let operator = -1;
@@ -334,11 +350,11 @@ function withoutRedirects(words: ShellWord[]): string[] {
 			if (isUnquoted(word, j) && "<>".includes(word.text[j])) operator = j;
 		}
 		if (operator === -1) {
-			kept.push(word.text);
+			kept.push(word);
 			continue;
 		}
 		const argument = word.text.slice(0, operator);
-		if (argument !== "" && !/^\d+$/.test(argument)) kept.push(argument);
+		if (argument !== "" && !/^\d+$/.test(argument)) kept.push(sliceWord(word, 0, operator));
 		const last = word.text.length - 1;
 		if (isUnquoted(word, last) && "<>".includes(word.text[last])) i++;
 	}
@@ -349,10 +365,10 @@ function stashDecision(args: string[]): Decision {
 	if (args.length === 0) return ALLOW;
 	const [verb, ...rest] = args;
 	if (verb === "clear")
-		return deny(`git stash clear drops every stash. Run git stash list and delete one by ref: git stash drop stash@{N} with the N that list shows. ${STASH_RULE_HOME}`);
+		return deny(`git stash clear drops every stash. Run git stash list and delete one by ref: git stash drop stash@{N} with the N that list shows. ${GIT_RULE_HOME}`);
 	// A verb or ref built at run time can expand to a bare verb, or to nothing, which is the bare form again.
 	if (/[$`]/.test(verb))
-		return deny(`The git stash verb is built at run time, so it may expand to pop, apply or drop. Type the verb, run git stash list, and name the stash: git stash pop stash@{N}. ${STASH_RULE_HOME}`);
+		return deny(`The git stash verb is built at run time, so it may expand to pop, apply or drop. Type the verb, run git stash list, and name the stash: git stash pop stash@{N}. ${GIT_RULE_HOME}`);
 	if (!STASH_REF_VERBS.has(verb)) return ALLOW;
 	let ref: string | undefined;
 	for (let i = 0; i < rest.length; i++) {
@@ -361,7 +377,7 @@ function stashDecision(args: string[]): Decision {
 		else if (STASH_FLAGS.has(arg) || arg.startsWith("--conflict=")) continue;
 		else if (arg.startsWith("-"))
 			return deny(
-				`Unknown option '${arg}' on git stash ${verb}: it may take the next word as its value, which then only looks like a stash ref. Drop it or spell it out, run git stash list, then name the ref: git stash ${verb} stash@{N}. ${STASH_RULE_HOME}`,
+				`Unknown option '${arg}' on git stash ${verb}: it may take the next word as its value, which then only looks like a stash ref. Drop it or spell it out, run git stash list, then name the ref: git stash ${verb} stash@{N}. ${GIT_RULE_HOME}`,
 			);
 		else if (arg !== "") {
 			ref = arg;
@@ -370,17 +386,17 @@ function stashDecision(args: string[]): Decision {
 	}
 	if (ref === undefined)
 		return deny(
-			`Bare 'git stash ${verb}' takes the newest stash (stash@{0}), which may be the user's own work. Run git stash list, then ${verb} the ref you created: git stash ${verb} stash@{N} with the N that list shows. ${STASH_RULE_HOME}`,
+			`Bare 'git stash ${verb}' takes the newest stash (stash@{0}), which may be the user's own work. Run git stash list, then ${verb} the ref you created: git stash ${verb} stash@{N} with the N that list shows. ${GIT_RULE_HOME}`,
 		);
 	if (/[$`]/.test(ref))
-		return deny(`The git stash ${verb} ref is built at run time and may expand to nothing, which is the bare form. Run git stash list, then type the ref: git stash ${verb} stash@{N}. ${STASH_RULE_HOME}`);
+		return deny(`The git stash ${verb} ref is built at run time and may expand to nothing, which is the bare form. Run git stash list, then type the ref: git stash ${verb} stash@{N}. ${GIT_RULE_HOME}`);
 	// Git looks a bare name up in .git/<name> first, so `stash` and `refs/stash` are the whole stack: pop takes stash@{0} from it.
 	if (/^(refs\/)?stash$/.test(ref))
-		return deny(`'${ref}' is the whole stash stack, not one stash: git takes stash@{0} from it. Run git stash list and give the number: git stash ${verb} stash@{N}. ${STASH_RULE_HOME}`);
+		return deny(`'${ref}' is the whole stash stack, not one stash: git takes stash@{0} from it. Run git stash list and give the number: git stash ${verb} stash@{N}. ${GIT_RULE_HOME}`);
 	// Anything else may be a word the shell keeps from git (a comment, find's `\;`), which hides the bare verb.
 	if (!STASH_REF.test(ref))
 		return deny(
-			`'${ref}' is not a stash ref: only stash@{N} or a commit id names one stash. Run git stash list and use the number it shows: git stash ${verb} stash@{N}. ${STASH_RULE_HOME}`,
+			`'${ref}' is not a stash ref: only stash@{N} or a commit id names one stash. Run git stash list and use the number it shows: git stash ${verb} stash@{N}. ${GIT_RULE_HOME}`,
 		);
 	return ALLOW;
 }
@@ -462,11 +478,34 @@ function commitSkipsHooks(args: string[]): boolean {
 	return false;
 }
 
+// The exec actions of find and fd: git's subcommand and options arrive from the command's output.
+// fd runs commands with -x/--exec/-X/--exec-batch instead of find's -exec/-execdir/-ok/-okdir.
+const STDIN_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir", "-x", "--exec", "-X", "--exec-batch"]);
+
+/** Why an earlier word feeds this git invocation from another command's output, or undefined. */
+function stdinFedReason(texts: string[], start: number, subcommand: string): string | undefined {
+	const feeder = (name: string) =>
+		`The git subcommand and options are built at run time by ${name} from another command's output, so the guard cannot check them. Type the subcommand and the options plainly. ${GIT_RULE_HOME}`;
+	// A plain lowercase subcommand is fixed text the feeder cannot replace (`xargs git add`).
+	// A subcommand with program options keeps the check: the feeder can append option words
+	// after it (`echo --upload-pack=/x | xargs git fetch origin`).
+	const plain = /^[a-z][a-z-]*$/.test(subcommand);
+	if (plain && !SUBCOMMAND_PROGRAMS.has(subcommand)) return undefined;
+	for (let i = 0; i < start; i++) {
+		const name = baseName(texts[i]);
+		if (name === "xargs" || name === "parallel") return feeder(name);
+		if ((name === "find" || name === "fd") && texts.slice(i + 1).some((word) => STDIN_EXEC_FLAGS.has(word))) return feeder(name);
+	}
+	return undefined;
+}
+
 function gitDecision(words: ShellWord[], call: ToolCall, policy: Policy): Decision {
 	const texts = words.map((word) => word.text);
 	const setsHooksEnv = texts.some((word) => /^GIT_CONFIG_/.test(word) && HOOKS_PATH_RE.test(word));
 	// A redirect before the verb (`git 2>/dev/null stash pop`) would otherwise be read as the subcommand.
-	const { invocations, tooMany } = findGits(withoutRedirects(words));
+	const kept = withoutRedirects(words);
+	const keptTexts = kept.map((word) => word.text);
+	const { invocations, tooMany } = findGits(kept.map((word) => word.text));
 	if (tooMany)
 		return deny(
 			`This command names git more than ${MAX_GIT_WORDS} times, and the guard checks at most ${MAX_GIT_WORDS}. Split it into separate commands. ${SPLITTER_RULE_HOME}`,
@@ -485,7 +524,16 @@ function gitDecision(words: ShellWord[], call: ToolCall, policy: Policy): Decisi
 	// Every invocation is checked: an allowed push must not hide a later `git commit -n`.
 	for (const git of invocations) {
 		let verdict: Decision = ALLOW;
-		if (git.subcommand === "commit" && commitSkipsHooks(git.args))
+		// A program key, a hidden option or a program-running subcommand option makes the whole
+		// invocation untrustworthy, so its reason is the one to fix first.
+		const end = git.start + 1 + git.options.length;
+		const program =
+			hiddenOptionReason(kept.slice(git.start + 1, end), kept[end]) ??
+			programOptionReason(git.options) ??
+			subcommandProgramReason(git.subcommand, kept.slice(end + 1)) ??
+			stdinFedReason(keptTexts, git.start, git.subcommand);
+		if (program) verdict = deny(program);
+		else if (git.subcommand === "commit" && commitSkipsHooks(git.args))
 			verdict = deny("git commit -n skips git hooks and is blocked. Remove -n and fix what the hook reports.");
 		else if (git.subcommand === "config" && changesHookConfig(git.args)) verdict = deny("Changing core or include settings can drop the security git hook.");
 		else if (git.subcommand === "push") verdict = pushDecision(git.args, call, policy);
@@ -505,8 +553,278 @@ function changesHookConfig(args: string[]): boolean {
 	return !readOnly && args.some((arg) => INCLUDE_KEY_RE.test(arg));
 }
 
+// The shell expands these before git runs, so one word the guard sees may reach git as several.
+const SHELL_EXPANDS = new Set(["$", "`", "{", "*", "?", "["]);
+// After a subcommand a `{` counts only inside a real brace group (`{a,b}`, `{x..y}`): `HEAD@{1}` stays text.
+const ARG_EXPANDS = new Set(["$", "`", "*", "?", "["]);
+// A word that starts with one of these can expand into option words of its own (PowerShell `@a` splats an array).
+const HIDDEN_START = new Set(["$", "`", "@"]);
+
+/** True when an unquoted character of the word is one the shell expands before git runs. */
+function hasUnquotedExpand(word: ShellWord, expands: ReadonlySet<string>): boolean {
+	for (let i = 0; i < word.text.length; i++) if (isUnquoted(word, i) && expands.has(word.text[i])) return true;
+	return false;
+}
+
+/** Why a word before the git subcommand may expand into an option the guard never sees, or undefined. */
+function hiddenOptionReason(region: ShellWord[], subcommand: ShellWord | undefined): string | undefined {
+	// A quoted value word stays one word and git reads it as that value, so only the subcommand word is read for its start.
+	const startsHidden =
+		subcommand !== undefined && (HIDDEN_START.has(subcommand.text[0]) || (subcommand.text[0] === "{" && isUnquoted(subcommand, 0)));
+	const hides =
+		startsHidden ||
+		region.some((word) => {
+			if (word.text[0] === "@" && isUnquoted(word, 0)) return true;
+			if (hasUnquotedExpand(word, SHELL_EXPANDS)) return true;
+			// Quotes stop word splitting, not an option name built at run time: "--$OPT".
+			if (!word.text.startsWith("-")) return false;
+			const equals = word.text.indexOf("=");
+			return /[$`]/.test(equals === -1 ? word.text : word.text.slice(0, equals));
+		});
+	// A quoted array expansion ("$@", "${A[@]}") splits into several words, so it can carry option
+	// words even inside quotes. `$VAR@text` (an email) is a value, not an expansion.
+	if (region.some((word) => /\$(?:@|\{[^}]*@)/.test(word.text)))
+		return `A word between git and its subcommand is an array expansion ($@, \${A[@]}), which expands to several words and may carry an option such as -c that makes git run a program. Write the options and the subcommand plainly. ${GIT_RULE_HOME}`;
+	if (!hides) return undefined;
+	return `A word between git and its subcommand is built by the shell at run time ($VAR, \`cmd\`, {a,b}, a glob, @array), so it may expand to an option such as -c that makes git run a program. Type the options and the subcommand plainly; quote a value built at run time ("$VAR"). If git is only a search word here, write it as [g]it or start the next word with ./. ${GIT_RULE_HOME}`;
+}
+
+// Config that makes git run a program, or pull in config, URLs, templates or helpers that do. A program
+// git starts is out of the guard's view: an alias can hide a force push. git lowercases section
+// and name; the subsection between them is free text and never decides.
+const PROGRAM_CONFIG_SECTIONS = new Set(["alias", "hook", "include", "includeif", "pager", "url"]);
+const PROGRAM_CONFIG_NAMES = new Set([
+	"sshcommand",
+	"fsmonitor",
+	"editor",
+	"askpass",
+	"gitproxy",
+	"alternaterefscommand",
+	"external",
+	"textconv",
+	"command",
+	"cmd",
+	"helper",
+	"program",
+	"defaultkeycommand",
+	"clean",
+	"smudge",
+	"process",
+	"driver",
+	"url",
+	"pushurl",
+	"receivepack",
+	"uploadpack",
+	"vcs",
+	"packobjectshook",
+	"recentobjectshook",
+	"difffilter",
+	"tunnel",
+	"sendmailcmd",
+	"tocmd",
+	"cccmd",
+	"headercmd",
+	"smtpserver",
+	"browser",
+	"viewer",
+	"httpd",
+	"templatedir",
+	"path",
+]);
+// The name runs a program in this section only: core.pager does, color.pager is a boolean.
+const PROGRAM_CONFIG_SECTION_NAMES = new Set(["core.pager", "protocol.allow", "ssh.variant", "submodule.update"]);
+// git accepts only these characters in section and name. Any other one is refused by git or
+// rewritten by the shell first ($VAR, {a,b}, a glob), so the key git gets is unknown here.
+const CONFIG_KEY_PART_RE = /^[a-z0-9-]*$/;
+// A Map, not an object literal: a key such as alias.constructor must not read Object.prototype.
+const PROGRAM_CONFIG_HINTS = new Map([
+	["pager", " For no pager, use git --no-pager or GIT_PAGER=cat."],
+	["editor", " Pass -m or --no-edit instead, or set GIT_EDITOR=true (GIT_SEQUENCE_EDITOR for rebase -i) for this command."],
+	["helper", " An empty value (credential.helper=, which resets the helpers) is denied too; ask the user to run it."],
+	["fsmonitor", " Turning it off (core.fsmonitor=false) is denied too; ask the user to run it."],
+]);
+
+/** Why these git global options make git run a program, or undefined. */
+function programOptionReason(options: string[]): string | undefined {
+	// The same walk as parseGit's: both skip the value word of GIT_OPTIONS_WITH_VALUE, and must stay in step.
+	for (let i = 0; i < options.length; i++) {
+		const option = options[i];
+		if (option.startsWith("--exec-path="))
+			return `git --exec-path=<dir> runs git's helper programs from <dir>, which the guard cannot check. Drop it; a bare --exec-path only prints the path. ${GIT_RULE_HOME}`;
+		let flag = option;
+		let spec: string | undefined;
+		if (option === "-c" || option === "--config-env") spec = options[++i];
+		else if (option.startsWith("--config-env=")) {
+			flag = "--config-env";
+			spec = option.slice("--config-env=".length);
+		} else {
+			if (GIT_OPTIONS_WITH_VALUE.has(option)) i++;
+			continue;
+		}
+		if (spec === undefined) continue;
+		// -c splits at the first `=`; --config-env at the last, as git does. No `=`: the whole spec is the key.
+		const equals = flag === "-c" ? spec.indexOf("=") : spec.lastIndexOf("=");
+		const key = (equals === -1 ? spec : spec.slice(0, equals)).toLowerCase();
+		const dot = key.indexOf(".");
+		const section = dot === -1 ? key : key.slice(0, dot);
+		const name = key.slice(key.lastIndexOf(".") + 1);
+		if (!CONFIG_KEY_PART_RE.test(section) || !CONFIG_KEY_PART_RE.test(name))
+			return `The git config key '${key}' after ${flag} holds a character git refuses, so the shell may rewrite it ($VAR, {a,b}, a glob) into a key that runs a program. Type the key plainly. ${GIT_RULE_HOME}`;
+		if (PROGRAM_CONFIG_SECTIONS.has(section) || PROGRAM_CONFIG_NAMES.has(name) || PROGRAM_CONFIG_SECTION_NAMES.has(`${section}.${name}`))
+			return `git ${flag} ${key} makes git run a program the guard cannot check.${PROGRAM_CONFIG_HINTS.get(name) ?? PROGRAM_CONFIG_HINTS.get(section) ?? ""} Drop the option, or ask the user to run the command. ${GIT_RULE_HOME}`;
+	}
+	return undefined;
+}
+
+// Merge strategies git ships; any other name runs git-merge-<name> from the exec path or PATH.
+const BUILTIN_STRATEGIES = new Set(["ort", "recursive", "resolve", "octopus", "ours", "subtree"]);
+
+interface SubcommandPrograms {
+	/** Long options that run or name a program; git also takes any unique prefix. */
+	long: readonly string[];
+	/** Their short letters; git bundles them (`-qc`) and takes attached values (`-xCMD`). */
+	short: string;
+	/** Real options that are a prefix of a denied one: an exact match wins in git too. */
+	exact?: readonly string[];
+	/** A verb that runs a command (`bisect run`, `submodule foreach`). */
+	verb?: string;
+	/** `-s` names the merge strategy here (on cherry-pick and revert it is --signoff). */
+	strategyShort?: boolean;
+	strategyLong?: boolean;
+}
+
+// A Map: a subcommand such as `constructor` must not read Object.prototype.
+const SUBCOMMAND_PROGRAMS = new Map<string, SubcommandPrograms>([
+	["clone", { long: ["--config", "--template", "--upload-pack"], short: "cu" }],
+	["init", { long: ["--template"], short: "" }],
+	["fetch", { long: ["--upload-pack"], short: "" }],
+	["pull", { long: ["--upload-pack"], short: "", strategyShort: true, strategyLong: true }],
+	["ls-remote", { long: ["--upload-pack"], short: "u" }],
+	["push", { long: ["--receive-pack", "--exec"], short: "" }],
+	["archive", { long: ["--exec"], short: "" }],
+	["rebase", { long: ["--exec"], short: "x", strategyShort: true, strategyLong: true }],
+	["difftool", { long: ["--extcmd"], short: "x" }],
+	["grep", { long: ["--open-files-in-pager"], short: "O" }],
+	["send-email", { long: ["--sendmail-cmd", "--to-cmd", "--cc-cmd", "--header-cmd", "--smtp-server"], short: "", exact: ["--to", "--cc"] }],
+	["merge", { long: [], short: "", strategyShort: true, strategyLong: true }],
+	["cherry-pick", { long: [], short: "", strategyLong: true }],
+	["revert", { long: [], short: "", strategyLong: true }],
+	["bisect", { long: [], short: "", verb: "run" }],
+	["submodule", { long: [], short: "", verb: "foreach" }],
+]);
+
+/** Why an argument after a subcommand with program options may expand into an option word, or undefined. */
+function argExpandsReason(subcommand: string, word: ShellWord): string | undefined {
+	const hides =
+		(word.text[0] === "@" && isUnquoted(word, 0)) ||
+		hasUnquotedExpand(word, ARG_EXPANDS) ||
+		// Double quotes stop word splitting but not expansion: "$X" and `cmd` still expand.
+		[...word.text].some((char, i) => (char === "$" || char === "`") && isDoubleQuoted(word, i)) ||
+		// An option name built at run time: "-$X", --"$OPT", -`cmd`.
+		(word.text.startsWith("-") && /[$`]/.test(word.text)) ||
+		// A brace group with an unquoted `,` or `..` inside expands; `HEAD@{1}` stays text.
+		findBraceGroup(word, 0) !== undefined;
+	if (!hides) return undefined;
+	return `git ${subcommand} ${word.text} is built by the shell at run time ($VAR, \`cmd\`, {a,b}, a glob, @array), so it may expand to an option such as --upload-pack that makes git run a program. Write the arguments plainly; on these subcommands a double-quoted value like "$VAR" is denied too. ${GIT_RULE_HOME}`;
+}
+
+/** Why an option after the git subcommand makes git run a program, or undefined. */
+function subcommandProgramReason(subcommand: string, args: ShellWord[]): string | undefined {
+	const rules = SUBCOMMAND_PROGRAMS.get(subcommand);
+	if (!rules) return undefined;
+	const reason = (option: string) =>
+		`git ${subcommand} ${option} makes git run a program the guard cannot check. Drop the option, or ask the user to run the command. ${GIT_RULE_HOME}`;
+	const strategyReason = (value: string | undefined) =>
+		value === undefined || BUILTIN_STRATEGIES.has(value)
+			? undefined
+			: `git ${subcommand} strategy '${value}' runs git-merge-${value}, a program the guard cannot check. Use one of git's own strategies (${[...BUILTIN_STRATEGIES].join(", ")}). ${GIT_RULE_HOME}`;
+	let verbChecked = false;
+	// No `--` break: git gives a value-taking option the next word whatever it is, so the word
+	// after it is read as an option again (`git fetch -o -- --upload-pack=/tmp/x /tmp/repo`).
+	// This fails closed: a real `--` on a listed subcommand only adds false positives.
+	for (let i = 0; i < args.length; i++) {
+		const word = args[i];
+		const arg = word.text;
+		// The shell expands the word before git reads it: `{--upload-pack=/x,origin}` splits into an
+		// option and a repo, and `"$X"` or `$(cat f)` is built at run time.
+		const expands = argExpandsReason(subcommand, word);
+		if (expands) return expands;
+		// `--` is the end-of-options marker, not an option: skip it, but keep scanning the words
+		// after it, because a `--` that is a value is followed by the option git reads next.
+		if (arg === "--") continue;
+		if (arg.startsWith("--")) {
+			const equals = arg.indexOf("=");
+			const name = equals === -1 ? arg : arg.slice(0, equals);
+			if (rules.exact?.includes(name)) continue;
+			if (rules.long.some((option) => option.startsWith(name))) return reason(name);
+			if (rules.strategyLong && "--strategy".startsWith(name)) {
+				const value = equals === -1 ? args[++i]?.text : arg.slice(equals + 1);
+				if (name !== "--strategy") return reason(name);
+				const strategy = strategyReason(value);
+				if (strategy) return strategy;
+			}
+			// push: git gives --repo/--push-option the next word whatever it is, so the scan skips
+			// that value like pushDecision does; a denied option never reaches this skip. With
+			// `=value` the value is already in this word, so the next word is scanned again.
+			if (subcommand === "push" && equals === -1 && PUSH_OPTIONS_WITH_VALUE.has(name)) i++;
+			continue;
+		}
+		if (/^-[A-Za-z]/.test(arg)) {
+			for (let j = 1; j < arg.length; j++) {
+				if (rules.short.includes(arg[j])) return reason(`-${arg[j]}`);
+				if (rules.strategyShort && arg[j] === "s") {
+					const strategy = strategyReason(j + 1 < arg.length ? arg.slice(j + 1) : args[++i]?.text);
+					if (strategy) return strategy;
+					break;
+				}
+			}
+			if (subcommand === "push" && PUSH_OPTIONS_WITH_VALUE.has(arg)) i++;
+			continue;
+		}
+		if (rules.verb !== undefined && !verbChecked) {
+			if (arg === rules.verb) return reason(arg);
+			verbChecked = true;
+		}
+	}
+	return undefined;
+}
+
 const MAX_SHELL_DEPTH = 3;
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
+
+// Environment twins of the program keys and --exec-path. GIT_EDITOR, GIT_SEQUENCE_EDITOR and
+// GIT_PAGER stay allowed: they are the sanctioned route where the -c form is denied.
+const GIT_PROGRAM_ENV_RE = /^(?:GIT_(?:SSH(?:_COMMAND|_VARIANT)?|EXEC_PATH|PROXY_COMMAND|ASKPASS|EXTERNAL_DIFF|TEMPLATE_DIR|ALLOW_PROTOCOL|CONFIG_(?:PARAMETERS|COUNT|KEY_\d+|VALUE_\d+|SYSTEM))|SSH_ASKPASS)\+?=/;
+// The same variables without the `=`: a setter builtin sets them bare anywhere in its command.
+const PROGRAM_ENV_NAMES =
+	"(?:GIT_(?:SSH(?:_COMMAND|_VARIANT)?|EXEC_PATH|PROXY_COMMAND|ASKPASS|EXTERNAL_DIFF|TEMPLATE_DIR|ALLOW_PROTOCOL|CONFIG_(?:PARAMETERS|COUNT|KEY_\\d+|VALUE_\\d+|SYSTEM|GLOBAL))|SSH_ASKPASS)";
+const BARE_PROGRAM_ENV_RE = new RegExp(`^${PROGRAM_ENV_NAMES}$`);
+// A parameter assignment `${NAME=…}` or `${NAME:=…}` sets the variable too, behind a `:` or any word.
+const PROGRAM_ENV_ASSIGN_RE = new RegExp(`\\$\\{${PROGRAM_ENV_NAMES}:?=`);
+const ENV_SETTER_BUILTINS = new Set(["export", "read", "declare", "typeset", "local", "readonly", "printf", "mapfile", "readarray", "for", "select"]);
+// Words a compound command can put before the setter: the setter still runs.
+const COMMAND_LEADERS = new Set(["!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "builtin", "command"]);
+// An assignment word before the setter (`IFS= read …`, `X=1 export …`) does not change the setter.
+const ASSIGNMENT_WORD_RE = /^[A-Za-z_]\w*\+?=/;
+
+/** Why a setter builtin or a parameter assignment sets a program-env variable, or undefined. */
+function bareProgramEnvReason(commands: string[][]): string | undefined {
+	const reason = (setter: string, name: string) =>
+		`${setter} ${name} sets a variable git reads a program or config from, without the '=' the word check reads. Drop it, or ask the user to run the command. GIT_EDITOR, GIT_SEQUENCE_EDITOR and GIT_PAGER stay allowed. To search for the name, write it without the setter in front. ${GIT_RULE_HOME}`;
+	for (const words of commands) {
+		const assigned = words.find((word) => PROGRAM_ENV_ASSIGN_RE.test(word));
+		if (assigned !== undefined) return reason(":", assigned);
+		let i = 0;
+		while (COMMAND_LEADERS.has(words[i] ?? "") || ASSIGNMENT_WORD_RE.test(words[i] ?? "")) i++;
+		const setter = baseName(words[i] ?? "");
+		if (!ENV_SETTER_BUILTINS.has(setter)) continue;
+		// A nameref (`declare -n r=GIT_SSH_COMMAND`) names the variable after the last `=`.
+		const name = words.find((word) => BARE_PROGRAM_ENV_RE.test(word.slice(word.lastIndexOf("=") + 1)));
+		if (name === undefined) continue;
+		return reason(setter, name);
+	}
+	return undefined;
+}
 
 /** The `-c` command string of a sh/bash/zsh/dash call in this simple command, if there is one. */
 function shellDashC(words: string[]): string | undefined {
@@ -618,14 +936,16 @@ const SEQUENCE_RE = /^(?:-?\d+\.\.-?\d+|([A-Za-z])\.\.([A-Za-z]))(?:\.\.-?\d+)?$
 const sliceWord = (word: ShellWord, start: number, end?: number): ShellWord => ({
 	text: word.text.slice(start, end),
 	unquoted: word.unquoted.slice(start, end),
+	double: word.double?.slice(start, end),
 });
 
 const joinWords = (...parts: ShellWord[]): ShellWord => ({
 	text: parts.reduce((text, part) => text + part.text, ""),
 	unquoted: parts.reduce((unquoted, part) => unquoted + part.unquoted, ""),
+	double: parts.some((part) => part.double === undefined) ? undefined : parts.map((part) => part.double ?? "").join(""),
 });
 
-const literal = (text: string): ShellWord => ({ text, unquoted: "0".repeat(text.length) });
+const literal = (text: string): ShellWord => ({ text, unquoted: "0".repeat(text.length), double: "0".repeat(text.length) });
 
 interface BraceGroup {
 	start: number;
@@ -977,11 +1297,24 @@ function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, d
 		);
 	const parsed = split.commands;
 	const commands = parsed.map((words) => words.map((word) => word.text));
-	if (commands.some((words) => words.some((word) => /^GIT_CONFIG_GLOBAL=/.test(word))))
+	if (commands.some((words) => words.some((word) => /^GIT_CONFIG_GLOBAL\+?=/.test(word))))
 		return deny("Hiding the global git config skips the security git hook. To search for it, drop the '='.");
+	const programEnv = commands.flat().find((word) => GIT_PROGRAM_ENV_RE.test(word));
+	if (programEnv !== undefined)
+		return deny(
+			`${programEnv.slice(0, programEnv.indexOf("=")).replace(/\+$/, "")} makes git run a program or read config the guard cannot check. Drop it, or ask the user to run the command. GIT_EDITOR, GIT_SEQUENCE_EDITOR and GIT_PAGER stay allowed (GIT_EDITOR=true git rebase --continue). To search for the name, drop the '='. ${GIT_RULE_HOME}`,
+		);
+	const bareProgramEnv = bareProgramEnvReason(commands);
+	if (bareProgramEnv !== undefined) return deny(bareProgramEnv);
 	if (hidesHome(commands) && invokesGit(commands, depth))
 		return deny("Hiding HOME hides ~/.gitconfig and skips the security git hook.");
 	for (const [index, words] of commands.entries()) {
+		// A bare git word in PowerShell may take its arguments from a grouping expression
+		// (`git ('-c','core.sshCommand=x') fetch origin`): the splitter ends the command at `(`.
+		if (tool === "powershell" && words.length === 1 && baseName(words[0]) === "git")
+			return deny(
+				`A bare git word in PowerShell may take its options and subcommand from a grouping expression like ('-c','core.sshCommand=x'). Write the options and the subcommand plainly. ${SPLITTER_RULE_HOME}`,
+			);
 		for (const word of parsed[index]) {
 			const decision = envWordDecision(word, policy, tool);
 			if (decision) return decision;
@@ -1063,6 +1396,11 @@ export function checkPolicy(policy: Policy): void {
 	new RegExp(policy.rmDangerousTarget);
 	const probe = evaluateToolCall({ tool: "read", input: { path: ".env" }, cwd: "/", home: "/nonexistent" }, policy);
 	if (probe.decision !== "deny") throw new Error("policy check failed: reading .env is not denied");
+	const programProbe = evaluateToolCall(
+		{ tool: "bash", input: { command: "git -c core.sshCommand=x fetch origin" }, cwd: "/", home: "/nonexistent" },
+		policy,
+	);
+	if (programProbe.decision !== "deny") throw new Error("policy check failed: a git -c option that runs a program is not denied");
 	for (const command of ["git stash pop", "git stash apply", "git stash drop", "git stash clear", "git stash pop 2>&1", "git stash pop # note"]) {
 		const stashProbe = evaluateToolCall({ tool: "bash", input: { command }, cwd: "/", home: "/nonexistent" }, policy);
 		if (stashProbe.decision !== "deny")
