@@ -36,7 +36,7 @@ let demo: string;
 let lib: string;
 let agentDir: string;
 let cwd: string;
-let previousEnv: { agent?: string; tmp?: string };
+let previousEnv: { agent?: string; tmp?: string; home?: string };
 
 /** The tree hash an audit prompt carries, with its eight groups joined back together. */
 function promptHash(prompt: string): string {
@@ -161,7 +161,7 @@ function readLedgerEntries(): Array<Record<string, unknown>> {
 
 beforeEach(() => {
 	root = fs.mkdtempSync(path.join(os.tmpdir(), "skill-import-test-"));
-	previousEnv = { agent: process.env.PI_CODING_AGENT_DIR, tmp: process.env.TMPDIR };
+	previousEnv = { agent: process.env.PI_CODING_AGENT_DIR, tmp: process.env.TMPDIR, home: process.env.HOME };
 	demo = path.join(root, "demo");
 	lib = path.join(root, "lib");
 	agentDir = path.join(root, "agent");
@@ -174,6 +174,11 @@ beforeEach(() => {
 	// os.tmpdir() reads TMPDIR on each call, so staging lands inside this test's folder.
 	process.env.TMPDIR = path.join(root, "tmp");
 	fs.mkdirSync(process.env.TMPDIR, { recursive: true });
+	// os.homedir() reads HOME on each call, so the ~/.agents/skills root and every
+	// other home resolution lands inside this test's folder, whatever the machine's
+	// home holds — a readable home with unaudited skills must not widen the batch.
+	process.env.HOME = path.join(root, "home");
+	fs.mkdirSync(process.env.HOME, { recursive: true });
 });
 
 afterEach(() => {
@@ -181,6 +186,8 @@ afterEach(() => {
 	else process.env.PI_CODING_AGENT_DIR = previousEnv.agent;
 	if (previousEnv.tmp === undefined) delete process.env.TMPDIR;
 	else process.env.TMPDIR = previousEnv.tmp;
+	if (previousEnv.home === undefined) delete process.env.HOME;
+	else process.env.HOME = previousEnv.home;
 	fs.chmodSync(path.join(lib, ".pi", "skill-library"), 0o755);
 	fs.rmSync(root, { recursive: true, force: true });
 });
