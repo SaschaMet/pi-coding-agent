@@ -170,6 +170,7 @@ Run from the repo root unless noted. Sync and container scripts are also reachab
 | Script | What it does | When |
 | --- | --- | --- |
 | `scripts/sync-pi-config.ts` | The bidirectional `.pi/` sync (push/pull) — see [sync-pi-config.md](../../scripts/sync-pi-config.md) | Via `npm run pi:sync-global` / `pi:pull-global`, in a normal terminal |
+| `scripts/model-field-set.ts` | Sets one allow-listed non-secret field in `~/.pi/agent/models.json` (for example `maxTokens`); refuses routing (`baseUrl`, `api`, `headers`, …) and secret (`apiKey`) fields; validates, then writes atomically. No backup file on purpose — a `.bak` next to `models.json` is not a sync exclusion and a pull would import it into the repo | Manually, in a normal terminal (agents are denied the file) — see [setup.md](../setup.md) step 6.1 |
 | `scripts/patch-retry.ts` | Retry-backoff patch, idempotent | Via `postinstall` / `pi:patch-retry` |
 | `scripts/pi-package-patches.ts` | Package-patch check/apply CLI | Via `pi:package-patches` |
 | `scripts/smoke.ts` | Extension/resource discovery smoke check; `--expect-drift` turns extension-copy drift into a warning | Via `npm run smoke [-- --expect-drift]` |
