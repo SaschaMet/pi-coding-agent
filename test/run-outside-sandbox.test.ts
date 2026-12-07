@@ -452,14 +452,17 @@ describe("run_outside_sandbox extension", () => {
         process.env.PI_RUN_OUTSIDE_AUDIT = path.join(plain, "audit.jsonl");
         const s = setup({ hasUI: true });
         s.ui.select.mockResolvedValue("Allow once");
-        const error = await s.run({ command: "printf ok", reason: "audit append fails" }).then(
+        const error = await s.run({ command: "printf OK", reason: "audit append fails" }).then(
             () => {
                 throw new Error("expected a refusal");
             },
             (e: Error) => e,
         );
         expect(error.message).toMatch(/NEEDS_HUMAN/);
-        expect(error.message).not.toContain("ok");
+        // "OK" is the command's output and part of its text: its absence proves the
+        // refusal carries no trace of the allowed command. Uppercase never occurs in
+        // the base36 fixture path, so the random suffix cannot trip the assertion.
+        expect(error.message).not.toContain("OK");
     });
 
     it("exit code propagates (exit 3)", async () => {
