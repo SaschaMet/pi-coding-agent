@@ -34,6 +34,7 @@ import { parseProcessTable, type SurfaceKind } from "./lib/cmux-escape.ts";
 import { isSubagentContext } from "./lib/delegations.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { allowedLevels, allowedModels, defaultModelRolesPath, loadModelRoles, roleNames, type ModelRoles, type ThinkingLevel } from "./lib/model-roles.ts";
+import { rolePromptProblem } from "./lib/role-system-prompt.ts";
 
 // One trusted route to the cmux app. Sandboxed bash cannot reach the cmux control
 // socket (the nono session profile denies it), and every verb here runs through
@@ -401,6 +402,12 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             const names = roleNames(loaded.roles);
             if (!names.includes(role)) {
                 throw new Error(`cmux_orchestrate refused: modelRole ${role} is not a role the roles file names; use one of ${names.join(", ")}`);
+            }
+            // A role with its own prompt must load it: a bad prompt file refuses the
+            // boot before any keystroke, the same fail-closed rule the Agent guard uses.
+            const promptProblem = rolePromptProblem(loaded.roles, role);
+            if (promptProblem !== undefined) {
+                throw new Error(`cmux_orchestrate refused: role ${role} has its own system prompt, but ${promptProblem}`);
             }
         }
         const line = buildBootLine({

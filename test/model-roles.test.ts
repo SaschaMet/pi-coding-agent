@@ -344,6 +344,72 @@ describe("model-roles", () => {
 		expect(() => lib.validateModelRoles(altKey, "f.json")).toThrow(/levels/);
 	});
 
+	it("accepts systemPrompt on an object role, carries it through describeRoles, and never opens the file at load", () => {
+		const raw = baseFile();
+		raw.roles.lead.systemPrompt = "~/x/.pi/agents/r/SYSTEM.md";
+		const roles = lib.validateModelRoles(raw, "f.json");
+		expect((roles.roles.lead as { systemPrompt?: string }).systemPrompt).toBe("~/x/.pi/agents/r/SYSTEM.md");
+
+		// syntax only: a missing file, dot segments and a temp-root path all load unchanged
+		const missing = baseFile();
+		missing.roles.lead.systemPrompt = "/nowhere/at/all/.pi/agents/r/SYSTEM.md";
+		expect(() => lib.validateModelRoles(missing, "f.json")).not.toThrow();
+		const dotted = baseFile();
+		dotted.roles.lead.systemPrompt = "/a/../b/.pi/agents/r/SYSTEM.md";
+		expect(() => lib.validateModelRoles(dotted, "f.json")).not.toThrow();
+
+		const described = lib.describeRoles(roles);
+		expect((described.find((d) => d.role === "lead") as { systemPrompt?: string }).systemPrompt).toBe(
+			"~/x/.pi/agents/r/SYSTEM.md",
+		);
+		// a role without the key carries no value
+		expect((described.find((d) => d.role === "review") as { systemPrompt?: string }).systemPrompt).toBeUndefined();
+	});
+
+	it("rejects each malformed systemPrompt value, naming the file, the role and the key", () => {
+		const msg = (value: unknown): string => {
+			const raw = baseFile();
+			raw.roles.lead.systemPrompt = value;
+			try {
+				lib.validateModelRoles(raw, "f.json");
+			} catch (e) {
+				return (e as Error).message;
+			}
+			return "";
+		};
+		const cases: [string, unknown][] = [
+			["a number", 123],
+			["an object", { path: "/x/y.md" }],
+			["an empty string", ""],
+			["a leading-space string", " /x/.pi/agents/r/SYSTEM.md"],
+			["a trailing-space string", "/x/.pi/agents/r/SYSTEM.md "],
+			["a relative path", "x/.pi/agents/r/SYSTEM.md"],
+			["a control character", "/x/\u0007/.pi/agents/r/SYSTEM.md"],
+			["a non-.md name", "/x/.pi/agents/r/SYSTEM.txt"],
+		];
+		for (const [label, value] of cases) {
+			const message = msg(value);
+			expect(message, label).toContain("f.json");
+			expect(message, label).toMatch(/roles\.lead/);
+			expect(message, label).toMatch(/"systemPrompt"/);
+		}
+		// the boundary values load: ~/ form and a plain absolute .md path
+		expect(() => {
+			const ok = baseFile();
+			ok.roles.lead.systemPrompt = "~/a.md";
+			lib.validateModelRoles(ok, "f.json");
+		}).not.toThrow();
+		expect(() => {
+			const ok = baseFile();
+			ok.roles.lead.systemPrompt = "/abs/.pi/agents/r/SYSTEM.md";
+			lib.validateModelRoles(ok, "f.json");
+		}).not.toThrow();
+		// the allowed-keys message names every key a role may carry, the new one included
+		const unknown = baseFile();
+		unknown.roles.lead.extra = 1;
+		expect(() => lib.validateModelRoles(unknown, "f.json")).toThrow(/systemPrompt/);
+	});
+
 	it("alternatives obey the provider, duplicate-id and claude-bridge rules", () => {
 		const sameProvider = baseFile();
 		sameProvider.roles.implementation.alternatives = [{ model: "openrouter/other", thinking: "low" }];
@@ -1026,6 +1092,38 @@ describe("local roles file", () => {
 		expect(() => lib.loadModelRoles(shared2, local2)).toThrow(/writer.*\[1\].*fallback/);
 	});
 
+	it("a local object role may carry systemPrompt, and a local replacement drops the shared one unless it repeats it", () => {
+		const { shared, local } = layout();
+		writeLocal(local, { roles: { prose: { ...localProse, systemPrompt: "~/x/.pi/agents/r/SYSTEM.md" } } });
+		const merged = lib.loadModelRoles(shared, local);
+		expect((merged.roles.prose as { systemPrompt?: string }).systemPrompt).toBe("~/x/.pi/agents/r/SYSTEM.md");
+
+		// a shared role's value survives when the local file does not replace the role
+		const sharedWithPrompt = baseFile();
+		sharedWithPrompt.roles.research.systemPrompt = "~/x/.pi/agents/r/SYSTEM.md";
+		const { shared: shared2, local: local2 } = layout(sharedWithPrompt);
+		writeLocal(local2, { roles: { prose: localProse } });
+		const merged2 = lib.loadModelRoles(shared2, local2);
+		expect((merged2.roles.research as { systemPrompt?: string }).systemPrompt).toBe("~/x/.pi/agents/r/SYSTEM.md");
+
+		// a local replacement drops the shared value unless it repeats it
+		writeLocal(local2, {
+			roles: { research: { model: "zai/glm-5.3", thinking: "high", alternatives: [{ model: "claude-bridge/claude-sonnet-5-5" }] } },
+		});
+		const merged3 = lib.loadModelRoles(shared2, local2);
+		expect((merged3.roles.research as { systemPrompt?: string }).systemPrompt).toBeUndefined();
+	});
+
+	it("the array role form stays key-less: systemPrompt inside an array entry is rejected", () => {
+		const { shared, local } = layout();
+		writeLocal(local, {
+			roles: {
+				writer: [{ model: "zai/glm-5.3", thinking: "medium", systemPrompt: "/x/.pi/agents/r/SYSTEM.md" }],
+			},
+		});
+		expect(() => lib.loadModelRoles(shared, local)).toThrow(/writer.*\[0\].*systemPrompt/);
+	});
+
 	it("keeps the bridge rule on a shared role the local file replaces", () => {
 		const { shared, local } = layout();
 		writeLocal(local, { roles: { review: { model: "zai/glm-5.3", thinking: "high", alternatives: [{ model: "iqRouter/grunt", thinking: "high" }] } } });
@@ -1285,5 +1383,42 @@ describe("package-free import graph", () => {
 			timeout: 30_000,
 		});
 		expect(run.status, run.stderr).toBe(0);
+	});
+});
+
+describe("readOwnedTextFile", () => {
+	it("reads a regular file owned by this user and returns undefined for a missing one", () => {
+		const dir = tmpDir();
+		const file = path.join(dir, "roles.json");
+		fs.writeFileSync(file, "text\n");
+		fs.chmodSync(file, 0o600);
+		expect(lib.readOwnedTextFile(file)).toBe("text\n");
+		expect(lib.readOwnedTextFile(path.join(dir, "absent.json"))).toBeUndefined();
+	});
+
+	it("rejects a hard-linked file only when the nlink option is asked for", () => {
+		const dir = tmpDir();
+		const file = path.join(dir, "roles.json");
+		fs.writeFileSync(file, "text\n");
+		fs.chmodSync(file, 0o600);
+		fs.linkSync(file, path.join(dir, "second.json"));
+		expect(() => lib.readOwnedTextFile(file, { nlink: true })).toThrow(/link/i);
+		// without the option the link count is not the reader's business
+		expect(lib.readOwnedTextFile(file)).toBe("text\n");
+	});
+
+	it("checks nlink before mode and mode before ownership, all before the read", () => {
+		const dir = tmpDir();
+		const file = path.join(dir, "roles.json");
+		fs.writeFileSync(file, "text\n");
+		fs.chmodSync(file, 0o664);
+		fs.linkSync(file, path.join(dir, "second.json"));
+		// nlink first: the hard link is reported even though the mode is also bad
+		expect(() => lib.readOwnedTextFile(file, { nlink: true })).toThrow(/link/i);
+		// mode before ownership: the group-writable mode is reported even though the
+		// file would also fail the uid check
+		const realUid = process.getuid?.() ?? 0;
+		vi.spyOn(process, "getuid").mockReturnValue(realUid + 1);
+		expect(() => lib.readOwnedTextFile(file)).toThrow(/mode|writable/i);
 	});
 });

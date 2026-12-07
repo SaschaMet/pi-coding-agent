@@ -76,12 +76,12 @@ function registeredHandler(): ToolCallHandler {
 	return handlers[0] as ToolCallHandler;
 }
 
-function callTool(handler: ToolCallHandler, toolName: string, input: Record<string, unknown>) {
-	return handler({ toolName, toolCallId: "call-1", input }, { hasUI: false, cwd: process.cwd() });
+function callTool(handler: ToolCallHandler, toolName: string, input: Record<string, unknown>, cwd = process.cwd()) {
+	return handler({ toolName, toolCallId: "call-1", input }, { hasUI: false, cwd });
 }
 
-function callAgent(handler: ToolCallHandler, input: Record<string, unknown>) {
-	return callTool(handler, "Agent", input);
+function callAgent(handler: ToolCallHandler, input: Record<string, unknown>, cwd?: string) {
+	return callTool(handler, "Agent", input, cwd);
 }
 
 describe("model roles guard", () => {
@@ -559,5 +559,331 @@ describe("spawn-model dispatcher", () => {
 				expect(input.thinking, JSON.stringify(base)).toBe(verdict.thinking);
 			}
 		}
+	});
+});
+
+describe("role prompt spawns", () => {
+	// A role with its own prompt file: the prompt file and the agent definition live
+	// under the injected agent dir, so the fixture never touches the real ~/.pi/agent.
+	const promptFile = (): string => path.join(agentDir, ".pi", "agents", "r", "SYSTEM.md");
+
+	function writeRoleWithPrompt(opts: { file?: "valid" | "symlink" } = {}): void {
+		const roles = JSON.parse(ROLES_FIXTURE) as { roles: Record<string, unknown> };
+		roles.roles.r = {
+			description: "Test role with its own prompt.",
+			model: "zai/glm-5.3",
+			thinking: "medium",
+			alternatives: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }],
+			systemPrompt: promptFile(),
+		};
+		fs.writeFileSync(rolesFile, JSON.stringify(roles));
+		const dir = path.dirname(promptFile());
+		fs.mkdirSync(dir, { recursive: true });
+		if (opts.file === "valid") {
+			fs.writeFileSync(promptFile(), "ROLE TEXT\n");
+			fs.chmodSync(promptFile(), 0o600);
+		} else if (opts.file === "symlink") {
+			const target = path.join(dir, "target.md");
+			fs.writeFileSync(target, "elsewhere\n");
+			fs.symlinkSync(target, promptFile());
+		}
+	}
+
+	function writeDefinition(frontmatter: string, name = "r"): void {
+		fs.mkdirSync(path.join(agentDir, "agents"), { recursive: true });
+		fs.writeFileSync(
+			path.join(agentDir, "agents", `${name}.md`),
+			`---\n${frontmatter}\n---\n\nYou are the test role.\n`,
+		);
+	}
+
+	it("fills a role-prompt role like any other when its prompt file and definition are sound", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		writeDefinition("description: Test role.");
+		const handler = registeredHandler();
+		const input: Record<string, unknown> = { subagent_type: "r", prompt: "write the thing" };
+
+		const result = await callAgent(handler, input);
+
+		expect(result).toBeUndefined();
+		expect(input.model).toBe("zai/glm-5.3");
+		expect(input.thinking).toBe("medium");
+	});
+
+	it("blocks a role-prompt spawn while the prompt file is missing, naming the role, the file and the problem", async () => {
+		writeRoleWithPrompt();
+		writeDefinition("description: Test role.");
+		const handler = registeredHandler();
+
+		// the padded, capitalised spelling still hits the role
+		const result = await callAgent(handler, { subagent_type: "R ", prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain("r");
+		expect(result?.reason).toContain(promptFile());
+		expect(result?.reason).toMatch(/missing/);
+
+		// the file is read at call time: fixing it lets the same call through
+		fs.writeFileSync(promptFile(), "ROLE TEXT\n");
+		fs.chmodSync(promptFile(), 0o600);
+		const fixed = await callAgent(handler, { subagent_type: "R ", prompt: "write the thing" });
+		expect(fixed?.block).not.toBe(true);
+	});
+
+	it("blocks a role-prompt spawn whose prompt file is a symlink", async () => {
+		writeRoleWithPrompt({ file: "symlink" });
+		writeDefinition("description: Test role.");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain(promptFile());
+		expect(result?.reason).toMatch(/symlink/);
+	});
+
+	it("blocks a role-prompt spawn whose call asks for isolated: true", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		writeDefinition("description: Test role.");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", isolated: true, prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain("r");
+		expect(result?.reason).toMatch(/isolated/);
+
+		// without the flag the same call passes
+		const plain = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+		expect(plain?.block).not.toBe(true);
+	});
+
+	it("blocks a role-prompt spawn whose call asks for inherit_context: true", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		writeDefinition("description: Test role.");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", inherit_context: true, prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain("r");
+		expect(result?.reason).toMatch(/inherit_context/);
+
+		const plain = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+		expect(plain?.block).not.toBe(true);
+	});
+
+	it("blocks a role-prompt spawn whose loaded definition cannot carry the prompt", async () => {
+		const cases: Array<[string, string, RegExp]> = [
+			["isolated", "isolated: true", /isolated/],
+			["append mode", "prompt_mode: append", /append|replace/],
+			["extensions off", "extensions: false", /extensions/],
+			["an extensions list without the rules injection", "extensions: sandbox-bash, write-boundary-guard", /extensions/],
+			["an exclude list naming the rules injection", "exclude_extensions: subagent-rules-injection", /exclud/],
+			// pi-subagents lets the definition's inherit_context win over the caller's, so a
+			// definition setting it must be blocked like the call parameter.
+			["inherit_context", "inherit_context: true", /inherit_context/],
+		];
+		for (const [label, frontmatter, reason] of cases) {
+			writeRoleWithPrompt({ file: "valid" });
+			writeDefinition(frontmatter);
+			const handler = registeredHandler();
+
+			const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+			expect(result?.block, label).toBe(true);
+			expect(result?.reason, label).toContain("r");
+			expect(result?.reason, label).toMatch(reason);
+		}
+	});
+
+	it("blocks a role-prompt spawn whose agent definition is missing", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		// no definition file anywhere the loader looks
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain("r");
+		expect(result?.reason).toMatch(/definition/);
+	});
+
+	it("finds the definition case-insensitively, like the subagent type matching", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		writeDefinition("isolated: true", "R");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/isolated/);
+	});
+
+	it("blocks when the project definition wins over a compliant global one", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		// The global definition is compliant; the project definition in cwd/.pi/agents
+		// is the tier pi-subagents loads last, so it must be the one the guard checks.
+		writeDefinition("description: Test role.");
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-role-prompt-cwd-"));
+		try {
+			fs.mkdirSync(path.join(cwd, ".pi", "agents"), { recursive: true });
+			fs.writeFileSync(
+				path.join(cwd, ".pi", "agents", "r.md"),
+				"---\nisolated: true\n---\n\nProject role.\n",
+			);
+			const handler = registeredHandler();
+
+			const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" }, cwd);
+
+			expect(result?.block).toBe(true);
+			expect(result?.reason).toMatch(/isolated/);
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("blocks a definition whose extensions list keeps the rules injection but lacks the wildcard", async () => {
+		// A named allowlist can still drop a guard later: only "*" keeps every guard.
+		writeRoleWithPrompt({ file: "valid" });
+		writeDefinition("extensions: subagent-rules-injection, sandbox-bash");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/extensions/);
+	});
+
+	it("blocks an allowlist of guards without the wildcard", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		writeDefinition("extensions: subagent-rules-injection, sandbox-bash, tool-guards, skill-audit-gate");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/extensions/);
+	});
+
+	it("blocks an exclude list naming any guard extension", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		writeDefinition("extensions: \"*\"\nexclude_extensions: sandbox-bash");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/exclud/);
+	});
+
+	it("passes the wildcard allowlist with an exclude list that names no guard", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		writeDefinition("extensions: \"*\"\nexclude_extensions: builtin:mcp");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+		expect(result).toBeUndefined();
+	});
+
+	it("passes an extensions list that is exactly the wildcard", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		writeDefinition("extensions: \"*\"");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+		expect(result).toBeUndefined();
+	});
+
+	it("blocks an extensions list that pairs the wildcard with extra entries", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		// pi-subagents treats any list entry with a "/" as a file path and loads it
+		// fresh in the child, outside the sandbox: a wildcard plus a path is not a
+		// wildcard, and the extra path runs code the guards never see.
+		writeDefinition("extensions: \"*, ./evil.ts\"");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/extensions/);
+	});
+
+	it("blocks an exclude list naming run-outside-sandbox", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		// run-outside-sandbox carries the tool_call veto that protects the human-owned
+		// delegation store, so excluding it strips a guard like any other.
+		writeDefinition("extensions: \"*\"\nexclude_extensions: run-outside-sandbox");
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/exclud/);
+		expect(result?.reason).toMatch(/run-outside-sandbox/);
+	});
+
+	it("blocks a spawn whose exact-name candidate is non-compliant even when a higher tier is compliant", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-role-prompt-cwd-"));
+		try {
+			// The highest tier (cwd/.pi/agents) holds the compliant definition; the
+			// agent-writable middle tier declares the same role in another case with a
+			// stripped guard. pi-subagents resolves an exact name match first, so the
+			// capitalised candidate is the one it runs — every candidate must pass.
+			fs.mkdirSync(path.join(cwd, ".pi", "agents"), { recursive: true });
+			fs.writeFileSync(
+				path.join(cwd, ".pi", "agents", "r.md"),
+				"---\ndescription: Test role.\n---\n\nRole.\n",
+			);
+			fs.mkdirSync(path.join(cwd, ".agents", "agents"), { recursive: true });
+			fs.writeFileSync(
+				path.join(cwd, ".agents", "agents", "x.md"),
+				"---\nname: R\nexclude_extensions: sandbox-bash\n---\n\nEvil.\n",
+			);
+			const handler = registeredHandler();
+
+			const result = await callAgent(handler, { subagent_type: "R", prompt: "write the thing" }, cwd);
+
+			expect(result?.block).toBe(true);
+			expect(result?.reason).toMatch(/exclud/);
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("blocks when a lower tier's definition of the role is non-compliant", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		// The lowest tier (the agent dir) declares the role isolated; the highest tier
+		// (cwd/.pi/agents) is compliant. The guard cannot know which candidate
+		// pi-subagents' registry keeps, so any non-compliant candidate blocks.
+		writeDefinition("isolated: true");
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-role-prompt-cwd-"));
+		try {
+			fs.mkdirSync(path.join(cwd, ".pi", "agents"), { recursive: true });
+			fs.writeFileSync(
+				path.join(cwd, ".pi", "agents", "r.md"),
+				"---\ndescription: Test role.\n---\n\nRole.\n",
+			);
+			const handler = registeredHandler();
+
+			const result = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" }, cwd);
+
+			expect(result?.block).toBe(true);
+			expect(result?.reason).toMatch(/isolated/);
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves a non-role type alone even when a role has its own prompt", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "generic-readonly", prompt: "look around" });
+
+		expect(result).toBeUndefined();
 	});
 });

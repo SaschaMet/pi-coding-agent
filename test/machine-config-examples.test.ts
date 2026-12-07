@@ -189,6 +189,25 @@ describe("machine-config local model-roles example", () => {
         }
     });
 
+    it("copywriter carries a placeholder systemPrompt and loads over the shared file", () => {
+        const { file, cleanup } = privateCopy();
+        try {
+            const merged = modelRoles.loadModelRoles(SHARED, file);
+            const copywriter = merged.roles.copywriter;
+            expect(copywriter).toBeDefined();
+            // a placeholder under ~/Projects/example-, never a real path
+            expect(copywriter?.systemPrompt).toMatch(/^~\/Projects\/example-/);
+            expect(copywriter?.systemPrompt).toMatch(/\.md$/);
+        } finally {
+            cleanup();
+        }
+    });
+
+    it("the README names the systemPrompt key", () => {
+        const readme = fs.readFileSync(README, "utf8");
+        expect(readme).toContain("systemPrompt");
+    });
+
     it("loads on top of the shared roles file, local wins", () => {
         const { file, cleanup } = privateCopy();
         try {

@@ -1,5 +1,7 @@
-import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { getAgentDir } from "./lib/package-patches.ts";
+import { loadRoleAgentDefinitions, rolePromptDefinitionProblem, rolePromptProblem } from "./lib/role-system-prompt.ts";
 import {
     allowedLevels,
     allowedModels,
@@ -25,7 +27,13 @@ const SPAWN_MODEL_KEY = Symbol.for("pi.extensions.model-roles-guard.spawn-model"
 const CORE_ROLE_NAMES: readonly string[] = ["orchestrator", ...REQUIRED_ROLE_NAMES];
 
 /** One Agent call's arguments, mutable in place: pi passes this exact object to execute. */
-type AgentInput = { subagent_type?: unknown; model?: unknown; thinking?: unknown };
+type AgentInput = {
+    subagent_type?: unknown;
+    model?: unknown;
+    thinking?: unknown;
+    isolated?: unknown;
+    inherit_context?: unknown;
+};
 
 export type SpawnModelDecision =
     | { kind: "pass" }
@@ -39,9 +47,10 @@ export type SpawnModelDecision =
  * a gate refusal). `label` names the route in the messages.
  */
 export function decideSpawnModel(
-    req: { type?: unknown; model?: unknown; thinking?: unknown },
+    req: { type?: unknown; model?: unknown; thinking?: unknown; isolated?: unknown; inherit_context?: unknown },
     label: string,
     load: () => ModelRoles = () => loadModelRoles(defaultModelRolesPath()),
+    cwd: string = process.cwd(),
 ): SpawnModelDecision {
     // pi-subagents trims and case-folds the subagent type before it dispatches,
     // so the guard normalises the same way: a padded or capitalised role name
@@ -72,7 +81,8 @@ export function decideSpawnModel(
     // A role-named spawn is checked against its own role's options, not
     // the union across roles: the caller named the role, so only that
     // role's models and levels apply.
-    if (type !== undefined && hasRole(roles, type)) return decideRoleSpawn(roles, type, asked, req.thinking, label);
+    if (type !== undefined && hasRole(roles, type))
+        return decideRoleSpawn(roles, type, asked, req.thinking, req.isolated, req.inherit_context, label, cwd);
     if (asked === undefined) return { kind: "pass" };
     // Exact ids only: a fuzzy name would silently pick a model the
     // roles never intended.
@@ -106,8 +116,44 @@ function decideRoleSpawn(
     role: string,
     named: unknown,
     thinking: unknown,
+    isolated: unknown,
+    inheritContext: unknown,
     label: string,
+    cwd: string,
 ): SpawnModelDecision {
+    // A role with its own system prompt must not lose it or the guards behind it:
+    // `isolated` loads no extensions at all, `inherit_context` forks the engineering
+    // conversation into the role agent, a bad prompt file leaves nothing to load,
+    // and a definition that skips the rules-injection extension would run the role
+    // prompt with no guard behind it. The call parameters are the only place
+    // `isolated` is visible before the child boots; the workflow and programmatic
+    // routes carry no such flags, so only the Agent tool can set them.
+    if (roles.roles[role].systemPrompt !== undefined) {
+        if (isolated === true) {
+            return {
+                kind: "block",
+                reason: `${label}: role ${role} has its own system prompt; isolated: true would load no extensions and no guards — drop it.`,
+            };
+        }
+        if (inheritContext === true) {
+            return {
+                kind: "block",
+                reason: `${label}: role ${role} has its own system prompt; inherit_context would fork the engineering conversation into it — drop it.`,
+            };
+        }
+        const checked = rolePromptProblem(roles, role);
+        if (checked !== undefined) {
+            return {
+                kind: "block",
+                reason: `${label}: role ${role} has its own system prompt, but ${checked}; fix the file or remove "systemPrompt" from the role.`,
+            };
+        }
+        // pi-subagents may run any candidate whose declared name matches the type,
+        // so every candidate is checked and one non-compliant candidate blocks.
+        const definitions = loadRoleAgentDefinitions(role, cwd, getAgentDir());
+        const definitionProblem = rolePromptDefinitionProblem(role, definitions);
+        if (definitionProblem !== undefined) return { kind: "block", reason: `${label}: ${definitionProblem}` };
+    }
     const options = roleOptions(roles, role);
     // An empty-string model means no model, like everywhere else in this guard, so
     // it fills the default instead of naming an option nobody chose.
@@ -127,7 +173,6 @@ function decideRoleSpawn(
     }
     return { kind: "fill", model: option.model, thinking: (thinking as ThinkingLevel | undefined) ?? option.thinking };
 }
-
 export default function modelRolesGuard(pi: ExtensionAPI): void {
     if (isShadowedProjectCopy(import.meta.url)) return;
     if (!Object.hasOwn(globalThis, SPAWN_MODEL_KEY)) {
@@ -148,10 +193,21 @@ export default function modelRolesGuard(pi: ExtensionAPI): void {
 
     pi.on(
         "tool_call",
-        async (event: ToolCallEvent): Promise<ToolCallEventResult | undefined> => {
+        async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
             if (event.toolName !== "Agent") return undefined;
             const input = event.input as AgentInput;
-            const verdict = decideSpawnModel({ type: input.subagent_type, model: input.model, thinking: input.thinking }, "Agent");
+            const verdict = decideSpawnModel(
+                {
+                    type: input.subagent_type,
+                    model: input.model,
+                    thinking: input.thinking,
+                    isolated: input.isolated,
+                    inherit_context: input.inherit_context,
+                },
+                "Agent",
+                undefined,
+                ctx.cwd,
+            );
             if (verdict.kind === "block") return { block: true, reason: verdict.reason };
             // Mutating `input` in place is how pi hands changed arguments to the
             // tool: validation ran before this hook, so only values read from the

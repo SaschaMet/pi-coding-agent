@@ -429,6 +429,57 @@ describe("cmux_orchestrate fleet verbs", () => {
         expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
     });
 
+    describe("the role's own prompt file", () => {
+        // The prompt file lives under the isolated agent dir's .pi/agents shape: the
+        // reader exempts the agent dir from the temp-root rejection, and a fixture
+        // anywhere else under a temp root is refused by design.
+        const promptFile = (): string => {
+            const dir = process.env.PI_CODING_AGENT_DIR;
+            if (dir === undefined) throw new Error("the vitest setup file must set PI_CODING_AGENT_DIR");
+            return path.join(dir, ".pi", "agents", "r", "SYSTEM.md");
+        };
+
+        function writeRolesWithPrompt(file: "valid" | "missing"): void {
+            const roles = JSON.parse(ROLES_FIXTURE) as { roles: Record<string, unknown> };
+            roles.roles.r = {
+                description: "Test role with its own prompt.",
+                model: "zai/glm-5.3",
+                thinking: "medium",
+                alternatives: [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" }],
+                systemPrompt: promptFile(),
+            };
+            writeRoles(roles);
+            if (file === "valid") {
+                fs.mkdirSync(path.dirname(promptFile()), { recursive: true });
+                fs.writeFileSync(promptFile(), "ROLE TEXT\n");
+                fs.chmodSync(promptFile(), 0o600);
+            }
+        }
+
+        it("boot refuses a modelRole whose prompt file is missing, before anything is typed", async () => {
+            writeRolesWithPrompt("missing");
+            const s = setup({ exec: fleetExec({ modelRole: JSON.stringify({ model: "zai/glm-5.3", thinking: "medium" }) }) });
+
+            const error = (await s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "r" }).catch((e: unknown) => e)) as Error;
+
+            expect(error).toBeInstanceOf(Error);
+            expect(error.message).toMatch(/refused/);
+            expect(error.message).toContain("r");
+            expect(error.message).toContain(promptFile());
+            expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+        });
+
+        it("boot types the unchanged line when the prompt file is valid", async () => {
+            writeRolesWithPrompt("valid");
+            const s = setup({ exec: fleetExec({ modelRole: JSON.stringify({ model: "zai/glm-5.3", thinking: "medium" }) }) });
+
+            await s.run({ verb: "boot", surface: "surface:6", agent: "pi", modelRole: "r" });
+
+            const send = s.calls.find((c) => c.args[0] === "send");
+            expect(send?.args.at(-1)).toBe("CMUX_PI_HOOKS_DISABLED=1 CMUX_PI_ROLE=r pi --no-session --model zai/glm-5.3 --thinking medium");
+        });
+    });
+
     it.each([
         ["uppercase", "Writer"],
         ["a space", "a b"],

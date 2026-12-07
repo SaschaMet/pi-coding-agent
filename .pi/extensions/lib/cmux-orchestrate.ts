@@ -332,7 +332,7 @@ export interface BootInput {
     thinking?: string;
     private?: boolean;
     lead?: boolean;
-    /** The tab-title role; display only, never read for a permission. */
+    /** The role: tab title and, when the role has its own prompt, which prompt the worker loads; never read for a permission. */
     role?: string;
     cwd?: string;
 }

@@ -69,6 +69,8 @@ cp -n examples/machine-config/pi/model-roles.local.json ~/.config/pi/model-roles
 chmod 600 ~/.config/pi/model-roles.local.json
 ```
 
+The `copywriter` example role names a placeholder prompt file through the `systemPrompt` key (`~/Projects/example-overlay/.pi/agents/copywriter/SYSTEM.md`). Until that file exists, only spawns of that role are refused — the guard and the cmux boot check the file at use time, so every other role keeps working.
+
 The agent policy file is optional; copy it only when you want standing grants — orchestrator passes, named commands outside the sandbox, pre-approved config edits inside named paths — or overlay links for named projects:
 
 ```bash
