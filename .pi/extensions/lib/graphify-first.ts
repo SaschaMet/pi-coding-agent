@@ -559,6 +559,16 @@ function resolvesInsideCwd(operand: string, cwd: string): boolean {
 }
 
 /**
+ * Installed package code is not repository source: the graph describes the repo's
+ * own files, so a resolved path with a node_modules segment is not a repo search.
+ * Resolving first keeps a path that walks back out of node_modules counted.
+ */
+function resolvesInsideRepo(operand: string, cwd: string): boolean {
+    if (!resolvesInsideCwd(operand, cwd)) return false;
+    return !path.resolve(cwd, operand).split(path.sep).includes("node_modules");
+}
+
+/**
  * Grep-family argument walk: flags first, then the pattern, then the paths.
  * `-e PATTERN` and `-f FILE` bind the next word; `--` ends the flags. Once a
  * flag has bound the pattern, every positional word is a path.
@@ -605,7 +615,7 @@ function isGrepLikeSearch(args: string[], mayFilter: boolean, cwd: string): bool
         // No path operand: a permitted filter reads piped output; anything else searches the cwd.
         return !mayFilter;
     }
-    return paths.some(p => resolvesInsideCwd(p, cwd));
+    return paths.some(p => resolvesInsideRepo(p, cwd));
 }
 
 /** `find` takes its paths before the expression, so the first `-` word ends them. */
@@ -616,7 +626,7 @@ function isFindSearch(args: string[], cwd: string): boolean {
         paths.push(arg);
     }
     if (paths.length === 0) return true;
-    return paths.some(p => resolvesInsideCwd(p, cwd));
+    return paths.some(p => resolvesInsideRepo(p, cwd));
 }
 
 /** The program word of a command plus its arguments, with wrappers stripped off. */
@@ -716,7 +726,7 @@ export function isRepoToolSearch(input: unknown, cwd: string): boolean {
     const raw = (input as { path?: unknown } | null | undefined)?.path;
     if (typeof raw !== "string" || raw === "") return true;
     if (raw.includes("$") || raw.startsWith("~") || raw.startsWith("@")) return true;
-    return resolvesInsideCwd(raw, cwd);
+    return resolvesInsideRepo(raw, cwd);
 }
 
 /** True for real graphify usage; false for version/help probes and `which graphify`. */

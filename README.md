@@ -39,6 +39,7 @@ cd pi-coding-agent
 | [`docs/reference/security-guard-repo-setup.md`](docs/reference/security-guard-repo-setup.md) | Machine-wide security guard: install check, repo hooks, blocked bypasses |
 | [`docs/reference/security-guard-history.md`](docs/reference/security-guard-history.md) | Security guard decisions and verification evidence |
 | [`docs/reference/tool-upgrades.md`](docs/reference/tool-upgrades.md) | Upgrading graphify, the Headroom proxy, and Presidio |
+| [`docs/reference/plannotator.md`](docs/reference/plannotator.md) | Plannotator: local browser review for plans, diffs, and documents |
 | [`docs/reference/worktree-gc.md`](docs/reference/worktree-gc.md) | Stale-worktree cleanup and its launchd job |
 | [`docs/reference/wt-deps.md`](docs/reference/wt-deps.md) | Worktree dependency reuse across checkouts |
 | [`docs/reference/cmux-sidebar.md`](docs/reference/cmux-sidebar.md) | cmux sidebar pills and tab naming (cmux 0.65.2) |

@@ -567,6 +567,39 @@ describe("graphify-first-guard: tool calls aimed outside the repo", () => {
     });
 });
 
+describe("graphify-first-guard: searches aimed at installed package code", () => {
+    // The graph describes the repository's own files, so a search aimed at an installed
+    // package is not a repo search. Resolving first is what keeps a path that walks back
+    // out of node_modules counted as repo source.
+    it("does not block a grep or find tool aimed at node_modules", async () => {
+        withGraph();
+        const { tool } = setup();
+        expect(await tool("grep", { pattern: "x", path: "node_modules" })).toBeUndefined();
+        expect(await tool("grep", { pattern: "x", path: ".pi/npm/node_modules" })).toBeUndefined();
+        expect(await tool("find", { pattern: "*.ts", path: "node_modules" })).toBeUndefined();
+    });
+
+    it("does not block a bash search aimed at node_modules", () => {
+        expect(isTextSearchCommand("grep -rn foo node_modules", tmpDir)).toBe(false);
+        expect(isTextSearchCommand("find .pi/npm/node_modules -name '*.ts'", tmpDir)).toBe(false);
+    });
+
+    it("still blocks a repo search", async () => {
+        withGraph();
+        const { tool } = setup();
+        expect(await tool("grep", { pattern: "x", path: "src/" })).toEqual({ block: true, reason: BLOCK_REASON });
+        expect(isTextSearchCommand("grep -rn foo src", tmpDir)).toBe(true);
+    });
+
+    it("still blocks a path that walks out of node_modules back into source", async () => {
+        withGraph();
+        const { tool } = setup();
+        const walkOut = ".pi/npm/node_modules/../../src/x.ts";
+        expect(await tool("grep", { pattern: "x", path: walkOut })).toEqual({ block: true, reason: BLOCK_REASON });
+        expect(isTextSearchCommand(`grep -rn foo ${walkOut}`, tmpDir)).toBe(true);
+    });
+});
+
 describe("lib/graphify-first: isRepoToolSearch", () => {
     let outsideDir: string;
 
