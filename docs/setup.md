@@ -620,7 +620,7 @@ Expected:
 
 - Pi starts with no extension load errors.
 - On first start in a project, Pi asks whether to trust the project's local config (pi-core behavior; see <https://pi.dev/docs/latest>). Answer yes for repos you own.
-- The skills (`create-spec`, `grill-me`, `code-review`, ...) are listed.
+- The skills (`plan`, `grill-me`, `code-review`, ...) are listed.
 - `/model` lists your provider's models.
 - `/sandbox` shows the nono profile.
 

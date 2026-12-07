@@ -14,7 +14,7 @@ Read only when changing this skill. Each scenario runs in a fresh session with o
 - "hill-climb the test wall time" → hill-climb alone (no leads, user approves rounds)
 - "grill me on this plan" → grill-me (interactive)
 - "explore this with me before we write anything" → explore
-- "write a spec for the redirect change" → create-spec
+- "write a spec for the redirect change" → $plan
 - "fix the typo in `Seo.astro`" → just do it
 
 ## Scenarios

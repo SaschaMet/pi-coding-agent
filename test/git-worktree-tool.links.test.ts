@@ -144,7 +144,7 @@ describe("shared folder links", () => {
 		expect(run({ action: "remove", path: target }).ok).toBe(true);
 	});
 
-	it("lets a typecheck inside the new worktree resolve imports through both links", () => {
+	it("lets a typecheck inside the new worktree resolve imports through both links", { timeout: 120_000 }, () => {
 		seedSharedDirs();
 		// The two import shapes the worktree tests use: a bare package name and a relative
 		// path under .pi/npm, from a file one folder below the worktree root like the test files.

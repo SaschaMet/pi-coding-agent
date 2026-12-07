@@ -19,7 +19,7 @@ Structural overview of the system. Read before any change to understand componen
 | Session Events | `src/session-established-event.ts` | Type augmentation for `session_established` events (new/resume) emitted by the extension runner |
 | PI Configuration | `.pi/` | Project-local PI settings, skills, agents, extensions, and documentation |
 | Subagent Roles | `.pi/agents/` | Role definitions for `@tintinweb/pi-subagents` (generic-readonly, generic-worker, research, review, implementation) |
-| Skills | `.pi/skills/` | Project-local agent skills, auto-listed each session (`create-spec`, `code-review`, `create-plan`, `graphify`, `tdd`, `sandboxed-bash`, …) |
+| Skills | `.pi/skills/` | Project-local agent skills, auto-listed each session (`plan`, `code-review`, `graphify`, `tdd`, `sandboxed-bash`, …) |
 | Skill Library | `.pi/skill-library/` | On-demand skills, not auto-discovered; loaded by name via the `use-skill-library` skill (`init-project`, `add-coding-standard`, `archify`, …) |
 | Skill Audit Ledger | `.pi/skill-audit/ledger.json` | Per-skill whole-folder hash and verdict; the audit gate blocks every skill without a matching entry |
 | Model Roles | `.pi/model-roles.json` | Which model, thinking levels and alternatives each agent role may use, with a one-line description per role; resolved by `.pi/bin/model-role`; merged per role with the user's `~/.config/pi/model-roles.local.json` (local wins) |
