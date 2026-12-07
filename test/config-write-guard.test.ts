@@ -18,6 +18,7 @@ let base: string;
 let cwd: string;
 let agentDir: string;
 let previousAgentDir: string | undefined;
+let previousHooksDisabled: string | undefined;
 
 type Ctx = Record<string, unknown>;
 
@@ -89,11 +90,17 @@ beforeEach(() => {
 	// developer's real one.
 	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
+	// The guard reads isCmuxWorker() from the live env: the suite must not see an
+	// ambient cmux-worker marker, or every fake session looks like a worker.
+	previousHooksDisabled = process.env.CMUX_PI_HOOKS_DISABLED;
+	delete process.env.CMUX_PI_HOOKS_DISABLED;
 });
 
 afterEach(() => {
 	if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	if (previousHooksDisabled === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
+	else process.env.CMUX_PI_HOOKS_DISABLED = previousHooksDisabled;
 	fs.rmSync(base, { recursive: true, force: true });
 });
 

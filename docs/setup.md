@@ -304,7 +304,7 @@ cp -n examples/machine-config/pi-delegations/example.json ~/.config/pi/delegatio
 chmod 600 ~/.config/pi/delegations/worktree-prune.json
 ```
 
-Edit `expires` (a real ISO-8601 date, a few hours or days ahead) and `cwdRoots`. Missing, expired, unsafe (group- or world-writable, not yours) or invalid files grant nothing. Never delegate `bash`, `npm`, `npx`, `node` or `make` commands: they run files an agent can edit. As shipped (`"subagents": false`) the file covers print-mode runs only; set `"subagents": true` to cover subagents and cmux workers too. Check: `pi -p "use run_outside_sandbox to run: git worktree list"` from the checkout in `cwdRoots` runs without a dialog, and a line appears in `~/.config/pi/audit/run-outside-sandbox.jsonl`. Without the file nothing breaks; you answer the dialog instead. Schema and rules: [gates-and-guards.md](reference/gates-and-guards.md) ("Run outside sandbox").
+Edit `expires` (a real ISO-8601 date, a few hours or days ahead) and `cwdRoots`. Delegation files are for expiring grants; standing grants — commands and editPaths with no expiry — belong in the agent policy file (step 6.13). Missing, expired, unsafe (group- or world-writable, not yours) or invalid files grant nothing. Never delegate `bash`, `npm`, `npx`, `node` or `make` commands: they run files an agent can edit. As shipped (`"subagents": false`) the file covers print-mode runs only; set `"subagents": true` to cover subagents and cmux workers too. Check: `pi -p "use run_outside_sandbox to run: git worktree list"` from the checkout in `cwdRoots` runs without a dialog, and a line appears in `~/.config/pi/audit/run-outside-sandbox.jsonl`. Without the file nothing breaks; you answer the dialog instead. Schema and rules: [gates-and-guards.md](reference/gates-and-guards.md) ("Run outside sandbox").
 
 ### 6.12 cmux privacy — `~/.zshenv`
 
@@ -318,18 +318,25 @@ launchctl setenv CMUX_CLAUDE_HOOK_SENTRY_DISABLED 1
 
 `launchctl setenv` covers apps started from the Dock until logout. Also turn off "Send anonymous telemetry" in the cmux settings. Check: in a new terminal tab, `echo $CMUX_CLI_SENTRY_DISABLED` prints `1`.
 
-### 6.13 Orchestrator mandate — `~/.config/pi/orchestrator-mandate.json` (optional)
+### 6.13 Agent policy — `~/.config/pi/agent-policy.json` (optional)
 
-A mandate lets one session pass `run_outside_sandbox` dialogs by itself while you are away: the orchestrator, a session you start yourself in a terminal with `--orchestrator`, on any model. A passed command runs inside a write fence (writes only in the call's git checkout and temp folders, macOS only). **Version 1 passes only `git` and `gh`:** a call passes only when every segment is a `git` or `gh` command joined by `&&`, `||`, `;` or a newline, and a script passes only when every line is one. Everything else asks. Deletes, merged cleanup and PR merges are denied by default; a per-repo entry in the file can allow them for one repo, pinned to its `owner/repo`. Hard classes — a program other than `git` or `gh`, a pipe, a redirect, a background job, a shell keyword, trust stores, privilege, unrecoverable forms, default-branch pushes, uploads, security PR merges — always ask, and no file content can lift them. Leads, workers and subagents get nothing from it.
+One file only you can edit says what agents may do on their own, per project checkout. Three grants live in it:
 
-Create the file from the example (edit `roots` and the repo entry to your own paths and repos):
+- **Orchestrator mandate** (`defaults.mandate`): a session you start yourself in a terminal with `--orchestrator`, on any model, passes `run_outside_sandbox` dialogs by itself while you are away. A passed command runs inside a write fence (writes only in the call's git checkout and temp folders, macOS only). **Version 1 passes only `git` and `gh`:** a call passes only when every segment is a `git` or `gh` command joined by `&&`, `||`, `;` or a newline, and a script passes only when every line is one. Everything else asks. Deletes, merged cleanup and PR merges are denied by default; a project entry can allow them for one repo, pinned to its `owner/repo`. Hard classes — a program other than `git` or `gh`, a pipe, a redirect, a background job, a shell keyword, trust stores, privilege, unrecoverable forms, default-branch pushes, uploads, security PR merges — always ask, and no file content can lift them. Leads, workers and subagents get nothing from it.
+- **Project commands** (`projects.<path>.commands`): exact commands that run outside the sandbox without a dialog on the no-UI route, and — exact entries only, in a proven orchestrator session — on the interactive route. That interactive route runs the command raw, outside the fence; an accepted risk bounded by the exact-only list, the orchestrator proof, the project path, the rate limit and the audit. Keep the list short.
+- **Config edit paths** (`projects.<path>.editPaths`): standing pre-approval for exact writes to protected config inside the named paths, so subagents and print-mode runs are not blocked on them.
+
+Absent `defaults.mandate`, the mandate is off — the file may carry commands and editPaths alone.
+
+Create the file from the example (replace the project keys, the `github` entry and the `expires` placeholder with your own — until you do, the file is invalid and grants nothing):
 
 ```bash
-cp -n examples/machine-config/pi/orchestrator-mandate.json ~/.config/pi/orchestrator-mandate.json
-chmod 600 ~/.config/pi/orchestrator-mandate.json
+mkdir -p ~/.config/pi
+cp -n examples/machine-config/pi/agent-policy.json ~/.config/pi/agent-policy.json
+chmod 600 ~/.config/pi/agent-policy.json
 ```
 
-The file is yours alone: the sandbox cannot write `~/.config`, and the loader checks owner, mode, symlink and location like a delegation file — anything off turns the mandate off. Only a session you start yourself qualifies (a pane booted through `cmux_orchestrate` carries the worker marker and fails the proof). Check: `/mandate status` prints `file ok` and `proof ok`; an allowed `git fetch` runs with no dialog and a `mandate ran:` notice; `/mandate off` brings the dialog back. Turn it off any time: delete the file, set `enabled: false`, or `/mandate off`. Without the file nothing breaks — you answer the dialogs yourself. Rules, the fence and residual risks: [gates-and-guards.md](reference/gates-and-guards.md) ("Orchestrator mandate").
+The file is yours alone: the sandbox cannot write `~/.config`, and the loader checks owner, mode, symlink and location like a delegation file — anything off turns every grant in it off. Only a session you start yourself qualifies for the mandate (a pane booted through `cmux_orchestrate` carries the worker marker and fails the proof). Check: `/mandate status` prints `file ok` and `proof ok`; an allowed `git fetch` runs with no dialog and a `mandate ran:` notice; `/mandate off` brings the dialog back. Turn it off any time: delete the file (that removes the commands and editPaths grants too), set `defaults.mandate.enabled: false`, or `/mandate off`. Without the file nothing breaks — you answer the dialogs yourself. Rules, the fence and residual risks: [gates-and-guards.md](reference/gates-and-guards.md) ("Agent policy file", "Orchestrator mandate").
 
 ## 7. Claude models (optional)
 

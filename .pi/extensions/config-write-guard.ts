@@ -17,6 +17,8 @@ import {
 	systemTempRoots,
 } from "./lib/extension-helpers.ts";
 import { coveredByDelegationEditPaths, delegationsDir, isSubagentContext } from "./lib/delegations.ts";
+import { policyForSession } from "./lib/agent-policy.ts";
+import { isCmuxWorker } from "./lib/sandbox-bash.ts";
 import { protectedConfigEntryForSession } from "./lib/protected-config.ts";
 
 const CONFIG_WRITE_GUARD_REGISTERED = Symbol.for(
@@ -296,24 +298,31 @@ export default function configWriteGuard(pi: ExtensionAPI): void {
 				const hits = guarded.hits;
 				if (hits.length === 0) return undefined;
 
-				// A human-authored delegation pre-approves exact hits under its edit
-				// paths; a subagent caller is covered only when the entry says so.
-				// Fail closed: a missing, corrupt, expired, unsafe or agent-dir-reaching
-				// file covers nothing, and scope hits are never covered.
+				// A human-authored delegation or agent-policy project pre-approves exact
+				// hits under its edit paths; a subagent or cmux worker caller is covered
+				// only when the entry says so. Fail closed: a missing, corrupt, expired,
+				// unsafe or agent-dir-reaching file covers nothing, a policy that fails to
+				// load contributes nothing, and scope hits are never covered.
 				if (
 					coveredByDelegationEditPaths(hits, {
 						dir: delegationsDir(),
 						agentDir,
 						realCwd: resolvePathWithRealAncestor(ctx.cwd),
-						subagent: isSubagentContext(ctx),
+						subagent: isSubagentContext(ctx) || isCmuxWorker(),
+						// The policy judges "reaches the agent dir" against the same
+						// resolved agent dir the delegation check uses, so the two cannot
+						// disagree about which folder that is.
+						extraEntries: () => policyForSession({ cwd: ctx.cwd, agentDir }).entries,
 					})
 				) {
 					return undefined;
 				}
 
 				// No human to ask: block before any allow is even consulted, so a session
-				// without UI can never ride on a grant made elsewhere.
-				if (!ctx.hasUI) {
+				// without UI can never ride on a grant made elsewhere. A cmux worker is
+				// treated like no UI: it never reaches a dialog, so no keypress can
+				// answer one.
+				if (!ctx.hasUI || isCmuxWorker()) {
 					return {
 						block: true,
 						reason: `config-write-guard: ${hits[0].path} is protected config (sandbox, guards, extensions, tool and model routing); NEEDS_HUMAN`,

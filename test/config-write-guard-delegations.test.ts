@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { systemTempRoots } from "../.pi/extensions/lib/extension-helpers.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
+import * as agentPolicy from "../.pi/extensions/lib/agent-policy.ts";
 import configWriteGuard from "../.pi/extensions/config-write-guard.ts";
 import {
     asExtensionAPI,
@@ -25,6 +26,7 @@ let delegationsDirPath: string;
 let target: string;
 let previousAgentDir: string | undefined;
 let previousDelegationsDir: string | undefined;
+let previousHooksDisabled: string | undefined;
 
 type Ctx = Record<string, unknown>;
 
@@ -116,6 +118,11 @@ beforeEach(() => {
     previousDelegationsDir = process.env.PI_DELEGATIONS_DIR;
     process.env.PI_DELEGATIONS_DIR = delegationsDirPath;
 
+    // The guard reads isCmuxWorker() from the live env: the suite must not see an
+    // ambient cmux-worker marker, or every fake session looks like a worker.
+    previousHooksDisabled = process.env.CMUX_PI_HOOKS_DISABLED;
+    delete process.env.CMUX_PI_HOOKS_DISABLED;
+
     vi.spyOn(delegations, "agentWritableRoots").mockReturnValue([...systemTempRoots()]);
 });
 
@@ -125,6 +132,8 @@ afterEach(() => {
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     if (previousDelegationsDir === undefined) delete process.env.PI_DELEGATIONS_DIR;
     else process.env.PI_DELEGATIONS_DIR = previousDelegationsDir;
+    if (previousHooksDisabled === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
+    else process.env.CMUX_PI_HOOKS_DISABLED = previousHooksDisabled;
     fs.rmSync(base, { recursive: true, force: true });
 });
 
@@ -228,5 +237,154 @@ describe("config write guard with a delegation file", () => {
         writeEntry("sub-ok.json", validEntry({ id: "sub-ok", subagents: true }));
         const allowed = await toolCall(pi, "write", { path: target }, subagentCtx);
         expect(allowed).toBeUndefined();
+    });
+});
+
+describe("config write guard with a policy file", () => {
+    // The agent policy file (PI_AGENT_POLICY) grants editPaths like a delegation
+    // entry. The project key is the fixture base (a real folder inside the home,
+    // holding both the session cwd and the worktree); its editPaths cover the
+    // worktree's protected extensions. The gauntlet passes: the file is 0600
+    // under the 0700 fixture base, outside the spied agent-writable roots and
+    // outside the session cwd.
+    let policyFile: string;
+    let previousPolicy: string | undefined;
+
+    beforeEach(() => {
+        policyFile = path.join(base, "agent-policy.json");
+        previousPolicy = process.env.PI_AGENT_POLICY;
+        process.env.PI_AGENT_POLICY = policyFile;
+    });
+
+    afterEach(() => {
+        if (previousPolicy === undefined) delete process.env.PI_AGENT_POLICY;
+        else process.env.PI_AGENT_POLICY = previousPolicy;
+    });
+
+    // chmod, not the mode option: creation modes are filtered by the umask, and
+    // the policy loader checks the exact bits.
+    function writePolicy(raw: unknown): void {
+        fs.writeFileSync(policyFile, `${JSON.stringify(raw)}\n`, { mode: 0o600 });
+        fs.chmodSync(policyFile, 0o600);
+    }
+
+    const policyWith = (project: Record<string, unknown>): Record<string, unknown> => ({
+        version: 1,
+        projects: {
+            [base]: {
+                editPaths: [path.join(base, "wt", ".pi", "extensions")],
+                ...project,
+            },
+        },
+    });
+
+    it("a policy project's editPaths cover the exact hit with no dialog", async () => {
+        writePolicy(policyWith({}));
+        const pi = guard();
+
+        // No UI: a policy grant is a pre-approval, so nothing needs asking.
+        expect(await toolCall(pi, "write", { path: target }, makeCtx({ hasUI: false }))).toBeUndefined();
+
+        // With a UI the grant still wins over the dialog: select is never called.
+        const ui = answeringUi("No");
+        expect(
+            await toolCall(pi, "edit", { path: target, edits: [{ oldText: "a", newText: "b" }] }, makeCtx({ hasUI: true, ui })),
+        ).toBeUndefined();
+        expect(ui.select).not.toHaveBeenCalled();
+    });
+
+    it("a policy project's editPaths do not cover a subagent caller unless subagents true", async () => {
+        writePolicy(policyWith({}));
+        const pi = guard();
+        // The shape of a pi-subagents session prompt: the tag marks the caller a subagent.
+        const subagentCtx = makeCtx({
+            hasUI: false,
+            getSystemPrompt: () => 'You are a worker. <active_agent name="x"> subagent mode.',
+        });
+
+        // A project without subagents true covers nothing for a subagent caller.
+        const blocked = await toolCall(pi, "write", { path: target }, subagentCtx);
+        expect(blocked?.block).toBe(true);
+        expect(blocked?.reason).toContain("NEEDS_HUMAN");
+
+        // The same caller is covered again once the project opts in with subagents true.
+        writePolicy(policyWith({ subagents: true }));
+        const allowed = await toolCall(pi, "write", { path: target }, subagentCtx);
+        expect(allowed).toBeUndefined();
+    });
+
+    it("an invalid policy covers nothing", async () => {
+        // An editPath outside the project key invalidates the whole file.
+        writePolicy({ version: 1, projects: { [base]: { editPaths: ["/somewhere/else"] } } });
+        const pi = guard();
+
+        const result = await toolCall(pi, "write", { path: target }, makeCtx({ hasUI: false }));
+
+        expect(result?.block).toBe(true);
+        expect(result?.reason).toContain("NEEDS_HUMAN");
+    });
+
+    it("the policy load judges the agent dir the guard itself uses", async () => {
+        // The delegation judge and the policy parse must agree on which folder is
+        // the agent dir, so the guard passes its own resolved agentDir into the
+        // policy load instead of letting the loader fall back to its own default.
+        const spy = vi.spyOn(agentPolicy, "policyForSession");
+        writePolicy(policyWith({}));
+        const pi = guard();
+
+        expect(await toolCall(pi, "write", { path: target }, makeCtx({ hasUI: false }))).toBeUndefined();
+
+        const loadArgs = spy.mock.calls.map((call) => call[0]);
+        expect(loadArgs.length).toBeGreaterThan(0);
+        for (const arg of loadArgs) {
+            expect(arg?.agentDir).toBe(agentDir);
+        }
+    });
+});
+
+describe("config write guard with a cmux worker", () => {
+    // A cmux worker is a plain pi process marked by CMUX_PI_HOOKS_DISABLED=1;
+    // its prompt carries no subagent tag, so isSubagentContext alone says
+    // "lead". The worker rule (spec S2/S3) treats it like no UI: covered only
+    // by entries with subagents true, and never by a dialog.
+    let previousHooksDisabled: string | undefined;
+
+    beforeEach(() => {
+        previousHooksDisabled = process.env.CMUX_PI_HOOKS_DISABLED;
+        process.env.CMUX_PI_HOOKS_DISABLED = "1";
+    });
+
+    afterEach(() => {
+        if (previousHooksDisabled === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
+        else process.env.CMUX_PI_HOOKS_DISABLED = previousHooksDisabled;
+    });
+
+    it("a cmux worker is covered only by entries with subagents true", async () => {
+        writeEntry("wt-edits.json", validEntry());
+        const pi = guard();
+        // Lead-style prompt: no subagent tag, so only the worker marker decides.
+        const workerCtx = makeCtx({ hasUI: false });
+
+        // An entry without subagents true covers nothing for the worker.
+        const blocked = await toolCall(pi, "write", { path: target }, workerCtx);
+        expect(blocked?.block).toBe(true);
+        expect(blocked?.reason).toContain("NEEDS_HUMAN");
+
+        // The same caller is covered once an entry opts in with subagents true.
+        writeEntry("wt-sub.json", validEntry({ id: "wt-sub", subagents: true }));
+        const allowed = await toolCall(pi, "write", { path: target }, workerCtx);
+        expect(allowed).toBeUndefined();
+    });
+
+    it("a cmux worker with a UI gets no dialog and blocks with NEEDS_HUMAN", async () => {
+        writeEntry("wt-edits.json", validEntry());
+        const pi = guard();
+        const ui = answeringUi("Allow once");
+
+        const result = await toolCall(pi, "write", { path: target }, makeCtx({ hasUI: true, ui }));
+
+        expect(result?.block).toBe(true);
+        expect(result?.reason).toContain("NEEDS_HUMAN");
+        expect(ui.select).not.toHaveBeenCalled();
     });
 });

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { systemTempRoots } from "../.pi/extensions/lib/extension-helpers.ts";
+import { isCmuxWorker } from "../.pi/extensions/lib/sandbox-bash.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
 
 // One JSON file per entry in the (spied) delegations dir. Fixtures live under
@@ -383,6 +384,110 @@ describe("delegations library", () => {
         expect(
             delegations.coveredByDelegationEditPaths([extensionHit], { dir: path.join(base, "missing"), agentDir, realCwd }),
         ).toBe(false);
+    });
+
+    it("extraEntries obey the same editPath rules as loaded entries", () => {
+        fs.mkdirSync(path.join(base, "agent"), { mode: 0o700 });
+        fs.mkdirSync(path.join(base, "worktree"), { mode: 0o700 });
+        fs.mkdirSync(path.join(base, "repo"), { mode: 0o700 });
+        const agentDir = fs.realpathSync(path.join(base, "agent"));
+        const worktree = fs.realpathSync(path.join(base, "worktree"));
+        const realCwd = fs.realpathSync(path.join(base, "repo"));
+        // A missing delegation dir: coverage can only come from the extra entries.
+        const dir = path.join(base, "missing");
+        const extraEntry = (overrides: Record<string, unknown> = {}): delegations.DelegationEntry =>
+            parseEntry(validRaw({ id: "extra", editPaths: [worktree], ...overrides }));
+        const extensionHit = { path: path.join(worktree, ".pi", "extensions", "a.ts"), exact: true };
+        // The ctx is built as a variable, not a fresh literal at the call site.
+        const ctxFor = (
+            extraEntries: () => readonly delegations.DelegationEntry[],
+            subagent = false,
+        ) => ({ dir, agentDir, realCwd, subagent, extraEntries });
+
+        // An exact hit under an extra entry's edit path is covered, like a loaded one.
+        expect(delegations.coveredByDelegationEditPaths([extensionHit], ctxFor(() => [extraEntry()]))).toBe(true);
+        // A hit outside every extra edit path is not covered.
+        expect(
+            delegations.coveredByDelegationEditPaths(
+                [extensionHit],
+                ctxFor(() => [extraEntry({ editPaths: [path.join(worktree, "other")] })]),
+            ),
+        ).toBe(false);
+        // A scope hit is never covered, whatever the entries say.
+        expect(
+            delegations.coveredByDelegationEditPaths([{ ...extensionHit, exact: false }], ctxFor(() => [extraEntry()])),
+        ).toBe(false);
+        // The agent dir is never coverable, even by an extra entry that claims it.
+        expect(
+            delegations.coveredByDelegationEditPaths(
+                [{ path: path.join(agentDir, "settings.json"), exact: true }],
+                ctxFor(() => [extraEntry({ editPaths: [agentDir] })]),
+            ),
+        ).toBe(false);
+        // A subagent caller is covered only when the entry says subagents true.
+        expect(delegations.coveredByDelegationEditPaths([extensionHit], ctxFor(() => [extraEntry()], true))).toBe(false);
+        expect(
+            delegations.coveredByDelegationEditPaths([extensionHit], ctxFor(() => [extraEntry({ subagents: true })], true)),
+        ).toBe(true);
+    });
+
+    it("the extraEntries provider is not called when the hits can never be covered", () => {
+        fs.mkdirSync(path.join(base, "agent"), { mode: 0o700 });
+        fs.mkdirSync(path.join(base, "worktree"), { mode: 0o700 });
+        fs.mkdirSync(path.join(base, "repo"), { mode: 0o700 });
+        const agentDir = fs.realpathSync(path.join(base, "agent"));
+        const worktree = fs.realpathSync(path.join(base, "worktree"));
+        const realCwd = fs.realpathSync(path.join(base, "repo"));
+        const provider = vi.fn((): readonly delegations.DelegationEntry[] => []);
+        const ctx = { dir: path.join(base, "missing"), agentDir, realCwd, extraEntries: provider };
+
+        // No hits: nothing to cover, the provider never runs.
+        expect(delegations.coveredByDelegationEditPaths([], ctx)).toBe(false);
+        expect(provider).not.toHaveBeenCalled();
+        // A scope hit can never be covered by any entry.
+        expect(
+            delegations.coveredByDelegationEditPaths(
+                [{ path: path.join(worktree, ".pi", "extensions", "a.ts"), exact: false }],
+                ctx,
+            ),
+        ).toBe(false);
+        expect(provider).not.toHaveBeenCalled();
+        // A hit inside the agent dir is never coverable.
+        expect(delegations.coveredByDelegationEditPaths([{ path: path.join(agentDir, "settings.json"), exact: true }], ctx)).toBe(false);
+        expect(provider).not.toHaveBeenCalled();
+    });
+
+    it("exports isPlainObject and errorMessage for the policy loader", () => {
+        // Read through a record so the case compiles before the exports exist:
+        // the red is the runtime miss, not a type error.
+        const mod = delegations as unknown as Record<string, unknown>;
+        expect(typeof mod.isPlainObject).toBe("function");
+        const isPlainObject = mod.isPlainObject as (value: unknown) => boolean;
+        expect(isPlainObject({})).toBe(true);
+        expect(isPlainObject([])).toBe(false);
+        expect(isPlainObject(null)).toBe(false);
+        expect(typeof mod.errorMessage).toBe("function");
+        const errorMessage = mod.errorMessage as (error: unknown) => string;
+        expect(errorMessage(new Error("boom"))).toBe("boom");
+        expect(errorMessage("plain")).toBe("plain");
+    });
+
+    it("isCmuxWorker reads the marker", () => {
+        // The worker routes (config-write-guard, the command route) share this
+        // one test of the boot marker: only CMUX_PI_HOOKS_DISABLED=1 is a worker.
+        expect(isCmuxWorker({ CMUX_PI_HOOKS_DISABLED: "1" })).toBe(true);
+        expect(isCmuxWorker({ CMUX_PI_HOOKS_DISABLED: "0" })).toBe(false);
+        expect(isCmuxWorker({ WB_WORKER: "1" })).toBe(false);
+        expect(isCmuxWorker({})).toBe(false);
+        // The default reads the process env, per call.
+        const saved = process.env.CMUX_PI_HOOKS_DISABLED;
+        try {
+            process.env.CMUX_PI_HOOKS_DISABLED = "1";
+            expect(isCmuxWorker()).toBe(true);
+        } finally {
+            if (saved === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
+            else process.env.CMUX_PI_HOOKS_DISABLED = saved;
+        }
     });
 
     it("delegationsDir and auditFile read their env override on every call", () => {

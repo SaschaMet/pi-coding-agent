@@ -232,6 +232,12 @@ describe("mandateDecision", () => {
 		expect(decide({ deps: { loadMandate: () => ({ ok: false, reason: "no file" }) } })).toEqual({ kind: "miss" });
 	});
 
+	it("'no mandate' is a silent miss (step 2)", () => {
+		// A policy without defaults.mandate is the normal off state, like "no file":
+		// no dialog note, no reason on the miss.
+		expect(decide({ deps: { loadMandate: () => ({ ok: false, reason: "no mandate" }) } })).toEqual({ kind: "miss" });
+	});
+
 	it("an invalid file shows its reason, even when the proof also fails (step 2 before step 4)", () => {
 		const result = decide({
 			deps: {
@@ -843,6 +849,16 @@ describe("mandateDecision: PR merge checks", () => {
 	it("fail closed without an entry pinning github, even when pr-merge is not denied", () => {
 		const { result, calls } = decide("gh pr merge 12 --squash", { mandate: mandateOf({ deny: ["delete"], repos: [] }) });
 		expect(missReason(result)).toContain("security-pr-merge");
+		expect(calls).toEqual([]);
+	});
+
+	it("an entry without github misses pr-merge and names github", () => {
+		// The cast stands in for the spec change that makes MandateRepo.github
+		// optional: a project entry may pin a path without a github repo.
+		const { result, calls } = decide("gh pr merge 12 --squash", {
+			mandate: mandateOf({ repos: [{ path: REPO, allow: ["pr-merge"] } as unknown as Mandate["repos"][number]] }),
+		});
+		expect(missReason(result)).toContain("github");
 		expect(calls).toEqual([]);
 	});
 
@@ -1639,5 +1655,29 @@ describe("mandateDecision: a remote operand must name a configured remote", () =
 
 	it("a push to a configured remote still reaches the default-branch rule", () => {
 		expect(missReason(decide("git push origin main", { defaultBranch: "main" }))).toContain("default-push");
+	});
+});
+describe("rateExceeded", () => {
+	// One rule for every route that records passes: the hour window slides, and
+	// the session count sees the whole list. A second route must not drift from
+	// the first, so the helper is the shared code, not a copy.
+	const HOUR = 60 * 60 * 1000;
+	const NOW = 1_700_000_000_000;
+
+	it("counts passes inside the hour window against perHour", () => {
+		expect(mandate.rateExceeded([], { perHour: 1, perSession: 10 }, NOW)).toBe(false);
+		expect(mandate.rateExceeded([NOW - 1000], { perHour: 2, perSession: 10 }, NOW)).toBe(false);
+		expect(mandate.rateExceeded([NOW - 1000, NOW - 2000], { perHour: 2, perSession: 10 }, NOW)).toBe(true);
+	});
+
+	it("counts the whole session against perSession, including aged-out passes", () => {
+		const aged = [NOW - 2 * HOUR, NOW - 2 * HOUR - 1000];
+		expect(mandate.rateExceeded(aged, { perHour: 30, perSession: 200 }, NOW)).toBe(false);
+		expect(mandate.rateExceeded(aged, { perHour: 30, perSession: 2 }, NOW)).toBe(true);
+	});
+
+	it("ages a pass out of the hour window at exactly one hour", () => {
+		expect(mandate.rateExceeded([NOW - HOUR], { perHour: 1, perSession: 10 }, NOW)).toBe(false);
+		expect(mandate.rateExceeded([NOW - HOUR + 1], { perHour: 1, perSession: 10 }, NOW)).toBe(true);
 	});
 });
