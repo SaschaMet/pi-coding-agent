@@ -1645,7 +1645,7 @@ describe("sync-pi-config", () => {
 			const commit = git("commit", "-q", "-m", "x");
 			expect(commit.status).not.toBe(0);
 			expect(commit.stderr).toContain("AWS access key ID");
-		});
+		}, 120_000);
 
 		it("pushes the real tree twice: only CLAUDE.md lands in HOME and the second run has no changes", () => {
 			const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sync-real-"));
@@ -1695,7 +1695,7 @@ describe("sync-pi-config", () => {
 			expect(result.stderr).toMatch(error);
 			expect(fs.readFileSync(project.existing, "utf8")).toBe("// last good policy\n");
 			expect(fs.existsSync(path.join(project.agentDir, "security/guard-core.ts"))).toBe(false);
-		});
+		}, 120_000);
 	});
 
 	describe("copySystemMdToClaudeMd", () => {

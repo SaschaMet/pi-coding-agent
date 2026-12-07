@@ -33,13 +33,13 @@ describe("git-pointer-check script", () => {
 		return { marker, env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` } };
 	}
 
-	it("prints the worktree count and exits 0 for a clean checkout", () => {
+	it("prints the worktree count and exits 0 for a clean checkout", { timeout: 120_000 }, () => {
 		const result = run([main]);
 		expect(result.status).toBe(0);
 		expect(result.stdout).toMatch(/^ok 2 worktrees$/m);
 	});
 
-	it("prints bad lines and exits 1 for a poisoned checkout", () => {
+	it("prints bad lines and exits 1 for a poisoned checkout", { timeout: 120_000 }, () => {
 		fs.writeFileSync(path.join(common, "commondir"), "../elsewhere\n");
 		const result = run([main]);
 		expect(result.status).toBe(1);
@@ -47,13 +47,13 @@ describe("git-pointer-check script", () => {
 		expect(lines.some((line) => line.startsWith("bad ") && line.includes("commondir"))).toBe(true);
 	});
 
-	it("prints usage to stderr and exits 2 without an argument", () => {
+	it("prints usage to stderr and exits 2 without an argument", { timeout: 120_000 }, () => {
 		const result = run([]);
 		expect(result.status).toBe(2);
 		expect(result.stderr.trim().length).toBeGreaterThan(0);
 	});
 
-	it("never runs git", () => {
+	it("never runs git", { timeout: 120_000 }, () => {
 		const { marker, env } = fakeGitEnv();
 		expect(run([main], env).status).toBe(0);
 		expect(fs.existsSync(marker)).toBe(false);

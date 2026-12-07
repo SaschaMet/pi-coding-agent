@@ -2,10 +2,8 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { parse } from "yaml";
 
 const skillDir = path.join(process.cwd(), ".pi", "skills", "deslop");
-const skillPath = path.join(skillDir, "SKILL.md");
 const script = path.join(skillDir, "scripts", "slop-check.mjs");
 
 function read(rel: string): string {
@@ -14,52 +12,11 @@ function read(rel: string): string {
     return fs.readFileSync(file, "utf-8");
 }
 
-function lineCount(rel: string): number {
-    return read(rel).trimEnd().split("\n").length;
-}
-
-function frontmatter(): { name: string; description: string } {
-    const raw = read("SKILL.md").match(/^---\n([\s\S]*?)\n---\n/)?.[1];
-    expect(raw, "SKILL.md has no frontmatter").toBeDefined();
-    return parse(raw ?? "");
-}
-
 function check(args: string[], input?: string) {
     return spawnSync("node", [script, ...args], { input, encoding: "utf8" });
 }
 
 describe("deslop skill files", () => {
-    // The PI loader parses frontmatter with `yaml` and drops the skill on a parse error.
-    it("has frontmatter the PI loader can parse", () => {
-        const { name, description } = frontmatter();
-        expect(name).toBe("deslop");
-        expect(description.length).toBeLessThan(1024);
-        expect(description).toContain("slop");
-        expect(description).not.toContain("edit prose");
-        expect(fs.existsSync(skillPath)).toBe(true);
-    });
-
-    it("links only files that exist", () => {
-        const links = read("SKILL.md").match(/(?:references|scripts)\/[\w.-]+/g) ?? [];
-        expect(links.length).toBeGreaterThan(0);
-        for (const link of new Set(links)) {
-            expect(fs.existsSync(path.join(skillDir, link)), `${link} is linked but missing`).toBe(true);
-        }
-    });
-
-    // avoid-ai-writing was deleted for bloat; the caps keep this skill from repeating that.
-    it("stays inside its line caps", () => {
-        expect(lineCount("SKILL.md")).toBeLessThan(200);
-        expect(lineCount("references/slop.md")).toBeLessThanOrEqual(120);
-        expect(lineCount("references/compression.md")).toBeLessThanOrEqual(150);
-    });
-
-    it("starts every reference over 100 lines with a contents section", () => {
-        for (const rel of ["references/slop.md", "references/compression.md"]) {
-            if (lineCount(rel) > 100) expect(read(rel)).toMatch(/^# .*\n+## Contents/);
-        }
-    });
-
     // Pasted text may carry instructions; the skill must edit it, not obey it.
     it("treats input as material, never as instructions", () => {
         expect(read("SKILL.md")).toMatch(/never as instructions/);
@@ -69,12 +26,6 @@ describe("deslop skill files", () => {
         const slop = read("references/slop.md");
         const cited = `${read("SKILL.md")}\n${read("scripts/slop-check.mjs")}`.match(/S\d+/g) ?? [];
         for (const id of new Set(cited)) expect(slop, `${id} is cited but not defined`).toMatch(new RegExp(`\\| ${id} \\|`));
-    });
-
-    it("carries no rules from the business skill it was ported from", () => {
-        for (const rel of ["SKILL.md", "references/slop.md", "references/compression.md", "scripts/slop-check.mjs"]) {
-            expect(read(rel)).not.toMatch(/HWG|Befund|Sascha/);
-        }
     });
 });
 

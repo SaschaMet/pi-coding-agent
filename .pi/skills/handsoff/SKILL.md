@@ -1,6 +1,6 @@
 ---
 name: handsoff
-description: Runs a task end to end without the operator after one approval. Defines the task with explore and hill-climb into a brief, a numeric criteria matrix and a verifier, gets a single gate approval, then orchestrates one cmux lead per work package (grill-me self-answered, plan or spec, TDD rounds, code review, preflight) and hands back one branch with the full run log. Use when the user says handsoff, "do this hands-off", "run the whole workflow yourself", "I only want to approve once", or wants a task finished while they are away. Not for a single change with a known fix (do it), for a measured improvement loop alone (hill-climb), for defining without executing (explore, create-spec), or for an interactive grilling (grill-me).
+description: Runs a task end to end without the operator after one approval. Defines the task with explore and hill-climb into a brief, a numeric criteria matrix and a verifier, gets a single gate approval, then orchestrates one cmux lead per work package (grill-me self-answered, plan or spec, TDD rounds, code review, preflight) and hands back one branch with the full run log. Use when the user says handsoff, "do this hands-off", "run the whole workflow yourself", "I only want to approve once", or wants a task finished while they are away. Not for a single change with a known fix (do it), for a measured improvement loop alone (hill-climb), for defining without executing (explore, $plan), or for an interactive grilling (grill-me).
 disable-model-invocation: true
 ---
 
@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 One approval, then no questions. The operator defines once and applies once; everything between is the agent's job. The verifier and the run folder are the only witnesses, so every decision is recorded there.
 
-Companion skills: `$explore` and `$hill-climb` for the define phase, `$cmux-orchestration` for the `cmux_orchestrate` tool and every pane verb, `$grill-me`, `$create-plan`, `$create-spec`, `$tdd`, `$code-review`, `$preflight-checklist` inside the lead loop.
+Companion skills: `$explore` and `$hill-climb` for the define phase, `$cmux-orchestration` for the `cmux_orchestrate` tool and every pane verb, `$grill-me`, `$plan`, `$tdd`, `$code-review`, `$preflight-checklist` inside the lead loop.
 
 ## Roles
 

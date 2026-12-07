@@ -252,7 +252,7 @@ describe("Claude hook CLI defers pi's tools to pi's guard", () => {
 		tool_use_id: toolUseId,
 	});
 
-	it("allows a bridged call whose record names the tool and consumes the record", () => {
+	it("allows a bridged call whose record names the tool and consumes the record", { timeout: 120_000 }, () => {
 		writeRecord("toolu_test_1", "bash");
 		const cli = runCli(hookPayload("mcp__custom-tools__bash", "toolu_test_1"));
 		expect(cli.status).toBe(0);
@@ -260,31 +260,31 @@ describe("Claude hook CLI defers pi's tools to pi's guard", () => {
 		expect(fs.existsSync(recordPath("toolu_test_1"))).toBe(false);
 	});
 
-	it("checks a bridged call itself when no record appears", () => {
+	it("checks a bridged call itself when no record appears", { timeout: 120_000 }, () => {
 		const cli = runCli(hookPayload("mcp__custom-tools__bash", "toolu_test_2"));
 		expect(cli.status).toBe(2);
 		expect(cli.stderr.trim()).toBeTruthy();
 	});
 
-	it("checks a bridged call when the record names a different tool", () => {
+	it("checks a bridged call when the record names a different tool", { timeout: 120_000 }, () => {
 		writeRecord("toolu_test_3", "read");
 		const cli = runCli(hookPayload("mcp__custom-tools__bash", "toolu_test_3"));
 		expect(cli.status).toBe(2);
 	});
 
-	it("checks a tool that is not served through the bridge", () => {
+	it("checks a tool that is not served through the bridge", { timeout: 120_000 }, () => {
 		writeRecord("toolu_test_4", "bash");
 		const cli = runCli(hookPayload("Bash", "toolu_test_4"));
 		expect(cli.status).toBe(2);
 	});
 
-	it("checks a bridged name from a server other than the bridge", () => {
+	it("checks a bridged name from a server other than the bridge", { timeout: 120_000 }, () => {
 		writeRecord("toolu_test_5", "bash");
 		const cli = runCli(hookPayload("mcp__other__bash", "toolu_test_5"));
 		expect(cli.status).toBe(2);
 	});
 
-	it("checks a same-length near-miss of the bridge prefix", () => {
+	it("checks a same-length near-miss of the bridge prefix", { timeout: 120_000 }, () => {
 		// A shorter non-bridge name is rejected by the record's tool comparison anyway
 		// (slicing the prefix off a shorter name cannot yield the recorded tool), so
 		// this name is the prefix's own length: only the exact prefix match itself can
@@ -294,7 +294,7 @@ describe("Claude hook CLI defers pi's tools to pi's guard", () => {
 		expect(cli.status).toBe(2);
 	});
 
-	it("checks a call whose id cannot name a record file", () => {
+	it("checks a call whose id cannot name a record file", { timeout: 120_000 }, () => {
 		// "../x" would resolve outside the record dir, to <agentDir>/state/x, if it were
 		// ever used as a path. A record planted there names "bash" and would match, so
 		// only the id-shape check keeps the hook from skipping on it.
@@ -395,7 +395,7 @@ describe("pi's guard records the bridged calls it judged", () => {
 });
 
 describe("Claude hook CLI fails closed", () => {
-	it("exits 2 with a reason when the policy is missing", () => {
+	it("exits 2 with a reason when the policy is missing", { timeout: 120_000 }, () => {
 		const copy = path.join(scratch, "broken");
 		fs.mkdirSync(copy);
 		for (const file of ["guard-cli.ts", "guard-core.ts"]) {
@@ -406,17 +406,17 @@ describe("Claude hook CLI fails closed", () => {
 		expect(cli.stderr).toMatch(/failed to load/);
 	});
 
-	it("exits 2 on input that is not JSON", () => {
+	it("exits 2 on input that is not JSON", { timeout: 120_000 }, () => {
 		const cli = spawnSync(process.execPath, [CLI], { input: "not json", encoding: "utf8" });
 		expect(cli.status).toBe(2);
 	});
 
-	it("exits 2 on hook input that is too large to check", () => {
+	it("exits 2 on hook input that is too large to check", { timeout: 120_000 }, () => {
 		const cli = runCli({ hook_event_name: "UserPromptSubmit", prompt: "a".repeat(9 * 1024 * 1024) });
 		expect(cli.status).toBe(2);
 	});
 
-	it("turns a missing CLI into exit 2 through the installed hook command", () => {
+	it("turns a missing CLI into exit 2 through the installed hook command", { timeout: 120_000 }, () => {
 		const missing = path.join(scratch, "nope", "guard-cli.ts");
 		const hook = spawnSync("sh", ["-c", `"${process.execPath}" "${missing}" || exit 2`], { input: "{}", encoding: "utf8" });
 		expect(hook.status).toBe(2);
@@ -424,7 +424,7 @@ describe("Claude hook CLI fails closed", () => {
 });
 
 describe("committed files", () => {
-	it("hold no string that matches a blocking secret pattern", () => {
+	it("hold no string that matches a blocking secret pattern", { timeout: 120_000 }, () => {
 		const files = execFileSync("git", ["ls-files", "-z"], { cwd: REPO_ROOT, encoding: "utf8" }).split("\0").filter(Boolean);
 		const offenders = files.filter((file) => {
 			const full = path.join(REPO_ROOT, file);

@@ -212,8 +212,11 @@ describe("bash tool ownership", () => {
 					walk(full, depth + 1);
 				} else if (/\.(ts|js|mjs)$/.test(entry.name) && !/\.(d|test|spec)\.(ts|js|mjs)$/.test(entry.name)) {
 					const source = fs.readFileSync(full, "utf8");
+					// Cheap precheck: only a file that registers a tool can be an offender, so the
+					// regexes run only on candidates. Same result: an offender needs both checks.
+					if (!source.includes("registerTool")) continue;
 					const definesBash = /name:\s*["']bash["']/.test(source) || /createBashTool(Definition)?\(/.test(source);
-					if (definesBash && source.includes("registerTool")) offenders.push(full);
+					if (definesBash) offenders.push(full);
 				}
 			}
 		};
