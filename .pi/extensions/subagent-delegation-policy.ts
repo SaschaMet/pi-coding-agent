@@ -49,14 +49,19 @@ const doNotSpawnRoles = (file: string): string =>
 const optionText = (option: Pick<RoleOption, "model" | "levels">): string =>
     `\`${option.model}\` ${option.levels.join("|")}`;
 
-/** One role line: description (when the file has one), the default, and the alternatives. */
+/** One role line: description (when the file has one), the default, the alternatives, and the own-prompt marker. */
 function roleLine(described: RoleDescription): string {
     const intro = described.description === undefined ? "" : ` ${described.description}`;
     const tail =
         described.alternatives.length === 0
             ? "no alternatives."
             : `alternatives ${described.alternatives.map(optionText).join(", ")}.`;
-    return `  - ${described.role}:${intro} Default ${optionText(described)}; ${tail}`;
+    // The marker tells callers what they spawn; the file path never reaches the model-facing text.
+    const own =
+        described.systemPrompt === undefined
+            ? ""
+            : " Own system prompt: its agents get only that prompt, not SYSTEM.md, AGENTS.md or SUBAGENT.md.";
+    return `  - ${described.role}:${intro} Default ${optionText(described)}; ${tail}${own}`;
 }
 
 /**

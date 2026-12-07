@@ -46,6 +46,8 @@ export interface RoleOption extends ModelRef {
 /** A role in its one internal shape: the default option plus its ordered alternatives (empty = none). */
 export interface RoleEntry extends RoleOption {
 	description?: string;
+	/** Absolute or `~/` path of the role's own prompt file; syntax only — the file is checked where it is used. */
+	systemPrompt?: string;
 	alternatives: RoleOption[];
 }
 
@@ -53,6 +55,7 @@ export interface RoleEntry extends RoleOption {
 export interface RoleDescription {
 	role: string;
 	description?: string;
+	systemPrompt?: string;
 	model: string;
 	thinking: ThinkingLevel;
 	levels: ThinkingLevel[];
@@ -199,6 +202,29 @@ function checkAlternativeList(raw: unknown, where: string, roleLevels: ThinkingL
 	return raw.map((item, i) => checkAlternative(item, `${where}[${i}]`, roleLevels));
 }
 
+/** The keys an object role may carry; the array form stays key-less (its entries are model refs). */
+const OBJECT_ROLE_KEYS = ["description", "model", "thinking", "alternatives", "fallback", "systemPrompt"] as const;
+
+/**
+ * Syntax only: the file itself may be missing at load time; a use site fails closed
+ * for that role alone. The reader's realpath plus the `agents` protected-entry check
+ * already reject . / .. segments, control characters and over-long paths at use time.
+ */
+function checkSystemPromptPath(value: unknown, where: string): string | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string" || value === "" || value.trim() !== value) {
+		throw new Error(`${where}: "systemPrompt" must be a non-empty, unpadded string`);
+	}
+	if (/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(value)) {
+		throw new Error(`${where}: "systemPrompt" must not contain control characters`);
+	}
+	if (!value.startsWith("/") && !value.startsWith("~/")) {
+		throw new Error(`${where}: "systemPrompt" must be an absolute or ~/ path`);
+	}
+	if (!value.endsWith(".md")) throw new Error(`${where}: "systemPrompt" must name a .md file`);
+	return value;
+}
+
 /**
  * The object form of a role: description, a fixed level or a level list, and its
  * alternatives under either spelling ("fallback" is the old one).
@@ -206,16 +232,17 @@ function checkAlternativeList(raw: unknown, where: string, roleLevels: ThinkingL
 function checkObjectRole(
 	raw: Record<string, unknown>,
 	where: string,
-): { description: string | undefined; primary: RoleOption; alternatives: RoleOption[]; alternativesWhere: string } {
+): { description: string | undefined; systemPrompt: string | undefined; primary: RoleOption; alternatives: RoleOption[]; alternativesWhere: string } {
 	for (const key of Object.keys(raw)) {
-		if (key !== "description" && key !== "model" && key !== "thinking" && key !== "alternatives" && key !== "fallback") {
-			throw new Error(`${where}: "${key}" is not allowed; only description, model, thinking, alternatives, fallback`);
+		if (!(OBJECT_ROLE_KEYS as readonly string[]).includes(key)) {
+			throw new Error(`${where}: "${key}" is not allowed; only ${OBJECT_ROLE_KEYS.join(", ")}`);
 		}
 	}
 	if (raw.alternatives !== undefined && raw.fallback !== undefined) {
 		throw new Error(`${where}: "fallback" and "alternatives" cannot be combined; "fallback" is the old spelling of "alternatives"`);
 	}
 	const description = checkDescription(raw.description, where);
+	const systemPrompt = checkSystemPromptPath(raw.systemPrompt, where);
 	const levels = checkRoleThinking(raw.thinking, where);
 	const primary: RoleOption = { model: checkModelId(raw.model, where), thinking: levels[0], levels };
 	const alternativesWhere = `${where}: "${raw.alternatives === undefined ? "fallback" : "alternatives"}"`;
@@ -228,11 +255,12 @@ function checkObjectRole(
 	else if (raw.alternatives !== undefined) {
 		throw new Error(`${alternativesWhere} must be a non-empty array; a lone object is the old "fallback" form`);
 	} else alternatives = [checkAlternative(altsRaw, alternativesWhere, levels)];
-	return { description, primary, alternatives, alternativesWhere };
+	return { description, systemPrompt, primary, alternatives, alternativesWhere };
 }
 
 function checkEntry(raw: unknown, where: string, needsBridge: boolean): RoleEntry {
 	let description: string | undefined;
+	let systemPrompt: string | undefined;
 	let primary: RoleOption;
 	let alternatives: RoleOption[];
 	let alternativesWhere: string;
@@ -243,7 +271,7 @@ function checkEntry(raw: unknown, where: string, needsBridge: boolean): RoleEntr
 		alternatives = refs.slice(1).map((ref) => ({ ...ref, levels: [ref.thinking] }));
 		alternativesWhere = where;
 	} else if (isPlainObject(raw)) {
-		({ description, primary, alternatives, alternativesWhere } = checkObjectRole(raw, where));
+		({ description, systemPrompt, primary, alternatives, alternativesWhere } = checkObjectRole(raw, where));
 	} else {
 		throw new Error(`${where} must be an object or an array`);
 	}
@@ -263,7 +291,7 @@ function checkEntry(raw: unknown, where: string, needsBridge: boolean): RoleEntr
 	if (needsBridge && ![primary, ...alternatives].some((r) => isClaudeCodeId(r.model))) {
 		throw new Error(`${where}: needs a ${CLAUDE_CODE_PROVIDER}/ model or alternative so a Claude Code session can run it`);
 	}
-	return { ...primary, description, alternatives };
+	return { ...primary, description, ...(systemPrompt !== undefined ? { systemPrompt } : {}), alternatives };
 }
 
 /**
@@ -332,15 +360,18 @@ function parseRolesText(text: string, file: string): Record<string, unknown> {
 }
 
 /**
- * The local file's raw roles, or undefined when it does not exist. Whoever can
- * write or swap it picks the models every spawn may use, so it gets the same
- * checks as a delegation file: a regular file, not a symlink, owned by this
- * user, no group or other write.
+ * Reads a file that must be owned by this user: a regular file, not a symlink, owned
+ * by this user, no group or other write. Whoever can write or swap it controls what
+ * the caller loads, so the checks happen on one descriptor: a path check followed by
+ * a path read lets a symlink swapped in between slip through. O_NOFOLLOW refuses a
+ * symlink at open; O_NONBLOCK keeps a FIFO from hanging before fstat can refuse it.
+ * `opts.nlink` additionally rejects a file with more than one link: a second link
+ * lets another name change the same bytes. Every check runs before the read, in the
+ * order link count, mode, ownership, so none can be raced by a change made during
+ * the read. Returns undefined when the file does not exist; throws on every other
+ * problem.
  */
-function readLocalRoles(file: string): Record<string, unknown> | undefined {
-	// One descriptor for the checks and the read: a path check followed by a path read
-	// lets a symlink swapped in between slip through. O_NOFOLLOW refuses a symlink at
-	// open; O_NONBLOCK keeps a FIFO from hanging before fstat can refuse it.
+export function readOwnedTextFile(file: string, opts: { maxBytes?: number; nlink?: boolean } = {}): string | undefined {
 	let fd: number;
 	try {
 		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -353,21 +384,34 @@ function readLocalRoles(file: string): Record<string, unknown> | undefined {
 	try {
 		const stat = fs.fstatSync(fd);
 		if (!stat.isFile()) throw new Error(`${file}: is a symlink or not a regular file`);
-		const uid = process.getuid?.();
-		if (uid !== undefined && stat.uid !== uid) throw new Error(`${file}: owned by uid ${stat.uid}, not ${uid}`);
+		if (opts.nlink === true && stat.nlink > 1) {
+			throw new Error(`${file}: has ${stat.nlink} hard links; a file with more than one link can be changed through its other names`);
+		}
 		if (stat.mode & 0o022) {
 			throw new Error(`${file}: mode ${(stat.mode & 0o777).toString(8)} is group/other writable; run chmod 600 ${file}`);
 		}
-		let text: string;
+		const uid = process.getuid?.();
+		if (uid !== undefined && stat.uid !== uid) throw new Error(`${file}: owned by uid ${stat.uid}, not ${uid}`);
+		if (opts.maxBytes !== undefined && stat.size > opts.maxBytes) {
+			throw new Error(`${file}: ${stat.size} bytes exceeds the ${opts.maxBytes}-byte cap`);
+		}
 		try {
-			text = fs.readFileSync(fd, "utf8");
+			return fs.readFileSync(fd, "utf8");
 		} catch {
 			throw new Error(`${file}: not found or unreadable`);
 		}
-		return parseRolesText(text, file);
 	} finally {
 		fs.closeSync(fd);
 	}
+}
+
+/**
+ * The local file's raw roles, or undefined when it does not exist. The ownership and
+ * mode checks live in readOwnedTextFile.
+ */
+function readLocalRoles(file: string): Record<string, unknown> | undefined {
+	const text = readOwnedTextFile(file);
+	return text === undefined ? undefined : parseRolesText(text, file);
 }
 
 /**
@@ -487,7 +531,7 @@ export function allowedLevels(roles: ModelRoles, model: string): ThinkingLevel[]
 /** Everything a choosing agent needs, per role, in roleNames order. */
 export function describeRoles(roles: ModelRoles): RoleDescription[] {
 	return roleNames(roles).map((role) => {
-		const { model, thinking, levels, alternatives, description } = roles.roles[role];
-		return { role, description, model, thinking, levels, alternatives };
+		const { model, thinking, levels, alternatives, description, systemPrompt } = roles.roles[role];
+		return { role, description, model, thinking, levels, alternatives, ...(systemPrompt !== undefined ? { systemPrompt } : {}) };
 	});
 }

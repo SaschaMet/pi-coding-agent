@@ -209,6 +209,36 @@ describe("subagent delegation policy extension", () => {
         expect(policy).not.toContain("Default `openrouter/z-ai/glm-5.3`");
     });
 
+    it("marks a role that has its own prompt and keeps every other line unchanged", async () => {
+        fs.writeFileSync(
+            localRolesPath(),
+            JSON.stringify({
+                roles: {
+                    copywriter: {
+                        description: "Writes customer-facing text.",
+                        model: "zai/glm-5.3",
+                        thinking: "medium",
+                        systemPrompt: "~/Projects/example-overlay/.pi/agents/copywriter/SYSTEM.md",
+                    },
+                },
+            }),
+        );
+        fs.chmodSync(localRolesPath(), 0o600);
+        const policy = await policyText({ hasUI: false });
+
+        // the line ends with the own-prompt marker
+        expect(policy).toContain(
+            "  - copywriter: Writes customer-facing text. Default `zai/glm-5.3` medium; no alternatives. Own system prompt: its agents get only that prompt, not SYSTEM.md, AGENTS.md or SUBAGENT.md.",
+        );
+        // the path never reaches the model-facing text
+        expect(policy).not.toContain("example-overlay");
+        expect(policy).not.toContain(".pi/agents/copywriter");
+        // other role lines are unchanged
+        expect(policy).toContain(
+            "  - research: Reads and reports. Default `openrouter/z-ai/glm-5.3-flash` low|medium; alternatives `claude-bridge/claude-haiku-5-5` low.",
+        );
+    });
+
     it("renders a local-only role after the core roles, bare when it has no description, and without alternatives when it has none", async () => {
         fs.writeFileSync(
             localRolesPath(),

@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { SUBAGENT_TAG } from "./lib/sandbox-bash.ts";
+import { ROLE_NAME_PATTERN } from "./lib/model-roles.ts";
+import { refusalPrompt, rolePromptContext, rolePromptDecision, workerRole, type RolePromptDecision } from "./lib/role-system-prompt.ts";
 
 const SUBAGENT_RULES_REGISTERED = Symbol.for("pi.extensions.subagent-rules-injection.registered");
 const SUBAGENT_RULES_INJECTED = Symbol.for("pi.extensions.subagent-rules-injection.injected");
@@ -30,6 +32,20 @@ function readOptional(filePath: string): string | undefined {
     }
 }
 
+// The cheap prefilter: the role name from the subagent tag, or from the cmux worker
+// marker. No tag and no marker means no file or roles-file I/O on any parent turn.
+// The tag name is lowercased before the role lookup: a capitalised tag must not
+// skip the role rule.
+function subagentTagRole(systemPrompt: string): string | undefined {
+    const start = systemPrompt.indexOf(SUBAGENT_TAG);
+    if (start === -1) return undefined;
+    const rest = systemPrompt.slice(start + SUBAGENT_TAG.length);
+    const end = rest.indexOf('"');
+    if (end === -1) return undefined;
+    const name = rest.slice(0, end).toLowerCase();
+    return ROLE_NAME_PATTERN.test(name) ? name : undefined;
+}
+
 export default function subagentRulesInjection(pi: ExtensionAPI): void {
     if (isShadowedProjectCopy(import.meta.url)) return;
     const guardPi = pi as ExtensionAPI & Record<PropertyKey, unknown>;
@@ -38,6 +54,39 @@ export default function subagentRulesInjection(pi: ExtensionAPI): void {
 
     pi.on("before_agent_start", async (event, ctx) => {
         const systemPrompt = (event as { systemPrompt?: string }).systemPrompt ?? "";
+        // Cheap prefilter first: no tag and no worker marker means no file or
+        // roles-file I/O on any parent turn.
+        const maybeRole = subagentTagRole(systemPrompt) ?? workerRole(process.env);
+        if (maybeRole !== undefined) {
+            // Fail closed on our own errors: pi keeps going when a handler throws,
+            // so the decision never throws out of here — a throw refuses the run.
+            let role: RolePromptDecision;
+            try {
+                role = rolePromptDecision({
+                    basePrompt: systemPrompt,
+                    role: maybeRole,
+                    env: process.env,
+                    cwd: ctx?.cwd || process.cwd(),
+                    ctx: rolePromptContext(),
+                });
+            } catch {
+                // A subagent refusal keeps the tag's first line as the lead so the
+                // session still counts as a subagent.
+                let lead: string | undefined;
+                if (systemPrompt.startsWith(SUBAGENT_TAG)) {
+                    const newline = systemPrompt.indexOf("\n");
+                    lead = newline === -1 ? systemPrompt : systemPrompt.slice(0, newline);
+                }
+                role = { kind: "refuse", text: refusalPrompt(maybeRole, "the role-prompt decision failed", lead) };
+            }
+            if (role.kind === "prompt") return { systemPrompt: role.text };
+            if (role.kind === "refuse") {
+                // Fail closed: tools emptied for this run, a forced stop prompt; never
+                // the engineering prompt for a role that has its own.
+                (event as { systemPromptOptions: { selectedTools: string[] } }).systemPromptOptions.selectedTools = [];
+                return { systemPrompt: role.text };
+            }
+        }
         // Parent session: no subagent tag, nothing to do.
         if (!systemPrompt.includes(SUBAGENT_TAG)) return { action: "continue" };
         // Same session already injected (steer / resubmitted prompt).
