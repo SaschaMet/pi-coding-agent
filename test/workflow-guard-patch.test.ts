@@ -32,7 +32,7 @@ let workerSource: string;
 let subagentsExtension: (pi: unknown) => void;
 let AgentManager: any;
 
-function installFakeSpawnModel(fn: (req: { agentType?: string; model?: string; thinking?: string; caller: string }) => SpawnModelVerdict): void {
+function installFakeSpawnModel(fn: (req: { agentType?: string; model?: string; thinking?: string; isolated?: unknown; inheritContext?: unknown; caller: string }) => SpawnModelVerdict): void {
 	Object.defineProperty(globalThis, SPAWN_MODEL_KEY, { value: fn, configurable: true, writable: true, enumerable: false });
 }
 
@@ -346,6 +346,9 @@ describe.skipIf(!installed)("workflow gate guard package patches", () => {
 		installFakeSpawnModel((req) => {
 			// The block first: a role type with an out-of-role model blocks, the
 			// same order the real decideSpawnModel applies.
+			if (req.isolated === true || req.inheritContext === true) {
+				return { kind: "block", reason: "role research has its own system prompt; drop the flag" };
+			}
 			if (req.model === "zai/glm-5.3") return { kind: "block", reason: "model zai/glm-5.3 is not an option of role research" };
 			if (typeof req.agentType === "string" && req.agentType.trim().toLowerCase() === "research") {
 				return { kind: "fill", model: "openrouter/z-ai/glm-5.3-flash", thinking: "low" };
@@ -402,6 +405,8 @@ describe.skipIf(!installed)("workflow gate guard package patches", () => {
 			const replies: Array<Record<string, unknown>> = [];
 			bus.on("subagents:rpc:spawn:reply:r1", (reply) => replies.push(reply as Record<string, unknown>));
 			bus.on("subagents:rpc:spawn:reply:r2", (reply) => replies.push(reply as Record<string, unknown>));
+			bus.on("subagents:rpc:spawn:reply:r3", (reply) => replies.push(reply as Record<string, unknown>));
+			bus.on("subagents:rpc:spawn:reply:r4", (reply) => replies.push(reply as Record<string, unknown>));
 			bus.emit("subagents:rpc:spawn", { requestId: "r1", type: "research", prompt: "do it", options: {} });
 			await vi.waitFor(() => expect(replies).toHaveLength(1));
 			expect(replies[0].success).toBe(true);
@@ -415,6 +420,17 @@ describe.skipIf(!installed)("workflow gate guard package patches", () => {
 			await vi.waitFor(() => expect(replies).toHaveLength(2));
 			expect(replies[1].success).toBe(false);
 			expect(String(replies[1].error)).toMatch(/not an option of role research/);
+			expect(spawnCalls).toHaveLength(1);
+
+			// A role-prompt spawn carrying isolated or inheritContext on the RPC
+			// route is refused like on the Agent tool, not spawned.
+			bus.emit("subagents:rpc:spawn", { requestId: "r3", type: "research", prompt: "x", options: { isolated: true } });
+			bus.emit("subagents:rpc:spawn", { requestId: "r4", type: "research", prompt: "x", options: { inheritContext: true } });
+			await vi.waitFor(() => expect(replies).toHaveLength(4));
+			expect(replies[2].success).toBe(false);
+			expect(String(replies[2].error)).toMatch(/drop the flag/);
+			expect(replies[3].success).toBe(false);
+			expect(String(replies[3].error)).toMatch(/drop the flag/);
 			expect(spawnCalls).toHaveLength(1);
 		} finally {
 			spawnSpy.mockRestore();
@@ -451,6 +467,32 @@ describe.skipIf(!installed)("workflow gate guard package patches", () => {
 		// A blocked verdict throws.
 		installFakeSpawnModel(() => ({ kind: "block", reason: "no" }));
 		expect(() => applyRoleModel("research", {}, registry)).toThrow(/no/);
+	});
+
+	it("applyRoleModel forwards isolated and inheritContext to the policy", () => {
+		const seen: Array<Record<string, unknown>> = [];
+		installFakeSpawnModel((req) => {
+			seen.push(req as unknown as Record<string, unknown>);
+			if (req.isolated === true || req.inheritContext === true) {
+				return { kind: "block", reason: "role r has its own system prompt; drop the flag" };
+			}
+			if (typeof req.agentType === "string" && req.agentType.trim().toLowerCase() === "research") {
+				return { kind: "fill", model: "openrouter/z-ai/glm-5.3-flash", thinking: "low" };
+			}
+			return { kind: "pass" };
+		});
+		const registry = fakeRegistry([RESEARCH_MODEL]);
+
+		// The caller's flags reach the hook, so a role-prompt role can refuse them.
+		expect(() => applyRoleModel("research", { isolated: true }, registry)).toThrow(/drop the flag/);
+		expect(() => applyRoleModel("research", { inheritContext: true }, registry)).toThrow(/drop the flag/);
+		expect(seen.some((req) => req.isolated === true)).toBe(true);
+		expect(seen.some((req) => req.inheritContext === true)).toBe(true);
+
+		// Without the flags the role still gets its model.
+		const filled = applyRoleModel("research", {}, registry);
+		expect(filled.model).toEqual(RESEARCH_MODEL);
+		expect(filled.thinkingLevel).toBe("low");
 	});
 
 	it("resolved values cannot escape the realm", async () => {

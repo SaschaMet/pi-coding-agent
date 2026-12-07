@@ -446,6 +446,8 @@ type SpawnModelDispatcher = (req: {
 	agentType?: string;
 	model?: string;
 	thinking?: string;
+	isolated?: unknown;
+	inheritContext?: unknown;
 	caller: "workflow" | "programmatic";
 }) => SpawnModelVerdict;
 
@@ -671,6 +673,36 @@ describe("role prompt spawns", () => {
 
 		const plain = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
 		expect(plain?.block).not.toBe(true);
+	});
+
+	it("dispatcher blocks a role-prompt spawn carrying isolated or inheritContext on the programmatic route", async () => {
+		writeRoleWithPrompt({ file: "valid" });
+		writeDefinition("description: Test role.");
+		// The patched package forwards the caller's flags on the RPC and mention
+		// routes, so the dispatcher must refuse them there like the Agent tool does.
+		modelRolesGuardExtension(createFakePi() as any);
+		const dispatcher = (globalThis as Record<symbol, unknown>)[SPAWN_MODEL_KEY] as SpawnModelDispatcher;
+		expect(typeof dispatcher).toBe("function");
+
+		const isolated = dispatcher({ agentType: "r", isolated: true, caller: "programmatic" });
+		expect(isolated.kind).toBe("block");
+		if (isolated.kind === "block") {
+			expect(isolated.reason).toContain("r");
+			expect(isolated.reason).toMatch(/isolated/);
+		}
+
+		const inherit = dispatcher({ agentType: "r", inheritContext: true, caller: "programmatic" });
+		expect(inherit.kind).toBe("block");
+		if (inherit.kind === "block") {
+			expect(inherit.reason).toMatch(/inherit_context/);
+		}
+
+		// Without the flags the same spawn fills the role's model.
+		expect(dispatcher({ agentType: "r", caller: "programmatic" })).toEqual({
+			kind: "fill",
+			model: "zai/glm-5.3",
+			thinking: "medium",
+		});
 	});
 
 	it("blocks a role-prompt spawn whose loaded definition cannot carry the prompt", async () => {

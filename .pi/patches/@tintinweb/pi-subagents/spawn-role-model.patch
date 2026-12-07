@@ -1,5 +1,7 @@
 Purpose: workflow and programmatic spawns (RPC, @handle mentions, manager registry) run the role's model and thinking from ~/.pi/agent/model-roles.json, with the same rules the Agent tool guard applies; a model outside the role and a model that fuzzy resolution would turn into a different model are refused.
 Reviewed-Version: 0.26.3
+diff --git a/src/index.ts b/src/index.ts
+index 50b7e3b..b1679bf 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -32,6 +32,7 @@ import { isolationParam, resolveAgentInvocationConfig, resolveJoinMode } from ".
@@ -20,10 +22,12 @@ Reviewed-Version: 0.26.3
      // Every programmatic spawn lands here — cross-extension RPC, both `@handle`
      // mention paths, and the `Symbol.for("pi-subagents:manager")` registry — and
      // none came through the Agent tool, which is where the UI activity tracker is
+diff --git a/src/local-role-hook.ts b/src/local-role-hook.ts
 new file mode 100644
+index 0000000..2718e51
 --- /dev/null
 +++ b/src/local-role-hook.ts
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,90 @@
 +// Local patch: this repo's roles file decides the model of workflow and
 +// programmatic spawns, with the same rules the Agent tool guard applies.
 +// Fail closed: no hook, a throw or a malformed verdict refuses.
@@ -51,6 +55,11 @@ new file mode 100644
 +  model: string | undefined,
 +  thinking: string | undefined,
 +  caller: "workflow" | "programmatic",
++  // The caller's isolated/inheritContext flags ride along: a role with its own
++  // system prompt must not lose the prompt or the guards behind it on this
++  // route either, and the policy is the only place that rule lives.
++  isolated?: unknown,
++  inheritContext?: unknown,
 +): RoleVerdict | { ok: false; reason: string } {
 +  const hook = holder[SPAWN_MODEL];
 +  if (typeof hook !== "function") return { ok: false, reason: "no spawn model policy is registered (fail closed)" };
@@ -59,8 +68,10 @@ new file mode 100644
 +      agentType?: string;
 +      model?: string;
 +      thinking?: string;
++      isolated?: unknown;
++      inheritContext?: unknown;
 +      caller: string;
-+    }) => SpawnModelVerdict)({ agentType, model, thinking, caller });
++    }) => SpawnModelVerdict)({ agentType, model, thinking, isolated, inheritContext, caller });
 +    if (verdict?.kind === "pass") return { ok: true, model, thinking, filled: false };
 +    if (verdict?.kind === "fill" && typeof verdict.model === "string" && typeof verdict.thinking === "string") {
 +      return { ok: true, model: verdict.model, thinking: verdict.thinking, filled: true };
@@ -91,7 +102,7 @@ new file mode 100644
 +      ? `${asked.provider}/${asked.id}`
 +      : undefined;
 +  const askedThinking = typeof options?.thinkingLevel === "string" ? options.thinkingLevel : undefined;
-+  const verdict = roleModel(type, askedModel, askedThinking, "programmatic");
++  const verdict = roleModel(type, askedModel, askedThinking, "programmatic", options?.isolated, options?.inheritContext);
 +  if (!verdict.ok) throw new Error(verdict.reason);
 +  if (verdict.model === undefined) return options;
 +  // A Model object the caller already resolved stays as it is on a pass: the
@@ -108,13 +119,18 @@ new file mode 100644
 +  return next;
 +}
 \ No newline at end of file
+diff --git a/src/workflow/host.ts b/src/workflow/host.ts
+index 19c291b..3d3dd1d 100644
 --- a/src/workflow/host.ts
 +++ b/src/workflow/host.ts
-@@ -40,3 +40,4 @@
+@@ -39,6 +39,7 @@ import { reopenTarget, worktreeLost } from "../agent-record-entry.js";
+ import type { ToolActivity } from "../agent-runner.js";
  import { getAgentConfig, resolveSpawnType } from "../agent-types.js";
  import { resolveModel } from "../model-resolver.js";
 +import { roleModel } from "../local-role-hook.js";
  import { checkModelScope } from "../model-scope.js";
+ import type { AgentRecord, ThinkingLevel } from "../types.js";
+ import { getLifetimeTotal } from "../usage.js";
 @@ -291,6 +292,11 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
      async spawnAgent(request) {
        const dispatch = resolveSpawnType(request.agentType);

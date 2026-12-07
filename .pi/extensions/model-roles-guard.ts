@@ -125,9 +125,10 @@ function decideRoleSpawn(
     // `isolated` loads no extensions at all, `inherit_context` forks the engineering
     // conversation into the role agent, a bad prompt file leaves nothing to load,
     // and a definition that skips the rules-injection extension would run the role
-    // prompt with no guard behind it. The call parameters are the only place
-    // `isolated` is visible before the child boots; the workflow and programmatic
-    // routes carry no such flags, so only the Agent tool can set them.
+    // prompt with no guard behind it. Every route forwards the flags it was
+    // given — the Agent tool from the call parameters, the workflow and
+    // programmatic routes through the spawn-model hook — so this check covers
+    // all of them.
     if (roles.roles[role].systemPrompt !== undefined) {
         if (isolated === true) {
             return {
@@ -177,9 +178,9 @@ export default function modelRolesGuard(pi: ExtensionAPI): void {
     if (isShadowedProjectCopy(import.meta.url)) return;
     if (!Object.hasOwn(globalThis, SPAWN_MODEL_KEY)) {
         Object.defineProperty(globalThis, SPAWN_MODEL_KEY, {
-            value: (req: { agentType?: string; model?: string; thinking?: string; caller: "workflow" | "programmatic" }) =>
+            value: (req: { agentType?: string; model?: string; thinking?: string; isolated?: unknown; inheritContext?: unknown; caller: "workflow" | "programmatic" }) =>
                 decideSpawnModel(
-                    { type: req.agentType, model: req.model, thinking: req.thinking },
+                    { type: req.agentType, model: req.model, thinking: req.thinking, isolated: req.isolated, inherit_context: req.inheritContext },
                     req.caller === "workflow" ? "workflow agent" : "spawn",
                 ),
             configurable: false,
