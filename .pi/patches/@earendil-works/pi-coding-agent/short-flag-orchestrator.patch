@@ -1,0 +1,14 @@
+Purpose: short alias -o for the orchestrator mandate flag, which pi's argv parser only accepts as --orchestrator. Rewritten in the CLI shim before pi parses, so it works in scripts and cmux boot lines too, not only in an interactive shell.
+Reviewed-Version: 1.8.0
+--- a/dist/bundle/cli.js
++++ b/dist/bundle/cli.js
+@@ -1,5 +1,9 @@
+ #!/usr/bin/env node
+ import { createRequire, enableCompileCache } from "node:module";
+ 
++// Local patch: `pi -o` is a short alias for `pi --orchestrator`. Pi's argv parser has
++// no short form for extension flags, so the alias is rewritten before it parses.
++process.argv = process.argv.map((arg) => (arg === "-o" ? "--orchestrator" : arg));
++
+ enableCompileCache();
+ createRequire(import.meta.url)("./cli-runtime.js");

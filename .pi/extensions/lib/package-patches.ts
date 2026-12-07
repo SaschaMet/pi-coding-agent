@@ -42,12 +42,34 @@ export function listPatches(agentDir: string): string[] {
 const packageName = (agentDir: string, file: string): string =>
     path.relative(path.join(agentDir, "patches"), path.dirname(file)).split(path.sep).join("/");
 
-// The global install, plus the project's own copy when one exists (`<project>/.pi/npm`).
+// A version string the installer writes. Anything else is refused, so a tampered
+// version file cannot walk the path out of the release folder.
+const SAFE_VERSION = /^[0-9A-Za-z][0-9A-Za-z._+-]*$/;
+
+// The release install is what `pi` on PATH runs from, so a patch that targets the
+// core package has to land there too.
+const releaseNodeModulesDir = (agentDir: string): string | undefined => {
+    try {
+        const version = fs.readFileSync(path.join(agentDir, "install", "current-version"), "utf8").trim();
+        if (!SAFE_VERSION.test(version)) return undefined;
+        return path.join(agentDir, "install", "releases", version, "node_modules");
+    } catch {
+        return undefined;
+    }
+};
+
+// The global install, the release install `pi` runs from, and the project's own
+// copy when one exists (`<project>/.pi/npm`).
 const packageDirs = (agentDir: string, file: string, projectDir?: string): string[] => {
     const pkg = packageName(agentDir, file);
-    const roots = [path.join(agentDir, "npm", "node_modules")];
-    if (projectDir) roots.push(path.join(projectDir, ".pi", "npm", "node_modules"));
-    return [...new Set(roots.map((root) => path.join(root, pkg)))].filter((dir) => fs.existsSync(dir));
+    const roots = [
+        path.join(agentDir, "npm", "node_modules"),
+        releaseNodeModulesDir(agentDir),
+        projectDir ? path.join(projectDir, ".pi", "npm", "node_modules") : undefined,
+    ];
+    return [...new Set(roots.flatMap((root) => (root === undefined ? [] : [path.join(root, pkg)])))].filter((dir) =>
+        fs.existsSync(dir),
+    );
 };
 
 // `git apply` ignores text before the first diff line, so metadata lives there.

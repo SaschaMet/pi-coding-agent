@@ -178,6 +178,130 @@ describe("project copy", () => {
     });
 });
 
+describe("release install", () => {
+    // `pi` on PATH runs from the version-pinned release install, not from npm/node_modules.
+    let releaseTarget: string;
+    const writeRelease = (content: string, version = "9.9.9") => {
+        const dir = path.join(agentDir, "install", "releases", version, "node_modules", "pkg");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(agentDir, "install", "current-version"), `${version}\n`);
+        fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ version }));
+        releaseTarget = path.join(dir, "a.ts");
+        fs.writeFileSync(releaseTarget, content);
+    };
+
+    it("applies to the release install", () => {
+        writeRelease("one\ntwo\nthree\n");
+        expect(applyPatch(agentDir, patchFile)).toBe("applied");
+        expect(fs.readFileSync(releaseTarget, "utf8")).toBe("one\nTWO\nthree\n");
+    });
+
+    it("is needed while the release copy is unpatched", () => {
+        writePkg("one\nTWO\nthree\n");
+        writeRelease("one\ntwo\nthree\n");
+        expect(checkPatch(agentDir, patchFile).state).toBe("needed");
+    });
+
+    it("writes nothing when the release copy conflicts", () => {
+        writePkg("one\nTWO\nthree\n");
+        writeRelease("one\nsomething else\nthree\n");
+        expect(applyPatch(agentDir, patchFile)).toBe("conflict");
+        expect(fs.readFileSync(releaseTarget, "utf8")).toBe("one\nsomething else\nthree\n");
+    });
+
+    it("flags a review when the release version differs from Reviewed-Version", () => {
+        writePkg("one\nTWO\nthree\n");
+        writeRelease("one\nTWO\nthree\n", "1.1.0");
+        expect(checkPatch(agentDir, patchFile).reviewDue).toBe(true);
+    });
+
+    it("ignores a version file that tries to leave the release folder", () => {
+        writePkg("one\nTWO\nthree\n");
+        fs.mkdirSync(path.join(agentDir, "install"), { recursive: true });
+        fs.writeFileSync(path.join(agentDir, "install", "current-version"), "../../etc\n");
+        // Plant an unpatched copy exactly where the traversal would reach, so the test
+        // fails if the version check is ever removed: the release copy must be skipped.
+        const escaped = path.join(agentDir, "etc", "node_modules", "pkg");
+        fs.mkdirSync(escaped, { recursive: true });
+        fs.writeFileSync(path.join(escaped, "a.ts"), "one\ntwo\nthree\n");
+        expect(checkPatch(agentDir, patchFile).state).toBe("applied");
+        expect(fs.readFileSync(path.join(escaped, "a.ts"), "utf8")).toBe("one\ntwo\nthree\n");
+    });
+
+    it("ignores an empty version file", () => {
+        writePkg("one\nTWO\nthree\n");
+        fs.mkdirSync(path.join(agentDir, "install"), { recursive: true });
+        fs.writeFileSync(path.join(agentDir, "install", "current-version"), "\n");
+        // An empty version joins to `releases/node_modules`, so plant the copy there.
+        const collapsed = path.join(agentDir, "install", "releases", "node_modules", "pkg");
+        fs.mkdirSync(collapsed, { recursive: true });
+        fs.writeFileSync(path.join(collapsed, "a.ts"), "one\ntwo\nthree\n");
+        expect(checkPatch(agentDir, patchFile).state).toBe("applied");
+        expect(fs.readFileSync(path.join(collapsed, "a.ts"), "utf8")).toBe("one\ntwo\nthree\n");
+    });
+
+    it("ignores a missing version file", () => {
+        writePkg("one\nTWO\nthree\n");
+        expect(checkPatch(agentDir, patchFile).state).toBe("applied");
+    });
+});
+
+describe("the shipped -o alias patch", () => {
+    const repoPatch = path.resolve(
+        import.meta.dirname,
+        "..",
+        ".pi",
+        "patches",
+        "@earendil-works",
+        "pi-coding-agent",
+        "short-flag-orchestrator.patch",
+    );
+    // Pi's CLI shim, byte-identical across the versions this patch targets.
+    const PI_CLI_SHIM = `#!/usr/bin/env node
+import { createRequire, enableCompileCache } from "node:module";
+
+enableCompileCache();
+createRequire(import.meta.url)("./cli-runtime.js");
+`;
+
+    const writeShim = () => {
+        const dir = path.join(agentDir, "install", "releases", "1.8.0", "node_modules", "@earendil-works", "pi-coding-agent");
+        fs.mkdirSync(path.join(dir, "dist", "bundle"), { recursive: true });
+        fs.writeFileSync(path.join(agentDir, "install", "current-version"), "1.8.0\n");
+        fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ version: "1.8.0" }));
+        const shim = path.join(dir, "dist", "bundle", "cli.js");
+        fs.writeFileSync(shim, PI_CLI_SHIM);
+        return shim;
+    };
+
+    // The sync copies `.pi/patches/` onto `<agentDir>/patches/`, and the package name
+    // comes from that location, so the test copies it the same way.
+    const installedPatch = () => {
+        const dir = path.join(agentDir, "patches", "@earendil-works", "pi-coding-agent");
+        fs.mkdirSync(dir, { recursive: true });
+        const target = path.join(dir, "short-flag-orchestrator.patch");
+        fs.copyFileSync(repoPatch, target);
+        return target;
+    };
+
+    it("applies to the CLI shim and rewrites -o before pi parses", () => {
+        const shim = writeShim();
+        expect(applyPatch(agentDir, installedPatch())).toBe("applied");
+        const patched = fs.readFileSync(shim, "utf8");
+        expect(patched).toContain('"--orchestrator"');
+        // The rewrite must run before the shim loads the runtime that reads argv. The
+        // index is taken on the code line, not on any mention: the comment above it also
+        // names --orchestrator, and a loose match would pass even if the code moved below.
+        const rewrite = patched.indexOf("process.argv = process.argv.map");
+        expect(rewrite).toBeGreaterThan(-1);
+        expect(rewrite).toBeLessThan(patched.indexOf("./cli-runtime.js"));
+    });
+
+    it("carries a Reviewed-Version so a pi update raises the review", () => {
+        expect(checkPatch(agentDir, installedPatch()).reviewed).toBe("1.8.0");
+    });
+});
+
 describe("listPatches / runCheck", () => {
     it("lists patch files across package folders", () => {
         expect(listPatches(agentDir)).toEqual([patchFile]);
