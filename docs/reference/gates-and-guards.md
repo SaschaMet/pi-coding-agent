@@ -195,7 +195,7 @@ Fails closed:
 
 The git dispatcher hands each hook (14 names) to the repo's own `.git/hooks/<name>` with the same arguments and stdin, so repo hooks keep running. Sandboxed sessions export `GRAPHIFY_SKIP_HOOK=1`, so the graphify hooks skip inside the sandbox (their `~/.cache` log write is denied); run `graphify update .` after a sandboxed branch switch or merge. The hooks still fire in a normal terminal.
 
-Privacy: the cmux CLI has Sentry error reporting with a built-in address, and it ignores the app's "Send anonymous telemetry" switch; only `CMUX_CLI_SENTRY_DISABLED=1` (and `CMUX_CLAUDE_HOOK_SENTRY_DISABLED=1` for its agent hooks) turns it off. The sandbox has network, so the profile sets both for every sandboxed command. Outside the sandbox the human sets them once per machine (setup step 6.12).
+Privacy: several tools in the stack report home, and some ignore the switch in their own app settings — the cmux CLI has Sentry error reporting with a built-in address and ignores "Send anonymous telemetry", so only `CMUX_CLI_SENTRY_DISABLED=1` (and `CMUX_CLAUDE_HOOK_SENTRY_DISABLED=1` for its agent hooks) turns it off. The sandbox has network, so the profile sets the whole documented set for every sandboxed command: those two, plus `DO_NOT_TRACK=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `HOMEBREW_NO_ANALYTICS=1` and `GRAPHIFY_QUERY_LOG_DISABLE=1`. Outside the sandbox nothing sets them, so the human sets the same names once per machine, in `~/.zshenv` (setup step 6.12); the example snippet lives in `examples/machine-config/zshenv.snippet`.
 
 Rollback: `git config --global --unset core.hooksPath`, `git config --global --unset core.excludesFile`, and remove the hook entries from `~/.claude/settings.json`.
 

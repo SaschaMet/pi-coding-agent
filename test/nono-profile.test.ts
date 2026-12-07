@@ -296,6 +296,30 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(vars?.CMUX_CLAUDE_HOOK_SENTRY_DISABLED).toBe("1");
 	});
 
+	// The whole set the machine-config snippet mirrors. An eighth switch in the profile that the
+	// snippet drops would go unnoticed, so the key scan is the point of the test.
+	it("sets the telemetry off-switches for the tool stack in the sandbox", () => {
+		const vars = loadProfile().environment?.set_vars ?? {};
+		const switches = [
+			"CMUX_CLI_SENTRY_DISABLED",
+			"CMUX_CLAUDE_HOOK_SENTRY_DISABLED",
+			"DO_NOT_TRACK",
+			"DISABLE_TELEMETRY",
+			"DISABLE_ERROR_REPORTING",
+			"HOMEBREW_NO_ANALYTICS",
+			"GRAPHIFY_QUERY_LOG_DISABLE",
+		];
+		for (const name of switches) expect(vars[name], name).toBe("1");
+		// Classify by what a key is NOT, not by a pattern over switch names: a pattern over words
+		// like TELEMETRY or SENTRY misses the plausible eighth switch (a crash-report or
+		// nonessential-traffic variable carries none of those words), and an unnoticed eighth
+		// switch is exactly the drift this scan exists to catch. An unclassified new key fails
+		// here on purpose, so whoever adds it decides whether it is a switch.
+		const notSwitches = ["npm_config_cache", "NPM_CONFIG_CACHE", "PLAYWRIGHT_BROWSERS_PATH", "GRAPHIFY_SKIP_HOOK"];
+		const listed = Object.keys(vars).filter((k) => !notSwitches.includes(k));
+		expect(listed.sort()).toEqual([...switches].sort());
+	});
+
 	it("silences the graphify git hooks in the sandbox (GRAPHIFY_SKIP_HOOK=1)", () => {
 		expect(loadProfile().environment?.set_vars?.GRAPHIFY_SKIP_HOOK).toBe("1");
 	});
