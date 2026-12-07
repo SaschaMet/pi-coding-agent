@@ -162,9 +162,12 @@ describe.skipIf(skipReason !== undefined)("sandboxed bash against real nono", ()
 		expect(out).not.toContain("NESTED-CREATED");
 	});
 
-	it("reaches the cmux socket it was granted (AC13 shape)", async () => {
+	// Bash never drives cmux; the cmux_orchestrate tool does, so the socket stays closed to it.
+	it("cannot reach the cmux socket", async () => {
 		const script = `require('net').connect(${JSON.stringify(sock)}).on('connect',()=>{console.log('connected');process.exit(0)}).on('error',e=>{console.log('failed '+e.code);process.exit(1)})`;
-		expect(await s.run(`node -e ${JSON.stringify(script)}`)).toContain("connected");
+		const out = await s.run(`node -e ${JSON.stringify(script)}`);
+		expect(out).not.toContain("connected");
+		expect(out).toContain("failed");
 	});
 
 	it("refuses a host-takeover docker form through docker-guard", async () => {
