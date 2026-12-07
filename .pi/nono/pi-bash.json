@@ -63,7 +63,12 @@
       "PLAYWRIGHT_BROWSERS_PATH": "$HOME/.pi-sandbox/ms-playwright",
       "GRAPHIFY_SKIP_HOOK": "1",
       "CMUX_CLI_SENTRY_DISABLED": "1",
-      "CMUX_CLAUDE_HOOK_SENTRY_DISABLED": "1"
+      "CMUX_CLAUDE_HOOK_SENTRY_DISABLED": "1",
+      "DO_NOT_TRACK": "1",
+      "DISABLE_TELEMETRY": "1",
+      "DISABLE_ERROR_REPORTING": "1",
+      "HOMEBREW_NO_ANALYTICS": "1",
+      "GRAPHIFY_QUERY_LOG_DISABLE": "1"
     }
   },
   "network": { "block": false },

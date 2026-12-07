@@ -127,7 +127,7 @@ Check: `ls ~/.pi/agent/extensions` lists `sandbox-bash.ts` and the other guards.
 
 ## 6. Per-machine files
 
-Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for eight of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10, 6.11, 6.13); step 6.12 is two shell lines live in [examples/machine-config/](../examples/machine-config/README.md) — copy, replace the placeholders, done.
+Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for eight of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10, 6.11, 6.13); step 6.12 is a snippet file that lives in [examples/machine-config/](../examples/machine-config/README.md) — append it, done.
 
 A dialog guards protected config — the entries of any `.pi` folder (and of `~/.pi/agent`) that later sessions load, execute, or route: `extensions/`, `nono/`, `security/`, `bin/`, `npm/`, `local-packages/`, `settings.json`, `agents/`, `subagents.json`, `mcp.json`, `mcp-adapter.json`, `models.json`, `model-roles.json`, `patches/`, `headroom/`. When a Pi session edits one, the dialog asks: "Allow once", "Allow config edits for this session", or "No" (no answer within 120 s blocks the edit with `NEEDS_HUMAN`). Subagents and print-mode runs get no dialog: without a matching human-owned delegation file (`~/.config/pi/delegations/*.json`, whose `editPaths` pre-approve exact hits; step 6.11) they are blocked with `NEEDS_HUMAN`, so approve such edits in an interactive session or grant them by delegation file. Sandboxed bash cannot write them at all. The entry list and every rule: [configuration.md](reference/configuration.md) (Protected config).
 
@@ -306,17 +306,39 @@ chmod 600 ~/.config/pi/delegations/worktree-prune.json
 
 Edit `expires` (a real ISO-8601 date, a few hours or days ahead) and `cwdRoots`. Delegation files are for expiring grants; standing grants — commands and editPaths with no expiry — belong in the agent policy file (step 6.13). Missing, expired, unsafe (group- or world-writable, not yours) or invalid files grant nothing. Never delegate `bash`, `npm`, `npx`, `node` or `make` commands: they run files an agent can edit. As shipped (`"subagents": false`) the file covers print-mode runs only; set `"subagents": true` to cover subagents and cmux workers too. Check: `pi -p "use run_outside_sandbox to run: git worktree list"` from the checkout in `cwdRoots` runs without a dialog, and a line appears in `~/.config/pi/audit/run-outside-sandbox.jsonl`. Without the file nothing breaks; you answer the dialog instead. Schema and rules: [gates-and-guards.md](reference/gates-and-guards.md) ("Run outside sandbox").
 
-### 6.12 cmux privacy — `~/.zshenv`
+### 6.12 Telemetry off-switches — `~/.zshenv`
 
-The cmux CLI sends error reports to cmux's Sentry even when the app setting "Send anonymous telemetry" is off; that switch covers only the app. Two variables turn the CLI's reports off. Pi's sandbox sets them already; add them for your own shells, Pi, and Claude Code hooks:
+Several tools in the stack report home, and some of them ignore the switch in their own app settings — the cmux CLI sends Sentry error reports even with "Send anonymous telemetry" off. Pi's sandbox has network, so the sandbox profile sets every off-switch for each sandboxed command. Outside the sandbox nothing sets them, so your own shells and any Claude Code hooks run outside Pi keep reporting. Set them once per machine:
 
 ```bash
-printf 'export CMUX_CLI_SENTRY_DISABLED=1\nexport CMUX_CLAUDE_HOOK_SENTRY_DISABLED=1\n' >> ~/.zshenv
+cat examples/machine-config/zshenv.snippet >> ~/.zshenv
 launchctl setenv CMUX_CLI_SENTRY_DISABLED 1
 launchctl setenv CMUX_CLAUDE_HOOK_SENTRY_DISABLED 1
+launchctl setenv DO_NOT_TRACK 1
+launchctl setenv DISABLE_TELEMETRY 1
+launchctl setenv DISABLE_ERROR_REPORTING 1
+launchctl setenv HOMEBREW_NO_ANALYTICS 1
+launchctl setenv GRAPHIFY_QUERY_LOG_DISABLE 1
 ```
 
-`launchctl setenv` covers apps started from the Dock until logout. Also turn off "Send anonymous telemetry" in the cmux settings. Check: in a new terminal tab, `echo $CMUX_CLI_SENTRY_DISABLED` prints `1`.
+`launchctl setenv` covers apps started from the Dock until logout. Also turn off "Send anonymous telemetry" in the cmux settings: the app switch covers only the app.
+
+Pi's own path is already covered. The Claude Code bridge sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` on every Claude Code child it spawns, and deliberately not on Pi's own process environment. The snippet matters for your own shells and for Claude Code hooks run outside Pi. In Claude Code, `DISABLE_TELEMETRY` and `DO_NOT_TRACK` also turn off feature-flag fetching, so sessions started remotely cannot be taken over.
+
+`HOMEBREW_NO_ANALYTICS` and `GRAPHIFY_QUERY_LOG_DISABLE` pin the off state, so a later config change cannot turn it on. Homebrew analytics are on by default unless `HOMEBREW_NO_ANALYTICS` is set or `brew analytics off` was run; graphify's query log is opt-in.
+
+Three stronger switches are your choice, because each changes behaviour beyond telemetry:
+
+```bash
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1   # bundles telemetry, error reporting, auto-updates, /feedback, release notes and availability checks
+export DISABLE_AUTOUPDATER=1                        # stops background Claude Code updates; manual `claude update` still works
+export GH_NO_UPDATE_NOTIFIER=1                      # stops gh's daily version check
+export GH_NO_EXTENSION_UPDATE_NOTIFIER=1            # stops gh's daily extension version check
+```
+
+Check: in a new terminal tab, `echo $DO_NOT_TRACK` prints `1`.
+
+Every name here is the vendor's documented switch, so the revert is trivial: unset one and that tool's reporting turns back on.
 
 ### 6.13 Agent policy — `~/.config/pi/agent-policy.json` (optional)
 

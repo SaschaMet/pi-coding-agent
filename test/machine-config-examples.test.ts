@@ -212,3 +212,49 @@ describe("machine-config local model-roles example", () => {
         expect(readme).toContain("~/.config/pi/model-roles.local.json");
     });
 });
+
+describe("machine-config zshenv telemetry snippet", () => {
+    const SNIPPET = path.join(ROOT, "examples/machine-config/zshenv.snippet");
+    const SETUP = path.join(ROOT, "docs/setup.md");
+    // Classify by what a key is NOT, not by a pattern over switch names: a pattern over words
+    // like TELEMETRY or SENTRY misses the plausible eighth switch, and an unnoticed eighth
+    // switch is exactly the drift the snippet must not have.
+    const notSwitches = ["npm_config_cache", "NPM_CONFIG_CACHE", "PLAYWRIGHT_BROWSERS_PATH", "GRAPHIFY_SKIP_HOOK"];
+
+    function snippetExports(): Map<string, string> {
+        const out = new Map<string, string>();
+        for (const m of fs.readFileSync(SNIPPET, "utf8").matchAll(/^export ([A-Z0-9_]+)=(.*)$/gm)) {
+            out.set(m[1] as string, m[2] as string);
+        }
+        return out;
+    }
+
+    function sandboxSwitches(): string[] {
+        const profile = JSON.parse(fs.readFileSync(path.join(ROOT, ".pi/nono/pi-bash.json"), "utf8")) as {
+            environment?: { set_vars?: Record<string, string> };
+        };
+        return Object.keys(profile.environment?.set_vars ?? {}).filter((k) => !notSwitches.includes(k));
+    }
+
+    it("exports exactly the sandbox telemetry switches and nothing else", () => {
+        const exports = snippetExports();
+        expect([...exports.keys()].sort()).toEqual(sandboxSwitches().sort());
+        for (const [name, value] of exports) expect(value, name).toBe("1");
+    });
+
+    it("lists the zshenv snippet in the examples README with its target path", () => {
+        const readme = fs.readFileSync(README, "utf8");
+        expect(readme).toContain("`zshenv.snippet`");
+        expect(readme).toContain("~/.zshenv");
+    });
+
+    // A human following a stale step gets seven exports and only two launchctl lines, so the
+    // Dock-started apps keep reporting while the shell looks switched off.
+    it("gives a launchctl line for every export in the zshenv snippet", () => {
+        const setup = fs.readFileSync(SETUP, "utf8");
+        const step = setup.slice(setup.indexOf("### 6.12"));
+        const block = step.slice(step.indexOf("```bash"), step.indexOf("```", step.indexOf("```bash") + 7));
+        const names = [...block.matchAll(/^launchctl setenv (\S+) /gm)].map((m) => m[1] as string);
+        expect(names.sort()).toEqual([...snippetExports().keys()].sort());
+    });
+});

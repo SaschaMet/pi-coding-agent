@@ -23,6 +23,7 @@ Anonymized templates for the per-machine files behind [docs/setup.md](../../docs
 | `pi/model-roles.local.json` | `~/.config/pi/model-roles.local.json` (optional) | the roles you add or replace | no | — |
 | `pi/agent-policy.json` | `~/.config/pi/agent-policy.json` (optional) | the project entries, `commands.expires` and `overlays` | no | 6.13 |
 | `ssh/config.snippet` | append to `~/.ssh/config` | key file names | no | 10 |
+| `zshenv.snippet` | append to `~/.zshenv` | nothing | no | 6.12 |
 | `repo/piSettings.json` | `<repo>/piSettings.json` | nothing | no | 10 |
 | `repo/.cmux/cmux.json` | `<repo>/.cmux/cmux.json` | nothing (optional) | no | — |
 
@@ -86,6 +87,12 @@ cp -n examples/machine-config/repo/.cmux/cmux.json ~/Projects/<org>/<repo>/.cmux
 
 The ssh snippet is not a file copy — append its block to `~/.ssh/config` and edit it there.
 
+The zshenv snippet is not a file copy either — append it to `~/.zshenv`. Pi's sandbox already sets these for every sandboxed command; outside the sandbox nothing does, so your own shells and any Claude Code hooks keep reporting until you append it.
+
+```bash
+cat examples/machine-config/zshenv.snippet >> ~/.zshenv
+```
+
 ## File notes
 
 **`pi-agent/models.json`** — Replace `<host>` with the gateway base URL and `<your-key>` with its key; the shipped settings default to provider `iqRouter`, model `grunt`, so keep the provider name. z.ai needs no entry here: set `ZAI_API_KEY` in your shell (Pi's built-in provider). Details: setup step 6.1.
@@ -109,6 +116,8 @@ GH_CONFIG_DIR="$HOME/Projects/your-org/.gh" gh auth login --hostname github.com 
 `--insecure-storage` is required: the gh sandbox cannot reach the macOS Keychain, so the token must land in the folder's `hosts.yml`. A mapped folder that does not exist grants nothing; Pi warns. Run this login with every Pi session closed, or restart them afterwards: Pi hides a `.gh` folder from session bash only at session start, and `~/Projects` is readable to bash.
 
 **`ssh/config.snippet`** — One GitHub account per key. `Host github.com` is the default account; `github-business` is an alias for the same host with its own key. ssh-guard accepts a host alias whose `ssh -G` hostname is `github.com` or a host listed under `sshHosts`; the `IdentityFile` the config picks decides the GitHub account. Private key files are unreadable everywhere in Pi's sandbox — the SSH agent signs: `ssh-add` each key and keep its `.pub` as a regular file directly in `~/.ssh` (no subfolder, no symlink), or the per-host key is never offered.
+
+**`zshenv.snippet`** — The telemetry off-switches for the tool stack. Append it, do not copy it over an existing `~/.zshenv`. Pi's sandbox sets every one of these for sandboxed commands; outside the sandbox nothing does, so your own shells and Claude Code hooks run outside Pi keep reporting. Every name is the vendor's documented switch, so unsetting one turns that tool's reporting back on. Setup step 6.12 also lists the `launchctl setenv` lines for apps started from the Dock.
 
 **`repo/piSettings.json`** — Per-repo memory opt-in; only the exact boolean `true` turns memory on. A repo you clone can carry this file and switch memory on for itself — check `piSettings.json` in repos you clone.
 
