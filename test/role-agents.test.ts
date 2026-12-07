@@ -2,12 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { SUBAGENT_TAG } from "../.pi/extensions/lib/sandbox-bash.ts";
 
 // The repo root from this file: test/ sits one level below it.
-const agentsDir = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), ".pi", "agents");
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const agentsDir = path.join(repoRoot, ".pi", "agents");
 
-// A read-only role may carry no tool that writes or reaches the network.
-const READ_ONLY_TOOLS = ["read", "bash", "grep", "find", "ls", "ext:sandbox-bash"];
+// A read-only role may carry no tool that writes or reaches the network. The bare ext:
+// selector exposes every tool the extension registers (bash, git_worktree, sandbox_grant);
+// ext:sandbox-bash/bash narrows the selection to the sandboxed bash tool only.
+const READ_ONLY_TOOLS = ["read", "bash", "grep", "find", "ls", "ext:sandbox-bash/bash"];
 
 /**
  * Strict frontmatter split: the file must open with a `---` line, the next lone `---`
@@ -76,7 +80,7 @@ describe("role agent files", () => {
 			"description: d",
 			"display_name: research",
 			"color: cyan",
-			"tools: read, bash, grep, find, ls, ext:sandbox-bash",
+			"tools: read, bash, grep, find, ls, ext:sandbox-bash/bash",
 			"prompt_mode: replace",
 		];
 		const body = "You are the research subagent.";
@@ -103,6 +107,18 @@ describe("role agent files", () => {
 		);
 		expect(withWriteTool.join("\n")).toMatch(/write/);
 
+		// the bare ext:sandbox-bash selector is a violation: it exposes every tool the extension
+		// registers, so the allowed set names only the narrowed selector
+		const withBareSelector = agentFileViolations(
+			fixture(
+				clean.map((line) => (line.startsWith("tools:") ? "tools: read, bash, grep, find, ls, ext:sandbox-bash" : line)),
+				body,
+			),
+			"research",
+			{ readOnly: true },
+		);
+		expect(withBareSelector.join("\n")).toMatch(/ext:sandbox-bash/);
+
 		// a display_name that drifts from the stem is a violation
 		const withWrongName = agentFileViolations(
 			fixture(
@@ -113,5 +129,41 @@ describe("role agent files", () => {
 			{ readOnly: true },
 		);
 		expect(withWrongName.join("\n")).toMatch(/display_name/);
+	});
+});
+
+describe("read-only agent files select the narrowed sandbox-bash tool", () => {
+	for (const stem of ["research", "review", "adversarial", "generic-readonly"]) {
+		it(`${stem}.md selects ext:sandbox-bash/bash and never the bare selector`, () => {
+			const file = path.join(agentsDir, `${stem}.md`);
+			expect(fs.existsSync(file), file).toBe(true);
+			const { frontmatter } = parseAgentFile(fs.readFileSync(file, "utf8"));
+			const tools = (frontmatter.tools ?? "").split(",").map((tool) => tool.trim()).filter(Boolean);
+			expect(tools, `${stem} must select ext:sandbox-bash/bash`).toContain("ext:sandbox-bash/bash");
+			// exact match per entry: ext:sandbox-bash/bash contains the bare selector as a prefix,
+			// so a substring check would wrongly pass a bare entry.
+			expect(tools, `${stem} must not carry the bare ext:sandbox-bash selector`).not.toContain("ext:sandbox-bash");
+		});
+	}
+});
+
+describe("subagent tag guard", () => {
+	it("SYSTEM.md and every AGENTS.md carry no subagent tag literal", () => {
+		// The fail-closed subagent check treats a session whose prompt holds the tag as a
+		// subagent, so no durable instruction file may ever carry the literal.
+		const files = [path.join(repoRoot, ".pi", "SYSTEM.md")];
+		const walk = (dir: string): void => {
+			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+				if (entry.name === "node_modules" || entry.name === ".git") continue;
+				const full = path.join(dir, entry.name);
+				if (entry.isDirectory()) walk(full);
+				else if (entry.name === "AGENTS.md") files.push(full);
+			}
+		};
+		walk(repoRoot);
+		expect(files.length, "SYSTEM.md plus at least the root AGENTS.md").toBeGreaterThan(1);
+		for (const file of files) {
+			expect(fs.readFileSync(file, "utf8").includes(SUBAGENT_TAG), file).toBe(false);
+		}
 	});
 });

@@ -2,7 +2,7 @@
 description: Adversarial code-quality role. Judges a diff or implementation for duplication, DRY, KISS, architecture and performance; never edits. Model and thinking come from the adversarial role in the roles file.
 display_name: adversarial
 color: orange
-tools: read, bash, grep, find, ls, ext:sandbox-bash
+tools: read, bash, grep, find, ls, ext:sandbox-bash/bash
 exclude_extensions: builtin:mcp
 skills: false
 prompt_mode: replace

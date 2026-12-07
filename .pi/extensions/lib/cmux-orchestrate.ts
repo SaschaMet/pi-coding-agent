@@ -176,6 +176,15 @@ export function workerProblem(verb: string, env: NodeJS.ProcessEnv): string | un
     );
 }
 
+/** The refusal reason for an in-process subagent calling a verb beyond ping; undefined otherwise. */
+export function subagentProblem(verb: string): string | undefined {
+    if (verb === "ping") return undefined;
+    return (
+        "this session is an in-process subagent, and only ping is allowed here; "
+        + "it shares the parent's panes, so spawning and steering panes stays with the orchestrator or lead"
+    );
+}
+
 /** Synchronization tokens: the wait-for -S grammar. */
 export const TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 

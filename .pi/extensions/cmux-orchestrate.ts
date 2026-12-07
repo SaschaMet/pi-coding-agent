@@ -27,9 +27,11 @@ import {
     VERB_NAMES,
     VERB_PARAMETERS,
     workerProblem,
+    subagentProblem,
     type VerbParams,
 } from "./lib/cmux-orchestrate.ts";
 import { parseProcessTable, type SurfaceKind } from "./lib/cmux-escape.ts";
+import { isSubagentContext } from "./lib/delegations.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { allowedLevels, allowedModels, defaultModelRolesPath, loadModelRoles, roleNames, type ModelRoles, type ThinkingLevel } from "./lib/model-roles.ts";
 
@@ -757,6 +759,12 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             // Read at call time, before any dispatch: a worker never reaches a dialog or a spawn verb.
             const worker = workerProblem(verb, process.env);
             if (worker) throw new Error(`cmux_orchestrate refused: ${worker}`);
+            // A subagent shares this process's env and owned-pane registries, so the worker marker
+            // and the owned check cannot tell it from its parent; its system prompt can.
+            if (isSubagentContext(ctx)) {
+                const sub = subagentProblem(verb);
+                if (sub) throw new Error(`cmux_orchestrate refused: ${sub}`);
+            }
             if (verb === "boot") return await bootVerb(params as VerbParams, ctx);
             if (verb === "send") return await sendVerb(params as VerbParams);
             if (verb === "split") return await splitVerb(params as VerbParams);
