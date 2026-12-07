@@ -1,12 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isInsideCmux, isShadowedProjectCopy } from "./lib/extension-helpers.ts";
-import {
-    defaultModelRolesPath,
-    describeRoles,
-    loadModelRoles,
-    type RoleDescription,
-    type RoleOption,
-} from "./lib/model-roles.ts";
+import { defaultModelRolesPath, type RoleDescription, type RoleOption } from "./lib/model-roles.ts";
+import { QUOTA_UNAVAILABLE, describeRolesSafely, quotaSection, readQuotaReadings } from "./lib/provider-quota.ts";
 
 const DELEGATION_POLICY_REGISTERED = Symbol.for("pi.extensions.subagent-delegation-policy.registered");
 
@@ -49,26 +44,29 @@ const doNotSpawnRoles = (file: string): string =>
 const optionText = (option: Pick<RoleOption, "model" | "levels">): string =>
     `\`${option.model}\` ${option.levels.join("|")}`;
 
-/** One role line: description (when the file has one), the default, and the alternatives. */
+/** One role line: description (when the file has one), the default, the alternatives, and the own-prompt marker. */
 function roleLine(described: RoleDescription): string {
     const intro = described.description === undefined ? "" : ` ${described.description}`;
     const tail =
         described.alternatives.length === 0
             ? "no alternatives."
             : `alternatives ${described.alternatives.map(optionText).join(", ")}.`;
-    return `  - ${described.role}:${intro} Default ${optionText(described)}; ${tail}`;
+    // The marker tells callers what they spawn; the file path never reaches the model-facing text.
+    const own =
+        described.systemPrompt === undefined
+            ? ""
+            : " Own system prompt: its agents get only that prompt, not SYSTEM.md, AGENTS.md or SUBAGENT.md.";
+    return `  - ${described.role}:${intro} Default ${optionText(described)}; ${tail}${own}`;
 }
 
 /**
  * The model-role bullets, with every id, level and description read from the role
  * file at render time: the policy must show what `model-role` resolves now, not
- * what an earlier session hard-coded.
+ * what an earlier session hard-coded. `described` comes from one shared read per
+ * turn; undefined means the role file is missing or invalid.
  */
-function renderModelRoles(): string[] {
-    let described: RoleDescription[];
-    try {
-        described = describeRoles(loadModelRoles(defaultModelRolesPath()));
-    } catch {
+function renderModelRoles(described: RoleDescription[] | undefined): string[] {
+    if (described === undefined) {
         // Fail-safe: with no valid role file there is no model this policy
         // could safely name, so it forbids spawning until the file is fixed.
         return [doNotSpawnRoles(defaultModelRolesPath())];
@@ -104,13 +102,15 @@ export default function subagentDelegationPolicy(pi: ExtensionAPI): void {
     });
 
     pi.on("before_agent_start", async (event, ctx) => {
+        // One read per turn, shared by the policy and the quota section.
+        const described = describeRolesSafely();
         const policy = [
             "[DELEGATION POLICY]",
             "- Explicit user delegation request: must call `Agent` from `@tintinweb/pi-subagents`.",
             "- Retrieve background results with `get_subagent_result`; steer running agents with `steer_subagent`.",
             "- Skill execution requests stay in the current session unless the user explicitly asks for delegation.",
             "- Do not delegate implementation or edits by default. Inspect and edit the current project/repository directly for normal coding tasks.",
-            ...renderModelRoles(),
+            ...renderModelRoles(described),
             "- When delegation is explicitly requested, use `research` for research/planning/summarization tasks and `review` for reviews.",
             "- When delegation is explicitly requested, use `implementation` (or built-in `general-purpose`) for implementation or file-modifying tasks. `generic-readonly` and `generic-worker` remain for skills that name them.",
             "- External-doc or web research task: keep it in-session unless the user explicitly asks for subagents.",
@@ -121,5 +121,18 @@ export default function subagentDelegationPolicy(pi: ExtensionAPI): void {
         ].join("\n");
         // A section, not a forced prompt: the Claude bridge forwards sections, and an unchanged one is sent once.
         event.systemPromptOptions.sections.delegation_policy = policy;
+        // Assigned before any quota work: a quota failure must never break the
+        // turn or touch the policy above. Assigning nothing when there is
+        // nothing to say is the whole removal mechanism — Pi re-copies the
+        // sections every turn and emits the removal of a vanished one itself.
+        const now = Date.now();
+        let quota: string | undefined;
+        try {
+            quota = quotaSection(readQuotaReadings(now), described, now);
+        } catch {
+            // A silent failure would read as "no problem"; one stable line says it.
+            quota = QUOTA_UNAVAILABLE;
+        }
+        if (quota) event.systemPromptOptions.sections.provider_quota = quota;
     });
 }

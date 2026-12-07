@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "note": "One human-owned policy: what agents may do on their own, per project checkout. Delete this file to turn every grant off.",
+  "defaults": {
+    "mandate": {
+      "enabled": true,
+      "limits": { "perHour": 30, "perSession": 200 },
+      "deny": ["delete", "merged-cleanup", "pr-merge"],
+      "securityLabels": ["security"],
+      "securityPaths": ["infra/"]
+    }
+  },
+  "projects": {
+    "~/Projects/example-project": {
+      "github": "example-org/example-project",
+      "allow": ["pr-merge", "merged-cleanup"],
+      "subagents": false,
+      "commands": {
+        "exact": [
+          "npm run pi:sync-global -- --dry-run",
+          "npm run pi:sync-global",
+          "npm run gate"
+        ],
+        "prefixes": [],
+        "expires": "<YYYY-MM-DDTHH:MM:SSZ, a few hours or days ahead>"
+      },
+      "editPaths": ["~/Projects/example-project/.worktrees"],
+      "overlays": ["~/Projects/example-overlay"],
+      "note": "Replace every placeholder and path before installing; until then the file grants nothing."
+    }
+  }
+}

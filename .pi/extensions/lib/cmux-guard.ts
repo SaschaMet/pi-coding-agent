@@ -206,21 +206,21 @@ const HEREDOC_START = /(?<!<)<<-?\s*(['"]?)([A-Za-z_][\w-]*)\1/;
 const targetOk = (value: string) =>
     value !== "" && (!/[$`]/.test(value) || GUARDED_VALUE.test(value) || CMUX_VALUE.test(value));
 
-/** Drops heredoc bodies; null when a body never ends or itself types into a pane. */
-function stripHeredocBodies(command: string): string | null {
+/** Drops heredoc bodies; a failure names why the command cannot be checked. */
+function stripHeredocBodies(command: string): { text: string } | { failure: string } {
     const kept: string[] = [];
     let endTag: string | undefined;
     for (const line of command.split("\n")) {
         if (endTag !== undefined) {
             if (line.trim() === endTag) endTag = undefined;
-            else if (matchesLoosely(TYPES_INTO_PANE, line)) return null;
+            else if (matchesLoosely(TYPES_INTO_PANE, line)) return { failure: "a heredoc body contains a cmux send" };
             continue;
         }
         const start = line.match(HEREDOC_START);
         if (start) endTag = start[2];
         kept.push(start ? line.replace(HEREDOC_START, "") : line);
     }
-    return endTag === undefined ? kept.join("\n") : null;
+    return endTag === undefined ? { text: kept.join("\n") } : { failure: `the heredoc <<${endTag} never ends` };
 }
 
 /** Every value of `flag` (repeated flags are all checked) between `from` and `to`. */
@@ -542,8 +542,8 @@ export function allSegments(rawCommand: string): Token[][] | null {
     // Comments are stripped before backslash-newlines are joined: a comment ends at its newline even when a backslash precedes it.
     const command = stripComments(rawCommand).replace(LINE_CONTINUATION, "");
     const stripped = stripHeredocBodies(command);
-    if (stripped === null) return null;
-    const neutral = neutralizeEscapedQuotes(stripped);
+    if (!("text" in stripped)) return null;
+    const neutral = neutralizeEscapedQuotes(stripped.text);
     const segments = tokenizeCommand(stripComments(neutral));
     if (segments === null) return null;
     const all: Token[][] = [];
@@ -624,9 +624,11 @@ export function checkCmuxSurface(rawCommand: string): string | undefined {
     const empty = command.match(EMPTY_TARGET);
     if (empty) return unsafeReason(`--${empty[1]}`, "");
     const stripped = stripHeredocBodies(command);
-    const segments = stripped === null ? null : tokenizeCommand(stripped);
+    const segments = "text" in stripped ? tokenizeCommand(stripped.text) : null;
     if (segments === null) {
-        return '[CMUX] Cannot check this cmux send: a heredoc never ends, contains a cmux send, or the command has a here-string. Send in a separate command with --surface surface:N or "${W:?}".';
+        // The tokenizer refuses a here-string and an unparsable quote alike, so that branch names both.
+        const cause = "failure" in stripped ? stripped.failure : "the command has a here-string (<<<) or a quote the guard cannot parse";
+        return `[CMUX] Cannot check this cmux send: ${cause}. Send in a separate command with --surface surface:N or "\${W:?}".`;
     }
     for (const words of segments) {
         const reason = checkSegment(words, command);

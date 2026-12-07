@@ -4,6 +4,19 @@ Notable changes to this repository, newest first. Every PR adds one entry under 
 
 ## 2026-12-07
 
+- #92 — workflow: guard gate commands, close vm escapes, role models for workflow agents
+- #91 — Per-role system prompts for role agents
+- #90 — overlay: /overlay command, project-scoped links, overlay-carried roles and settings
+- #89 — guards: read a changed skill as data; skip the graph guard outside the repo
+- #88 — skill-audit skill: AST06, AST08, AST09, AST10 and a risk tier
+- #87 — Show provider quota before long work
+- #86 — Telemetry off-switches for the tool stack
+- #85 — policy: one human-owned agent-policy.json for mandate, commands and editPaths
+- #83 — security: deny git options that make git run a program
+- #82 — One planning skill, rules stated once, fewer wording tests, faster tests
+- #81 — guards: one launcher and one checker harness for gh, ssh, glab, docker
+- #80 — role checks: refuse cmux verbs and git_worktree in in-process subagents
+- #79 — boundary-guard: merge write-boundary-guard into read-boundary-guard
 - #84 — Mate: footer shows a linked repo with Mate off; Mate companion skills load with a warning
 - #77 — mandate: pass any model in a session started with --orchestrator
 - #76 — gh-guard: keep isApproveFlag inside security/ so the gh sandbox can load the checker

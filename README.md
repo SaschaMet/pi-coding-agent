@@ -4,6 +4,7 @@ Git-tracked config and runtime for the global PI runtime (`~/.pi/agent`). It add
 
 - Claude Code-style subagents (`@tintinweb/pi-subagents`)
 - Shared skills, agent roles, and an on-demand skill library
+- `/overlay`: link a personal overlay — a private repo of skills, agents and docs — for one project or globally
 - Quality-gate, boundary, and sandbox-guard extensions
 - Reversible PII redaction for every model request
 - A spec-gated coding workflow (see [Workflow and Guards](#workflow-and-guards))
@@ -52,13 +53,12 @@ cd pi-coding-agent
 
 Pi here enforces a spec-gated workflow. Read `.pi/SYSTEM.md` and `AGENTS.md` for the full rules.
 
-- Every code change needs an approved spec or plan file first (`create-spec` or `create-plan`, then `grill-me`).
+- Every code change needs an approved spec or plan file first (`$plan`, then `$grill-me`).
 - Write tests first (`tdd` skill).
 - After each run, `gates.ts` checks the final message: does it name every changed file, and does it claim "tests pass" only if a test ran? On a violation it warns the human. It never blocks completion. Toggle with `/gates on|off`.
-- `read-boundary-guard.ts` asks for approval when a path is outside the current directory. Without a UI, it blocks the path. Standing read reach comes from the human-owned `~/.config/nono/pi-local.json`; a `.pi/trust.json` in a project is ignored.
-- `write-boundary-guard.ts` arms itself when a spec or plan is written, then limits writes to the spec's `Modify` list. In a new session, run `/scope <path-to-spec>`. `/scope off` disarms.
+- `read-boundary-guard.ts` asks for approval when a path is outside the current directory. Without a UI, it blocks the path. Standing read reach comes from the human-owned `~/.config/nono/pi-local.json`; a `.pi/trust.json` in a project is ignored. The same extension also arms itself when a spec or plan is written, then limits writes to the spec's `Modify` list; in a new session, run `/scope <path-to-spec>`. `/scope off` disarms.
 - `config-write-guard.ts` asks before any write to protected config (`.pi/extensions/`, `settings.json`, `models.json`, `model-roles.json`, …). Without a human dialog or a matching human-owned delegation file (`~/.config/pi/delegations/*.json`, whose `editPaths` pre-approve exact hits), subagents and print mode are blocked with `NEEDS_HUMAN`.
-- A session you start yourself with `--orchestrator` may pass `run_outside_sandbox` dialogs by itself when the human-owned `~/.config/pi/orchestrator-mandate.json` allows it; the passed command runs inside a write fence. Version 1 passes only `git` and `gh` calls; hard classes (any other program, a pipe, a redirect, trust stores, force pushes, security merges) always ask, and leads, workers and subagents get nothing. See "Orchestrator mandate" in [the reference](docs/reference/gates-and-guards.md).
+- A session you start yourself with `--orchestrator` may pass `run_outside_sandbox` dialogs by itself when the human-owned agent policy file `~/.config/pi/agent-policy.json` allows it; the passed command runs inside a write fence. Version 1 passes only `git` and `gh` calls; hard classes (any other program, a pipe, a redirect, trust stores, force pushes, security merges) always ask, and leads, workers and subagents get nothing. See "Agent policy file" and "Orchestrator mandate" in [the reference](docs/reference/gates-and-guards.md).
 - Files under `~/.pi` are read-only for the agent.
 - Only skills with an entry in the audit ledger reach the model. New and edited skills go through `/skill-import` (`--reaudit <name>` after an edit).
 
@@ -86,6 +86,8 @@ These are intended. Do not work around them. Full rules, decision order, and how
 | `npm run pi:package-patches -- check` | Check the local patches on installed packages. |
 
 Bootstrap flags: `--private`, `--new-session`, `--model <provider>/<model>[:<level>]`, `--provider`. Both sync commands honor `PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Full command reference: [`docs/reference/commands.md`](docs/reference/commands.md).
+
+In pi, `/overlay list` shows the overlays linked for this project and globally and what each one loads; `/overlay link <path> --project` links one for this checkout (human sessions only — a worker, a subagent or a session with no UI is refused and prints the command to run).
 
 ## Keeping Config in Sync
 
@@ -201,7 +203,7 @@ pisync() {
 
 - Normal inspection and edits stay in the current session.
 - Use `Agent` from `@tintinweb/pi-subagents` only when you ask for delegation.
-- Pass the role as `subagent_type` (`research`, `review`, `implementation`): the model-roles guard fills that role's `model` and `thinking`. A named `model` must be one of that role's options, a named `thinking` one that option allows. Use `~/.pi/agent/bin/model-role -- <role>` (also `--fallback <n>` for alternative n, `--chain`, `--thinking <level>`, `--json`, `--describe`) for other agent types, cmux workers, and picking an alternative; for other types the guard checks the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`) and the thinking levels the file allows for that model.
+- Pass the role as `subagent_type` (`research`, `review`, `implementation`): the model-roles guard fills that role's `model` and `thinking`. A named `model` must be one of that role's options, a named `thinking` one that option allows. Use `~/.pi/agent/bin/model-role -- <role>` (also `--fallback <n>` for alternative n, `--chain`, `--thinking <level>`, `--json`, `--describe`) for other agent types, cmux workers, and picking an alternative; for other types the guard checks the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`) and the thinking levels the file allows for that model. A role may also name its own prompt file with `systemPrompt`; its agents then run with that prompt alone plus a fixed safety block, and the tool guards and sandbox stay on.
 - Get background results with `get_subagent_result`. Redirect a running agent with `steer_subagent`.
 - Custom agents must live in `.pi/agents/`, `$PI_CODING_AGENT_DIR/agents/`, or a linked personal overlay's agents folder.
 

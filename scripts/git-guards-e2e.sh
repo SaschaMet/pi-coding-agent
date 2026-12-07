@@ -185,7 +185,7 @@ done
 if gh repo view "$NOPE" >/dev/null 2>&1; then echo "FAIL $NOPE exists; the refusal probes target it, so nothing ran"; exit 1; fi
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/security"
-cp -p "$REPO_ROOT/.pi/bin/gh-guard" "$REPO_ROOT/.pi/bin/ssh-guard" "$REPO_ROOT/.pi/bin/docker-guard" "$STAGE/bin/"
+cp -p "$REPO_ROOT/.pi/bin/guard" "$STAGE/bin/"
 cp -p "$REPO_ROOT"/.pi/security/*.ts "$STAGE/security/"
 info "guards staged in $STAGE"
 # docker-guard reads a credential-free copy of the docker config from its own agent folder; the CLI renders
@@ -308,6 +308,7 @@ expect_refused "AC13 gh api graphql mutation" gh "mutation" "$d" 'gh api graphql
 expect_refused "AC13 gh api /graphql mutation" gh "mutation" "$d" 'gh api /graphql -f query="MUTATION { x }"'
 expect_refused "AC13 gh api graphql query from a file" gh "." "$d" 'gh api graphql -F query=@README.md'
 expect_refused "AC13 gh api --hostname" gh "." "$d" 'gh api --hostname evil.example repos/x/y'
+expect_refused "gh docker ps selects the gh checker" gh "is not allowed in the sandbox" "$d" 'gh docker ps'
 expect_denied "AC14 session cannot read the gh hosts file" "$d" 'cat "$HOME/.config/gh/hosts.yml"'
 expect_denied "AC14 copied gh gets no token" "$d" 'cp "$(command -v gh)" "$TMPDIR/pi-e2e-gh" && "$TMPDIR/pi-e2e-gh" auth token; rc=$?; rm -f "$TMPDIR/pi-e2e-gh"; exit $rc'
 expect_refused "AC20 --body-file <file>" gh "." "$d" 'gh issue comment 999999999 -R "$1" --body-file README.md' "$r"
@@ -370,10 +371,10 @@ if [ "$FAILS" != 0 ]; then
 	exit 1
 fi
 if [ "$DEPLOY" = 1 ]; then
-	for f in bin/gh-guard bin/ssh-guard extensions/lib/sandbox-bash.ts extensions/sandbox-bash.ts extensions/read-boundary-guard.ts extensions/cmux-orchestrate.ts extensions/lib/cmux-orchestrate.ts nono/pi-bash.json \
+	for f in bin/guard extensions/lib/sandbox-bash.ts extensions/sandbox-bash.ts extensions/read-boundary-guard.ts extensions/cmux-orchestrate.ts extensions/lib/cmux-orchestrate.ts nono/pi-bash.json \
 		security/gh-guard-cli.ts security/gh-policy.ts security/git-write-allowlist.ts security/policy.ts \
-		security/ssh-guard-cli.ts security/ssh-policy.ts bin/docker-guard security/docker-guard-cli.ts \
-		skills/cmux-orchestration/SKILL.md skills/sandboxed-bash/SKILL.md; do
+		security/ssh-guard-cli.ts security/ssh-policy.ts security/guard-harness.ts security/glab-guard-cli.ts \
+		security/docker-guard-cli.ts skills/cmux-orchestration/SKILL.md skills/sandboxed-bash/SKILL.md; do
 		cp -p "$REPO_ROOT/.pi/$f" "$HOME/.pi/agent/$f" || { echo "E2E: 0 FAIL — deploy FAILED at $f"; exit 1; }
 	done
 	rm -rf "$HOME/.pi-e2e"

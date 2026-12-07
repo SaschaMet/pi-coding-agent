@@ -150,7 +150,7 @@ function parseShell(source: string, tmpdir: string): ShellSegment[] | string {
             if (/['"\\]/.test(source[i])) quoted = true;
             else delimiter += source[i];
         }
-        if (delimiter === "") failure ??= "a heredoc without a delimiter";
+        if (delimiter === "") failure ??= "heredoc rule: a heredoc without a delimiter; name one, as in <<'EOF'";
         heredocs.push({ delimiter, stripTabs, quoted });
         return i;
     };
@@ -165,7 +165,7 @@ function parseShell(source: string, tmpdir: string): ShellSegment[] | string {
                 pos = end + 1;
                 closed = (stripTabs ? line.replace(/^\t+/, "") : line) === delimiter;
                 // Only a quoted delimiter keeps the shell from expanding the body.
-                if (!closed && !quoted && /\$\(|`/.test(line)) failure ??= "an unquoted heredoc body that runs a command";
+                if (!closed && !quoted && /\$\(|`/.test(line)) failure ??= "heredoc rule: an unquoted heredoc body that runs a command; quote the delimiter (<<'EOF') so the body stays text";
             }
         }
         return pos;

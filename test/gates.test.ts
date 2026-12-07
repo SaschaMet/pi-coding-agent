@@ -8,7 +8,7 @@ import {
     checkBashMutationsDisclosed,
     claimsVerification,
 } from "../.pi/extensions/lib/gate-checks.ts";
-import { SCOPE_STATE_TYPE } from "../.pi/extensions/write-boundary-guard.ts";
+import { SCOPE_STATE_TYPE } from "../.pi/extensions/lib/spec-scope.ts";
 import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
 type GitScript = { isWorkTree?: boolean; status: string[] };

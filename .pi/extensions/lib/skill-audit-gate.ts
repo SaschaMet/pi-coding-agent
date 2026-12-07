@@ -9,7 +9,12 @@ import {
 	resolvePathWithRealAncestor,
 	toPosix,
 } from "./extension-helpers.ts";
-import { agentWritableRoots } from "./delegations.ts";
+import { isDirectory, linkedLocalPackages, realPathOrNull } from "./linked-packages.ts";
+// linkedLocalPackages and realPathOrNull live in the leaf module lib/linked-packages.ts
+// (node builtins only) so the overlay stack resolves without installed packages;
+// re-exported here so existing importers keep working.
+export { linkedLocalPackages, realPathOrNull } from "./linked-packages.ts";
+import { loadAgentPolicy } from "./agent-policy.ts";
 import {
 	DS_STORE_FILE,
 	isError,
@@ -19,6 +24,8 @@ import {
 	NAME_PATTERN,
 	readConfig,
 	readSkillName,
+	isRiskTier,
+	type RiskTier,
 	treeHash,
 	walkTree,
 } from "./skill-import.ts";
@@ -55,6 +62,8 @@ export type LedgerEntry = {
 	approvedBy: "human-dialog";
 	/** Fingerprint of the approved pi-permissions.json; absent = the skill's permissions are off. */
 	permissionsSha256?: string;
+	/** Tier the auditor assigned in the audit turn; absent = audited before tiers existed, or no valid tier line. */
+	riskTier?: RiskTier;
 };
 
 /** Loaded trust store: entries by key, or an error that blocks every skill (fail closed). */
@@ -205,14 +214,6 @@ function isWorktreeOf(repoRoot: string, realLibrary: string): boolean {
 		return false;
 	}
 }
-
-export function realPathOrNull(p: string): string | undefined {
-	try {
-		return fs.realpathSync.native(p);
-	} catch {
-		return undefined;
-	}
-}
 /** The path itself and every ancestor up to the root, each resolved. */
 export function ancestorsOf(start: string): string[] {
 	const out: string[] = [];
@@ -356,6 +357,7 @@ function validateEntry(candidate: unknown, ledgerPath: string): LedgerEntry | un
 	if (raw.permissionsSha256 !== undefined && (typeof raw.permissionsSha256 !== "string" || !SHA256_PATTERN.test(raw.permissionsSha256))) {
 		return undefined;
 	}
+	if (raw.riskTier !== undefined && !isRiskTier(raw.riskTier)) return undefined;
 	void ledgerPath;
 	return entry;
 }
@@ -626,56 +628,6 @@ function packageSkillRoots(npmModulesDir: string, ledgerPath: string): SkillRoot
 	return roots;
 }
 
-/**
- * A source in `<agentDir>/settings.json` `packages` that names a local path: absolute,
- * `~`-relative or starting with `./` or `../`. Pi also takes bare names and `file:` URLs as
- * local; the gate does not, because a trust root it cannot read off the spelling is not
- * one it should grow. Relative paths resolve from the settings file's folder, like Pi's.
- */
-function localPackagePath(entry: unknown, agentDir: string, home: string): string | undefined {
-	if (entry === null || Array.isArray(entry)) return undefined;
-	const source = typeof entry === "string" ? entry : (entry as { source?: unknown }).source;
-	if (typeof source !== "string") return undefined;
-	const trimmed = source.trim();
-	if (trimmed === "~" || trimmed.startsWith("~/")) return path.join(home, trimmed.slice(1));
-	if (path.isAbsolute(trimmed)) return trimmed;
-	if (trimmed.startsWith("./") || trimmed.startsWith("../")) return path.resolve(agentDir, trimmed);
-	return undefined;
-}
-
-/**
- * Real paths of the local package folders the human linked in `<agentDir>/settings.json`
- * (`pi install <folder>` writes them there). Only that file counts: a project settings
- * file, an env var or a flag never adds one. A folder inside a path the session can write
- * (temp folders, the sandbox home) is refused, because its ledger would be forgeable from
- * sandboxed bash. Any read or parse problem, a non-local source, a file, or a missing
- * folder contributes nothing; nothing here throws.
- */
-export function linkedLocalPackages(
-	agentDir: string,
-	home = os.homedir(),
-	writableRoots: readonly string[] = agentWritableRoots(),
-): string[] {
-	let packages: unknown;
-	try {
-		packages = (JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8")) as { packages?: unknown } | null)?.packages;
-	} catch {
-		return [];
-	}
-	if (!Array.isArray(packages)) return [];
-	const writable = writableRoots.map((root) => resolvePathWithRealAncestor(root));
-	const linked: string[] = [];
-	for (const entry of packages) {
-		const candidate = localPackagePath(entry, agentDir, home);
-		if (candidate === undefined) continue;
-		const real = realPathOrNull(candidate);
-		if (real === undefined || !isDirectory(real)) continue;
-		if (writable.some((root) => isWithinRoot(real, root))) continue;
-		if (!linked.includes(real)) linked.push(real);
-	}
-	return linked;
-}
-
 export function skillRoots(
 	repoRoot: string,
 	agentDir: string,
@@ -709,6 +661,32 @@ export function skillRoots(
 			ledgerPath: linkedLedgerPath(agentDir, pkgDir),
 			linked: true,
 		});
+	}
+	// A project overlay linked in the human-owned policy file adds its skill root
+	// only in the project it was linked for: the key matches when the cwd is the
+	// key or lies inside it, so a worktree of the project matches too. The file's
+	// own drop rules (session cwd, writable roots, agent dir) already ran when it
+	// loaded; the strictly-below rule stays because the parser judges the session
+	// cwd while this loop judges the repo root. A policy problem contributes
+	// nothing, like every other source here.
+	const policy = loadAgentPolicy(undefined, { home, agentDir, realCwd, agentWritableRoots: writableRoots });
+	if (policy.ok) {
+		for (const [key, project] of Object.entries(policy.policy.projects)) {
+			if (realCwd !== key && !isWithinRoot(realCwd, key)) continue;
+			for (const overlayDir of project.overlays ?? []) {
+				if (overlayDir !== realCwd && isWithinRoot(overlayDir, realCwd)) continue;
+				const dir = linkedPackageSkillRoot(overlayDir);
+				if (dir === undefined || linkedRoots.has(dir) || roots.some((existing) => existing.root === dir)) continue;
+				linkedRoots.add(dir);
+				roots.push({
+					root: dir,
+					kind: "project-skills",
+					scanned: true,
+					ledgerPath: linkedLedgerPath(agentDir, overlayDir),
+					linked: true,
+				});
+			}
+		}
 	}
 	const cwdSkills = resolvePathWithRealAncestor(path.join(repoRoot, ".pi", "skills"));
 	if (!linkedRoots.has(cwdSkills)) {
@@ -769,14 +747,6 @@ export function loadGateState(
 	writableRoots?: readonly string[],
 ): GateState {
 	return { repoRoot: path.resolve(repoRoot), agentDir: path.resolve(agentDir), home: path.resolve(home), cache, writableRoots };
-}
-
-function isDirectory(p: string): boolean {
-	try {
-		return fs.statSync(p).isDirectory();
-	} catch {
-		return false;
-	}
 }
 
 function fileExists(p: string): boolean {
@@ -1217,6 +1187,26 @@ export function verifyPath(state: GateState, p: string): VerifyResult {
 	return { ok: true };
 }
 
+/**
+ * The verdict for a tool that only shows bytes: `read`, `find` and `ls`. A skill folder
+ * and a skill root are data there — the load control points (the prompt list, `/skill:`)
+ * hold the line, and the audit hash is computed from disk, so a read cannot change a
+ * verdict. A standalone root-level `.md` keeps its verdict: its folder is the root and
+ * holds other skills' names. A `.DS_Store` inside a skill folder stays refused: the tree
+ * hash exempts it, so its bytes were never audited. `grep` does not use this — rg runs
+ * `--hidden` and recurses, dumping every SKILL.md below the path.
+ */
+export function verifyDataReadPath(state: GateState, p: string): VerifyResult {
+	const resolved = resolveInputPath(p, state.repoRoot);
+	const cls = classifyInState(state, resolved);
+	if (cls.kind === "skill-folder") {
+		const ds = dsStoreSkillPathReason(resolved, cls);
+		return ds === undefined ? { ok: true } : { ok: false, reason: ds };
+	}
+	if (cls.kind === "standalone-skill") return verifyStandalone(state, cls.root, cls.file);
+	return { ok: true };
+}
+
 function rootLevelMdFiles(root: string): string[] {
 	let names: string[];
 	try {
@@ -1496,6 +1486,13 @@ const fileFlagAllowed: FlagRule = readFlagAllowlist(
 	/^-(m|L|f|e|F)(.*)$/,
 );
 
+/** `grep` recurses (`-r`/`-R`/`--recursive`, `--dereference-recursive`) or walks directories
+ * (`-d`/`--directories`), which dumps many files' bytes at once: a content search, not a data
+ * read of one file's bytes. Every other flag passes (`-n`, `-i`, `-E`, `-v`, `-c`, `-l`, `-h`,
+ * `--color`, …). */
+const GREP_SEARCH_FLAG = /^-[A-Za-z]*[rRdD][A-Za-z]*$|^--(recursive|dereference-recursive|directories)/;
+const grepFlagAllowed: FlagRule = (token) => !GREP_SEARCH_FLAG.test(token);
+
 const READ_VERBS: Record<string, FlagRule> = {
 	ls: allowsAnyFlag,
 	stat: allowsAnyFlag,
@@ -1510,7 +1507,7 @@ const FILTER_VERBS: Record<string, FlagRule> = {
 	head: allowsAnyFlag,
 	wc: allowsAnyFlag,
 	cut: allowsAnyFlag,
-	grep: allowsAnyFlag,
+	grep: grepFlagAllowed,
 	tail: tailFlagAllowed,
 	sort: sortFlagAllowed,
 };
@@ -1728,9 +1725,10 @@ function readOnlyPipeline(command: string): { expanded: string } | undefined {
 }
 
 /**
- * L2 (review 2): `git add|diff|status|log|show` and `cat` need to name the ledger
+ * L2 (review 2): `git add|commit|diff|status|log|show` and `cat` need to name the ledger
  * folder (F9 — the ledger is readable and committable by git); every write-shaped or
- * compound form stays refused. `git add` stages bytes without modifying them.
+ * compound form stays refused. `git add` and `git commit` record the working-tree bytes
+ * without modifying them, and the gate reads the ledger from disk, never git's copy.
  */
 function readOnlyLedgerCommand(command: string): boolean {
 	if (SHELL_METACHARS.test(command)) return false;
@@ -1741,7 +1739,26 @@ function readOnlyLedgerCommand(command: string): boolean {
 	// `--format` controls, which would forge the ledger.
 	if (tokens.some((token) => token.startsWith("--output") || token === "-o")) return false;
 	if (first === "cat") return true;
-	return first === "git" && ["add", "diff", "status", "log", "show"].includes(tokens[1] ?? "");
+	return first === "git" && ["add", "commit", "diff", "status", "log", "show"].includes(tokens[1] ?? "");
+}
+
+/**
+ * `<rev>:<path>` in a git command names a path inside the revision, so the prefix is not
+ * part of the path (`git show HEAD:.pi/skills/x/SKILL.md`). Any other command keeps the
+ * raw token, where `host:path` means a remote. The prefix must be a legal git revision:
+ * git forbids a leading dot in a ref name's components, which excludes the `.pi`, `.git`
+ * and `.agents` prefixes a glued flag value (`--output=<protected>/x:y`) would otherwise
+ * hide behind. Fail closed on an empty remainder.
+ */
+function gitRevisionPath(token: string): string | undefined {
+	if (token.startsWith("-")) return undefined;
+	const match = /^([^/:\s][^:\s]*):(?!\/\/)(.+)$/.exec(token);
+	if (match === null) return undefined;
+	const prefix = match[1];
+	const remainder = match[2];
+	if (remainder === undefined || remainder === "") return undefined;
+	if (prefix === undefined || prefix.split("/").some((part: string) => part.startsWith("."))) return undefined;
+	return remainder;
 }
 
 /**
@@ -1760,16 +1777,18 @@ export function bashCommandReason(state: GateState, command: string): string | u
 	// A refused flag disarms both read-only allowances, so the path veto alone decides —
 	// the command shape itself is never vetoed (review 2 M5).
 	const flagRefusal = pipelineFlagRefusal(shell);
+	// A reader pipeline shows a skill's bytes as data. The load control points — the prompt
+	// list and `/skill:` — hold the line, and the hash comes from disk, so a read cannot
+	// change a verdict. Computed once: `cat <file>` matches the ledger allow-list first,
+	// and `git add` / `git commit` there are not reads. A read-only pipeline may also name
+	// protected paths; path checks run on the text that executes (variables substituted).
+	const pipeline = flagRefusal === undefined && bodies.length === 0 ? readOnlyPipeline(command) : undefined;
 	let ledgerReadable = flagRefusal === undefined && bodies.length === 0 && readOnlyLedgerCommand(command);
+	const dataRead = pipeline !== undefined;
 	let shellText = shell;
-	if (flagRefusal === undefined && !ledgerReadable && bodies.length === 0) {
-		// A read-only pipeline may name protected paths; path checks run on the text that
-		// executes (variables substituted).
-		const pipeline = readOnlyPipeline(command);
-		if (pipeline !== undefined) {
-			ledgerReadable = true;
-			shellText = pipeline.expanded;
-		}
+	if (!ledgerReadable && pipeline !== undefined) {
+		ledgerReadable = true;
+		shellText = pipeline.expanded;
 	}
 	// A value glued to a flag token (`--output=.git/HEAD`) is the one path shape the path
 	// veto cannot see on its own: the token cleans to itself and resolves to no protected
@@ -1801,38 +1820,62 @@ export function bashCommandReason(state: GateState, command: string): string | u
 		}
 		const cleaned = stripShellNoise(token);
 		if (cleaned === "") continue;
-		const resolved = resolveInputPath(cleaned, state.repoRoot);
-		if (!ledgerReadable && isProtectedAuditPath(state, resolved)) {
-			return `bash token '${rawToken}'${where} reaches the skill-audit trust folder; it is written by ${STANDALONE_PLACES[0]} only`;
-		}
-		const cls = classifyInState(state, resolved);
-		// Mate companion skills (real path under ~/.mate/companions) may be named even when the
-		// clone's own skills folder is a project root; the trust-folder check above stays.
-		if (cls.kind !== "outside" && isMateCompanionSkill(state, resolved)) continue;
-		if (cls.kind === "skill-folder") {
-			const verdict = verifyFolder(state, cls.root, cls.skillDir);
-			if (!verdict.ok) return verdict.reason;
-			const ds = dsStoreSkillPathReason(resolved, cls);
-			if (ds !== undefined) return ds;
-		} else if (cls.kind === "standalone-skill") {
-			const verdict = verifyStandalone(state, cls.root, cls.file);
-			if (!verdict.ok) return verdict.reason;
-		} else if (cls.kind === "root-dir") {
-			const verdict = verifyRootChildren(state, cls.root);
-			if (!verdict.ok) return verdict.reason;
-		} else if (cls.kind === "outside") {
-			// Mate companion skill folders carry root markers but are the warned class.
-			if (isMateCompanionSkill(state, resolved)) continue;
-			const markers = SKILL_ROOT_MARKERS.filter((marker) => token.includes(marker));
-			// npm/node_modules markers stay allowed (F9 package code); the rest escape-
-			// fail-closed — unless a read-only git/cat command names only the ledger folder (L2).
-			const escaped = markers.filter((marker) => marker !== "npm/node_modules");
-			const ledgerOnly = escaped.length > 0 && escaped.every((marker) => marker === ".pi/skill-audit");
-			if (escaped.length > 0 && !(ledgerReadable && ledgerOnly)) {
-				return `bash token '${rawToken}'${where} names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
+		// Stripping may only ADD a check, never remove one: the raw token is what the
+		// program receives, so a `<rev>:<path>` token is checked in both forms. The raw
+		// form's `<rev>:` component is not a path, so the escape rule judges the revision
+		// path alone when a token was stripped.
+		const revisionPath = shellTokens[0] === "git" ? gitRevisionPath(cleaned) : undefined;
+		const candidates =
+			revisionPath === undefined
+				? [{ path: cleaned, stripped: false }]
+				: [
+						{ path: cleaned, stripped: true },
+						{ path: revisionPath, stripped: false },
+					];
+		for (const { path: candidate, stripped } of candidates) {
+			const resolved = resolveInputPath(candidate, state.repoRoot);
+			if (!ledgerReadable && isProtectedAuditPath(state, resolved)) {
+				return `bash token '${rawToken}'${where} reaches the skill-audit trust folder; it is written by ${STANDALONE_PLACES[0]} only`;
 			}
+			const cls = classifyInState(state, resolved);
+			// Mate companion skills (real path under ~/.mate/companions) may be named even when the
+			// clone's own skills folder is a project root; the trust-folder check above stays.
+			if (cls.kind !== "outside" && isMateCompanionSkill(state, resolved)) continue;
+			if (cls.kind === "skill-folder") {
+				if (!dataRead) {
+					const verdict = verifyFolder(state, cls.root, cls.skillDir);
+					if (!verdict.ok) return verdict.reason;
+				}
+				const ds = dsStoreSkillPathReason(resolved, cls);
+				if (ds !== undefined) return ds;
+			} else if (cls.kind === "standalone-skill") {
+				const verdict = verifyStandalone(state, cls.root, cls.file);
+				if (!verdict.ok) return verdict.reason;
+			} else if (cls.kind === "root-dir") {
+				// A root names many skills at once. Only a command that can only read clears it
+				// without every child verified; a command that could delete, move or fill the
+				// root still meets the verdict.
+				if (!dataRead) {
+					const verdict = verifyRootChildren(state, cls.root);
+					if (!verdict.ok) return verdict.reason;
+				}
+			} else if (cls.kind === "outside") {
+				// A stripped token's raw form is not a path (its `<rev>:` component is a
+				// revision), so the escape rule judges the revision candidate alone.
+				if (stripped) continue;
+				// Mate companion skill folders carry root markers but are the warned class.
+				if (isMateCompanionSkill(state, resolved)) continue;
+				const markers = SKILL_ROOT_MARKERS.filter((marker) => token.includes(marker));
+				// npm/node_modules markers stay allowed (F9 package code); the rest escape-
+				// fail-closed — unless a read-only git/cat command names only the ledger folder (L2).
+				const escaped = markers.filter((marker) => marker !== "npm/node_modules");
+				const ledgerOnly = escaped.length > 0 && escaped.every((marker) => marker === ".pi/skill-audit");
+				if (escaped.length > 0 && !(ledgerReadable && ledgerOnly)) {
+					return `bash token '${rawToken}'${where} names a skill root but resolves outside every skill root (${resolved}); fail closed; run ${STANDALONE_PLACES[0]}`;
+				}
+			}
+			// root-level-file: metadata only, not blocked (AC7).
 		}
-		// root-level-file: metadata only, not blocked (AC7).
 	}
 	return undefined;
 }

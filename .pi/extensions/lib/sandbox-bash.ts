@@ -9,6 +9,7 @@ import { policy } from "../../security/policy.ts";
 import { defaultBaseProfilePath, expandProfilePath, isWithinRoot, type PiLocalGrants } from "./extension-helpers.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "./protected-config.ts";
 import { ancestorsOf, linkedLocalPackages } from "./skill-audit-gate.ts";
+import { SUBAGENT_TAG } from "./subagent-tag.ts";
 import { isError, readConfig } from "./skill-import.ts";
 
 // The pi-local.json and read-reach helpers live in extension-helpers.ts, which the global read
@@ -1221,8 +1222,16 @@ export function profileWritableRoots(profile: Json, vars: PathVars, access: Work
 
 // ---- lead grants (sandbox_grant) ----
 
-/** pi-subagents puts this tag in every subagent system prompt (buildAgentPrompt); it is the hook for detecting child sessions. */
-export const SUBAGENT_TAG = '<active_agent name="';
+// pi-subagents puts this tag in every subagent system prompt (buildAgentPrompt); it is the
+// hook for detecting child sessions. The constant lives in the leaf module lib/subagent-tag.ts
+// (node builtins only) so the delegation rules stay resolvable without installed packages;
+// re-exported here so callers and tests keep importing it from lib/sandbox-bash.ts.
+export { SUBAGENT_TAG };
+
+/** A cmux worker boots with this marker; the worker routes share this one test of it. */
+export function isCmuxWorker(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.CMUX_PI_HOOKS_DISABLED === "1";
+}
 
 export type GrantAccess = "read" | "write";
 

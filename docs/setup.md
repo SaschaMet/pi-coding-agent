@@ -127,7 +127,7 @@ Check: `ls ~/.pi/agent/extensions` lists `sandbox-bash.ts` and the other guards.
 
 ## 6. Per-machine files
 
-Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for eight of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10, 6.11, 6.13); step 6.12 is two shell lines live in [examples/machine-config/](../examples/machine-config/README.md) — copy, replace the placeholders, done.
+Sync never writes these. Create each by hand; each subsection says what breaks without it. Run repo-relative commands from the repo root (`~/Projects/pi-coding-agent`). Anonymized example files for eight of them (6.1, 6.3, 6.4, 6.5, 6.7, 6.10, 6.11, 6.13); step 6.12 is a snippet file that lives in [examples/machine-config/](../examples/machine-config/README.md) — append it, done.
 
 A dialog guards protected config — the entries of any `.pi` folder (and of `~/.pi/agent`) that later sessions load, execute, or route: `extensions/`, `nono/`, `security/`, `bin/`, `npm/`, `local-packages/`, `settings.json`, `agents/`, `subagents.json`, `mcp.json`, `mcp-adapter.json`, `models.json`, `model-roles.json`, `patches/`, `headroom/`. When a Pi session edits one, the dialog asks: "Allow once", "Allow config edits for this session", or "No" (no answer within 120 s blocks the edit with `NEEDS_HUMAN`). Subagents and print-mode runs get no dialog: without a matching human-owned delegation file (`~/.config/pi/delegations/*.json`, whose `editPaths` pre-approve exact hits; step 6.11) they are blocked with `NEEDS_HUMAN`, so approve such edits in an interactive session or grant them by delegation file. Sandboxed bash cannot write them at all. The entry list and every rule: [configuration.md](reference/configuration.md) (Protected config).
 
@@ -304,32 +304,72 @@ cp -n examples/machine-config/pi-delegations/example.json ~/.config/pi/delegatio
 chmod 600 ~/.config/pi/delegations/worktree-prune.json
 ```
 
-Edit `expires` (a real ISO-8601 date, a few hours or days ahead) and `cwdRoots`. Missing, expired, unsafe (group- or world-writable, not yours) or invalid files grant nothing. Never delegate `bash`, `npm`, `npx`, `node` or `make` commands: they run files an agent can edit. As shipped (`"subagents": false`) the file covers print-mode runs only; set `"subagents": true` to cover subagents and cmux workers too. Check: `pi -p "use run_outside_sandbox to run: git worktree list"` from the checkout in `cwdRoots` runs without a dialog, and a line appears in `~/.config/pi/audit/run-outside-sandbox.jsonl`. Without the file nothing breaks; you answer the dialog instead. Schema and rules: [gates-and-guards.md](reference/gates-and-guards.md) ("Run outside sandbox").
+Edit `expires` (a real ISO-8601 date, a few hours or days ahead) and `cwdRoots`. Delegation files are for expiring grants; standing grants — commands and editPaths with no expiry — belong in the agent policy file (step 6.13). Missing, expired, unsafe (group- or world-writable, not yours) or invalid files grant nothing. Never delegate `bash`, `npm`, `npx`, `node` or `make` commands: they run files an agent can edit. As shipped (`"subagents": false`) the file covers print-mode runs only; set `"subagents": true` to cover subagents and cmux workers too. Check: `pi -p "use run_outside_sandbox to run: git worktree list"` from the checkout in `cwdRoots` runs without a dialog, and a line appears in `~/.config/pi/audit/run-outside-sandbox.jsonl`. Without the file nothing breaks; you answer the dialog instead. Schema and rules: [gates-and-guards.md](reference/gates-and-guards.md) ("Run outside sandbox").
 
-### 6.12 cmux privacy — `~/.zshenv`
+### 6.12 Telemetry off-switches — `~/.zshenv`
 
-The cmux CLI sends error reports to cmux's Sentry even when the app setting "Send anonymous telemetry" is off; that switch covers only the app. Two variables turn the CLI's reports off. Pi's sandbox sets them already; add them for your own shells, Pi, and Claude Code hooks:
+Several tools in the stack report home, and some of them ignore the switch in their own app settings — the cmux CLI sends Sentry error reports even with "Send anonymous telemetry" off. Pi's sandbox has network, so the sandbox profile sets every off-switch for each sandboxed command. Outside the sandbox nothing sets them, so your own shells and any Claude Code hooks run outside Pi keep reporting. Set them once per machine:
 
 ```bash
-printf 'export CMUX_CLI_SENTRY_DISABLED=1\nexport CMUX_CLAUDE_HOOK_SENTRY_DISABLED=1\n' >> ~/.zshenv
+cat examples/machine-config/zshenv.snippet >> ~/.zshenv
 launchctl setenv CMUX_CLI_SENTRY_DISABLED 1
 launchctl setenv CMUX_CLAUDE_HOOK_SENTRY_DISABLED 1
+launchctl setenv DO_NOT_TRACK 1
+launchctl setenv DISABLE_TELEMETRY 1
+launchctl setenv DISABLE_ERROR_REPORTING 1
+launchctl setenv HOMEBREW_NO_ANALYTICS 1
+launchctl setenv GRAPHIFY_QUERY_LOG_DISABLE 1
 ```
 
-`launchctl setenv` covers apps started from the Dock until logout. Also turn off "Send anonymous telemetry" in the cmux settings. Check: in a new terminal tab, `echo $CMUX_CLI_SENTRY_DISABLED` prints `1`.
+`launchctl setenv` covers apps started from the Dock until logout. Also turn off "Send anonymous telemetry" in the cmux settings: the app switch covers only the app.
 
-### 6.13 Orchestrator mandate — `~/.config/pi/orchestrator-mandate.json` (optional)
+Pi's own path is already covered. The Claude Code bridge sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` on every Claude Code child it spawns, and deliberately not on Pi's own process environment. The snippet matters for your own shells and for Claude Code hooks run outside Pi. In Claude Code, `DISABLE_TELEMETRY` and `DO_NOT_TRACK` also turn off feature-flag fetching, so sessions started remotely cannot be taken over.
 
-A mandate lets one session pass `run_outside_sandbox` dialogs by itself while you are away: the orchestrator, a session you start yourself in a terminal with `--orchestrator`, on any model. A passed command runs inside a write fence (writes only in the call's git checkout and temp folders, macOS only). **Version 1 passes only `git` and `gh`:** a call passes only when every segment is a `git` or `gh` command joined by `&&`, `||`, `;` or a newline, and a script passes only when every line is one. Everything else asks. Deletes, merged cleanup and PR merges are denied by default; a per-repo entry in the file can allow them for one repo, pinned to its `owner/repo`. Hard classes — a program other than `git` or `gh`, a pipe, a redirect, a background job, a shell keyword, trust stores, privilege, unrecoverable forms, default-branch pushes, uploads, security PR merges — always ask, and no file content can lift them. Leads, workers and subagents get nothing from it.
+`HOMEBREW_NO_ANALYTICS` and `GRAPHIFY_QUERY_LOG_DISABLE` pin the off state, so a later config change cannot turn it on. Homebrew analytics are on by default unless `HOMEBREW_NO_ANALYTICS` is set or `brew analytics off` was run; graphify's query log is opt-in.
 
-Create the file from the example (edit `roots` and the repo entry to your own paths and repos):
+Three stronger switches are your choice, because each changes behaviour beyond telemetry:
 
 ```bash
-cp -n examples/machine-config/pi/orchestrator-mandate.json ~/.config/pi/orchestrator-mandate.json
-chmod 600 ~/.config/pi/orchestrator-mandate.json
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1   # bundles telemetry, error reporting, auto-updates, /feedback, release notes and availability checks
+export DISABLE_AUTOUPDATER=1                        # stops background Claude Code updates; manual `claude update` still works
+export GH_NO_UPDATE_NOTIFIER=1                      # stops gh's daily version check
+export GH_NO_EXTENSION_UPDATE_NOTIFIER=1            # stops gh's daily extension version check
 ```
 
-The file is yours alone: the sandbox cannot write `~/.config`, and the loader checks owner, mode, symlink and location like a delegation file — anything off turns the mandate off. Only a session you start yourself qualifies (a pane booted through `cmux_orchestrate` carries the worker marker and fails the proof). Check: `/mandate status` prints `file ok` and `proof ok`; an allowed `git fetch` runs with no dialog and a `mandate ran:` notice; `/mandate off` brings the dialog back. Turn it off any time: delete the file, set `enabled: false`, or `/mandate off`. Without the file nothing breaks — you answer the dialogs yourself. Rules, the fence and residual risks: [gates-and-guards.md](reference/gates-and-guards.md) ("Orchestrator mandate").
+Check: in a new terminal tab, `echo $DO_NOT_TRACK` prints `1`.
+
+Every name here is the vendor's documented switch, so the revert is trivial: unset one and that tool's reporting turns back on.
+
+### 6.13 Agent policy — `~/.config/pi/agent-policy.json` (optional)
+
+One file only you can edit says what agents may do on their own, per project checkout. Four entries live in it:
+
+- **Orchestrator mandate** (`defaults.mandate`): a session you start yourself in a terminal with `--orchestrator`, on any model, passes `run_outside_sandbox` dialogs by itself while you are away. A passed command runs inside a write fence (writes only in the call's git checkout and temp folders, macOS only). **Version 1 passes only `git` and `gh`:** a call passes only when every segment is a `git` or `gh` command joined by `&&`, `||`, `;` or a newline, and a script passes only when every line is one. Everything else asks. Deletes, merged cleanup and PR merges are denied by default; a project entry can allow them for one repo, pinned to its `owner/repo`. Hard classes — a program other than `git` or `gh`, a pipe, a redirect, a background job, a shell keyword, trust stores, privilege, unrecoverable forms, default-branch pushes, uploads, security PR merges — always ask, and no file content can lift them. Leads, workers and subagents get nothing from it.
+- **Project commands** (`projects.<path>.commands`): exact commands that run outside the sandbox without a dialog on the no-UI route, and — exact entries only, in a proven orchestrator session — on the interactive route. That interactive route runs the command raw, outside the fence; an accepted risk bounded by the exact-only list, the orchestrator proof, the project path, the rate limit and the audit. Keep the list short.
+- **Config edit paths** (`projects.<path>.editPaths`): standing pre-approval for exact writes to protected config inside the named paths, so subagents and print-mode runs are not blocked on them.
+- **Overlay links** (`projects.<path>.overlays`): the private repos (overlays) whose skills, agents and docs load in this checkout only. `/overlay link <path> --project` writes this key; it never creates a project key, because every key is a mandate root. An overlay link grants no command and no edit path.
+
+```json
+{
+  "projects": {
+    "~/Projects/example-project": {
+      "overlays": ["~/Projects/example-overlay"]
+    }
+  }
+}
+```
+
+Absent `defaults.mandate`, the mandate is off — the file may carry commands and editPaths alone.
+
+Create the file from the example (replace the project keys, the `github` entry and the `expires` placeholder with your own — until you do, the file is invalid and grants nothing):
+
+```bash
+mkdir -p ~/.config/pi
+cp -n examples/machine-config/pi/agent-policy.json ~/.config/pi/agent-policy.json
+chmod 600 ~/.config/pi/agent-policy.json
+```
+
+The file is yours alone: the sandbox cannot write `~/.config`, and the loader checks owner, mode, symlink and location like a delegation file — anything off turns every grant in it off. Only a session you start yourself qualifies for the mandate (a pane booted through `cmux_orchestrate` carries the worker marker and fails the proof). Check: `/mandate status` prints `file ok` and `proof ok`; an allowed `git fetch` runs with no dialog and a `mandate ran:` notice; `/mandate off` brings the dialog back. Turn it off any time: delete the file (that removes the commands and editPaths grants too), set `defaults.mandate.enabled: false`, or `/mandate off`. Without the file nothing breaks — you answer the dialogs yourself. Rules, the fence and residual risks: [gates-and-guards.md](reference/gates-and-guards.md) ("Agent policy file", "Orchestrator mandate").
 
 ## 7. Claude models (optional)
 
@@ -601,7 +641,7 @@ cp -n examples/machine-config/pi/model-roles.local.json ~/.config/pi/model-roles
 chmod 600 ~/.config/pi/model-roles.local.json
 ```
 
-A role the shared file defines still needs a `claude-bridge/` id in its chain when your file replaces it; a role only your file defines does not. A missing file changes nothing. Linux note: the sandbox profile grants read of the local roles file on macOS only; on Linux add `$HOME/.config/pi/model-roles.local.json` under `read_file` in `~/.config/nono/pi-local.json` (step 6.5). *Unverified: whether that read path suffices under Landlock on Linux — check with `nono why --self --path ~/.config/pi/model-roles.local.json --op read`.* Check: `~/.pi/agent/bin/model-role -- <role>` prints the merged model; `~/.pi/agent/bin/model-role -- --describe` lists every role with its levels and alternatives; an unknown role name exits 2 with the available roles.
+A role the shared file defines still needs a `claude-bridge/` id in its chain when your file replaces it; a role only your file defines does not. A missing file changes nothing. A role may also name its own prompt file with `systemPrompt` (an absolute or `~/` path to a `.md` file); its agents then run with that prompt alone plus a fixed safety block, not `SYSTEM.md`, `AGENTS.md` or `SUBAGENT.md`, and a missing or unsafe file refuses only that role's spawns and boots. Linux note: the sandbox profile grants read of the local roles file on macOS only; on Linux add `$HOME/.config/pi/model-roles.local.json` under `read_file` in `~/.config/nono/pi-local.json` (step 6.5). *Unverified: whether that read path suffices under Landlock on Linux — check with `nono why --self --path ~/.config/pi/model-roles.local.json --op read`.* Check: `~/.pi/agent/bin/model-role -- <role>` prints the merged model; `~/.pi/agent/bin/model-role -- --describe` lists every role with its levels and alternatives; an unknown role name exits 2 with the available roles.
 
 Personal read paths: the shared sandbox profile grants no personal folder. Grant your own in `~/.config/nono/pi-local.json` (step 6.5).
 
@@ -620,7 +660,7 @@ Expected:
 
 - Pi starts with no extension load errors.
 - On first start in a project, Pi asks whether to trust the project's local config (pi-core behavior; see <https://pi.dev/docs/latest>). Answer yes for repos you own.
-- The skills (`create-spec`, `grill-me`, `code-review`, ...) are listed.
+- The skills (`plan`, `grill-me`, `code-review`, ...) are listed.
 - `/model` lists your provider's models.
 - `/sandbox` shows the nono profile.
 

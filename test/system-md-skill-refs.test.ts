@@ -13,6 +13,10 @@ function skillNamesIn(markdown: string): string[] {
 }
 
 const subagentSkillNames = skillNamesIn(subagentMd);
+const systemSkillNames = skillNamesIn(systemMd);
+
+// The skills SYSTEM.md names, and only these: the exact set the durable rules promise.
+const EXPECTED_SYSTEM_SKILLS = ["cmux-orchestration", "grill-me", "plan", "preflight-checklist", "tdd", "wizard"];
 
 function expectProjectSkill(skillName: string): void {
     const skillPath = path.join(process.cwd(), ".pi", "skills", skillName, "SKILL.md");
@@ -38,40 +42,10 @@ describe("SUBAGENT.md", () => {
     it.each(subagentSkillNames)("$%s resolves to a project skill with a matching name", expectProjectSkill);
 });
 
-describe("temp write rules", () => {
-    it("SYSTEM.md names the reports folder as the only temp write target", () => {
-        expect(systemMd).toContain("`$TMPDIR/pi-reports/`");
-        expect(systemMd).not.toContain("exempt only `$TMPDIR`");
+describe("SYSTEM.md", () => {
+    it("names exactly its skills as `$name`", () => {
+        expect([...systemSkillNames].sort()).toEqual([...EXPECTED_SYSTEM_SKILLS].sort());
     });
 
-    it("SUBAGENT.md names the reports folder for scratch and report files", () => {
-        expect(subagentMd).toContain("`$TMPDIR/pi-reports/`");
-    });
-});
-
-describe("artifact folder rules", () => {
-    it("SYSTEM.md sends tied artifacts to the document's folder", () => {
-        expect(systemMd).toContain("`docs/specs/<name>/`");
-        expect(systemMd).toContain("`docs/plans/<name>/`");
-    });
-
-    it("SUBAGENT.md keeps workers out of document folders", () => {
-        expect(subagentMd).toContain("Never write into `docs/specs/<name>/` or `docs/plans/<name>/`");
-    });
-});
-
-describe("plain language rule", () => {
-    // SYSTEM.md is the only rule text every session loads; the eli5 skill is hidden from the model.
-    it("SYSTEM.md carries the high-school ELI5 rule itself", () => {
-        expect(systemMd).toContain("high-school level");
-        expect(systemMd).toContain("define each once");
-        expect(systemMd).not.toMatch(/eli5\/SKILL|`eli5` skill/);
-        // "Jargon only when needed" is what made answers too thin to act on.
-        expect(systemMd).not.toContain("Use jargon only when");
-    });
-
-    it("SYSTEM.md asks every human-facing plan step for what, why, and how we check", () => {
-        expect(systemMd).toContain("Every plan and next-steps list a human reads");
-        expect(systemMd).toContain("what happens, why, and how we check it");
-    });
+    it.each(EXPECTED_SYSTEM_SKILLS)("$%s resolves to a project skill with a matching name", expectProjectSkill);
 });

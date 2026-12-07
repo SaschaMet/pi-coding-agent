@@ -12,6 +12,12 @@
         "writer": [
             { "model": "zai/glm-5.3", "thinking": "low" },
             { "model": "claude-bridge/claude-haiku-5-5", "thinking": "low" }
-        ]
+        ],
+        "copywriter": {
+            "description": "Writes customer-facing text in its own voice; never edits code.",
+            "model": "zai/glm-5.3",
+            "thinking": "medium",
+            "systemPrompt": "~/Projects/example-overlay/.pi/agents/copywriter/SYSTEM.md"
+        }
     }
 }

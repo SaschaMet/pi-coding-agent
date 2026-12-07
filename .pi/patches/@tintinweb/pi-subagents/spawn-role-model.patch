@@ -1,0 +1,191 @@
+Purpose: workflow and programmatic spawns (RPC, @handle mentions, manager registry) run the role's model and thinking from ~/.pi/agent/model-roles.json, with the same rules the Agent tool guard applies; a model outside the role and a model that fuzzy resolution would turn into a different model are refused.
+Reviewed-Version: 0.26.3
+diff --git a/src/index.ts b/src/index.ts
+index 50b7e3b..b1679bf 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -32,6 +32,7 @@ import { isolationParam, resolveAgentInvocationConfig, resolveJoinMode } from ".
+ import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
+ import { runMentionClone } from "./mention-clone.js";
+ import { describeModel, type ModelRegistry, resolveModel } from "./model-resolver.js";
++import { applyRoleModel } from "./local-role-hook.js";
+ import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
+ import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
+ import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
+@@ -645,6 +646,9 @@ export default function (pi: ExtensionAPI) {
+     reloadCustomAgents();
+     const dispatch = resolveSpawnType(type);
+     if (!dispatch.ok) throw new Error(dispatch.message);
++    // Local patch: role model and exact-model rule for every programmatic spawn.
++    // A reopen keeps its session's model (the runner honours options.model on a reopen).
++    if (options?.resumeSessionFile === undefined) options = applyRoleModel(type, options, ctxRef.modelRegistry);
+     // Every programmatic spawn lands here — cross-extension RPC, both `@handle`
+     // mention paths, and the `Symbol.for("pi-subagents:manager")` registry — and
+     // none came through the Agent tool, which is where the UI activity tracker is
+diff --git a/src/local-role-hook.ts b/src/local-role-hook.ts
+new file mode 100644
+index 0000000..2718e51
+--- /dev/null
++++ b/src/local-role-hook.ts
+@@ -0,0 +1,90 @@
++// Local patch: this repo's roles file decides the model of workflow and
++// programmatic spawns, with the same rules the Agent tool guard applies.
++// Fail closed: no hook, a throw or a malformed verdict refuses.
++import { resolveModel } from "./model-resolver.js";
++
++const SPAWN_MODEL = Symbol.for("pi.extensions.model-roles-guard.spawn-model");
++const holder = globalThis as unknown as Record<symbol, unknown>;
++holder[Symbol.for("pi.extensions.spawn-role-model.patched")] = "spawn-role-model@0.26.3";
++
++export type SpawnModelVerdict =
++  | { kind: "pass" }
++  | { kind: "fill"; model: string; thinking: string }
++  | { kind: "block"; reason: string };
++
++export interface RoleVerdict {
++  ok: true;
++  model?: string;
++  thinking?: string;
++  /** True when the policy filled the model, false when the caller's own passed. */
++  filled: boolean;
++}
++
++export function roleModel(
++  agentType: string | undefined,
++  model: string | undefined,
++  thinking: string | undefined,
++  caller: "workflow" | "programmatic",
++  // The caller's isolated/inheritContext flags ride along: a role with its own
++  // system prompt must not lose the prompt or the guards behind it on this
++  // route either, and the policy is the only place that rule lives.
++  isolated?: unknown,
++  inheritContext?: unknown,
++): RoleVerdict | { ok: false; reason: string } {
++  const hook = holder[SPAWN_MODEL];
++  if (typeof hook !== "function") return { ok: false, reason: "no spawn model policy is registered (fail closed)" };
++  try {
++    const verdict = (hook as (req: {
++      agentType?: string;
++      model?: string;
++      thinking?: string;
++      isolated?: unknown;
++      inheritContext?: unknown;
++      caller: string;
++    }) => SpawnModelVerdict)({ agentType, model, thinking, isolated, inheritContext, caller });
++    if (verdict?.kind === "pass") return { ok: true, model, thinking, filled: false };
++    if (verdict?.kind === "fill" && typeof verdict.model === "string" && typeof verdict.thinking === "string") {
++      return { ok: true, model: verdict.model, thinking: verdict.thinking, filled: true };
++    }
++    if (verdict?.kind === "block") {
++      return { ok: false, reason: typeof verdict.reason === "string" ? verdict.reason : "the spawn model policy refused it" };
++    }
++    return { ok: false, reason: "the spawn model policy returned a malformed verdict" };
++  } catch (error) {
++    return { ok: false, reason: `spawn model policy error: ${error instanceof Error ? error.message : String(error)}` };
++  }
++}
++
++/**
++ * The programmatic-spawn form: applies the verdict to the runner's options and
++ * throws on a refusal — the RPC boundary turns a throw into an error envelope.
++ *
++ * The exact-match rule covers every model the verdict leaves to use: a named
++ * model and a filled one alike, because resolveModel is fuzzy and a named model
++ * must not run as a neighbour.
++ */
++export function applyRoleModel(type: string, options: any, modelRegistry: unknown): any {
++  const asked = options?.model;
++  const askedIsString = typeof asked === "string";
++  const askedModel = askedIsString
++    ? asked
++    : asked !== null && typeof asked === "object"
++      ? `${asked.provider}/${asked.id}`
++      : undefined;
++  const askedThinking = typeof options?.thinkingLevel === "string" ? options.thinkingLevel : undefined;
++  const verdict = roleModel(type, askedModel, askedThinking, "programmatic", options?.isolated, options?.inheritContext);
++  if (!verdict.ok) throw new Error(verdict.reason);
++  if (verdict.model === undefined) return options;
++  // A Model object the caller already resolved stays as it is on a pass: the
++  // RPC route resolved the caller's string before this point, and the policy
++  // has seen the canonical id.
++  if (!verdict.filled && !askedIsString) return options;
++  const resolved = resolveModel(verdict.model, modelRegistry as never);
++  if (typeof resolved === "string") throw new Error(resolved);
++  if (`${resolved.provider}/${resolved.id}`.toLowerCase() !== verdict.model.toLowerCase()) {
++    throw new Error(`Model ${verdict.model} is not available as named; pick a role alternative.`);
++  }
++  const next = { ...options, model: resolved };
++  if (verdict.thinking !== undefined) next.thinkingLevel = verdict.thinking;
++  return next;
++}
+\ No newline at end of file
+diff --git a/src/workflow/host.ts b/src/workflow/host.ts
+index 19c291b..3d3dd1d 100644
+--- a/src/workflow/host.ts
++++ b/src/workflow/host.ts
+@@ -39,6 +39,7 @@ import { reopenTarget, worktreeLost } from "../agent-record-entry.js";
+ import type { ToolActivity } from "../agent-runner.js";
+ import { getAgentConfig, resolveSpawnType } from "../agent-types.js";
+ import { resolveModel } from "../model-resolver.js";
++import { roleModel } from "../local-role-hook.js";
+ import { checkModelScope } from "../model-scope.js";
+ import type { AgentRecord, ThinkingLevel } from "../types.js";
+ import { getLifetimeTotal } from "../usage.js";
+@@ -291,6 +292,11 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
+     async spawnAgent(request) {
+       const dispatch = resolveSpawnType(request.agentType);
+       if (!dispatch.ok) return { ok: false, error: dispatch.message };
++      // Local patch: a role-named agent runs its role's model, as the Agent tool does.
++      const role = roleModel(request.agentType, request.model, request.effort, "workflow");
++      if (!role.ok) return { ok: false, error: role.reason };
++      const askedModel = role.model;
++      const askedEffort = role.thinking;
+ 
+       // Same precedence as the Agent tool: the caller's model wins, the agent
+       // definition's is next, and the parent's is the floor. A model the script
+@@ -298,12 +304,16 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
+       // back to the parent silently, because the script never asked for it.
+       let model = ctx.model;
+       const config = getAgentConfig(dispatch.type);
+-      const modelInput = request.model ?? config?.model;
++      const modelInput = askedModel ?? config?.model;
+       if (modelInput !== undefined) {
+         const resolved = resolveModel(modelInput, ctx.modelRegistry);
+         if (typeof resolved === "string") {
+-          if (request.model !== undefined) return { ok: false, error: resolved };
++          if (askedModel !== undefined) return { ok: false, error: resolved };
+         } else {
++          // resolveModel is fuzzy: a named or filled model must not become a neighbour.
++          if (askedModel !== undefined && `${resolved.provider}/${resolved.id}`.toLowerCase() !== askedModel.toLowerCase()) {
++            return { ok: false, error: `Model ${askedModel} is not available as named; pick a role alternative.` };
++          }
+           model = resolved;
+         }
+       }
+@@ -319,7 +329,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
+         model,
+         cwd: ctx.cwd,
+         modelRegistry: ctx.modelRegistry,
+-        callerSupplied: request.model !== undefined,
++        callerSupplied: askedModel !== undefined,
+         agentLabel: config?.displayName ?? dispatch.type,
+         modelInput,
+       });
+@@ -413,7 +423,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
+             // cast asserts what the boundary has already checked. Left unset,
+             // the agent definition's `thinking` (then the parent's) still wins —
+             // same precedence as `model` above.
+-            ...(request.effort !== undefined ? { thinkingLevel: request.effort as ThinkingLevel } : {}),
++            ...(askedEffort !== undefined ? { thinkingLevel: askedEffort as ThinkingLevel } : {}),
+             // Seeded with the REQUEST, not the outcome. The manager overwrites
+             // the effective half at session creation; without a seed there is
+             // nothing for it to compare against, so a level pi clamped would be
+@@ -425,7 +435,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
+             // therefore always got what it asked for. Seeding a `requestedModel`
+             // would describe a precedence this path does not have.
+             invocation: {
+-              ...(request.effort !== undefined ? { thinking: request.effort as ThinkingLevel } : {}),
++              ...(askedEffort !== undefined ? { thinking: askedEffort as ThinkingLevel } : {}),
+             },
+             // Fires once the child's session exists, which is where the model
+             // and the clamped thinking level first become knowable.

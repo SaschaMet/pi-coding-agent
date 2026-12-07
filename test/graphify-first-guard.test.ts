@@ -7,6 +7,7 @@ import {
     graphExists,
     hasBypassMarker,
     isGraphifyUse,
+    isRepoToolSearch,
     isTextSearchCommand,
 } from "../.pi/extensions/lib/graphify-first.ts";
 import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
@@ -510,5 +511,145 @@ describe("lib/graphify-first: temp-file polls inside compound commands", () => {
 
     it("still trusts an assignment joined by && in the current shell", () => {
         expect(isTextSearchCommand('F=$TMPDIR/run.log && grep -q DONE "$F"', tmpDir)).toBe(false);
+    });
+});
+
+describe("graphify-first-guard: tool calls aimed outside the repo", () => {
+    let outsideDir: string;
+
+    beforeEach(() => {
+        outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-graphify-outside-"));
+    });
+
+    afterEach(() => {
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+    });
+
+    it("does not block a grep or find tool whose path resolves outside the repo", async () => {
+        withGraph();
+        const { tool } = setup();
+        expect(await tool("grep", { pattern: "x", path: outsideDir })).toBeUndefined();
+        expect(await tool("find", { pattern: "*.ts", path: outsideDir })).toBeUndefined();
+    });
+
+    it("blocks a grep tool aimed inside the repo", async () => {
+        withGraph();
+        const { tool } = setup();
+        expect(await tool("grep", { pattern: "x", path: "src/" })).toEqual({ block: true, reason: BLOCK_REASON });
+        expect(await tool("grep", { pattern: "x", path: tmpDir })).toEqual({ block: true, reason: BLOCK_REASON });
+    });
+
+    it("blocks a grep or find tool whose path is missing, empty, an ancestor, or not a string", async () => {
+        withGraph();
+        const { tool } = setup();
+        for (const input of [
+            { pattern: "x" },
+            { pattern: "x", path: "" },
+            { pattern: "x", path: ".." },
+            { pattern: "x", path: 42 },
+            { pattern: "x", path: null },
+        ]) {
+            expect(await tool("grep", input)).toEqual({ block: true, reason: BLOCK_REASON });
+        }
+        expect(await tool("find", { pattern: "*.ts" })).toEqual({ block: true, reason: BLOCK_REASON });
+    });
+
+    it("blocks a tool whose path holds a variable, a home marker, or a leading at-sign", async () => {
+        withGraph();
+        const { tool } = setup();
+        for (const input of [
+            { pattern: "x", path: "$HOME/x" },
+            { pattern: "x", path: "~/x" },
+            { pattern: "x", path: "@../x" },
+        ]) {
+            expect(await tool("grep", input)).toEqual({ block: true, reason: BLOCK_REASON });
+        }
+    });
+});
+
+describe("lib/graphify-first: isRepoToolSearch", () => {
+    let outsideDir: string;
+
+    beforeEach(() => {
+        outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-graphify-toolpath-"));
+    });
+
+    afterEach(() => {
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+    });
+
+    // The table is built inside the test: the working directory only exists once the
+    // outer beforeEach has run, which is after vitest collects the cases.
+    it("counts every path that cannot be located outside the working directory as a repo search", () => {
+        const cases: Array<{ path: unknown; why: string }> = [
+            { path: "src/", why: "an in-repo relative path" },
+            { path: ".", why: "the working directory itself" },
+            { path: path.join(tmpDir, "src"), why: "an in-repo absolute path" },
+            { path: tmpDir, why: "the working directory as an absolute path" },
+            { path: "..", why: "an ancestor of the working directory" },
+            { path: "**/*.ts", why: "a glob the guard cannot resolve" },
+            { path: "$HOME/x", why: "a path holding a variable" },
+            { path: "~/x", why: "a path holding a home marker" },
+            { path: "@../x", why: "a path holding a leading at-sign" },
+            { path: "", why: "an empty path" },
+            { path: 42, why: "a non-string path" },
+            { path: null, why: "a null path" },
+        ];
+        for (const { path: value, why } of cases) {
+            expect(isRepoToolSearch({ pattern: "x", path: value }, tmpDir), why).toBe(true);
+        }
+    });
+
+    it("counts a missing path as a repo search", () => {
+        expect(isRepoToolSearch({ pattern: "x" }, tmpDir)).toBe(true);
+        expect(isRepoToolSearch({}, tmpDir)).toBe(true);
+        expect(isRepoToolSearch(undefined, tmpDir)).toBe(true);
+        expect(isRepoToolSearch(null, tmpDir)).toBe(true);
+    });
+
+    it("does not count a path that resolves outside the working directory", () => {
+        expect(isRepoToolSearch({ pattern: "x", path: outsideDir }, tmpDir)).toBe(false);
+        expect(isRepoToolSearch({ pattern: "x", path: "/etc" }, tmpDir)).toBe(false);
+    });
+});
+
+describe("lib/graphify-first: the probe table from a real session", () => {
+    let outsideDir: string;
+
+    beforeEach(() => {
+        outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-graphify-probe-"));
+    });
+
+    afterEach(() => {
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+    });
+
+    it.each([
+        "git status",
+        "git status --short",
+        "git log --oneline -5",
+        "git diff main...HEAD --stat",
+        "git commit -m 'find the thing'",
+        "git worktree list",
+        "git stash list",
+        "gh pr list -R SaschaMet/pi-coding-agent",
+        "gh pr view 78 --json number,title",
+        "gh pr list --search 'fix guard'",
+    ])("leaves the plumbing command free: %s", (command) => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(false);
+    });
+
+    it.each([
+        "grep -rn foo .",
+        "rg foo",
+        "find . -name '*.ts'",
+    ])("counts the repo search: %s", (command) => {
+        expect(isTextSearchCommand(command, tmpDir)).toBe(true);
+    });
+
+    it("leaves searches aimed outside the repo free", () => {
+        expect(isTextSearchCommand(`grep -rn foo ${outsideDir}`, tmpDir)).toBe(false);
+        expect(isTextSearchCommand(`find ${outsideDir} -name '*.md'`, tmpDir)).toBe(false);
+        expect(isTextSearchCommand("grep -rn foo ../sibling", tmpDir)).toBe(false);
     });
 });

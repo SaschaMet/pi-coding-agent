@@ -707,6 +707,18 @@ export function isTextSearchCommand(command: string, cwd: string): boolean {
     return false;
 }
 
+/**
+ * True when a native grep or find tool call searches the working directory. The tool
+ * layer expands a home marker and strips a leading at-sign before the guard sees the
+ * path, so a path holding either, a variable, or a glob counts as inside: fail closed.
+ */
+export function isRepoToolSearch(input: unknown, cwd: string): boolean {
+    const raw = (input as { path?: unknown } | null | undefined)?.path;
+    if (typeof raw !== "string" || raw === "") return true;
+    if (raw.includes("$") || raw.startsWith("~") || raw.startsWith("@")) return true;
+    return resolvesInsideCwd(raw, cwd);
+}
+
 /** True for real graphify usage; false for version/help probes and `which graphify`. */
 export function isGraphifyUse(command: string): boolean {
     return GRAPHIFY_SUBCOMMAND.test(command) || GRAPHIFY_UPDATE.test(command);

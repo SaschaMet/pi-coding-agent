@@ -27,11 +27,14 @@ import {
     VERB_NAMES,
     VERB_PARAMETERS,
     workerProblem,
+    subagentProblem,
     type VerbParams,
 } from "./lib/cmux-orchestrate.ts";
 import { parseProcessTable, type SurfaceKind } from "./lib/cmux-escape.ts";
+import { isSubagentContext } from "./lib/delegations.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { allowedLevels, allowedModels, defaultModelRolesPath, loadModelRoles, roleNames, type ModelRoles, type ThinkingLevel } from "./lib/model-roles.ts";
+import { rolePromptProblem } from "./lib/role-system-prompt.ts";
 
 // One trusted route to the cmux app. Sandboxed bash cannot reach the cmux control
 // socket (the nono session profile denies it), and every verb here runs through
@@ -400,6 +403,12 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             if (!names.includes(role)) {
                 throw new Error(`cmux_orchestrate refused: modelRole ${role} is not a role the roles file names; use one of ${names.join(", ")}`);
             }
+            // A role with its own prompt must load it: a bad prompt file refuses the
+            // boot before any keystroke, the same fail-closed rule the Agent guard uses.
+            const promptProblem = rolePromptProblem(loaded.roles, role);
+            if (promptProblem !== undefined) {
+                throw new Error(`cmux_orchestrate refused: role ${role} has its own system prompt, but ${promptProblem}`);
+            }
         }
         const line = buildBootLine({
             agent: params.agent as "pi" | "claude" | "codex" | "gemini",
@@ -757,6 +766,12 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             // Read at call time, before any dispatch: a worker never reaches a dialog or a spawn verb.
             const worker = workerProblem(verb, process.env);
             if (worker) throw new Error(`cmux_orchestrate refused: ${worker}`);
+            // A subagent shares this process's env and owned-pane registries, so the worker marker
+            // and the owned check cannot tell it from its parent; its system prompt can.
+            if (isSubagentContext(ctx)) {
+                const sub = subagentProblem(verb);
+                if (sub) throw new Error(`cmux_orchestrate refused: ${sub}`);
+            }
             if (verb === "boot") return await bootVerb(params as VerbParams, ctx);
             if (verb === "send") return await sendVerb(params as VerbParams);
             if (verb === "split") return await splitVerb(params as VerbParams);

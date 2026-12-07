@@ -1,6 +1,6 @@
 ---
 description: Read-only delegated agent for research, planning, and summarization tasks.
-tools: read, bash, grep, find, ls, ext:sandbox-bash
+tools: read, bash, grep, find, ls, ext:sandbox-bash/bash
 exclude_extensions: builtin:mcp
 skills: false
 prompt_mode: replace

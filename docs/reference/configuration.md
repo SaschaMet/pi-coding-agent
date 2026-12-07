@@ -106,9 +106,9 @@ The `notices` object needs Pi's newer settings schema (verified against the inst
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. Edit here, then `npm run pi:sync-global`.
 - **Purpose**: which model and thinking levels each agent role may use, with ordered alternatives and a one-line description per role. `model-roles-guard.ts` blocks `Agent` calls whose model is not in this file or whose thinking level the file does not allow for it, and fills role-named spawns from the role of the same name, so it is the allowlist for delegated models.
-- **Keys**: `roles` → one entry per role: `description` (required in the shared file, optional in the local file; one line without control, separator or bidi-override characters, no leading or trailing whitespace, at most 500 characters), `model` (string), `thinking` — one level (`minimal|low|medium|high|xhigh|max`) or a list of levels (every listed level is allowed, the first is the default) — and optional `alternatives` (ordered array of `{model, thinking?}`; an alternative's own `thinking` pins that level or a list of them (first is the default), without one it may use the role's levels). The old `fallback` key is still read as an alias (it also accepts a lone object, its old form; `alternatives` takes an array only); both keys in one role is an error. Required roles: `lead`, `review`, `implementation`, `research`; `orchestrator` is optional; any other name matching `[a-z][a-z0-9-]{0,31}` is valid when a file defines it. A role may be a bare array instead of an object — then it is read as its own chain (first entry is the default, every entry at a fixed level).
+- **Keys**: `roles` → one entry per role: `description` (required in the shared file, optional in the local file; one line without control, separator or bidi-override characters, no leading or trailing whitespace, at most 500 characters), `model` (string), `thinking` — one level (`minimal|low|medium|high|xhigh|max`) or a list of levels (every listed level is allowed, the first is the default) — and optional `alternatives` (ordered array of `{model, thinking?}`; an alternative's own `thinking` pins that level or a list of them (first is the default), without one it may use the role's levels). The old `fallback` key is still read as an alias (it also accepts a lone object, its old form; `alternatives` takes an array only); both keys in one role is an error. A role may also carry `systemPrompt` — an absolute or `~/` path to a `.md` file that becomes the role's agents' whole system prompt (they get that file plus a fixed safety block, not `SYSTEM.md`, `AGENTS.md` or `SUBAGENT.md`); the syntax is checked at load, the file at use (guard, `cmux_orchestrate boot`, and the session), and a missing or unsafe file fails closed for that role alone — the spawn or boot is refused, other roles are unaffected. Required roles: `lead`, `review`, `implementation`, `research`; `orchestrator` is optional; any other name matching `[a-z][a-z0-9-]{0,31}` is valid when a file defines it. A role may be a bare array instead of an object — then it is read as its own chain (first entry is the default, every entry at a fixed level).
 - **Local roles file**: `~/.config/pi/model-roles.local.json` (override: `PI_MODEL_ROLES_LOCAL`), human-owned, never synced, optional; example in `examples/machine-config/pi/model-roles.local.json`. Every reader merges it over the shared file per role, local wins; a missing file changes nothing. It must be a regular file, not a symlink, owned by you, with no group or other write (`chmod 600`), and valid; otherwise loading fails closed with the file and the reason, no role resolves, and `Agent` spawns are refused. A role the shared file defines still needs a `claude-bridge/` id in its chain when the local file replaces it; a role only the local file defines does not. `writer` is one such role: it lives only in the local file, not the shared file.
-- **Example**: read the current mapping with `model-role -- <role> --chain`, or every role with `model-role --describe`. This doc does not restate it, so changing a model or a level never makes it stale. Pi clamps a thinking level a model does not offer down to the nearest one it does.
+- **Example**: read the current mapping with `model-role -- <role> --chain`, or every role with `model-role --describe`. This doc does not restate it, so changing a model or a level never makes it stale. Pi clamps a thinking level a model does not offer to the nearest one it does, searching upward first, then downward. A boot line's `--thinking` can therefore run higher than requested (`medium` on a model without `medium` runs at `high`); the footer shows the level that actually runs.
 - **What breaks**: a broken JSON file, a bad key or level, a missing description in the shared file, or a refused thinking level fails closed — `model-role` exits 1; an unknown role name also fails closed with exit 2. Either way the guard blocks non-listed models.
 
 **The `model-role` CLI** (`~/.pi/agent/bin/model-role`, synced from `.pi/bin/`):
@@ -189,6 +189,7 @@ This file configured the removed `pi-mcp-adapter` package, which replaced Pi's b
 | `commit` | Commit sha or `null` |
 | `approvedBy` | `human-dialog` (the dialog is the trust anchor) |
 | `permissionsSha256` | Optional. Fingerprint of the skill's approved `pi-permissions.json`; absent (all entries written before skill permissions existed, and every "Skip permissions") = the skill's permissions are off |
+| `riskTier` | Optional. Auditor-assigned risk tier (L0 safe, L1 low, L2 elevated, L3 destructive) from the audit reply's `Risk tier:` line; absent = audited before tiers existed or no valid tier line; no gate or grant reads it |
 
 - **Mirror rule**: a `global-skills:<name>` folder is the sync-push mirror of the repo's `.pi/skills/<name>`, and the push copies the project ledger to the global one — so the mirror verifies against either `global-skills:<name>` or `project-skills:<name>`; one name, hash decides. Every other kind keeps its single key. `/skill-import --reaudit <name>` treats a byte-identical `~/.pi/agent/skills/<name>` copy the same way: it is the project skill, not a rival — one audit, one dialog, one ledger entry under the project key; a copy whose bytes differ still refuses as ambiguous. Every approved re-audit writes a fresh `auditedAt`, with the key and hash unchanged when the bytes are.
 - **What breaks**: a missing, unreadable, non-regular, symlinked, or extra-hard-linked ledger blocks **every** skill (fail closed; there is no flag or env-var bypass; the only exception is a skill whose real path lies under `~/.mate/companions/`, which loads with a warning and no grants). A folder that changed after its audit fails with `hash mismatch` — fix with `/skill-import --reaudit <name>`.
@@ -237,7 +238,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Paths**: `.pi/nono/pi-bash.json` (tracked) → `~/.pi/agent/nono/pi-bash.json`; each session renders it into `~/.pi/agent/sandbox-run/<pid>-<hex>.json`.
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. The human-side extensions go in `~/.config/nono/pi-local.json` instead.
-- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs, `~/.pi-sandbox`, and (macOS) cmux's cache `~/Library/Caches/cmux`; reads limited to agent dirs plus macOS `~/Projects` and `~/Library/Preferences` — no personal folder is granted (a notes vault or `~/Documents` needs a `read` grant in `~/.config/nono/pi-local.json`) — and `read_file` reaches `~/.pi/agent/model-roles.json` plus, on macOS, `~/.config/pi/model-roles.local.json` (on Linux add that path to `pi-local.json` if you use a local roles file); denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`, `bin/glab-guard` (the last three on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
+- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs, `~/.pi-sandbox`, and (macOS) cmux's cache `~/Library/Caches/cmux`; reads limited to agent dirs plus macOS `~/Projects` and `~/Library/Preferences` — no personal folder is granted (a notes vault or `~/Documents` needs a `read` grant in `~/.config/nono/pi-local.json`) — and `read_file` reaches `~/.pi/agent/model-roles.json` plus, on macOS, `~/.config/pi/model-roles.local.json` (on Linux add that path to `pi-local.json` if you use a local roles file); denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/guard <tool>` (ssh, gh, glab on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
 - **What breaks**: an invalid profile blocks bash entirely (fail closed), as does a missing `nono` binary (>= 0.82.0). `nono why --self --path <p> --op read` explains any denial.
 
 ### `~/.config/nono/pi-local.json` — human-owned sandbox grants
@@ -279,7 +280,8 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 | `guard-core.ts` | Pure evaluator for the policy (runs on plain node) |
 | `guard-cli.ts` | Claude hook CLI + git pre-commit scanner, both loading `policy.ts` |
 | `docker-policy.ts`, `gh-policy.ts`, `ssh-policy.ts`, `glab-policy.ts` | Rule sets for the four command guards |
-| `docker-guard-cli.ts`, `gh-guard-cli.ts`, `ssh-guard-cli.ts`, `glab-guard-cli.ts` | The allow-list checkers the `bin/` shims call |
+| `docker-guard-cli.ts`, `gh-guard-cli.ts`, `ssh-guard-cli.ts`, `glab-guard-cli.ts` | The allow-list checkers `bin/guard` starts |
+| `guard-harness.ts` | Shared checker plumbing: caller stdio, the fd-6 verdict, refusals, running the real tool |
 | `git-write-allowlist.ts` | Parser for `~/.config/nono/pi-git-write.json` |
 | `check-install.ts` | Read-only install check (exit 0 = installed) |
 | `git-hooks/dispatch` | Global `core.hooksPath` dispatcher: pre-commit runs the secret/.env scan, then hands over to the repo's own hooks |
@@ -292,7 +294,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Paths**: `.pi/patches/<pkg>/*.patch` (tracked) → `~/.pi/agent/patches/<pkg>/`.
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. Each patch carries a `Reviewed-Version:` header naming the package version it was reviewed against.
-- **Contents**: `@tintinweb/pi-subagents/prompt-forwarding.patch`; `pi-compact-tools/{diff-tint, thinking-color, working-row}.patch`; `pi-lens/declaration-walk-ignore.patch`.
+- **Contents**: `@tintinweb/pi-subagents/{prompt-forwarding, spawn-role-model, workflow-gate-guard}.patch`; `pi-compact-tools/{diff-tint, thinking-color, working-row}.patch`; `pi-lens/declaration-walk-ignore.patch`.
 - **Behavior**: at TUI start the runtime auto-applies clean patches onto the installed packages and notifies "restart Pi"; conflicts warn. On demand: `npm run pi:package-patches -- check|apply` (exit 0 applied or absent, 1 needed, 2 conflict; a conflict means run the `package-patches` skill). After `pi update`, a reinstall, or a sync, run `check`.
 - **What breaks**: an unapplied patch silently reverts a UI or behavior tweak (e.g. `thinking-color`); a version drift conflicts and warns.
 
@@ -326,7 +328,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Who writes it**: you, in the repo.
 - **Frontmatter keys**: `description` (when the agent applies), `tools` (comma list, `ext:<name>` for extension tools), `exclude_extensions` (e.g. `builtin:mcp`), `skills` (`false` blocks skill loading), `prompt_mode` (`replace` or `append`), `display_name` (label shown in the UI), `color` (badge color: a named color or hex), `isolated` (`true` = no engineering prompts/extensions/skills), `model`, `thinking`.
 - **This repo**: `generic-readonly` (read-only research/planning; prompt replaced), `generic-worker` (mutating implementation; prompt appended), and the role agents `research`, `review`, `implementation` (prompt replaced; see the next bullet).
-- **Role agents**: `research`, `review`, `implementation` name no `model`/`thinking` — frontmatter would lock them. The model-roles guard fills them at spawn from the role of the same name, and the fill works for any agent type whose name equals a role, including a role only the local roles file defines. A named `model` must be one of that role's options. Workflow `agent()` and cross-extension RPC spawns skip the guard and inherit the parent model unless they pass `model`.
+- **Role agents**: `research`, `review`, `implementation` name no `model`/`thinking` — frontmatter would lock them. The model-roles guard fills them at spawn from the role of the same name, and the fill works for any agent type whose name equals a role, including a role only the local roles file defines. A named `model` must be one of that role's options. Workflow `agent()` and cross-extension RPC spawns skip the guard and inherit the parent model unless they pass `model`. A role whose file sets `systemPrompt` needs a definition that keeps the guards on: not `isolated`, `prompt_mode: replace` (not `append`), and an `extensions` list or absence that loads `subagent-rules-injection`; the model-roles guard refuses a spawn whose loaded definition would drop it.
 - **What breaks**: an agent file that would drop the skill-audit gate while skills load is refused before it lands; a `schedule` argument on an `Agent` call is refused outright.
 
 ### `.pi/SYSTEM.md`, `.pi/SUBAGENT.md`, and the `AGENTS.md` files
@@ -348,13 +350,67 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Who writes it**: you. Load one by adding `"./local-packages/<file>.ts"` to `packages` in `.pi/settings.json`; local packages run before npm packages.
 - **What breaks**: a local package that throws at load is skipped (and `sandbox-failsafe.ts` then blocks bash rather than let an unsandboxed bash through).
 
+## Overlay configuration
+
+An **overlay** is a private pi package — a repo holding the skills, agents and docs only you have — that pi loads in place, never copied into the public repo or into `~/.pi/agent`. Two files describe one: `overlay.json` inside the overlay, and the link that activates it. Example shape: `examples/personal-overlay/`.
+
+### `overlay.json` — the overlay's own config
+
+- **Path**: `overlay.json` at the overlay package's root. Optional: an overlay without it contributes its skills and agents and needs no pin.
+- **Who writes it**: you, inside the overlay. An agent working in the overlay can edit it, which is why a link pins it (below).
+- **Purpose**: the model roles, the theme and the named settings the overlay contributes while it is linked.
+- **Keys** — a closed set; any other key rejects the whole file and names the key that failed:
+
+| Key | Type | Rule |
+| --- | --- | --- |
+| `version` | number | must be `1` |
+| `roles` | object | one entry per role name matching `[a-z][a-z0-9-]{0,31}`; each value passes the same role check the shared roles file applies, so every role needs a `claude-bridge/` model or alternative. A `description` is optional here — the shared file's mandatory-description rule does not reach an overlay layer |
+| `settings` | object | only `theme` |
+| `settings.theme` | string | a theme **name** from pi's catalogue, never a path: non-empty, no `/`, no `..`, no leading `.` |
+| `piSettings` | object | only `mateRepo`, `dashboards`, `workflows` |
+| `piSettings.mateRepo` | string | `~`-relative or absolute, resolving strictly inside the home |
+| `piSettings.dashboards`, `piSettings.workflows` | string[] | names matching `[a-z][a-z0-9-]{0,31}` |
+
+```json
+{
+  "version": 1,
+  "roles": {
+    "notes-writer": {
+      "model": "zai/glm-5.3",
+      "thinking": "high",
+      "description": "Long-form notes in the user's own voice",
+      "alternatives": [{ "model": "claude-bridge/claude-sonnet-5-5", "thinking": "high" }]
+    }
+  },
+  "settings": { "theme": "dark" },
+  "piSettings": { "mateRepo": "~/Projects/mate", "dashboards": ["work"], "workflows": ["daily"] }
+}
+```
+
+- **What an overlay may NOT carry.** No MCP servers, no sandbox read grants, no model defaults (`defaultModel`, `defaultProvider`, `enabledModels`). An overlay adds skills, agents, roles, a theme and named values; it never widens what a session may run or read, and never changes which model a role runs. Those live in `~/.pi/agent/mcp.json` (per-server approval), `~/.config/nono/pi-local.json` (read grants) and your own settings and roles file.
+- **The pin.** At link time `/overlay` writes `<agentDir>/skill-audit/linked/<sha256 of the overlay's real path>.overlay.json` holding `{"version": 1, "configSha256": "<sha256 of the validated overlay.json bytes>", "linkedAt": "<ISO-8601>"}`. One hash covers the whole file. At load: no pin file, or a pin whose hash differs from the file's current hash, means the config is ignored and reported — the overlay's skills and agents still load. The skill approvals stay where they are: `<agentDir>/skill-audit/linked/`.
+- **One pin per folder, not per scope.** The same overlay may be linked globally and per project; both read the same `overlay.json`, so one pin serves both. `unlink` removes the pin only when no remaining link in either store names the path.
+- **Merge order** for roles: the shared `.pi/model-roles.json`, then global overlays in `packages` order, then the project overlay, then your `~/.config/pi/model-roles.local.json` — the human's own file wins last. A layer that fails validation is dropped and reported; the layers under it still apply, so one bad private repo never takes away the shared baseline.
+- **Theme.** Applied at session start only when your effective settings carry no `theme` of their own, and never persisted: `~/.pi/agent/settings.json` stays untouched, or one overlay's theme would apply in every repo.
+- **`piSettings` is not `piSettings.json`.** The `piSettings` bag above is a set of named values inside `overlay.json` that an extension reads (`mateRepo`, `dashboards`, `workflows`). It has nothing to do with [`piSettings.json`](#pi-settingsjson--per-repo-memory-opt-in), the per-repo Hindsight memory opt-in at a repository's top folder. Same words, unrelated files. An extension that reads the bag must treat every value as untrusted input: the path is checked to sit inside the home at parse time, but the extension decides whether to act on it.
+- **What breaks**: a file that cannot be parsed, is not a JSON object, or carries one forbidden key contributes nothing at all — the failure is reported with the key that failed, and the layers below it still apply.
+
+### `projects.<path>.overlays` — the policy file's overlay links
+
+- **Path**: `~/.config/pi/agent-policy.json`, inside a project entry. Per-machine and human-owned; the full schema, gauntlet and rules live in [gates-and-guards.md](gates-and-guards.md) ("Agent policy file").
+- **Who writes it**: you by hand, or `/overlay link <path> --project` — the one command that writes this file.
+- **Keys**: `overlays` is a list of overlay folders. Each entry is `~`-expanded and resolved to its real path, and the resolved path is what gets stored. An entry that is not a string, or a list that is not a list, invalidates the whole file. An entry whose folder does not exist, that lies inside the session's real cwd, inside any root the session can write, inside the agent dir, or inside a trust store is dropped with a reported problem — the project's other grants survive.
+- **Purpose**: a project-scoped link. The overlay's skills become a trust root in that one repo, and its roles, theme and `piSettings` join the merge for sessions in it. A project key matches the cwd when the cwd is the key or lies inside it; a worktree created outside the repo folder does not match, and `/overlay list` shows which overlays are active.
+- **A link never creates a project key.** Every project key is a mandate root, so a key created by a link command would silently arm the orchestrator mandate for that repo. `/overlay link --project` refuses when no key matches the cwd, and when two nested keys match, and prints the entry to add by hand.
+- **It grants nothing else**: an overlay link grants no command and no edit path.
+
 ## Other per-machine state (never synced)
 
 | Path | What it is |
 | --- | --- |
 | `~/.pi/agent/sessions/` | Session transcripts |
 | `~/.pi/agent/npm/` | Installed Pi packages (created by `pi install`; a fresh clone has no `.pi/npm` at all) |
-| a linked local package's folder (anywhere you own, e.g. `~/Projects/my-overlay`) | A personal overlay: skills and agents loaded in place — `pi.skills` must name `./.pi/skills`, the one skill root a linked package adds (a real folder, not a symlink; a session in a parent folder of it sees none) — linked by a `packages` entry in `~/.pi/agent/settings.json` (`pi install <folder>`); its skills verify against its ledger in the agent dir, `~/.pi/agent/skill-audit/linked/<sha256-of-its-real-path>.json` — [gates-and-guards.md](gates-and-guards.md) (Skill audit gate) |
+| a linked local package's folder (anywhere you own, e.g. `~/Projects/my-overlay`) | A personal overlay: skills and agents loaded in place — `pi.skills` must name `./.pi/skills`, the one skill root a linked package adds (a real folder, not a symlink; a session in a parent folder of it sees none) — linked globally by a `packages` entry in `~/.pi/agent/settings.json` (`pi install <folder>`) or for one project by a `projects.<path>.overlays` entry in `~/.config/pi/agent-policy.json` (`/overlay link <folder> --project`); its skills verify against its ledger in the agent dir, `~/.pi/agent/skill-audit/linked/<sha256-of-its-real-path>.json`, and its `overlay.json` is pinned next to it as `<same id>.overlay.json` — [configuration.md](configuration.md) ("Overlay configuration"), [gates-and-guards.md](gates-and-guards.md) (Skill audit gate) |
 | `~/.pi/agent/mcp-cache.json`, `models-store.json`, `mcp-project-approvals.json`, `mcp-auth.json`, `mcp.log`, `mcp-last-seen-version.json` | MCP and model-catalog runtime state |
 | `~/.pi/agent/claude-bridge.json`, `claude-bridge-diag.log`, `claude-bridge/` | claude-bridge provider state |
 | `~/.pi/agent/pi-cache-optimizer-stats.d/`, `compact-tools-notices/` | Package runtime state |
@@ -388,11 +444,16 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `CLAUDE_CONFIG_DIR` | `lib/usage-bar.ts` | Base dir for usage-bar snapshots | `~/.claude` |
 | `CMUX_SURFACE_ID` | `cmux-status.ts`, `lib/extension-helpers.ts` | Marks a cmux pane; sidebar pill state key | unset (not in cmux) |
 | `CMUX_CLI_SENTRY_DISABLED`, `CMUX_CLAUDE_HOOK_SENTRY_DISABLED` | read by the cmux CLI; set by `.pi/nono/pi-bash.json` (`set_vars`) and per machine in `~/.zshenv` | `1` stops the cmux CLI's Sentry error reports, which the app's telemetry switch does not cover | `1` in the sandbox; unset elsewhere until setup step 6.12 |
+| `DO_NOT_TRACK` | read by Claude Code and other developer CLIs; set by `.pi/nono/pi-bash.json` (`set_vars`) and per machine in `~/.zshenv` | `1` is the cross-tool telemetry opt-out; Claude Code honours it, including on feature-flag fetching | `1` in the sandbox; unset elsewhere until setup step 6.12 |
+| `DISABLE_TELEMETRY` | read by Claude Code; set by `.pi/nono/pi-bash.json` (`set_vars`) and per machine in `~/.zshenv` | `1` opts out of Claude Code usage analytics, and of feature-flag fetching | `1` in the sandbox; unset elsewhere until setup step 6.12 |
+| `DISABLE_ERROR_REPORTING` | read by Claude Code; set by `.pi/nono/pi-bash.json` (`set_vars`) and per machine in `~/.zshenv` | `1` opts out of Claude Code error reporting (any value, `0` included) | `1` in the sandbox; unset elsewhere until setup step 6.12 |
+| `HOMEBREW_NO_ANALYTICS` | read by Homebrew; set by `.pi/nono/pi-bash.json` (`set_vars`) and per machine in `~/.zshenv` | `1` keeps brew's analytics off; brew analytics are on by default unless this is set or `brew analytics off` was run | `1` in the sandbox; unset elsewhere until setup step 6.12 |
+| `GRAPHIFY_QUERY_LOG_DISABLE` | read by graphify; set by `.pi/nono/pi-bash.json` (`set_vars`) and per machine in `~/.zshenv` | `1` forces graphify's local plaintext query log off, even if a later config turns it on | `1` in the sandbox; unset elsewhere until setup step 6.12 |
 | `CMUX_SOCKET_PATH` | `lib/extension-helpers.ts` | Live cmux socket; part of the in-cmux check | unset |
 | `CMUX_WORKSPACE_ID` | `cmux-status.ts`, `lib/cache-clock.ts` | Workspace tab pill; cache-clock pill mirror | unset |
 | `CMUX_PI_HOOKS_DISABLED` | `notify.ts`, `tool-guards.ts`, `run-outside-sandbox.ts`, `cmux-orchestrate.ts`, `lib/sandbox-bash.ts`, `lib/cmux-escape.ts` | `1` marks a cmux worker: silences desktop notifications, and the guards treat the session as unwatched (no `run_outside_sandbox` dialog, only a delegation entry with `"subagents": true` covers it; `[CMUX-ESCAPE]` findings block instead of asking; `sandbox_grant` refuses; `cmux_orchestrate` allows only `signal` and `ping`) | unset |
 | `CMUX_PI_LEAD` | `cmux-orchestrate.ts` | `1` marks a handsoff lead: set by the `boot` verb with `lead: true` next to `CMUX_PI_HOOKS_DISABLED=1`, it keeps the spawn verbs of `cmux_orchestrate` for that session; the workers the lead boots do not carry it | unset |
-| `CMUX_PI_ROLE` | `lib/cmux-orchestrate.ts` (writes it on the boot line), `cmux-status.ts` (reads it) | set by `cmux_orchestrate` `boot` with `modelRole` on a `pi` pane; names the role in the worker's tab title (`<role> · <subject>`). Display only: no permission, model or tool decision reads it, and a value that is not a well-formed role name is ignored | unset |
+| `CMUX_PI_ROLE` | `lib/cmux-orchestrate.ts` (writes it on the boot line), `cmux-status.ts` (reads it), `subagent-rules-injection.ts` (reads it) | set by `cmux_orchestrate` `boot` with `modelRole` on a `pi` pane; names the role in the worker's tab title (`<role> · <subject>`) and, when the role has its own `systemPrompt`, selects that prompt for the worker. No permission, model or tool decision reads it, and a value that is not a well-formed role name is ignored | unset |
 | `WT_DEPS_DISABLE` | `wt-deps.ts` | `1` disables worktree node_modules linking | unset |
 | `WT_DEPS_BIN` | `wt-deps.ts` | Override the wt-deps binary path | `~/.local/bin/wt-deps` |
 | `WT_DEPS_HOOK_TIMEOUT_MS` | read by `wt-deps.ts` | Test-only: shortens the hook's kill timeout so the timeout test runs in under a second; a value that is not an integer in 1..20000 keeps the default, so it can never lengthen the wait | unset (20000) |
@@ -402,8 +463,8 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `HINDSIGHT_API_URL` | set by `hindsight-repo.ts` | Memory server URL | `http://127.0.0.1:8888` |
 | `HINDSIGHT_SERVER_MODE` | set by `hindsight-repo.ts` | Server mode | `self-hosted` |
 | `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` | set by `hindsight-repo.ts` | Turns between page roster refreshes; a human-set value wins | `10` |
-| `PI_GUARD_STDIO_MOVED` | set by `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`; read by the security CLIs | Tells the checker its stdio moved to fd 3-5 | unset |
-| `PI_GUARD_CWD` | set by `bin/gh-guard`, `bin/ssh-guard`; read by `gh-guard-cli.ts` | Hands the caller's cwd to the checker (it starts in `/`) | unset |
+| `PI_GUARD_STDIO_MOVED` | set by `bin/guard` (all four tools); read by the security CLIs | Tells the checker its stdio moved to fd 3-5 | unset |
+| `PI_GUARD_CWD` | set by `bin/guard` for gh; read by `gh-guard-cli.ts` | Hands the caller's cwd to the checker (it starts in `/`) | unset |
 | `SMOKE_EXPECT_DRIFT` | read by `scripts/smoke.ts` (`npm run smoke -- --expect-drift`) | `1` downgrades extension-copy drift to a warning; see [gates-and-guards.md](gates-and-guards.md) | unset |
 | `PI_DELEGATIONS_DIR` | read by `run-outside-sandbox.ts` | Test-only override of the delegation folder (`~/.config/pi/delegations`); never widens anything; see [gates-and-guards.md](gates-and-guards.md) | unset |
 | `PI_RUN_OUTSIDE_AUDIT` | read by `run-outside-sandbox.ts` | Test-only override of the audit file path (`~/.config/pi/audit/run-outside-sandbox.jsonl`); see [gates-and-guards.md](gates-and-guards.md) | unset |

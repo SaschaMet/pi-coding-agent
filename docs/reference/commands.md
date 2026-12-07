@@ -48,18 +48,22 @@ These register only from the **global** copy in `~/.pi/agent/extensions/` — ru
 | Command | Source | What it does | Arguments |
 | --- | --- | --- | --- |
 | `/gates` | `gates.ts` | Toggle the post-turn quality gates (warn when the final message hides a change or claims unverified success) | `on` \| `off`; none reports status |
-| `/scope` | `write-boundary-guard.ts` | Arm the write boundary from a spec's Scope section | `<spec-path>` \| `off`; none reports status |
+| `/scope` | `read-boundary-guard.ts` | Arm the write boundary from a spec's Scope section | `<spec-path>` \| `off`; none reports status |
 | `/tools` | `tools.ts` | Interactively enable/disable registered tools | none |
 | `/context` | `context-analyzer.ts` | Context-usage overview and breakdown, or scrollable lists | none, or `skills` \| `tools` \| `files` |
 | `/sandbox` | `sandbox-bash.ts` | Show the bash sandbox state, the nono profile, sockets, project access, git guards | none |
+| `/quota` | `provider-quota.ts` | Show each provider's cached remaining quota and reset time from the snapshot files; makes no network call | none |
 | `/skill-import` | `skill-import.ts` | Stage, audit, and install a new skill; the only path into the ledger | `<path> [--target skills\|library]`, `--reaudit <name>`, `--audit-all [--only <names>]`; needs an interactive, idle session |
 | `/debug` | `debug.ts` | Start a root-cause-first debugging session (interactive mode only) | none |
 | `/fix-attempt` | `debug.ts` | Record a fix attempt (tracks count, warns at 3+) | none |
 | `/end-debug` | `debug.ts` | Complete the debugging session and return to the original position | none |
 | `/trace` | `debug.ts` | Trace a value backwards through the call chain to its origin | a value or error text; prompts if omitted |
 | `/pii` | `.pi/local-packages/pii-redaction.ts` | PII redaction toggle and status (analyzer health, tag count) | `on` \| `off`; none reports status |
+| `/overlay` | `overlay.ts` | Manage overlays — private pi packages holding the skills, agents and docs only you have: list the links and what each loads, link one, unlink one | `list` (the default) \| `link <path> --project\|--global`, `unlink <path> --project\|--global`; the scope flag is required |
 
 Debug workflow detail: [.pi/docs/debug-extension-guide.md](../../.pi/docs/debug-extension-guide.md).
+
+Overlay detail: `list` runs in every session and writes nothing. `link` and `unlink` are **human-only** — a subagent, a cmux worker or a session with no UI is refused and gets the command or file edit to run instead. `link --project` adds one `overlays` entry under the repo's project key in the human-owned `~/.config/pi/agent-policy.json`; that key must already exist, because every project key is a mandate root and a link command must not create one. `link --global` validates the path, pins the overlay's config and prints `pi install <path>` instead of writing `~/.pi/agent/settings.json`: pi holds those settings in memory and rewrites the file on every settings change, so a link written from inside a session can be dropped by the next flush. Configuration and the overlay's own `overlay.json`: [configuration.md](configuration.md) ("Overlay configuration").
 
 Skill re-audit detail: `/skill-import --reaudit <name>` re-audits an installed skill after an edit, and a byte-identical `~/.pi/agent/skills/<name>` copy (the sync mirror) counts as the same skill — one audit, one dialog, one ledger entry under the project key. Copies that differ in bytes refuse as ambiguous. `--reaudit` and `--audit-all` run only inside the library repo or one of its git worktrees.
 
@@ -194,13 +198,10 @@ Run from the repo root unless noted. Sync and container scripts are also reachab
 | --- | --- |
 | `model-role` | Bash launcher for the role-to-model resolver; picks the synced `~/.pi/agent/bin/model-role.ts` over any checkout copy, finds node (nvm first), and execs it. Flags and exit codes: [configuration.md](configuration.md#pimodel-rolesjson--role-to-model-map) |
 | `model-role.ts` | The resolver itself: `model-role -- <role> [--fallback [n]] [--chain] [--thinking <level>] [--json] [--file <path>]`; `model-role -- [<role>] --describe [--json]` prints every role with description, levels and numbered alternatives. `--fallback <n>` selects alternative n; `--thinking` must be a level the chosen option allows |
-| `docker-guard` | nono exec-intercept for `docker` — calls `security/docker-guard-cli.ts`, which allows only the project compose lifecycle, `ps`, `logs`; every other docker subcommand is refused |
-| `gh-guard` | nono exec-intercept for `gh` — calls `security/gh-guard-cli.ts`; reads the write allowlist (`~/.config/nono/pi-git-write.json`), sets `GH_CONFIG_DIR` from its `ghConfig` map |
-| `ssh-guard` | nono exec-intercept for `ssh` (as git passes it) — calls `security/ssh-guard-cli.ts`; same allowlist |
-| `glab-guard` | nono exec-intercept for `glab` (macOS, read-only) — calls `security/glab-guard-cli.ts`; allows `mr view\|list\|diff` (each needs `-R group/project` or a full https URL), `api` forced to `--method GET`, `auth status`, `version`; fixes `HOME`, `PATH`, and `GLAB_CONFIG_DIR` (`~/.config/glab-cli`), drops caller variables (`GITLAB_TOKEN`, `GITLAB_HOST`, proxies); everything else — writes, `--web`, GraphQL, URLs as endpoints — refuses with `glab refused: <reason>` and exit 126 |
+| `guard` | nono exec-intercept for `docker`, and on macOS `gh`, `ssh` (as git passes it), `glab`; the profile passes the tool name first and it starts `security/<tool>-guard-cli.ts`; any other name is refused (`guard refused: unknown tool …`, exit 126). docker: allows only the project compose lifecycle, `ps`, `logs`; every other docker subcommand is refused. gh: reads the write allowlist (`~/.config/nono/pi-git-write.json`), sets `GH_CONFIG_DIR` from its `ghConfig` map. ssh: same allowlist. glab (macOS, read-only): allows `mr view\|list\|diff` (each needs `-R group/project` or a full https URL), `api` forced to `--method GET`, `auth status`, `version`; fixes `HOME`, `PATH`, and `GLAB_CONFIG_DIR` (`~/.config/glab-cli`), drops caller variables (`GITLAB_TOKEN`, `GITLAB_HOST`, proxies); everything else — writes, `--web`, GraphQL, URLs as endpoints — refuses with `glab refused: <reason>` and exit 126 |
 | `fd`, `rg` | arm64 Mach-O binaries shipped so the sandbox has file-search tools |
 
-The four guards run automatically as nono command intercepts — you never invoke them by hand. They are the reason `docker`, `gh`, `ssh`, and `glab` still work inside sandboxed bash (glab read-only, macOS), and the reason everything else through them is refused.
+guard runs automatically as the nono intercept for all four tools — you never invoke it by hand. It is the reason `docker`, `gh`, `ssh`, and `glab` still work inside sandboxed bash (glab read-only, macOS), and the reason everything else through them is refused.
 
 ## Tools this stack adds
 
@@ -211,7 +212,7 @@ Beyond Pi's built-ins (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`):
 | `bash` (replaced) | `sandbox-bash.ts` | Every bash call and `!` command runs inside the nono sandbox |
 | `git_worktree` | `sandbox-bash.ts` | Create/remove worktrees under `.worktrees/` on `handsoff/`/`hill-climb/`/`factory/` branches |
 | `sandbox_grant` | `sandbox-bash.ts` | Lead-only: widen this session's bash read (or one write checkout) reach, probed and re-checked per command |
-| `run_outside_sandbox` | `run-outside-sandbox.ts` | Run ONE command outside nono after a human dialog or a matching human-owned delegation file (`~/.config/pi/delegations/*.json`); fails closed, audits every call; cmux workers get no dialog |
+| `run_outside_sandbox` | `run-outside-sandbox.ts` | Run ONE command outside nono after a human dialog or a matching human-owned delegation file (`~/.config/pi/delegations/*.json`) or agent policy entry (`~/.config/pi/agent-policy.json`); fails closed, audits every call; cmux workers get no dialog |
 | `cmux_orchestrate` | `cmux-orchestrate.ts` | Drive cmux from the pi process with a closed verb set (`ping`, `tree`, `read-screen`, `split`, `boot`, `send`, `send-key`, `close`, `signal`, `wait`, `pane`); literal `surface:N` refs, caller workspace only; `send-key` and `close` act only on surfaces this session owns (booted, or created with `split`/`pane`; in-memory, empty after a pi restart — close leftover panes by hand in cmux; panes a lead booted belong to the lead's process, so the orchestrator cannot close them), `read-screen`/`wait`/`tree` stay open for any surface, a lead's `send` only to owned surfaces and its `boot` only onto its own splits (an unmarked session's `send` and `boot` unchanged); `pane` asks the human; a cmux worker may only `signal` and `ping`; bash cannot reach cmux (socket denied) |
 | `set_pane_title` | `cmux-status.ts` | Set a cmux pane title (no-op outside cmux) |
 | `personal_remember` | `hindsight-personal.ts` | Store one fact in the `personal` memory bank after a confirm dialog |

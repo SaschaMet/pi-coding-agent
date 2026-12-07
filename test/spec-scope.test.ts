@@ -16,7 +16,7 @@ function filledTemplate(rel: string): string {
         .replace(/(\*\*Forbid:\*\*\n\n?)- `path\/or\/area`/, "$1- `src/secrets.ts`");
 }
 
-const TEMPLATES = ["create-spec/references/spec-template.md", "create-plan/references/plan-template.md"];
+const TEMPLATES = ["plan/references/spec-template.md", "plan/references/plan-template.md"];
 const LIVING_SECTIONS = ["Metadata", "Amendments", "AI-Notes"];
 
 function withoutSection(markdown: string, name: string): string {
@@ -115,6 +115,29 @@ describe("parseScopeSection", () => {
     });
 });
 
+describe("Scope list entries", () => {
+    const spec = (modify: string[], forbid: string[]) =>
+        `# Spec\n\n## 2. Scope\n\n**Modify:**\n${modify.join("\n")}\n\n**Forbid:**\n${forbid.join("\n")}\n\n## 3. Next\n`;
+
+    it("drops prose bullets and keeps backticked or path-like entries", () => {
+        expect(
+            parseScopeSection(
+                spec(
+                    ["- `src/**`", "- package.json is the manifest", "- `Makefile`", "- Update the docs too"],
+                    ["- Two", "- Claude", "- Weakening", "- Two guards stay apart", "- .pi/settings.json", "- `.pi/nono/**`"],
+                ),
+            ),
+        ).toEqual({
+            lists: { modify: ["src/**", "package.json", "Makefile"], forbid: [".pi/settings.json", ".pi/nono/**"] },
+            ignored: ["Update", "Two", "Claude", "Weakening", "Two"],
+        });
+    });
+
+    it("refuses to arm when the Modify list holds only prose", () => {
+        expect(parseScopeSection(spec(["- Refactor the guards", "- Keep behaviour"], []))).toHaveProperty("error");
+    });
+});
+
 describe("matchesPattern", () => {
     it("matches an exact path", () => {
         expect(matchesPattern("package.json", "package.json")).toBe(true);
@@ -152,7 +175,7 @@ describe("matchesPattern", () => {
     });
 
     // `..` is an ordinary segment to a glob, so a `../` path can match `**`. Containment is
-    // the guard's job, not the matcher's — see the outside-cwd case in write-boundary-guard.
+    // the guard's job, not the matcher's — see the outside-cwd case in read-boundary-guard.
     it("has no opinion about paths that escaped the working directory", () => {
         expect(matchesPattern("../other/config.ts", "**/*.ts")).toBe(true);
     });

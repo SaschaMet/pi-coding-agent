@@ -2,8 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import * as agentPolicy from "../.pi/extensions/lib/agent-policy.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
-import * as mandateFile from "../.pi/extensions/lib/mandate-file.ts";
 import * as modelRoles from "../.pi/extensions/lib/model-roles.ts";
 
 // The examples are copied by hand onto a second machine, so they must stay valid
@@ -40,45 +40,109 @@ describe("machine-config delegation example", () => {
     });
 });
 
-describe("machine-config orchestrator mandate example", () => {
-    const MANDATE_EXAMPLE = path.join(ROOT, "examples/machine-config/pi/orchestrator-mandate.json");
+describe("machine-config workflow-gate delegation example", () => {
+    const GATE_EXAMPLE = path.join(ROOT, "examples/machine-config/pi-delegations/workflow-gates/factory.json");
 
-    // parseRoots checks the roots on disk, so `~` resolves against a temp home that
-    // carries a Projects folder; the real home is never touched.
-    function tempHome(): { home: string; cleanup: () => void } {
-        const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mandate-example-"));
-        fs.mkdirSync(path.join(home, "Projects"), { recursive: true });
-        return { home, cleanup: () => fs.rmSync(home, { recursive: true, force: true }) };
+    const raw = JSON.parse(fs.readFileSync(GATE_EXAMPLE, "utf8")) as Record<string, unknown>;
+
+    it("grants nothing until the placeholders are replaced", () => {
+        expect(delegations.parseDelegationEntry(raw, GATE_EXAMPLE)).toHaveProperty("error");
+    });
+
+    it("parses once the placeholders are filled in", () => {
+        const filled = {
+            ...raw,
+            expires: "2099-01-01T00:00:00Z",
+            commandPrefixes: ["npm --prefix /factory run --silent factory -- gate --run"],
+            cwdRoots: ["/factory"],
+        };
+        const parsed = delegations.parseDelegationEntry(filled, GATE_EXAMPLE);
+        expect(parsed).toHaveProperty("entry");
+        if ("entry" in parsed) {
+            expect(parsed.entry.cwdRoots.length).toBeGreaterThan(0);
+            expect(parsed.entry.subagents).toBe(false);
+        }
+    });
+});
+
+describe("machine-config agent policy example", () => {
+    const POLICY_EXAMPLE = path.join(ROOT, "examples/machine-config/pi/agent-policy.json");
+
+    // parseAgentPolicy checks the project keys on disk, so `~` resolves against
+    // a temp home that carries the example's project folders; the real home is
+    // never touched. The agent dir is a separate temp folder no editPath can reach.
+    function tempHome(): { home: string; agentDir: string; cleanup: () => void } {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-policy-example-"));
+        const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-policy-agentdir-"));
+        return { home, agentDir, cleanup: () => { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(agentDir, { recursive: true, force: true }); } };
     }
 
-    it("parses with the mandate loader", () => {
-        const { home, cleanup } = tempHome();
+    // The example's project keys must exist on disk for the parse; create each
+    // one under the temp home after reading the raw file.
+    function fillProjectFolders(home: string, raw: { projects?: Record<string, unknown> }): void {
+        for (const key of Object.keys(raw.projects ?? {})) {
+            fs.mkdirSync(key.replace(/^~/, home), { recursive: true });
+        }
+    }
+
+    it("grants nothing until the expires placeholder is replaced", () => {
+        const { home, agentDir, cleanup } = tempHome();
         try {
-            const parsed = mandateFile.parseMandate(fs.readFileSync(MANDATE_EXAMPLE, "utf8"), { home });
-            expect(parsed).toHaveProperty("mandate");
+            const raw = JSON.parse(fs.readFileSync(POLICY_EXAMPLE, "utf8")) as { projects?: Record<string, unknown> };
+            fillProjectFolders(home, raw);
+            const parsed = agentPolicy.parseAgentPolicy(fs.readFileSync(POLICY_EXAMPLE, "utf8"), { home, agentDir });
+            // The placeholder expires makes the whole file invalid: fail closed,
+            // so an unedited copy grants nothing.
+            expect(parsed.ok).toBe(false);
+        } finally {
+            cleanup();
+        }
+    });
+
+    it("parses once the placeholder is filled in", () => {
+        const { home, agentDir, cleanup } = tempHome();
+        try {
+            const raw = JSON.parse(fs.readFileSync(POLICY_EXAMPLE, "utf8")) as {
+                projects?: Record<string, { commands?: { expires?: string } }>;
+            };
+            fillProjectFolders(home, raw);
+            for (const project of Object.values(raw.projects ?? {})) {
+                if (project?.commands) project.commands.expires = "2099-01-01T00:00:00Z";
+            }
+            const parsed = agentPolicy.parseAgentPolicy(JSON.stringify(raw), { home, agentDir });
+            expect(parsed).toHaveProperty("ok", true);
         } finally {
             cleanup();
         }
     });
 
     it("names no real path, repo or owner", () => {
-        const raw = JSON.parse(fs.readFileSync(MANDATE_EXAMPLE, "utf8")) as {
-            roots: string[];
-            repos: { path: string; github: string }[];
+        const raw = JSON.parse(fs.readFileSync(POLICY_EXAMPLE, "utf8")) as {
+            projects: Record<string, { github?: string; editPaths?: string[] }>;
         };
-        for (const value of [...raw.roots, ...raw.repos.map((repo) => repo.path)]) {
-            const rest = value.slice("~/Projects".length);
+        for (const [key, project] of Object.entries(raw.projects)) {
+            const rest = key.slice("~/Projects".length);
             expect(rest === "" || rest.startsWith("/example-")).toBe(true);
+            for (const editPath of project.editPaths ?? []) {
+                const editRest = editPath.slice("~/Projects".length);
+                expect(editRest === "" || editRest.startsWith("/example-")).toBe(true);
+            }
+            if (project.github !== undefined) {
+                expect(project.github).toMatch(/^example-[^/\s]+\/example-[^/\s]+$/);
+            }
         }
-        for (const repo of raw.repos) {
-            expect(repo.github).toMatch(/^example-[^/\s]+\/example-[^/\s]+$/);
-        }
+    });
+
+    it("the old orchestrator-mandate example is gone", () => {
+        // The loader no longer reads it; a stale example misleads.
+        expect(fs.existsSync(path.join(ROOT, "examples/machine-config/pi/orchestrator-mandate.json"))).toBe(false);
     });
 
     it("is listed in the examples README with its target path", () => {
         const readme = fs.readFileSync(README, "utf8");
-        expect(readme).toContain("`pi/orchestrator-mandate.json`");
-        expect(readme).toContain("~/.config/pi/orchestrator-mandate.json");
+        expect(readme).toContain("`pi/agent-policy.json`");
+        expect(readme).toContain("~/.config/pi/agent-policy.json");
+        expect(readme).not.toContain("`pi/orchestrator-mandate.json`");
     });
 });
 
@@ -125,6 +189,25 @@ describe("machine-config local model-roles example", () => {
         }
     });
 
+    it("copywriter carries a placeholder systemPrompt and loads over the shared file", () => {
+        const { file, cleanup } = privateCopy();
+        try {
+            const merged = modelRoles.loadModelRoles(SHARED, file);
+            const copywriter = merged.roles.copywriter;
+            expect(copywriter).toBeDefined();
+            // a placeholder under ~/Projects/example-, never a real path
+            expect(copywriter?.systemPrompt).toMatch(/^~\/Projects\/example-/);
+            expect(copywriter?.systemPrompt).toMatch(/\.md$/);
+        } finally {
+            cleanup();
+        }
+    });
+
+    it("the README names the systemPrompt key", () => {
+        const readme = fs.readFileSync(README, "utf8");
+        expect(readme).toContain("systemPrompt");
+    });
+
     it("loads on top of the shared roles file, local wins", () => {
         const { file, cleanup } = privateCopy();
         try {
@@ -146,5 +229,51 @@ describe("machine-config local model-roles example", () => {
         const readme = fs.readFileSync(README, "utf8");
         expect(readme).toContain("`pi/model-roles.local.json`");
         expect(readme).toContain("~/.config/pi/model-roles.local.json");
+    });
+});
+
+describe("machine-config zshenv telemetry snippet", () => {
+    const SNIPPET = path.join(ROOT, "examples/machine-config/zshenv.snippet");
+    const SETUP = path.join(ROOT, "docs/setup.md");
+    // Classify by what a key is NOT, not by a pattern over switch names: a pattern over words
+    // like TELEMETRY or SENTRY misses the plausible eighth switch, and an unnoticed eighth
+    // switch is exactly the drift the snippet must not have.
+    const notSwitches = ["npm_config_cache", "NPM_CONFIG_CACHE", "PLAYWRIGHT_BROWSERS_PATH", "GRAPHIFY_SKIP_HOOK"];
+
+    function snippetExports(): Map<string, string> {
+        const out = new Map<string, string>();
+        for (const m of fs.readFileSync(SNIPPET, "utf8").matchAll(/^export ([A-Z0-9_]+)=(.*)$/gm)) {
+            out.set(m[1] as string, m[2] as string);
+        }
+        return out;
+    }
+
+    function sandboxSwitches(): string[] {
+        const profile = JSON.parse(fs.readFileSync(path.join(ROOT, ".pi/nono/pi-bash.json"), "utf8")) as {
+            environment?: { set_vars?: Record<string, string> };
+        };
+        return Object.keys(profile.environment?.set_vars ?? {}).filter((k) => !notSwitches.includes(k));
+    }
+
+    it("exports exactly the sandbox telemetry switches and nothing else", () => {
+        const exports = snippetExports();
+        expect([...exports.keys()].sort()).toEqual(sandboxSwitches().sort());
+        for (const [name, value] of exports) expect(value, name).toBe("1");
+    });
+
+    it("lists the zshenv snippet in the examples README with its target path", () => {
+        const readme = fs.readFileSync(README, "utf8");
+        expect(readme).toContain("`zshenv.snippet`");
+        expect(readme).toContain("~/.zshenv");
+    });
+
+    // A human following a stale step gets seven exports and only two launchctl lines, so the
+    // Dock-started apps keep reporting while the shell looks switched off.
+    it("gives a launchctl line for every export in the zshenv snippet", () => {
+        const setup = fs.readFileSync(SETUP, "utf8");
+        const step = setup.slice(setup.indexOf("### 6.12"));
+        const block = step.slice(step.indexOf("```bash"), step.indexOf("```", step.indexOf("```bash") + 7));
+        const names = [...block.matchAll(/^launchctl setenv (\S+) /gm)].map((m) => m[1] as string);
+        expect(names.sort()).toEqual([...snippetExports().keys()].sort());
     });
 });

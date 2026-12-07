@@ -2,7 +2,7 @@
 description: Research role. Reads code, docs and files and returns a cited summary; never edits. Model and thinking come from the research role in the roles file; pass `model` only to pick one of its alternatives.
 display_name: research
 color: cyan
-tools: read, bash, grep, find, ls, ext:sandbox-bash
+tools: read, bash, grep, find, ls, ext:sandbox-bash/bash
 exclude_extensions: builtin:mcp
 skills: false
 prompt_mode: replace

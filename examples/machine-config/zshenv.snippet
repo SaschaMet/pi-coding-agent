@@ -1,0 +1,15 @@
+# ~/.zshenv — telemetry off-switches for the tool stack.
+# Append this block to your existing ~/.zshenv; do not replace the file.
+#
+# Pi's sandbox sets these for every sandboxed command already. Outside it nothing
+# does, so your own shells and any Claude Code hooks keep reporting. Every name
+# here is the vendor's documented switch; an undocumented name would read as a
+# switch that works and silence nothing.
+
+export CMUX_CLI_SENTRY_DISABLED=1
+export CMUX_CLAUDE_HOOK_SENTRY_DISABLED=1
+export DO_NOT_TRACK=1
+export DISABLE_TELEMETRY=1
+export DISABLE_ERROR_REPORTING=1
+export HOMEBREW_NO_ANALYTICS=1
+export GRAPHIFY_QUERY_LOG_DISABLE=1

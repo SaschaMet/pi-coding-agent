@@ -6,6 +6,11 @@ import { SAFE_GIT_ARGS, WORKTREE_BRANCH } from "../.pi/extensions/lib/git-worktr
 import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 import { add, git, main, makeMainRepo, realGit, removeScratch, run, scratch, seedGraph, seedSharedDirs, tmpDir } from "./helpers/git-worktree-tool.ts";
 
+// git_worktree's subagent check reads ctx.getSystemPrompt, and a lead session (a prompt with
+// no subagent tag) keeps the tool. cwd is a getter because makeMainRepo reassigns main before
+// every test, so the ctx must read the current checkout at call time, not at module load.
+const leadCtx = { get cwd() { return main; }, getSystemPrompt: () => "lead prompt" };
+
 function branches(): string {
 	return git(main, "branch", "--list", "--format=%(refname:short)");
 }
@@ -398,12 +403,12 @@ describe("extension registration", () => {
 		sandboxBashExtension(asExtensionAPI(fake));
 		const tool: any = fake.tools.get("git_worktree");
 		const target = path.join(main, ".worktrees", "h", "p");
-		const added = await tool.execute("t1", { action: "add", path: target, branch: "handsoff/t/p", base: "HEAD" }, undefined, undefined, { cwd: main });
+		const added = await tool.execute("t1", { action: "add", path: target, branch: "handsoff/t/p", base: "HEAD" }, undefined, undefined, leadCtx);
 		expect(added.details.linked).toEqual([path.join(target, "node_modules"), path.join(target, ".pi", "npm")]);
 		expect(added.content[0].text).toContain(`linked ${path.join(target, "node_modules")}\n`);
 		expect(added.content[0].text).toContain(`linked ${path.join(target, ".pi", "npm")}\n`);
 
-		const removed = await tool.execute("t2", { action: "remove", path: target }, undefined, undefined, { cwd: main });
+		const removed = await tool.execute("t2", { action: "remove", path: target }, undefined, undefined, leadCtx);
 		expect(removed.details.unlinked).toHaveLength(2);
 		expect(removed.content[0].text).toContain(`unlinked ${path.join(target, ".pi", "npm")}\n`);
 		expect(fs.existsSync(target)).toBe(false);
@@ -415,7 +420,7 @@ describe("extension registration", () => {
 		sandboxBashExtension(asExtensionAPI(fake));
 		const tool: any = fake.tools.get("git_worktree");
 		const target = path.join(main, ".worktrees", "h", "p");
-		const added = await tool.execute("t1", { action: "add", path: target, branch: "handsoff/t/p", base: "HEAD" }, undefined, undefined, { cwd: main });
+		const added = await tool.execute("t1", { action: "add", path: target, branch: "handsoff/t/p", base: "HEAD" }, undefined, undefined, leadCtx);
 		const graphFile = path.join(target, "graphify-out", "graph.json");
 		expect(added.details.copied).toEqual([graphFile]);
 		expect(added.content[0].text).toContain(`copied ${graphFile}\n`);
@@ -427,10 +432,10 @@ describe("extension registration", () => {
 		sandboxBashExtension(asExtensionAPI(fake));
 		const tool: any = fake.tools.get("git_worktree");
 		const target = path.join(main, ".worktrees", "h", "dirty");
-		await tool.execute("t1", { action: "add", path: target, branch: "handsoff/t/dirty", base: "HEAD" }, undefined, undefined, { cwd: main });
+		await tool.execute("t1", { action: "add", path: target, branch: "handsoff/t/dirty", base: "HEAD" }, undefined, undefined, leadCtx);
 		fs.writeFileSync(path.join(target, "f.txt"), "changed\n");
 
-		const error = await tool.execute("t2", { action: "remove", path: target }, undefined, undefined, { cwd: main }).then(
+		const error = await tool.execute("t2", { action: "remove", path: target }, undefined, undefined, leadCtx).then(
 			() => undefined,
 			(e: Error) => e as Error,
 		);
@@ -440,5 +445,38 @@ describe("extension registration", () => {
 			expect(fs.lstatSync(link).isSymbolicLink(), name).toBe(true);
 			expect(error?.message, name).toContain(`relinked ${link}`);
 		}
+	});
+
+	it("refuses a subagent session and creates no worktree", async () => {
+		// A subagent may hold this tool through a broad tool list; worktrees are the lead's or
+		// orchestrator's call. The subagent tag in the system prompt is what decides it.
+		const fake = createFakePi();
+		sandboxBashExtension(asExtensionAPI(fake));
+		const tool: any = fake.tools.get("git_worktree");
+		const target = path.join(main, ".worktrees", "h", "sub");
+		const subCtx = { cwd: main, getSystemPrompt: () => '<active_agent name="worker"> You are the worker subagent.' };
+		await expect(
+			tool.execute("t1", { action: "add", path: target, branch: "handsoff/t/sub", base: "HEAD" }, undefined, undefined, subCtx),
+		).rejects.toThrow(/git_worktree refused: this session is a subagent/);
+		expect(fs.existsSync(target)).toBe(false);
+	});
+
+	it("fails closed when getSystemPrompt throws", async () => {
+		// A prompt that cannot be read is treated as a subagent: the guard refuses, it does not
+		// fall back to allowing the call.
+		const fake = createFakePi();
+		sandboxBashExtension(asExtensionAPI(fake));
+		const tool: any = fake.tools.get("git_worktree");
+		const target = path.join(main, ".worktrees", "h", "sub");
+		const throwingCtx = {
+			cwd: main,
+			getSystemPrompt: () => {
+				throw new Error("prompt unreadable");
+			},
+		};
+		await expect(
+			tool.execute("t1", { action: "add", path: target, branch: "handsoff/t/sub", base: "HEAD" }, undefined, undefined, throwingCtx),
+		).rejects.toThrow(/git_worktree refused: this session is a subagent/);
+		expect(fs.existsSync(target)).toBe(false);
 	});
 });

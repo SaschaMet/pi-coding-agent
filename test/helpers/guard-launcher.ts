@@ -12,10 +12,11 @@ export function runLauncherWithCli(guardPath: string, tool: "gh" | "ssh" | "dock
 	try {
 		fs.mkdirSync(path.join(agent, "bin"));
 		fs.mkdirSync(path.join(agent, "security"));
-		const launcher = path.join(agent, "bin", `${tool}-guard`);
+		const launcher = path.join(agent, "bin", "guard");
 		fs.copyFileSync(guardPath, launcher);
 		fs.writeFileSync(path.join(agent, "security", `${tool}-guard-cli.ts`), cliSource);
-		return spawnSync("/bin/bash", [launcher, ...args], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
+		// One launcher serves every tool: the profile's fixed first argument names the checker to run.
+		return spawnSync("/bin/bash", [launcher, tool, ...args], { encoding: "utf8", timeout: 20_000, env: { PATH: "", HOME: process.env.HOME ?? "" } });
 	} finally {
 		fs.rmSync(agent, { recursive: true, force: true });
 	}
