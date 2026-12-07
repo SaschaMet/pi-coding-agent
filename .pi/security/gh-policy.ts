@@ -8,7 +8,9 @@
 // - per-subcommand flag tables: an unknown flag or subcommand refuses.
 // Pure functions only.
 import { normalizeRepo, type WriteAllowlist } from "./git-write-allowlist.ts";
-import { isApproveFlag } from "../extensions/lib/command-effects.ts";
+
+// Defined here, not in extensions/: the gh tool sandbox reads only the agent's bin/ and security/.
+export const isApproveFlag = (arg: string): boolean => arg === "--approve" || arg === "-a" || arg.startsWith("--approve=");
 
 /** `repo`: the owner/repo the call targets, when known; gh-guard picks that owner's gh account. */
 export type GhDecision = { allow: true; argv: string[]; kind: "read" | "write"; repo?: string } | { allow: false; reason: string };

@@ -443,3 +443,22 @@ describe("gh-guard-cli.ts and the launcher", () => {
 		expect(text.lastIndexOf("markDecided();", run)).toBeGreaterThan(text.indexOf("function main("));
 	});
 });
+
+// The guard tool sandboxes (nono `gh`, `ssh`, `glab`, `docker`) read only agent bin/ and security/,
+// so a checker that imports from elsewhere cannot load and refuses every call.
+describe("security/ import boundary", () => {
+	it("security/*.ts imports nothing outside security/", () => {
+		const dir = path.join(repoRoot, ".pi/security");
+		const escapes: string[] = [];
+		for (const name of fs.readdirSync(dir).filter((f) => f.endsWith(".ts"))) {
+			const text = fs.readFileSync(path.join(dir, name), "utf8");
+			for (const m of text.matchAll(/(?:from\s+|import\s*\(\s*|import\s+|new\s+URL\(\s*)["']([^"']+)["']/g)) {
+				const spec = m[1]!;
+				if (!spec.startsWith(".")) continue;
+				const target = path.resolve(dir, spec);
+				if (!target.startsWith(dir + path.sep)) escapes.push(`${name}: ${spec}`);
+			}
+		}
+		expect(escapes).toEqual([]);
+	});
+});

@@ -2,8 +2,15 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-07
+
+- #76 — gh-guard: keep isApproveFlag inside security/ so the gh sandbox can load the checker
+- #75 — Model roles: allow xhigh for the lead role's iqRouter/grunt alternative
+
 ## 2026-12-06
 
+- #74 — cmux follow-ups: wait budgets 10/30/60/90, events-first signaling, dialog and idle detection, loop guard
+- #73 — Quick batch: cwd-swap follow-ups, role-agent docs, spec verification, CHANGELOG
 - #72 — Orchestrator mandate (Phase 1): version 1 passes only git and gh
 - #71 — feat: deny the software-factory owner folder to sandboxed bash and the file tools
 - #70 — Model roles: adversarial role, level lists on alternatives, iqRouter options

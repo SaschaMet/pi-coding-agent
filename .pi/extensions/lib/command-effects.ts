@@ -3,6 +3,7 @@ import { HARD_CLASSES, SOFT_CLASSES, trustStorePaths } from "./mandate-file.ts";
 import { protectedConfigEntry } from "./protected-config.ts";
 import { splitShellWords, type ShellWord } from "../../security/guard-core.ts";
 import { policy } from "../../security/policy.ts";
+import { isApproveFlag } from "../../security/gh-policy.ts";
 
 // The effect classifier: sorts one shell text into the mandate's effect classes.
 // Pure on purpose — string and path math only, no fs, no process, no env — so the
@@ -505,7 +506,7 @@ function hasUnquotedRedirectChar(word: ShellWord): boolean {
 
 // An approval comes as the long flag, the short flag or the =value form; all
 // three are a pull-request merge from the mandate's point of view.
-export const isApproveFlag = (arg: string): boolean => arg === "--approve" || arg === "-a" || arg.startsWith("--approve=");
+export { isApproveFlag };
 
 /** The gh api path of a PR merge endpoint, the one write form that is only pr-merge. Capture groups name owner, repo and PR number for the mandate's merge view. */
 export const GH_MERGE_PATH = /^repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/merge$/;
