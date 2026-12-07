@@ -431,6 +431,124 @@ describe("git stash rules", () => {
 	});
 });
 
+describe("git program options", () => {
+	const decide = (command: string, tool = "bash") =>
+		evaluateToolCall({ tool, input: { command }, cwd: repos.feature, home: os.homedir() }, policy);
+	const reasonOf = (command: string, tool = "bash"): string => {
+		const verdict = decide(command, tool);
+		return verdict.decision === "deny" ? verdict.reason : "";
+	};
+
+	// AC9: the reason names the key and the fix.
+	it("names the program key and the rule's home", () => {
+		const reason = reasonOf("git -c CORE.SSHCOMMAND=x fetch origin");
+		expect(reason).toContain("core.sshcommand");
+		expect(reason).toContain("Rule: security guard in .pi/security/guard-core.ts");
+	});
+
+	it("names --config-env and the key", () => {
+		const reason = reasonOf("git --config-env core.sshCommand=PWD fetch origin");
+		expect(reason).toContain("--config-env");
+		expect(reason).toContain("core.sshcommand");
+	});
+
+	it("names --no-pager for a pager key", () => {
+		expect(reasonOf("git -c core.pager=less log")).toContain("--no-pager");
+	});
+
+	it("names the helper-reset idiom", () => {
+		expect(reasonOf("git -c credential.helper= fetch origin")).toContain("resets the helpers");
+	});
+
+	it("names alias.constructor without leaking a native function", () => {
+		const reason = reasonOf("git -c alias.constructor=x status");
+		expect(reason).toContain("alias.constructor");
+		expect(reason).not.toContain("native code");
+	});
+
+	it("names a key the shell may rewrite", () => {
+		expect(reasonOf('git -c "$KEY=x" fetch origin')).toContain("the shell may rewrite it");
+	});
+
+	it("names a word built by the shell at run time", () => {
+		expect(reasonOf("git $K fetch origin")).toContain("built by the shell at run time");
+	});
+
+	it("names --exec-path", () => {
+		expect(reasonOf("git --exec-path=/tmp/x fetch origin")).toContain("--exec-path");
+	});
+
+	// F10: the program reason shows first, before the force-push reason.
+	it("shows the program reason before the force-push reason", () => {
+		expect(reasonOf("git -c core.pager=x push --force origin main")).toContain("core.pager");
+	});
+
+	it("names the sanctioned editor route", () => {
+		expect(reasonOf("git -c core.editor=vim commit")).toContain("GIT_EDITOR=true");
+	});
+
+	it("names the clone -c option", () => {
+		expect(reasonOf("git clone -c core.sshCommand=x u")).toContain("git clone -c");
+	});
+
+	it("names an abbreviated fetch option", () => {
+		expect(reasonOf("git fetch --upl=/tmp/x origin")).toContain("git fetch --upl");
+	});
+
+	it("names the custom merge strategy program", () => {
+		const reason = reasonOf("git merge -s custom feature/x");
+		expect(reason).toContain("git-merge-custom");
+		expect(reason).toContain("ort");
+	});
+
+	it("names the env variable and the sanctioned route", () => {
+		const reason = reasonOf("GIT_SSH_COMMAND=x git fetch origin");
+		expect(reason).toContain("GIT_SSH_COMMAND");
+		expect(reason).toContain("GIT_EDITOR");
+	});
+
+	it("denies an option value that hides a denied option after a --", () => {
+		expect(reasonOf("git fetch -o -- --upload-pack=/tmp/x /tmp/repo")).toContain("--upload-pack");
+		expect(reasonOf("git push --push-option -- --receive-pack=/tmp/x origin feature/x")).toContain("--receive-pack");
+	});
+
+	it("denies a quoted array expansion in the options region", () => {
+		expect(reasonOf('git -C "$@" fetch origin')).toContain("array expansion");
+	});
+
+	it("denies a git invocation fed from another command's output", () => {
+		expect(reasonOf("echo fetch origin | xargs git")).toContain("built at run time by xargs");
+		expect(reasonOf(String.raw`find . -exec git`)).toContain("built at run time by find");
+	});
+
+	it("denies the += append form of a program env variable", () => {
+		expect(reasonOf("GIT_SSH_COMMAND+=x git fetch origin")).toContain("GIT_SSH_COMMAND");
+		expect(reasonOf("GIT_SSH_COMMAND+=x git fetch origin")).not.toContain("GIT_SSH_COMMAND+");
+	});
+
+	it("denies a bare git word in PowerShell", () => {
+		expect(reasonOf("git ('-c','core.sshCommand=x') fetch origin", "powershell")).toContain("grouping expression");
+	});
+
+	it("keeps the GIT_CONFIG_GLOBAL message unchanged", () => {
+		expect(reasonOf("GIT_CONFIG_GLOBAL=/dev/null git commit -m x")).toBe(
+			"Hiding the global git config skips the security git hook. To search for it, drop the '='.",
+		);
+	});
+
+	it("denies a program option through run_outside_sandbox", () => {
+		const verdict = evaluateToolCall(
+			{ tool: "run_outside_sandbox", input: { command: "git -c core.sshCommand=x fetch origin" }, cwd: repos.feature, home: os.homedir() },
+			policy,
+		);
+		expect(verdict.decision).toBe("deny");
+	});
+
+	it("keeps the policy self-check passing", () => {
+		expect(() => checkPolicy(policy)).not.toThrow();
+	});
+});
+
 describe("shell splitter shapes", () => {
 	const decide = (command: string, tool = "bash") =>
 		evaluateToolCall({ tool, input: { command }, cwd: repos.feature, home: os.homedir() }, policy);
