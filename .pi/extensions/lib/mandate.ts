@@ -3,21 +3,20 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ExtensionAPI, ExtensionContext, ModelSelectEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { evaluateToolCall, splitShellWords, type ShellWord } from "../../security/guard-core.ts";
 import { policy } from "../../security/policy.ts";
 import { isWithinRoot, resolvePathWithRealAncestor } from "./extension-helpers.ts";
 import { leadEvidence, type LeadFacts } from "./sandbox-bash.ts";
-import { defaultLocalRolesPath, defaultModelRolesPath, loadModelRoles, rolesForModel, type ModelRoles } from "./model-roles.ts";
 import { GH_MERGE_PATH, gitRemoteOperands, gitSubcommandAt } from "./command-effects.ts";
 import { HARD_CLASSES, SOFT_CLASSES, snapshotFolder, type Mandate } from "./mandate-file.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "./protected-config.ts";
 
-// The orchestrator proof, the session latch, and the session wiring behind
+// The orchestrator proof, the /mandate pause, and the session wiring behind
 // them. The proof is a pure decision over facts the caller gathers fresh at
-// every decision (flag, session facts, env, model, role files); only the latch
-// carries state between calls. Fail closed: every missing marker, and every
-// error folded into the facts, means the session is not the orchestrator.
+// every decision (flag, session facts, env); only the pause carries state
+// between calls. Fail closed: every missing marker, and every error folded
+// into the facts, means the session is not the orchestrator.
 
 // Flags that change how a push runs, not where it lands.
 const PUSH_PLAIN_FLAGS = new Set([
@@ -33,12 +32,6 @@ export interface ProofFacts {
 	env: NodeJS.ProcessEnv;
 	/** The /mandate off pause. */
 	paused: boolean;
-	/** True after any model_select fired once the session had started. */
-	modelSwitched: boolean;
-	/** The session's current model; undefined before the first turn. */
-	model: { provider: string; id: string } | undefined;
-	/** The loaded role files, or the load error (a session that cannot read them is not the orchestrator). */
-	roles: ModelRoles | Error;
 }
 
 /** Whether this session may decide under the mandate, and if not, the first missing proof. */
@@ -49,93 +42,49 @@ export function orchestratorProof(facts: ProofFacts): { ok: true } | { ok: false
 	if (facts.env.CMUX_PI_LEAD === "1") return { ok: false, missing: "a cmux lead" };
 	if (facts.env.NONO_CAP_FILE) return { ok: false, missing: "runs inside the sandbox" };
 	if (facts.paused) return { ok: false, missing: "mandate paused (/mandate off)" };
-	if (facts.modelSwitched) return { ok: false, missing: "mandate ended: model switched" };
-	if (facts.model === undefined) return { ok: false, missing: "no model" };
-	const id = `${facts.model.provider}/${facts.model.id}`;
-	if (!/^claude-fable-/.test(facts.model.id)) {
-		return { ok: false, missing: `model ${id} is not a Fable model` };
-	}
-	if (facts.roles instanceof Error) {
-		return { ok: false, missing: `model roles cannot be read (${facts.roles.message})` };
-	}
-	if (!rolesForModel(facts.roles, id).includes("orchestrator")) {
-		return { ok: false, missing: `model ${id} is not an orchestrator model` };
-	}
 	return { ok: true };
 }
 
 export interface MandateLatchState {
-	/** False until session_start arms the model_select listener. */
-	armed: boolean;
-	/** True after any model_select fired while armed. */
-	switched: boolean;
 	/** True after /mandate off until /mandate on. */
 	paused: boolean;
 }
 
 /**
- * The session latch: the one-way "model switched" trip plus the /mandate off
- * pause. A model_select that arrives before session_start is the session's
- * start-up model resolution, not a mid-session switch, so it is ignored. Every
- * model_select after it trips the latch — even a switch back to the same model,
- * because the proof re-reads the session anyway and "switched away and back"
- * must not read as "never switched".
+ * The session latch: the /mandate off pause. The pause is the only state the
+ * latch carries between calls; every other proof fact is re-read per call, so
+ * the proof never looks at a stale session.
  */
 export class MandateSession {
-	private armed = false;
-	private switched = false;
 	private paused = false;
-
-	sessionStart(): void {
-		this.armed = true;
-	}
-
-	modelSelect(_event: { source: string }): void {
-		if (!this.armed) return;
-		this.switched = true;
-	}
 
 	off(): void {
 		this.paused = true;
 	}
 
-	/**
-	 * Re-arm only when the caller's proof — computed without the latch —
-	 * passes for the current model: the human's "on" never overrides a session
-	 * that still fails the pin.
-	 */
-	on(proofOk: boolean): void {
-		if (!proofOk) return;
-		this.armed = true;
-		this.switched = false;
+	on(): void {
 		this.paused = false;
 	}
 
 	state(): MandateLatchState {
-		return { armed: this.armed, switched: this.switched, paused: this.paused };
+		return { paused: this.paused };
 	}
 }
 
 /**
- * The mandate's session wiring: the --orchestrator flag, the switch latch with
- * its session_start/model_select listeners, and a proof that re-reads the live
- * session (model, env, role files) on every call — only the latch state
- * persists. The extension keeps the /mandate command and the pass decision.
+ * The mandate's session wiring: the --orchestrator flag, the /mandate pause,
+ * and a proof that re-reads the live session (env, session facts) on every
+ * call — only the pause state persists. The extension keeps the /mandate
+ * command and the pass decision.
  */
 export function wireMandate(pi: ExtensionAPI): {
 	session: MandateSession;
-	proofFor: (ctx: ExtensionContext, options?: { ignoreLatch?: boolean }) => { ok: true } | { ok: false; missing: string };
+	proofFor: (ctx: ExtensionContext) => { ok: true } | { ok: false; missing: string };
 } {
 	const session = new MandateSession();
 	pi.registerFlag("orchestrator", {
 		description: "Mark this session as the orchestrator whose mandate file may pass run_outside_sandbox dialogs",
 		type: "boolean",
-	});
-	pi.on("session_start", async () => {
-		session.sessionStart();
-	});
-	pi.on("model_select", async (event: ModelSelectEvent) => {
-		session.modelSelect(event);
 	});
 
 	// A fact that cannot be read is a fact that fails the proof, never a crash.
@@ -157,33 +106,13 @@ export function wireMandate(pi: ExtensionAPI): {
 		systemPrompt: safelyRead(() => ctx.getSystemPrompt(), undefined),
 	});
 
-	// The role files are loaded fresh at every decision, so a human edit lands
-	// on the next look; a load failure is a missing proof, not a crash.
-	const loadRoles = (): ModelRoles | Error => {
-		try {
-			return loadModelRoles(defaultModelRolesPath(), defaultLocalRolesPath());
-		} catch (error) {
-			return error instanceof Error ? error : new Error(String(error));
-		}
-	};
-
-	const proofFor = (
-		ctx: ExtensionContext,
-		options: { ignoreLatch?: boolean } = {},
-	): { ok: true } | { ok: false; missing: string } => {
-		const latch = session.state();
-		return orchestratorProof({
+	const proofFor = (ctx: ExtensionContext): { ok: true } | { ok: false; missing: string } =>
+		orchestratorProof({
 			flag: pi.getFlag("orchestrator") === true,
 			lead: leadFacts(ctx),
 			env: process.env,
-			// /mandate on judges the session without the latch: a re-arm must
-			// be possible exactly when everything else passes.
-			paused: options.ignoreLatch ? false : latch.paused,
-			modelSwitched: options.ignoreLatch ? false : latch.switched,
-			model: ctx.model === undefined ? undefined : { provider: ctx.model.provider, id: ctx.model.id },
-			roles: loadRoles(),
+			paused: session.state().paused,
 		});
-	};
 
 	return { session, proofFor };
 }
@@ -652,14 +581,13 @@ function entryString(entry: unknown, key: string): string | undefined {
 export function mandateDecision(input: {
 	command: string;
 	cwd: string;
-	latch: { paused: boolean; switched: boolean };
+	latch: { paused: boolean };
 	/** Timestamps of the passes this session; the hour window slides, the session count never does. */
 	rate: { passesAt: readonly number[] };
 	deps: MandateDecisionDeps;
 }): MandateDecisionResult {
-	// 1. Session latch: a paused or ended mandate is off before anything else.
+	// 1. Session latch: a paused mandate is off before anything else.
 	if (input.latch.paused) return { kind: "miss", reason: "mandate paused (/mandate off)" };
-	if (input.latch.switched) return { kind: "miss", reason: "mandate ended: model switched" };
 
 	// 2. File: a missing file is the normal off state (silent); any other
 	// problem is shown so the human can fix it.
@@ -669,7 +597,7 @@ export function mandateDecision(input: {
 	}
 	if (!loaded.mandate.enabled) return { kind: "miss", reason: "mandate disabled (enabled false)" };
 
-	// 4-5. Orchestrator proof: flag, human presence, env, model pin.
+	// 4-5. Orchestrator proof: flag, human presence, env, pause.
 	const proof = input.deps.proof();
 	if (!proof.ok) return { kind: "miss", reason: proof.missing };
 

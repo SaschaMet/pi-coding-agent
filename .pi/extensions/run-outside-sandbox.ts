@@ -417,11 +417,10 @@ export default function runOutsideSandboxExtension(
 		throw new Error(reason);
 	};
 
-	// The mandate's session wiring (flag, latch, listeners, proof) plus the
-	// decision's session state. The file and the proof are re-read on every
-	// call: nothing is cached beyond the latch and the pass counters, which
-	// live in memory only — nothing reads the audit back, and a new session
-	// starts at zero.
+	// The mandate's session wiring (flag, pause, proof) plus the decision's
+	// session state. The file and the proof are re-read on every call: nothing
+	// is cached beyond the pause and the pass counters, which live in memory
+	// only — nothing reads the audit back, and a new session starts at zero.
 	const { session: mandateSession, proofFor } = wireMandate(pi);
 	const fenceRunner = options.prepareFence ?? prepareFence;
 	const mandateRate = { passesAt: [] as number[] };
@@ -890,13 +889,8 @@ export default function runOutsideSandboxExtension(
 				return;
 			}
 			if (requested === "on") {
-				// Re-arm only when the proof minus the latch passes for the current model.
-				const proof = proofFor(ctx, { ignoreLatch: true });
-				mandateSession.on(proof.ok);
-				ctx.ui.notify(
-						proof.ok ? "mandate: on" : `mandate: still off (${proof.missing})`,
-						proof.ok ? "info" : "warning",
-					);
+				mandateSession.on();
+				ctx.ui.notify("mandate: on", "info");
 				return;
 			}
 			if (requested !== "" && requested !== "status") {

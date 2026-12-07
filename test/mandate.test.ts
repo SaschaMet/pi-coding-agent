@@ -53,16 +53,11 @@ const leadOk: LeadFacts = {
 	systemPrompt: "You are the orchestrator session prompt.",
 };
 
-const FABLE = { provider: "claude-bridge", id: "claude-fable-5-2" };
-
 type ProofFacts = {
 	flag: boolean;
 	lead: LeadFacts;
 	env: NodeJS.ProcessEnv;
 	paused: boolean;
-	modelSwitched: boolean;
-	model: { provider: string; id: string } | undefined;
-	roles: ModelRoles | Error;
 };
 
 const facts = (overrides: Partial<ProofFacts> = {}): ProofFacts => ({
@@ -70,9 +65,6 @@ const facts = (overrides: Partial<ProofFacts> = {}): ProofFacts => ({
 	lead: leadOk,
 	env: {},
 	paused: false,
-	modelSwitched: false,
-	model: FABLE,
-	roles: ROLES,
 	...overrides,
 });
 
@@ -140,78 +132,25 @@ describe("orchestratorProof", () => {
 		expect(missing(facts({ paused: true }))).toBe("mandate paused (/mandate off)");
 	});
 
-	it("refuses a session whose model switched after start", () => {
-		expect(missing(facts({ modelSwitched: true }))).toBe("mandate ended: model switched");
-	});
-
-	it("refuses a session with no model", () => {
-		expect(missing(facts({ model: undefined }))).toBe("no model");
-	});
-
-	it("refuses a model that is not a Fable model, naming it", () => {
-		const text = missing(facts({ model: { provider: "zai", id: "glm-5.4" } }));
-		expect(text).toContain("zai/glm-5.4");
-		expect(text).toContain("is not a Fable model");
-	});
-
-	it("refuses a Fable model the orchestrator role does not name, naming it", () => {
-		const text = missing(facts({ model: { provider: "claude-bridge", id: "claude-fable-9-9" } }));
-		expect(text).toContain("claude-bridge/claude-fable-9-9");
-		expect(text).toContain("is not an orchestrator model");
-	});
-
-	it("refuses a session whose role files failed to load", () => {
-		const text = missing(facts({ roles: new Error("not found or unreadable") }));
-		expect(text).toMatch(/^model roles cannot be read/);
+	it("passes any model: the proof carries no model or role fact at all", () => {
+		// The proof's fact set has no model dimension: a flagged, human-driven,
+		// unsandboxed, unpaused session passes whatever model it runs on.
+		expect(mandate.orchestratorProof(facts())).toEqual({ ok: true });
+		expect(Object.keys(facts()).sort()).toEqual(["env", "flag", "lead", "paused"]);
 	});
 });
 
-describe("MandateSession latch", () => {
-	it("starts unarmed and ignores a model_select that arrives before session_start", () => {
-		const latch = new mandate.MandateSession();
-		expect(latch.state()).toEqual({ armed: false, switched: false, paused: false });
-		latch.modelSelect({ source: "set" });
-		expect(latch.state()).toEqual({ armed: false, switched: false, paused: false });
+describe("MandateSession pause", () => {
+	it("starts unpaused", () => {
+		expect(new mandate.MandateSession().state()).toEqual({ paused: false });
 	});
 
-	it("session_start arms the latch, and a resumed session stays active", () => {
-		const latch = new mandate.MandateSession();
-		latch.sessionStart();
-		// Only a session_start, no model_select after it: a resumed session.
-		expect(latch.state()).toEqual({ armed: true, switched: false, paused: false });
-	});
-
-	it.each(["set", "cycle", "restore"] as string[])(
-		"a model_select after session_start trips the latch (source %s)",
-		(source: string) => {
-			const latch = new mandate.MandateSession();
-			latch.sessionStart();
-			latch.modelSelect({ source });
-			expect(latch.state().switched).toBe(true);
-		},
-	);
-
-	it("off pauses; on(true) clears it and on(false) does not", () => {
+	it("off pauses; on unpauses", () => {
 		const latch = new mandate.MandateSession();
 		latch.off();
 		expect(latch.state().paused).toBe(true);
-		latch.on(false);
-		expect(latch.state().paused).toBe(true);
-		latch.on(true);
+		latch.on();
 		expect(latch.state().paused).toBe(false);
-	});
-
-	it("on(false) leaves a tripped latch tripped; on(true) re-arms it for a later model_select", () => {
-		const latch = new mandate.MandateSession();
-		latch.sessionStart();
-		latch.modelSelect({ source: "set" });
-		latch.on(false);
-		expect(latch.state().switched).toBe(true);
-		latch.on(true);
-		expect(latch.state().switched).toBe(false);
-		// Re-armed: the next switch ends the mandate again, not just the first.
-		latch.modelSelect({ source: "restore" });
-		expect(latch.state().switched).toBe(true);
 	});
 });
 
@@ -249,14 +188,14 @@ describe("mandateDecision", () => {
 	const decide = (overrides: {
 		command?: string;
 		cwd?: string;
-		latch?: { paused: boolean; switched: boolean };
+		latch?: { paused: boolean };
 		rate?: { passesAt: readonly number[] };
 		deps?: Partial<DecisionDeps>;
 	} = {}) =>
 		mandate.mandateDecision({
 			command: overrides.command ?? "git fetch origin",
 			cwd: overrides.cwd ?? "/h/Projects/repo",
-			latch: overrides.latch ?? { paused: false, switched: false },
+			latch: overrides.latch ?? { paused: false },
 			rate: overrides.rate ?? { passesAt: [] },
 			deps: {
 				loadMandate: overrides.deps?.loadMandate ?? (() => ({ ok: true, mandate: mandateOf(), sha256: "abc" })),
@@ -283,14 +222,10 @@ describe("mandateDecision", () => {
 
 	it("a paused latch wins over a broken file (step 1 before step 2)", () => {
 		const result = decide({
-			latch: { paused: true, switched: false },
+			latch: { paused: true },
 			deps: { loadMandate: () => ({ ok: false, reason: "mode 666; run chmod 600" }) },
 		});
 		expect(miss(result)).toBe("mandate paused (/mandate off)");
-	});
-
-	it("a switched model ends the mandate (step 1)", () => {
-		expect(miss(decide({ latch: { paused: false, switched: true } }))).toBe("mandate ended: model switched");
 	});
 
 	it("a missing file is a silent miss (step 2)", () => {
@@ -467,7 +402,7 @@ describe("mandateDecision: script snapshots", () => {
 		const result = mandate.mandateDecision({
 			command,
 			cwd: options.cwd ?? repo,
-			latch: { paused: false, switched: false },
+			latch: { paused: false },
 			rate: { passesAt: options.rate ?? [] },
 			deps: {
 				loadMandate: () => ({ ok: true, mandate: options.mandate ?? mandateOf(), sha256: "abc" }),
@@ -794,7 +729,7 @@ describe("mandateDecision: PR merge checks", () => {
 		const result = mandate.mandateDecision({
 			command,
 			cwd: REPO,
-			latch: { paused: false, switched: false },
+			latch: { paused: false },
 			rate: { passesAt: options.rate ?? [] },
 			deps: {
 				loadMandate: () => ({ ok: true, mandate: options.mandate ?? mandateOf(), sha256: "abc" }),
@@ -1227,7 +1162,7 @@ describe("mandateDecision: git and gh segments run in the call's checkout", () =
 		mandate.mandateDecision({
 			command,
 			cwd: REPO,
-			latch: { paused: false, switched: false },
+			latch: { paused: false },
 			rate: { passesAt: [] },
 			deps: {
 				loadMandate: () => ({ ok: true, mandate: mandateOf(), sha256: "abc" }),
@@ -1389,7 +1324,7 @@ describe("mandateDecision: only git and gh pass", () => {
 		mandate.mandateDecision({
 			command,
 			cwd: REPO,
-			latch: { paused: false, switched: false },
+			latch: { paused: false },
 			rate: { passesAt: [] },
 			deps: {
 				loadMandate: () => ({ ok: true, mandate: options.mandate ?? mandateOf(), sha256: "abc" }),
@@ -1489,7 +1424,7 @@ describe("mandateDecision: default-deny inside git", () => {
 		mandate.mandateDecision({
 			command,
 			cwd: REPO,
-			latch: { paused: false, switched: false },
+			latch: { paused: false },
 			rate: { passesAt: [] },
 			deps: {
 				loadMandate: () => ({ ok: true, mandate: options.mandate ?? mandateOf(), sha256: "abc" }),
@@ -1621,7 +1556,7 @@ describe("mandateDecision: a remote operand must name a configured remote", () =
 		mandate.mandateDecision({
 			command,
 			cwd: REPO,
-			latch: { paused: false, switched: false },
+			latch: { paused: false },
 			rate: { passesAt: [] },
 			deps: {
 				loadMandate: () => ({ ok: true, mandate: mandateOf(), sha256: "abc" }),

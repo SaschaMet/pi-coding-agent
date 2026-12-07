@@ -741,9 +741,9 @@ describe("run_outside_sandbox: mandate status", () => {
     });
 });
 
-describe("run_outside_sandbox: mandate proof and latch", () => {
-    // The proof wiring: the flag, the session facts, the role files, the latch,
-    // and /mandate on|off. The proof reads the live process env, so the markers
+describe("run_outside_sandbox: mandate proof and pause", () => {
+    // The proof wiring: the flag, the session facts, the pause, and
+    // /mandate on|off. The proof reads the live process env, so the markers
     // that would fail it (the test runner itself runs inside the sandbox, with
     // NONO_CAP_FILE set) are cleared here and restored after. The role files
     // are temp files pointed at by the model-roles env overrides, never the
@@ -882,33 +882,14 @@ describe("run_outside_sandbox: mandate proof and latch", () => {
         expect(text).toContain("proof ok");
     });
 
-    it("a model_select before session_start does not end the mandate", async () => {
+    it("a flagged session on a model the role file does not name as orchestrator passes: any model", async () => {
         writeMandate();
         writeRoles();
-        const s = proofSession();
-        await fire(s, "model_select", { type: "model_select", source: "set", model: FABLE, previousModel: FABLE });
-        await fire(s, "session_start", { type: "session_start" });
-        expect(await status(s)).toContain("proof ok");
-    });
-
-    it("a model_select after session_start ends the mandate, even to the same model; /mandate on re-arms only when the model passes", async () => {
-        writeMandate();
-        writeRoles();
-        const s = proofSession();
-        await fire(s, "session_start", { type: "session_start" });
-        // A switch to the very same model still ends the mandate.
-        await fire(s, "model_select", { type: "model_select", source: "set", model: FABLE, previousModel: FABLE });
-        expect(await status(s)).toContain("ended: model switched");
-
-        // A model that fails the pin does not re-arm the mandate.
-        (s.ctx as any).model = { provider: "zai", id: "glm-5.4" };
-        await mandateCommand(s).handler("on", s.ctx);
-        expect(await status(s)).toContain("ended: model switched");
-
-        // The role file's Fable model re-arms it.
-        (s.ctx as any).model = FABLE;
-        await mandateCommand(s).handler("on", s.ctx);
-        expect(await status(s)).toContain("proof ok");
+        // The temp role file names the Fable model for the orchestrator role;
+        // the proof reads no role file, so a session on any other model passes.
+        const text = await status(proofSession({ provider: "iqRouter", id: "grunt" }));
+        expect(text).toContain("mandate: file ok (");
+        expect(text).toContain("proof ok");
     });
 
     it("/mandate off pauses and /mandate on clears it when the proof passes", async () => {

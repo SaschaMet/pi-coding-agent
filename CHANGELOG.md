@@ -4,6 +4,7 @@ Notable changes to this repository, newest first. Every PR adds one entry under 
 
 ## 2026-12-07
 
+- #77 — mandate: pass any model in a session started with --orchestrator
 - #76 — gh-guard: keep isApproveFlag inside security/ so the gh sandbox can load the checker
 - #75 — Model roles: allow xhigh for the lead role's iqRouter/grunt alternative
 

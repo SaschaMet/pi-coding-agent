@@ -415,13 +415,13 @@ A mandate is a permission the human writes into a file only he can edit. It lets
 
 ### The proof
 
-Code, not prompt, decides that the session is the orchestrator — checked at every call from fresh facts: the session was started with `--orchestrator`; it is not a cmux lead (`CMUX_PI_LEAD` unset); it is not a worker or subagent (the full lead-evidence proof: TUI mode, no `CMUX_PI_HOOKS_DISABLED`, no worker markers, owns the pi-subagents `Agent` tool, no subagent tag in the system prompt); it is not sandbox-confined (`NONO_CAP_FILE` unset); and its model id starts with `claude-fable-` and the role files name that exact id for the `orchestrator` role (role files load fresh at every decision). A `model_select` after `session_start` trips a one-way latch: the mandate ends for the session, and `/mandate on` re-arms it only when the proof passes for the current model. `/mandate status` prints the file state and the proof; `/mandate on|off` pause and re-arm.
+Code, not prompt, decides that the session is the orchestrator — checked at every call from fresh facts: the session was started with `--orchestrator`; it is not a cmux lead (`CMUX_PI_LEAD` unset); it is not a worker or subagent (the full lead-evidence proof: TUI mode, no `CMUX_PI_HOOKS_DISABLED`, no worker markers, owns the pi-subagents `Agent` tool, no subagent tag in the system prompt); it is not sandbox-confined (`NONO_CAP_FILE` unset); and the mandate is not paused. Any model passes: the model and the role files play no part in the proof — the human who starts the session with `--orchestrator` picks the model. `/mandate status` prints the file state and the proof; `/mandate on|off` pause and resume.
 
 ### The decision order
 
 `mandateDecision` runs after the skill route and before the dialog, only in an interactive, non-subagent, non-worker session that did not pass `useMandate: false`. Every miss ends with the dialog, its text naming the reason (`mandate: not passed — <reason>`); a guard-core deny on a script line refuses the call instead.
 
-1. Session latch: `/mandate off`, or the model-switch latch — off.
+1. Session latch: `/mandate off` — off.
 2. File: missing (silent), invalid, or `enabled: false` — off.
 3. The orchestrator proof.
 4. Roots: the call's real cwd is inside a `roots` entry and inside a git checkout (the fence's write reach).
@@ -462,7 +462,7 @@ The tool's `useMandate` parameter (default `true`) skips the mandate and shows t
 
 ### Kill switches
 
-Delete or rename the file, `enabled: false`, `/mandate off`, or switch the model (the latch ends the session's mandate). Each takes effect on the next call.
+Delete or rename the file, `enabled: false`, or `/mandate off`. Each takes effect on the next call.
 
 ### Residual risks
 
