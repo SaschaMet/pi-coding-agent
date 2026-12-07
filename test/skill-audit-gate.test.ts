@@ -2440,6 +2440,28 @@ describe("skill-audit-gate: permissionsSha256 and verifiedSkillEntry", () => {
 	});
 });
 
+describe("skill-audit-gate: riskTier", () => {
+	it("entries without riskTier stay valid; a valid riskTier loads", () => {
+		const plain = makeSkill(path.join(repo, ".pi", "skills", "plain"), "plain");
+		const tiered = makeSkill(path.join(repo, ".pi", "skills", "tiered"), "tiered");
+		const extra = { riskTier: "L2" } as Partial<LedgerEntry>;
+		writeProjectLedger([entryFor("project-skills", "plain", plain), entryFor("project-skills", "tiered", tiered, extra)]);
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("entries" in state && state.entries.get("project-skills:tiered")?.riskTier).toBe("L2");
+		expect(verifySkill(freshState(), plain).ok).toBe(true);
+		expect(verifySkill(freshState(), tiered).ok).toBe(true);
+	});
+
+	it.each([["L4"], ["l0"], ["safe"], [""], [7], [null]])("a riskTier of %j fails the whole ledger closed", (value) => {
+		const good = makeSkill(path.join(repo, ".pi", "skills", "good"), "good");
+		const bad = makeSkill(path.join(repo, ".pi", "skills", "bad"), "bad");
+		const extra = { riskTier: value } as Partial<LedgerEntry>;
+		writeProjectLedger([entryFor("project-skills", "good", good), entryFor("project-skills", "bad", bad, extra)]);
+		expect("error" in loadLedger(projectLedgerPath(repo))).toBe(true);
+		expect(verifySkill(freshState(), good).ok).toBe(false);
+	});
+});
+
 describe("skill-audit-gate: local packages linked through the global settings", () => {
 	const SHA = "b".repeat(64);
 	let overlay: string;

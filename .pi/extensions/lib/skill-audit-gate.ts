@@ -19,6 +19,8 @@ import {
 	NAME_PATTERN,
 	readConfig,
 	readSkillName,
+	isRiskTier,
+	type RiskTier,
 	treeHash,
 	walkTree,
 } from "./skill-import.ts";
@@ -55,6 +57,8 @@ export type LedgerEntry = {
 	approvedBy: "human-dialog";
 	/** Fingerprint of the approved pi-permissions.json; absent = the skill's permissions are off. */
 	permissionsSha256?: string;
+	/** Tier the auditor assigned in the audit turn; absent = audited before tiers existed, or no valid tier line. */
+	riskTier?: RiskTier;
 };
 
 /** Loaded trust store: entries by key, or an error that blocks every skill (fail closed). */
@@ -356,6 +360,7 @@ function validateEntry(candidate: unknown, ledgerPath: string): LedgerEntry | un
 	if (raw.permissionsSha256 !== undefined && (typeof raw.permissionsSha256 !== "string" || !SHA256_PATTERN.test(raw.permissionsSha256))) {
 		return undefined;
 	}
+	if (raw.riskTier !== undefined && !isRiskTier(raw.riskTier)) return undefined;
 	void ledgerPath;
 	return entry;
 }

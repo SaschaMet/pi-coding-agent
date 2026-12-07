@@ -24,6 +24,7 @@ import {
     NAME_TAKEN_REMEDY,
     NO_SOURCE_HINT,
     parseArgs,
+    parseRiskTier,
     parseVerdict,
     readConfig,
     readGitProvenance,
@@ -37,6 +38,7 @@ import {
     type StagedSkill,
     type Target,
     type Verdict,
+    type RiskTier,
 } from "./lib/skill-import.ts";
 import {
     countsAsLibraryRepo,
@@ -58,6 +60,7 @@ import {
     upsertLinkedLedgerEntries,
     verifyPath,
     type LedgerEntry,
+    type LocationKind,
     type SkillRoot,
 } from "./lib/skill-audit-gate.ts";
 
@@ -82,7 +85,7 @@ type PendingImport = {
     mode:
         | { kind: "install"; staged: StagedSkill; target: Target; source: string; commit: string | null }
         | { kind: "reaudit"; subject: SkillSubject }
-        | { kind: "audit-all"; subjects: SkillSubject[]; rows: AuditRow[]; audited: Map<string, { verdict: Verdict | undefined; files: StagedFile[] }>; cursor: number; skipped: string[] };
+        | { kind: "audit-all"; subjects: SkillSubject[]; rows: AuditRow[]; audited: Map<string, AuditReply<Verdict | undefined> & { files: StagedFile[] }>; cursor: number; skipped: string[] };
     libraryRepo: string;
     /** Where ledger entries land: the library repo for installs, cwd for in-place
      *  reaudits and batches — a worktree writes its own git-tracked ledger (M6). */
@@ -277,28 +280,42 @@ function confirmedPermissions(dir: string, approved: string | undefined): string
     return now?.ok && now.sha256 === approved ? approved : undefined;
 }
 
-function entryFor(subject: SkillSubject, verdict: "PASS" | "REVIEW", permissionsSha256?: string): LedgerEntry {
+/** One parsed audit reply: the verdict decides, the tier is only recorded and shown. */
+type AuditReply<V extends Verdict | undefined> = { verdict: V; riskTier: RiskTier | undefined };
+/** The ledger fields one approval records; a re-audited subject and a staged install both map onto it. */
+type EntryIdentity = Pick<LedgerEntry, "key" | "name" | "locationKind" | "treeSha256" | "source" | "commit">;
+
+function entryFor(identity: EntryIdentity, verdict: "PASS" | "REVIEW", extras: { permissionsSha256?: string; riskTier?: RiskTier } = {}): LedgerEntry {
     return {
-        key: subject.key,
-        name: subject.name,
-        locationKind:
-            subject.root.kind === "package"
-                ? `package:${subject.root.pkg!.name}@${subject.root.pkg!.version}`
-                : subject.root.kind,
-        treeSha256: subject.treeSha256,
+        key: identity.key,
+        name: identity.name,
+        locationKind: identity.locationKind,
+        treeSha256: identity.treeSha256,
         verdict,
         auditedAt: new Date().toISOString(),
-        source: subject.source,
-        commit: subject.commit,
+        source: identity.source,
+        commit: identity.commit,
         approvedBy: "human-dialog",
-        ...(permissionsSha256 !== undefined ? { permissionsSha256 } : {}),
+        ...(extras.permissionsSha256 !== undefined ? { permissionsSha256: extras.permissionsSha256 } : {}),
+        ...(extras.riskTier !== undefined ? { riskTier: extras.riskTier } : {}),
     };
 }
 
-function kindLabel(subject: SkillSubject): string {
+function kindLabel(subject: SkillSubject): LocationKind {
     return subject.root.kind === "package"
         ? `package:${subject.root.pkg!.name}@${subject.root.pkg!.version}`
         : subject.root.kind;
+}
+
+function subjectIdentity(subject: SkillSubject): EntryIdentity {
+    return {
+        key: subject.key,
+        name: subject.name,
+        locationKind: kindLabel(subject),
+        treeSha256: subject.treeSha256,
+        source: subject.source,
+        commit: subject.commit,
+    };
 }
 
 /**
@@ -328,7 +345,7 @@ function auditAllSummary(run: AuditAllMode, writableCount: number, ledgerFile: s
             const permissions = !row.subject.standalone && fs.existsSync(path.join(row.subject.dir, PERMISSIONS_FILE))
                 ? `  permissions not approved here; run /skill-import --reaudit ${row.subject.name}`
                 : "";
-            return `${row.subject.name}  ${kindLabel(row.subject)}  ${row.verdict ?? "NO VERDICT"}  ${row.subject.treeSha256}  flagged:${flagged}  ${row.subject.source}${permissions}`;
+            return `${row.subject.name}  ${kindLabel(row.subject)}  ${row.verdict ?? "NO VERDICT"}  tier:${row.riskTier ?? "none"}  ${row.subject.treeSha256}  flagged:${flagged}  ${row.subject.source}${permissions}`;
         }),
     ];
     const blocks = run.rows.filter((row) => row.verdict === "BLOCK").length;
@@ -336,10 +353,11 @@ function auditAllSummary(run: AuditAllMode, writableCount: number, ledgerFile: s
     return lines.join("\n");
 }
 
-function reauditSummary(subject: SkillSubject, verdict: "PASS" | "REVIEW"): string {
+function reauditSummary(subject: SkillSubject, reply: AuditReply<"PASS" | "REVIEW">): string {
     const flagged = subject.files.filter((file) => file.flags.length > 0);
     return [
-        `Verdict: ${verdict}`,
+        `Verdict: ${reply.verdict}`,
+        `Risk tier: ${reply.riskTier ?? "none"}`,
         `Skill: ${subject.name}`,
         `Tree hash: ${subject.treeSha256}`,
         `Source: ${subject.source}`,
@@ -353,7 +371,7 @@ function reauditSummary(subject: SkillSubject, verdict: "PASS" | "REVIEW"): stri
 
 /** The `--audit-all` run mode: the subject queue, per-skill verdict rows, and reuse-by-hash state. */
 type AuditAllMode = Extract<PendingImport["mode"], { kind: "audit-all" }>;
-type AuditRow = { subject: SkillSubject; verdict: Verdict | undefined; files: StagedFile[] };
+type AuditRow = AuditReply<Verdict | undefined> & { subject: SkillSubject; files: StagedFile[] };
 
 function pendingLabel(pending: PendingImport): string {
     switch (pending.mode.kind) {
@@ -452,13 +470,13 @@ export default function skillImport(pi: ExtensionAPI): void {
     const settleReaudit = async (
         current: PendingImport,
         mode: { kind: "reaudit"; subject: SkillSubject },
-        verdict: "PASS" | "REVIEW",
+        reply: AuditReply<"PASS" | "REVIEW">,
         ctx: ExtensionContext,
     ): Promise<void> => {
         const subject = mode.subject;
         let approved = false;
         try {
-            approved = await ctx.ui.confirm(`Re-audit skill ${subject.name}?`, reauditSummary(subject, verdict));
+            approved = await ctx.ui.confirm(`Re-audit skill ${subject.name}?`, reauditSummary(subject, reply));
         } catch {
             approved = false;
         }
@@ -482,7 +500,10 @@ export default function skillImport(pi: ExtensionAPI): void {
         pending = undefined;
         clearAuditExemption();
         try {
-            const written = writeRunLedger(current, [entryFor(subject, verdict, confirmedPermissions(subject.dir, permissions))]);
+            const written = writeRunLedger(
+                current,
+                [entryFor(subjectIdentity(subject), reply.verdict, { permissionsSha256: confirmedPermissions(subject.dir, permissions), riskTier: reply.riskTier })],
+            );
             ctx.ui.notify(
                 `skill-import: reaudited ${subject.name}; ledger entry ${subject.key} written to ${written}`,
                 "info",
@@ -496,14 +517,14 @@ export default function skillImport(pi: ExtensionAPI): void {
     const settleImport = async (
         current: PendingImport,
         mode: { kind: "install"; staged: StagedSkill; target: Target; source: string; commit: string | null },
-        verdict: "PASS" | "REVIEW",
+        reply: AuditReply<"PASS" | "REVIEW">,
         ctx: ExtensionContext,
     ): Promise<void> => {
         const { staged, target, source, commit } = mode;
         const { libraryRepo } = current;
         let approved = false;
         try {
-            approved = await ctx.ui.confirm(`Install skill ${staged.name}?`, summary(mode, libraryRepo, verdict));
+            approved = await ctx.ui.confirm(`Install skill ${staged.name}?`, summary(mode, libraryRepo, reply));
         } catch {
             approved = false;
         }
@@ -516,7 +537,7 @@ export default function skillImport(pi: ExtensionAPI): void {
             target,
             source,
             commit,
-            verdict,
+            verdict: reply.verdict,
         });
         removeStaging(staged.stagingDir);
         pending = undefined;
@@ -528,19 +549,11 @@ export default function skillImport(pi: ExtensionAPI): void {
         // The ledger entry lands right after the rename, with the hash the dialog
         // showed: the only record of the approval is the one the gate verifies (D1, D7).
         const kind = target === "skills" ? "project-skills" : "library";
-        const entry: LedgerEntry = {
-            key: `${kind}:${staged.name}`,
-            name: staged.name,
-            locationKind: kind,
-            treeSha256: staged.treeSha256,
-            verdict,
-            auditedAt: new Date().toISOString(),
-            source,
-            commit,
-            approvedBy: "human-dialog",
-        };
-        const approvedPermissions = confirmedPermissions(result.installedDir, permissions);
-        if (approvedPermissions !== undefined) entry.permissionsSha256 = approvedPermissions;
+        const entry = entryFor(
+            { key: `${kind}:${staged.name}`, name: staged.name, locationKind: kind, treeSha256: staged.treeSha256, source, commit },
+            reply.verdict,
+            { permissionsSha256: confirmedPermissions(result.installedDir, permissions), riskTier: reply.riskTier },
+        );
         try {
             upsertLedgerEntries(libraryRepo, [entry]);
         } catch (error) {
@@ -559,7 +572,7 @@ export default function skillImport(pi: ExtensionAPI): void {
             const next = run.subjects[run.cursor]!;
             const reused = run.audited.get(next.treeSha256);
             if (reused !== undefined) {
-                run.rows.push({ subject: next, verdict: reused.verdict, files: reused.files });
+                run.rows.push({ subject: next, ...reused });
                 run.cursor += 1;
                 continue;
             }
@@ -572,7 +585,7 @@ export default function skillImport(pi: ExtensionAPI): void {
     const settleAuditAllTurn = async (
         current: PendingImport,
         run: AuditAllMode,
-        verdict: Verdict | undefined,
+        reply: AuditReply<Verdict | undefined>,
         aborted: boolean,
         ctx: ExtensionContext,
     ): Promise<void> => {
@@ -583,8 +596,8 @@ export default function skillImport(pi: ExtensionAPI): void {
             return;
         }
         const subject = run.subjects[run.cursor]!;
-        run.audited.set(subject.treeSha256, { verdict, files: subject.files });
-        run.rows.push({ subject, verdict, files: subject.files });
+        run.audited.set(subject.treeSha256, { ...reply, files: subject.files });
+        run.rows.push({ subject, ...reply, files: subject.files });
         run.cursor += 1;
         await advanceAuditAll(current, run, ctx);
     };
@@ -644,7 +657,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                 );
                 return;
             }
-            entries.push(entryFor(row.subject, row.verdict === "PASS" ? "PASS" : "REVIEW"));
+            entries.push(entryFor(subjectIdentity(row.subject), row.verdict === "PASS" ? "PASS" : "REVIEW", { riskTier: row.riskTier }));
         }
         try {
             const written = writeRunLedger(current, entries);
@@ -660,9 +673,12 @@ export default function skillImport(pi: ExtensionAPI): void {
         if (!pending?.auditing) return;
         const current = pending;
         if (!current.auditStarted) return reject(ctx, "audit never started");
-        const verdict = event.aborted ? undefined : parseVerdict(current.assistantText);
+        // One parse of the reply; an aborted run counts as empty text, so both come back undefined.
+        const text = event.aborted ? "" : current.assistantText;
+        const verdict = parseVerdict(text);
+        const riskTier = parseRiskTier(text);
         if (current.mode.kind === "audit-all") {
-            await settleAuditAllTurn(current, current.mode, verdict, event.aborted, ctx);
+            await settleAuditAllTurn(current, current.mode, { verdict, riskTier }, event.aborted, ctx);
             return;
         }
         restoreTools();
@@ -671,9 +687,9 @@ export default function skillImport(pi: ExtensionAPI): void {
         }
         if (!ctx.hasUI) return reject(ctx, "no interactive session for approval");
         if (current.mode.kind === "install") {
-            await settleImport(current, current.mode, verdict, ctx);
+            await settleImport(current, current.mode, { verdict, riskTier }, ctx);
         } else {
-            await settleReaudit(current, current.mode, verdict, ctx);
+            await settleReaudit(current, current.mode, { verdict, riskTier }, ctx);
         }
     });
 
@@ -1031,11 +1047,12 @@ export default function skillImport(pi: ExtensionAPI): void {
     });
 }
 
-function summary(mode: { kind: "install"; staged: StagedSkill; target: Target; source: string; commit: string | null }, libraryRepo: string, verdict: "PASS" | "REVIEW"): string {
+function summary(mode: { kind: "install"; staged: StagedSkill; target: Target; source: string; commit: string | null }, libraryRepo: string, reply: AuditReply<"PASS" | "REVIEW">): string {
     const { staged, target, source, commit } = mode;
     const flagged = staged.files.filter((file) => file.flags.length > 0);
     return [
-        `Verdict: ${verdict}`,
+        `Verdict: ${reply.verdict}`,
+        `Risk tier: ${reply.riskTier ?? "none"}`,
         `Skill: ${staged.name}`,
         `Tree hash: ${staged.treeSha256}`,
         `Source: ${source}`,
