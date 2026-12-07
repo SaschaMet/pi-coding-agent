@@ -1,0 +1,269 @@
+Purpose: workflow gates run through this repo's gate policy: a human-owned delegation entry covers a gate on the host with secret-named variables scrubbed and every other gate is refused; and every injected workflow global is wrapped in a realm-compiled function that rethrows a realm Error, returns a realm Promise, and rebuilds agent()/workflow() resolved values inside the realm (parallel()/pipeline() results pass through untouched), while host-side validation copies a script-provided list before calling a method on it, so a workflow script cannot compile or run host code through .constructor, a returned host Promise, a thrown host Error, a resolved host object, or a script-controlled array method.
+Reviewed-Version: 0.26.3
+diff --git a/src/local-gate-hook.ts b/src/local-gate-hook.ts
+new file mode 100644
+index 0000000..c537949
+--- /dev/null
++++ b/src/local-gate-hook.ts
+@@ -0,0 +1,79 @@
++// Local patch: this repo's guard decides whether and how a workflow gate runs.
++// Fail closed: no hook, a throw, a timeout, an abort or a malformed verdict refuses.
++const GATE_POLICY = Symbol.for("pi.extensions.workflow-guard.gate-policy");
++const holder = globalThis as unknown as Record<symbol, unknown>;
++holder[Symbol.for("pi.extensions.workflow-gate-guard.patched")] = "workflow-gate-guard@0.26.3";
++
++export interface GatePolicyRequest {
++  command: string;
++  cwd: string;
++  ctx: unknown;
++  signal?: AbortSignal;
++}
++
++export type GatePolicyVerdict = { allow: true; file: string; args: string[] } | { allow: false; reason: string };
++
++/**
++ * The policy must answer within the gate's own budget: pi.exec's timeout only
++ * starts once the verdict is in, so a hung policy would otherwise hang the gate
++ * for the whole timeout plus its own wait. An aborted run refuses at once.
++ */
++function raceTimeoutAndAbort<T>(promise: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
++  return new Promise<T>((resolve, reject) => {
++    const timer = setTimeout(() => reject(new Error(`the gate policy did not answer within ${timeoutMs} ms`)), timeoutMs);
++    const onAbort = () => reject(new Error("the gate policy was aborted"));
++    if (signal !== undefined) {
++      if (signal.aborted) {
++        clearTimeout(timer);
++        reject(new Error("the gate policy was aborted"));
++        return;
++      }
++      signal.addEventListener("abort", onAbort, { once: true });
++    }
++    promise.then(
++      (value) => {
++        clearTimeout(timer);
++        signal?.removeEventListener("abort", onAbort);
++        resolve(value);
++      },
++      (error) => {
++        clearTimeout(timer);
++        signal?.removeEventListener("abort", onAbort);
++        reject(error instanceof Error ? error : new Error(String(error)));
++      },
++    );
++  });
++}
++
++export async function gateVerdict(
++  command: string,
++  cwd: string,
++  ctx: unknown,
++  timeoutMs: number,
++  signal?: AbortSignal,
++): Promise<{ ok: true; file: string; args: string[] } | { ok: false; reason: string }> {
++  const policy = holder[GATE_POLICY];
++  if (typeof policy !== "function") return { ok: false, reason: "no workflow gate policy is registered (fail closed)" };
++  try {
++    const raw = await raceTimeoutAndAbort(
++      (policy as (req: GatePolicyRequest) => Promise<unknown>)({ command, cwd, ctx, signal }),
++      timeoutMs,
++      signal,
++    );
++    const verdict = raw as GatePolicyVerdict | undefined;
++    // `file` must be a non-empty absolute path: an empty one would make pi.exec
++    // throw, and the runGate route has no try/catch around the gate.
++    if (
++      verdict?.allow === true &&
++      typeof verdict.file === "string" &&
++      verdict.file.startsWith("/") &&
++      Array.isArray(verdict.args) &&
++      verdict.args.every((arg: unknown) => typeof arg === "string")
++    ) {
++      return { ok: true, file: verdict.file, args: [...verdict.args] };
++    }
++    return { ok: false, reason: typeof verdict?.reason === "string" ? verdict.reason : "the gate policy refused it" };
++  } catch (error) {
++    return { ok: false, reason: `gate policy error: ${error instanceof Error ? error.message : String(error)}` };
++  }
++}
+\ No newline at end of file
+diff --git a/src/workflow/host.ts b/src/workflow/host.ts
+index 19c291b..d5d7e55 100644
+--- a/src/workflow/host.ts
++++ b/src/workflow/host.ts
+@@ -43,6 +43,7 @@ import { checkModelScope } from "../model-scope.js";
+ import type { AgentRecord, ThinkingLevel } from "../types.js";
+ import { getLifetimeTotal } from "../usage.js";
+ import type { WorkflowGateResult, WorkflowHost, WorkflowSpawnRequest, WorkflowSpawnResult } from "./runtime.js";
++import { gateVerdict } from "../local-gate-hook.js";
+ import { resolveWorkflowSource } from "./saved.js";
+ 
+ /**
+@@ -219,9 +220,13 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
+    * decided from one behaviour, whichever route the command took.
+    */
+   async function executeGate(command: string, cwd: string): Promise<WorkflowGateResult> {
+-    const result = await pi.exec(GATE_SHELL[0], [GATE_SHELL[1], command], {
++    // Local patch: the repo's gate policy decides whether and how the gate runs.
++    const timeoutMs = deps.gateTimeoutMs ?? DEFAULT_GATE_TIMEOUT_MS;
++    const verdict = await gateVerdict(command, cwd, ctx, timeoutMs, deps.signal);
++    if (!verdict.ok) return { ok: false, output: `Gate refused: ${verdict.reason}` };
++    const result = await pi.exec(verdict.file, verdict.args, {
+       cwd,
+-      timeout: deps.gateTimeoutMs ?? DEFAULT_GATE_TIMEOUT_MS,
++      timeout: timeoutMs,
+       ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
+     });
+     const output = [result.stdout, result.stderr]
+diff --git a/src/workflow/worker-source.ts b/src/workflow/worker-source.ts
+index 25d31e3..b27de66 100644
+--- a/src/workflow/worker-source.ts
++++ b/src/workflow/worker-source.ts
+@@ -266,6 +266,29 @@ let realmObjectPrototype = null;
+  */
+ let realmParse = null;
+ 
++/**
++ * The realm-compiled wrappers every injected global goes through (local patch).
++ * Set in main() before the first script runs; a nested workflow() uses them too.
++ * The sync wrapper rethrows a realm Error; the async wrapper also returns a
++ * realm Promise, so neither a host Promise nor a host Error reaches the script.
++ */
++let realmWrap = null;
++let realmWrapAsync = null;
++let realmWrapAsyncPlain = null;
++
++/**
++ * Rebuilds an injected object inside the realm, wrapping its function values.
++ * A host object reaches the host Function through its prototype chain
++ * (.constructor.constructor); a realm object does not.
++ */
++function wrapRealmObject(object) {
++  const out = vm.runInContext("({})", realmContext);
++  for (const key of Object.keys(object)) {
++    out[key] = typeof object[key] === "function" ? realmWrap(object[key]) : object[key];
++  }
++  return out;
++}
++
+ /**
+  * The top-level script's scope.
+  *
+@@ -427,15 +450,21 @@ function normalizeDisallowedTools(value) {
+   const malformed = function (entry) {
+     return typeof entry !== "string" || entry === "" || entry !== entry.trim();
+   };
+-  if (!Array.isArray(value) || value.some(malformed)) {
++  // Local patch: copy the script-provided list into a host array before any
++  // method runs on it. A script array can carry its own some method, which
++  // would receive the host malformed function and reach the host Function
++  // through it.
++  const isArray = Array.isArray(value);
++  const list = isArray ? toList(value, "agent() opts.disallowedTools") : value;
++  if (!isArray || list.some(malformed)) {
+     throw new Error(
+       "agent() opts.disallowedTools must be an array of non-empty tool-name strings (e.g. ['Bash', 'Write']); got "
+-        + (Array.isArray(value) ? "an array with non-string, empty, or whitespace-padded entries" : typeof value)
++        + (isArray ? "an array with non-string, empty, or whitespace-padded entries" : typeof value)
+         + ". Refusing the spawn rather than running it un-narrowed."
+     );
+   }
+-  if (value.length === 0) return undefined;
+-  return Array.from(new Set(value)).sort();
++  if (list.length === 0) return undefined;
++  return Array.from(new Set(list)).sort();
+ }
+ 
+ /**
+@@ -847,8 +876,12 @@ async function workflowIn(scope, nameOrRef, args) {
+     throw new Error('workflow("' + label + '"): ' + describe(error));
+   }
+ 
++  // Local patch: the child's globals go through the same realm wrappers; the
++  // async ones (agent, workflow) through the cloning form, parallel and
++  // pipeline through the pass-through form (their results are already realm
++  // values).
+   const value = await run(
+-    child.agent, child.phase, child.log, child.workflow, child.console, childArgs, child.parallel, child.pipeline
++    realmWrapAsync(child.agent), realmWrap(child.phase), realmWrap(child.log), realmWrapAsync(child.workflow), wrapRealmObject(child.console), childArgs, realmWrapAsyncPlain(child.parallel), realmWrapAsyncPlain(child.pipeline)
+   );
+   // Refused as a script's own result is, rather than copied to undefined.
+   if (typeof value === "function") throw new Error('workflow("' + label + '") result cannot be a function');
+@@ -939,14 +972,6 @@ async function main() {
+     setTimeout: timers.setTimeout,
+     clearTimeout: timers.clearTimeout,
+   };
+-  // Read-only: a script that assigned over it would silently read its own
+-  // stand-in instead of the host's answer.
+-  Object.defineProperty(sandbox, "agentError", {
+-    value: function agentError(label) {
+-      return agentErrors.get(requireText(label, "agentError(label)"));
+-    },
+-    enumerable: true,
+-  });
+   const context = vm.createContext(sandbox, {
+     name: "workflow",
+     codeGeneration: { strings: false, wasm: false },
+@@ -959,6 +984,63 @@ async function main() {
+   realmParse = vm.runInContext("JSON.parse", context);
+   realmContext = context;
+ 
++  // Local patch: realm-wrapped globals. The injected globals are host closures,
++  // so their .constructor is the host Function and a script could compile host
++  // code with it — codeGeneration.strings only blocks the context's own
++  // Function. Wrapping each global in a function compiled inside the realm
++  // makes .constructor the context's own Function, which strings:false blocks.
++  // The wrapper also rethrows a realm Error, so a host Error a global throws
++  // never reaches the script either. Plain objects are rebuilt as realm
++  // objects so their prototype chain ends at the realm's Function too.
++  const makeWrapper = vm.runInContext(
++    "(f) => (...a) => { try { return f(...a) } catch (e) { const r = new Error(String(e && e.message)); if (e && e.workflowFatal) r.workflowFatal = true; throw r } }",
++    context,
++  );
++  // The async globals (agent, parallel, pipeline, workflow) return a host
++  // Promise; handing that to the script leaks the host Function through
++  // .constructor. The async form is compiled in the realm, so it returns a
++  // realm Promise and rethrows a realm Error for a sync throw or a rejection.
++  // agent() and workflow() resolve a host object (structured-cloned from the
++  // host process), so it is rebuilt inside the realm before the script sees
++  // it; primitives pass through unchanged. The realm's own JSON functions are
++  // captured here, before the script runs, so a script that replaces
++  // JSON.stringify or JSON.parse cannot change how a resolved value is rebuilt.
++  const realmStringify = vm.runInContext("JSON.stringify", context);
++  const realmClone = vm.runInContext(
++    "(stringify, parse) => (v) => { if (v === null || typeof v !== 'object') return v; return parse(stringify(v)); }",
++    context,
++  )(realmStringify, realmParse);
++  const makeAsyncWrapper = vm.runInContext(
++    "(f, clone) => async (...a) => { try { return clone(await f(...a)) } catch (e) { const r = new Error(String(e && e.message)); if (e && e.workflowFatal) r.workflowFatal = true; throw r } }",
++    context,
++  );
++  // parallel() and pipeline() build their result arrays in the worker and move
++  // them into the realm untouched (toRealmArray), so cloning them would only
++  // damage the values (undefined/NaN to null, Map to {}, cycles throw,
++  // identity lost); they get a pass-through instead.
++  const realmPassthrough = vm.runInContext("(v) => v", context);
++  realmWrap = makeWrapper;
++  realmWrapAsync = (f) => makeAsyncWrapper(f, realmClone);
++  realmWrapAsyncPlain = (f) => makeAsyncWrapper(f, realmPassthrough);
++  sandbox.agent = realmWrapAsync(sandbox.agent);
++  sandbox.parallel = realmWrapAsyncPlain(sandbox.parallel);
++  sandbox.pipeline = realmWrapAsyncPlain(sandbox.pipeline);
++  sandbox.phase = makeWrapper(sandbox.phase);
++  sandbox.log = makeWrapper(sandbox.log);
++  sandbox.workflow = realmWrapAsync(sandbox.workflow);
++  sandbox.setTimeout = makeWrapper(sandbox.setTimeout);
++  sandbox.clearTimeout = makeWrapper(sandbox.clearTimeout);
++  sandbox.budget = wrapRealmObject(sandbox.budget);
++  sandbox.console = wrapRealmObject(sandbox.console);
++  // Read-only: a script that assigned over it would silently read its own
++  // stand-in instead of the host's answer.
++  Object.defineProperty(sandbox, "agentError", {
++    value: makeWrapper(function agentError(label) {
++      return agentErrors.get(requireText(label, "agentError(label)"));
++    }),
++    enumerable: true,
++  });
++
+   // meta and args are materialised *inside* the realm rather than injected, so
+   // the script sees objects whose prototype is its own Object.prototype and
+   // whose .constructor is its own Function.
