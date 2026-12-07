@@ -4,6 +4,9 @@ Notable changes to this repository, newest first. Every PR adds one entry under 
 
 ## 2026-12-07
 
+- #95 — docs: CHANGELOG lines for #78, #93, #94; fix the stale spec-template pointer
+- #94 — test: the sandbox denies the cmux socket
+- #93 — Wave 2026-12-07: policy file, simplification, security and feature PRs (#79-#92)
 - #92 — workflow: guard gate commands, close vm escapes, role models for workflow agents
 - #91 — Per-role system prompts for role agents
 - #90 — overlay: /overlay command, project-scoped links, overlay-carried roles and settings
@@ -17,6 +20,7 @@ Notable changes to this repository, newest first. Every PR adds one entry under 
 - #81 — guards: one launcher and one checker harness for gh, ssh, glab, docker
 - #80 — role checks: refuse cmux verbs and git_worktree in in-process subagents
 - #79 — boundary-guard: merge write-boundary-guard into read-boundary-guard
+- #78 — chore: record skill re-audit approvals of 2026-12-07
 - #84 — Mate: footer shows a linked repo with Mate off; Mate companion skills load with a warning
 - #77 — mandate: pass any model in a session started with --orchestrator
 - #76 — gh-guard: keep isApproveFlag inside security/ so the gh sandbox can load the checker
