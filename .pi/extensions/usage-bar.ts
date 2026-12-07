@@ -23,7 +23,17 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
-import { usageBarDir, usageSnapshotPath, writeJsonAtomic } from "./lib/usage-bar.ts";
+import {
+    CLAUDE_PROVIDERS,
+    CLAUDE_SNAPSHOT_SCHEMA,
+    parseClaudeSnapshot,
+    readJsonFile,
+    usageBarDir,
+    usageSnapshotPath,
+    writeJsonAtomic,
+    type Usage,
+    type UsageWindow,
+} from "./lib/usage-bar.ts";
 
 const USAGE_BAR_REGISTERED = Symbol.for("pi.extensions.usage-bar.registered");
 
@@ -32,21 +42,7 @@ const USAGE_BAR_REGISTERED = Symbol.for("pi.extensions.usage-bar.registered");
 const LEGACY_TWINS = ["cache-stats.ts", "claude-usage.ts"] as const;
 
 const STATUS_KEY = "claude-usage";
-const CLAUDE_PROVIDERS = new Set(["anthropic", "claude-bridge"]);
 const HEADER_PREFIX = "anthropic-ratelimit-unified-";
-const SNAPSHOT_SCHEMA = 1;
-
-export interface UsageWindow {
-    /** Used share of the window, 0-100. */
-    percent: number;
-    /** Reset time in epoch ms, or null when the event carried none. */
-    resetAt: number | null;
-}
-
-export interface Usage {
-    fiveHour?: UsageWindow;
-    sevenDay?: UsageWindow;
-}
 
 const finiteNumber = (value: string | undefined): number | undefined => {
     if (value === undefined || value.trim() === "") return undefined;
@@ -118,7 +114,7 @@ export function formatUsage(usage: Usage): string | undefined {
 /** Same shape and permissions as agent-usage-bar's own writer; never throws. */
 function writeSnapshot(usage: Usage, now: number): void {
     writeJsonAtomic(usageSnapshotPath(), `.usage.${process.pid}.tmp`, {
-        schema: SNAPSHOT_SCHEMA,
+        schema: CLAUDE_SNAPSHOT_SCHEMA,
         updatedAt: now,
         fiveHour: usage.fiveHour?.percent ?? null,
         sevenDay: usage.sevenDay?.percent ?? null,
@@ -128,30 +124,6 @@ function writeSnapshot(usage: Usage, now: number): void {
 }
 
 const cacheDir = (): string => path.join(usageBarDir(), "cache.d");
-
-/** Last known windows from the snapshot, dropping expired ones; {} when unreadable. */
-function loadSnapshot(now: number): Usage {
-    try {
-        const data = JSON.parse(fs.readFileSync(usageSnapshotPath(), "utf8"));
-        if (data?.schema !== SNAPSHOT_SCHEMA) return {};
-        const usage: Usage = {};
-        if (typeof data.fiveHour === "number" && (data.fiveHourResetAt == null || data.fiveHourResetAt > now)) {
-            usage.fiveHour = {
-                percent: Math.min(100, Math.max(0, Math.round(data.fiveHour))),
-                resetAt: data.fiveHourResetAt ?? null,
-            };
-        }
-        if (typeof data.sevenDay === "number" && (data.sevenDayResetAt == null || data.sevenDayResetAt > now)) {
-            usage.sevenDay = {
-                percent: Math.min(100, Math.max(0, Math.round(data.sevenDay))),
-                resetAt: data.sevenDayResetAt ?? null,
-            };
-        }
-        return usage;
-    } catch {
-        return {};
-    }
-}
 
 const SHARD_SCHEMA = 1;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -229,7 +201,7 @@ export default function usageBarExtension(pi: ExtensionAPI): void {
 
     pi.on("session_start", (_event, ctx) => {
         pruneShards(cacheDir(), Date.now());
-        latest = loadSnapshot(Date.now());
+        latest = parseClaudeSnapshot(readJsonFile(usageSnapshotPath()), Date.now());
         if (ctx.mode !== "tui") return;
         ctx.ui.setStatus(STATUS_KEY, formatUsage(latest));
     });

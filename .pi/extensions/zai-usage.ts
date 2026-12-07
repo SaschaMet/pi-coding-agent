@@ -17,11 +17,9 @@
  * fetch, timeout, parse, write — keeps the last good snapshot and hides data
  * rather than failing the turn.
  */
-import fs from "node:fs";
-import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
-import { usageBarDir, writeJsonAtomic } from "./lib/usage-bar.ts";
+import { readJsonFile, snapshotUpdatedAt, writeJsonAtomic, zaiSnapshotPath } from "./lib/usage-bar.ts";
 import {
     buildSnapshot,
     formatUsage,
@@ -53,29 +51,11 @@ interface ProviderAuth {
     id: string;
 }
 
-/** The zai.json snapshot as stored on disk; loadSnapshot validates it. */
-type SnapshotData = { updatedAt?: unknown } & Record<string, unknown>;
-
 type ModelRef = { provider?: string; api?: string; baseUrl?: string } | undefined;
-
-const snapshotPath = (): string => path.join(usageBarDir(), "zai.json");
-
-const readSnapshotFile = (): SnapshotData | undefined => {
-    try {
-        return JSON.parse(fs.readFileSync(snapshotPath(), "utf8")) as SnapshotData;
-    } catch {
-        return undefined;
-    }
-};
-
-const snapshotUpdatedAt = (raw: SnapshotData | undefined): number => {
-    const updatedAt = raw?.updatedAt;
-    return typeof updatedAt === "number" && Number.isFinite(updatedAt) ? updatedAt : 0;
-};
 
 /** Same shape and permissions as agent-usage-bar's own writer; never throws. */
 function writeSnapshot(usage: Parameters<typeof buildSnapshot>[0], now: number): void {
-    writeJsonAtomic(snapshotPath(), `.zai.${process.pid}.tmp`, buildSnapshot(usage, now));
+    writeJsonAtomic(zaiSnapshotPath(), `.zai.${process.pid}.tmp`, buildSnapshot(usage, now));
 }
 
 const authCandidateIds = (model: ModelRef): string[] => {
@@ -138,7 +118,7 @@ export default function zaiUsageExtension(pi: ExtensionAPI): void {
 
     const drawFooter = (ctx: ExtensionContext): void => {
         if (ctx.mode !== "tui" || !modelIsZai) return;
-        const text = formatUsage(loadSnapshot(readSnapshotFile(), Date.now()));
+        const text = formatUsage(loadSnapshot(readJsonFile(zaiSnapshotPath()), Date.now()));
         if (text === footerText) return;
         footerText = text;
         ctx.ui.setStatus(STATUS_KEY, text);
@@ -222,7 +202,8 @@ export default function zaiUsageExtension(pi: ExtensionAPI): void {
     const maybeFetch = (ctx: ExtensionContext): void => {
         const now = Date.now();
         if (lastAttemptAt !== undefined && now - lastAttemptAt < RETRY_MS) return;
-        if (now - snapshotUpdatedAt(readSnapshotFile()) < RETRY_MS) return;
+        // The `?? 0` keeps the pacing semantics: no readable age means the gate never blocks.
+        if (now - (snapshotUpdatedAt(readJsonFile(zaiSnapshotPath())) ?? 0) < RETRY_MS) return;
         // Marked before the call so a failure starts its own backoff.
         lastAttemptAt = now;
         // Fire-and-forget: the turn never waits for the network.

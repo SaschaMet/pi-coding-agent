@@ -23,7 +23,7 @@ export interface ZaiUsage {
 
 export const SNAPSHOT_SCHEMA = 1;
 
-const ZAI_PROVIDER_IDS = new Set(["zai", "zai-coding-cn"]);
+export const ZAI_PROVIDER_IDS = new Set(["zai", "zai-coding-cn"]);
 const ZAI_HOSTS = /(^|\.)api\.z\.ai$|(^|\.)bigmodel\.cn$/i;
 
 /** A team seat: the two IDs z.ai's own client sends as seat headers. */
@@ -187,8 +187,13 @@ const readSnapshotWindow = (
     now: number,
 ): ZaiWindow | undefined => {
     const percentValue = finite(percent);
-    if (percentValue === undefined || percentValue < 0) return undefined;
+    // Outside 0-100 the value is wrong, not clamped: a clamped number would
+    // read as a full window left and steer a decision the wrong way.
+    if (percentValue === undefined || percentValue < 0 || percentValue > 100) return undefined;
     const reset = finite(resetAt);
+    // A reset field that is present but unusable marks a corrupt window, not a
+    // window with no reset: keeping it would hold its percent for the whole length.
+    if (resetAt != null && reset === undefined) return undefined;
     if (reset !== undefined && reset <= now) return undefined;
     const usedValue = finite(used) ?? 0;
     const totalValue = finite(total) ?? 0;
