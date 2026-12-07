@@ -237,7 +237,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Paths**: `.pi/nono/pi-bash.json` (tracked) → `~/.pi/agent/nono/pi-bash.json`; each session renders it into `~/.pi/agent/sandbox-run/<pid>-<hex>.json`.
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, in the repo. The human-side extensions go in `~/.config/nono/pi-local.json` instead.
-- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs, `~/.pi-sandbox`, and (macOS) cmux's cache `~/Library/Caches/cmux`; reads limited to agent dirs plus macOS `~/Projects` and `~/Library/Preferences` — no personal folder is granted (a notes vault or `~/Documents` needs a `read` grant in `~/.config/nono/pi-local.json`) — and `read_file` reaches `~/.pi/agent/model-roles.json` plus, on macOS, `~/.config/pi/model-roles.local.json` (on Linux add that path to `pi-local.json` if you use a local roles file); denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`, `bin/glab-guard` (the last three on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
+- **Purpose**: the nono capability profile for every bash command. Highlights: workdir read-write; node/python/rust/git groups allowed; writes only to temp dirs, `~/.pi-sandbox`, and (macOS) cmux's cache `~/Library/Caches/cmux`; reads limited to agent dirs plus macOS `~/Projects` and `~/Library/Preferences` — no personal folder is granted (a notes vault or `~/Documents` needs a `read` grant in `~/.config/nono/pi-local.json`) — and `read_file` reaches `~/.pi/agent/model-roles.json` plus, on macOS, `~/.config/pi/model-roles.local.json` (on Linux add that path to `pi-local.json` if you use a local roles file); denies `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.claude/.credentials.json`, `~/.config/gh`; env-var names matching `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*PASSWD*`/`*API_KEY*`/`*_KEY`/`*CREDENTIAL*`/`*AUTH*` are filtered; npm cache redirected into `~/.pi-sandbox/npm-cache`; `docker`, `ssh`, `gh`, `glab` are intercepted to `bin/guard <tool>` (ssh, gh, glab on macOS); macOS seatbelt rules deny real `.env` files while allowing `.example/.sample/.template/.dist/.defaults/.vault` variants.
 - **What breaks**: an invalid profile blocks bash entirely (fail closed), as does a missing `nono` binary (>= 0.82.0). `nono why --self --path <p> --op read` explains any denial.
 
 ### `~/.config/nono/pi-local.json` — human-owned sandbox grants
@@ -279,7 +279,8 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 | `guard-core.ts` | Pure evaluator for the policy (runs on plain node) |
 | `guard-cli.ts` | Claude hook CLI + git pre-commit scanner, both loading `policy.ts` |
 | `docker-policy.ts`, `gh-policy.ts`, `ssh-policy.ts`, `glab-policy.ts` | Rule sets for the four command guards |
-| `docker-guard-cli.ts`, `gh-guard-cli.ts`, `ssh-guard-cli.ts`, `glab-guard-cli.ts` | The allow-list checkers the `bin/` shims call |
+| `docker-guard-cli.ts`, `gh-guard-cli.ts`, `ssh-guard-cli.ts`, `glab-guard-cli.ts` | The allow-list checkers `bin/guard` starts |
+| `guard-harness.ts` | Shared checker plumbing: caller stdio, the fd-6 verdict, refusals, running the real tool |
 | `git-write-allowlist.ts` | Parser for `~/.config/nono/pi-git-write.json` |
 | `check-install.ts` | Read-only install check (exit 0 = installed) |
 | `git-hooks/dispatch` | Global `core.hooksPath` dispatcher: pre-commit runs the secret/.env scan, then hands over to the repo's own hooks |
@@ -402,8 +403,8 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `HINDSIGHT_API_URL` | set by `hindsight-repo.ts` | Memory server URL | `http://127.0.0.1:8888` |
 | `HINDSIGHT_SERVER_MODE` | set by `hindsight-repo.ts` | Server mode | `self-hosted` |
 | `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` | set by `hindsight-repo.ts` | Turns between page roster refreshes; a human-set value wins | `10` |
-| `PI_GUARD_STDIO_MOVED` | set by `bin/docker-guard`, `bin/ssh-guard`, `bin/gh-guard`; read by the security CLIs | Tells the checker its stdio moved to fd 3-5 | unset |
-| `PI_GUARD_CWD` | set by `bin/gh-guard`, `bin/ssh-guard`; read by `gh-guard-cli.ts` | Hands the caller's cwd to the checker (it starts in `/`) | unset |
+| `PI_GUARD_STDIO_MOVED` | set by `bin/guard` (all four tools); read by the security CLIs | Tells the checker its stdio moved to fd 3-5 | unset |
+| `PI_GUARD_CWD` | set by `bin/guard` for gh; read by `gh-guard-cli.ts` | Hands the caller's cwd to the checker (it starts in `/`) | unset |
 | `SMOKE_EXPECT_DRIFT` | read by `scripts/smoke.ts` (`npm run smoke -- --expect-drift`) | `1` downgrades extension-copy drift to a warning; see [gates-and-guards.md](gates-and-guards.md) | unset |
 | `PI_DELEGATIONS_DIR` | read by `run-outside-sandbox.ts` | Test-only override of the delegation folder (`~/.config/pi/delegations`); never widens anything; see [gates-and-guards.md](gates-and-guards.md) | unset |
 | `PI_RUN_OUTSIDE_AUDIT` | read by `run-outside-sandbox.ts` | Test-only override of the audit file path (`~/.config/pi/audit/run-outside-sandbox.jsonl`); see [gates-and-guards.md](gates-and-guards.md) | unset |

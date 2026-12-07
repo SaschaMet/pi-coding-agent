@@ -6,7 +6,7 @@ import { checkGlabArgs } from "../.pi/security/glab-policy.ts";
 import { CRASHING_CLIS, DECIDED_EXIT_1, runLauncherWithCli } from "./helpers/guard-launcher.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
-const guardPath = path.join(repoRoot, ".pi/bin/glab-guard");
+const guardPath = path.join(repoRoot, ".pi/bin/guard");
 const REPO = "https://git.eon-cds.de/sales-php-websvc/zam";
 
 const allowed = (line: string[], argv: string[] = line) => {

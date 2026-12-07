@@ -86,7 +86,7 @@
           }
         },
         "intercept": [
-          { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/docker-guard"] } }
+          { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/guard", "docker"] } }
         ]
       }
     }
@@ -134,7 +134,7 @@
               }
             },
             "intercept": [
-              { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/ssh-guard"] } }
+              { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/guard", "ssh"] } }
             ]
           },
           "gh": {
@@ -165,7 +165,7 @@
               }
             },
             "intercept": [
-              { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/gh-guard"] } }
+              { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/guard", "gh"] } }
             ]
           },
           "glab": {
@@ -192,7 +192,7 @@
               }
             },
             "intercept": [
-              { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/glab-guard"] } }
+              { "args": [], "action": { "type": "exec", "command": ["$HOME/.pi/agent/bin/guard", "glab"] } }
             ]
           }
         }
