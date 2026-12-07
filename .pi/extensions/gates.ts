@@ -16,7 +16,7 @@ import {
     parsePorcelain,
     type RecordedToolCall,
 } from "./lib/gate-checks.ts";
-import { SCOPE_STATE_TYPE } from "./write-boundary-guard.ts";
+import { SCOPE_STATE_TYPE } from "./lib/spec-scope.ts";
 
 const GATES_REGISTERED = Symbol.for("pi.extensions.gates.registered");
 const GATES_STATE_TYPE = "gates-state";

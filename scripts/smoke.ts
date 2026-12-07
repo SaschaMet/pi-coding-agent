@@ -13,7 +13,6 @@ import { checkExtensionCompat, compareExtensionTrees } from "./check-extension-c
 
 const REQUIRED_EXTENSIONS = [
     ".pi/extensions/read-boundary-guard.ts",
-    ".pi/extensions/write-boundary-guard.ts",
     ".pi/extensions/gates.ts",
     ".pi/extensions/tools.ts",
 ];

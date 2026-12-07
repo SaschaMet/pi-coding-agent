@@ -19,20 +19,30 @@ const PLACEHOLDER_ENTRIES = new Set([
     "service-or-api",
 ]);
 
+// The persisted-scope entry type lives in this pure lib so consumers never have to import a
+// guard module just to name it.
+export const SCOPE_STATE_TYPE = "write-scope";
+
 export type ScopeLists = { modify: string[]; forbid: string[] };
 
-export type ScopeParseResult = { lists: ScopeLists } | { error: string };
+// `ignored` is present only when bullets were dropped, so callers that never drop entries
+// keep the plain `{ lists }` shape.
+export type ScopeParseResult = { lists: ScopeLists; ignored?: string[] } | { error: string };
 
 /** Extracts a path from a markdown list item, dropping backticks and trailing prose. */
-function parseListEntry(line: string): string | undefined {
+function parseListEntry(line: string): { entry?: string; dropped?: string } {
     const withoutBullet = line.replace(/^\s*[-*]\s+/, "").trim();
-    if (withoutBullet.length === 0) return undefined;
+    if (withoutBullet.length === 0) return {};
 
     const backticked = withoutBullet.match(/`([^`]+)`/);
     const candidate = (backticked ? backticked[1] : withoutBullet.split(/\s+/)[0]).trim();
-    if (candidate.length === 0) return undefined;
-    if (PLACEHOLDER_ENTRIES.has(candidate.toLowerCase())) return undefined;
-    return candidate;
+    if (candidate.length === 0) return {};
+    if (PLACEHOLDER_ENTRIES.has(candidate.toLowerCase())) return {};
+    // A bare first word of a prose bullet ("- Two guards stay…") is not a path; only a
+    // backticked entry or one that looks like a path (dot, slash, backslash path, or bare
+    // glob like `*`/`**`) counts. Dropped bullets are reported, never silently gone.
+    if (!backticked && !/[/.\\*]/.test(candidate)) return { dropped: candidate };
+    return { entry: candidate };
 }
 
 /** Isolates the `## N. Scope` section body. */
@@ -52,28 +62,31 @@ function extractScopeSection(specText: string): string | undefined {
     return body.join("\n");
 }
 
-/** Collects entries under a `**Label:**` block inside the scope section. */
-function extractLabelledList(scopeSection: string, label: string): string[] {
+/** Collects entries under a `**Label:**` block inside the scope section, plus dropped bullets. */
+function extractLabelledList(scopeSection: string, label: string): { entries: string[]; ignored: string[] } {
     const lines = scopeSection.split("\n");
     const labelPattern = new RegExp(`^\\s*\\*{0,2}${label}\\*{0,2}\\s*:?\\s*\\*{0,2}\\s*$`, "i");
     const anyLabelPattern = /^\s*\*\*[^*]+\*\*\s*:?\s*$/;
 
     const startIndex = lines.findIndex((line) => labelPattern.test(line.trim()));
-    if (startIndex < 0) return [];
+    if (startIndex < 0) return { entries: [], ignored: [] };
 
     const entries: string[] = [];
+    const ignored: string[] = [];
     for (let index = startIndex + 1; index < lines.length; index += 1) {
         const line = lines[index];
         if (line.trim().length === 0) continue;
         if (anyLabelPattern.test(line)) break;
         if (!/^\s*[-*]\s+/.test(line)) {
-            if (entries.length > 0) break;
+            // A dropped prose bullet still ends the list, exactly as an accepted entry did.
+            if (entries.length + ignored.length > 0) break;
             continue;
         }
-        const entry = parseListEntry(line);
-        if (entry) entries.push(entry);
+        const parsed = parseListEntry(line);
+        if (parsed.entry) entries.push(parsed.entry);
+        else if (parsed.dropped) ignored.push(parsed.dropped);
     }
-    return entries;
+    return { entries, ignored };
 }
 
 export function parseScopeSection(specText: string): ScopeParseResult {
@@ -81,11 +94,17 @@ export function parseScopeSection(specText: string): ScopeParseResult {
     if (scopeSection === undefined) return { error: "no 'Scope' section found" };
 
     const modify = extractLabelledList(scopeSection, "Modify");
-    if (modify.length === 0) {
+    if (modify.entries.length === 0) {
+        if (modify.ignored.length > 0) {
+            return { error: `no usable 'Modify' entries in the Scope section (dropped as not path-like: ${modify.ignored.join(", ")} — backtick them or use paths)` };
+        }
         return { error: "no usable 'Modify' entries in the Scope section (only placeholders?)" };
     }
 
-    return { lists: { modify, forbid: extractLabelledList(scopeSection, "Forbid") } };
+    const forbid = extractLabelledList(scopeSection, "Forbid");
+    const lists = { modify: modify.entries, forbid: forbid.entries };
+    const ignored = [...modify.ignored, ...forbid.ignored];
+    return ignored.length > 0 ? { lists, ignored } : { lists };
 }
 
 function normalizePattern(pattern: string): string {
