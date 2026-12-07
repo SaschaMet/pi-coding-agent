@@ -732,6 +732,16 @@ describe("readonlyBashViolation: review fixes", () => {
 		expect(violation("cat <<EOF\n$(rm x)\nEOF")).toBeTruthy();
 		expect(violation("cat <<EOF\n`rm x`\nEOF")).toBeTruthy();
 	});
+	it("names the heredoc rule and the fix when the heredoc has no delimiter", () => {
+		const reason = violation("cat <<\necho hi\n");
+		expect(reason).toContain("heredoc rule: a heredoc without a delimiter");
+		expect(reason).toContain("<<'EOF'");
+	});
+	it("names the heredoc rule and the fix for a command inside an unquoted body", () => {
+		const reason = violation("cat <<EOF\n$(rm x)\nEOF");
+		expect(reason).toContain("heredoc rule: an unquoted heredoc body that runs a command");
+		expect(reason).toContain("quote the delimiter");
+	});
 	it("passes the same body under a quoted delimiter", () => {
 		expect(violation("cat <<'EOF'\n$(rm x)\nEOF")).toBeUndefined();
 		expect(violation('cat <<"EOF"\n`rm x`\nEOF')).toBeUndefined();

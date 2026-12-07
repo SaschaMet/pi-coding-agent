@@ -171,7 +171,7 @@ flowchart TD
     roots["skill roots<br/>.pi/skills/ (project, auto-listed)<br/>.pi/skill-library/ (on-demand, via use-skill-library)<br/>package skills (pi-subagents, noheadroom, pi-lens)<br/>linked local package skills (a personal overlay)"]
     ledger[".pi/skill-audit/ledger.json<br/>name + whole-folder tree hash + verdict (PASS/REVIEW)"]
     gate["skill-audit-gate"]
-    model["the model sees the skill<br/>(skills prompt list, /skill:name, tool reads)"]
+    model["the model sees the skill<br/>(skills prompt list, /skill:name)"]
     blocked["skill blocked<br/>(no entry, hash mismatch, or missing ledger)"]
     import["/skill-import<br/>stage + skill-audit + human dialog"]
 

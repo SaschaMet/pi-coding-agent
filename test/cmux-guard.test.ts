@@ -189,3 +189,35 @@ script -e x")?.[0].map((w) => w.value)).toEqual(["osascript", "-e", "x"]);
         expect(heads('git commit -m "docs: never run \\$(osascript -e x)"').length).toBe(1);
     });
 });
+
+describe("checkCmuxSurface: an unchecked command names the cause that fired", () => {
+    const FIX = 'Send in a separate command with --surface surface:N or "${W:?}".';
+
+    const refusal = (command: string): string => {
+        const reason = checkCmuxSurface(command) ?? "";
+        expect(reason.startsWith("[CMUX] Cannot check this cmux send:"), reason).toBe(true);
+        expect(reason.endsWith(FIX), reason).toBe(true);
+        return reason;
+    };
+
+    it("names a heredoc that never ends", () => {
+        const reason = refusal('cmux send --surface surface:1 hi <<EOF\nnever closed\n');
+        expect(reason).toContain("the heredoc <<EOF never ends");
+        expect(reason).not.toContain("here-string");
+        expect(reason).not.toContain("contains a cmux send");
+    });
+
+    it("names a heredoc body that holds a cmux send", () => {
+        const reason = refusal("cat <<EOF\ncmux send --surface surface:1 hi\nEOF\n");
+        expect(reason).toContain("a heredoc body contains a cmux send");
+        expect(reason).not.toContain("never ends");
+        expect(reason).not.toContain("here-string");
+    });
+
+    it("names the here-string the tokenizer refuses", () => {
+        const reason = refusal("cmux send --surface surface:1 <<< hi");
+        expect(reason).toContain("here-string");
+        expect(reason).not.toContain("never ends");
+        expect(reason).not.toContain("contains a cmux send");
+    });
+});
