@@ -3,7 +3,7 @@
  * against those lists. Pure: no `pi`, no events, no filesystem.
  *
  * The accepted markdown shape is the contract of
- * `.pi/skills/create-spec/references/spec-template.md`. Changing the template's Scope
+ * `.pi/skills/plan/references/spec-template.md`. Changing the template's Scope
  * section without changing this parser silently changes what the write guard allows.
  */
 
