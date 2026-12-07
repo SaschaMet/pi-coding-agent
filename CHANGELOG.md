@@ -4,6 +4,7 @@ Notable changes to this repository, newest first. Every PR adds one entry under 
 
 ## 2026-12-07
 
+- #97 — chore: deny the four unreviewed install scripts
 - #95 — docs: CHANGELOG lines for #78, #93, #94; fix the stale spec-template pointer
 - #94 — test: the sandbox denies the cmux socket
 - #93 — Wave 2026-12-07: policy file, simplification, security and feature PRs (#79-#92)
