@@ -48,7 +48,7 @@ These register only from the **global** copy in `~/.pi/agent/extensions/` — ru
 | Command | Source | What it does | Arguments |
 | --- | --- | --- | --- |
 | `/gates` | `gates.ts` | Toggle the post-turn quality gates (warn when the final message hides a change or claims unverified success) | `on` \| `off`; none reports status |
-| `/scope` | `write-boundary-guard.ts` | Arm the write boundary from a spec's Scope section | `<spec-path>` \| `off`; none reports status |
+| `/scope` | `read-boundary-guard.ts` | Arm the write boundary from a spec's Scope section | `<spec-path>` \| `off`; none reports status |
 | `/tools` | `tools.ts` | Interactively enable/disable registered tools | none |
 | `/context` | `context-analyzer.ts` | Context-usage overview and breakdown, or scrollable lists | none, or `skills` \| `tools` \| `files` |
 | `/sandbox` | `sandbox-bash.ts` | Show the bash sandbox state, the nono profile, sockets, project access, git guards | none |

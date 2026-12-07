@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NO_ANSWER } from "../.pi/extensions/lib/extension-helpers.ts";
-import writeBoundaryGuard from "../.pi/extensions/write-boundary-guard.ts";
+import writeBoundaryGuard from "../.pi/extensions/read-boundary-guard.ts";
 import { createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
 let tmpDir: string;

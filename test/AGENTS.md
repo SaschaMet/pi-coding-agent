@@ -9,7 +9,7 @@ Vitest unit + integration suites for guards, sync, delegation policy, spec scope
 ## Ownership
 
 - `helpers/fake-pi.ts` — `createFakePi()`: the fake PI runtime (`exec`, event bus) for extension tests. Canonical test double.
-- One file per feature: `gates`, `read-boundary-guard`, `write-boundary-guard`, `spec-scope`, `subagent-delegation-policy`, `sync-pi-config`, `agent-config`, `package-scripts`, `add-coding-standard-quality-guard`, `run-outside-sandbox`, `delegations`, `config-write-guard-delegations`, `cmux-escape`, `gate`, `gate-docs`, `delegated-brief-mode`, `git-worktree-tool`, `worktree-readiness`, `seatbelt-rule-limit`, `skill-files` (the generic skill-structure check: frontmatter parses, name matches the folder, description limits, relative links resolve).
+- One file per feature: `gates`, `read-boundary-guard`, `write-boundary-guard` (both test the merged `read-boundary-guard.ts`), `spec-scope`, `subagent-delegation-policy`, `sync-pi-config`, `agent-config`, `package-scripts`, `add-coding-standard-quality-guard`, `run-outside-sandbox`, `delegations`, `config-write-guard-delegations`, `cmux-escape`, `gate`, `gate-docs`, `delegated-brief-mode`, `git-worktree-tool`, `worktree-readiness`, `seatbelt-rule-limit`, `skill-files` (the generic skill-structure check: frontmatter parses, name matches the folder, description limits, relative links resolve).
 
 ## Local Contracts
 

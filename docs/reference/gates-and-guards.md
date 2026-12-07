@@ -7,8 +7,7 @@ How the quality gates and path guards in `.pi/extensions/` decide. Source of tru
 | Extension | When it runs | What it does | Fails to |
 | --- | --- | --- | --- |
 | `gates.ts` | After each agent run settles (`agent_settled`) | Checks the final message against what actually happened. Shows a UI warning. | Open when git cannot answer |
-| `read-boundary-guard.ts` | Before `read`, `write`, `edit`, `grep`, `find`, `ls` | Blocks paths outside the working directory unless approved or trusted. | Blocked |
-| `write-boundary-guard.ts` | Before `write`, `edit` | Limits writes to the armed spec or plan scope. | Blocked once armed. Open while not armed. |
+| `read-boundary-guard.ts` | Before `read`, `write`, `edit`, `grep`, `find`, `ls` | Blocks paths outside the working directory unless approved or trusted; `write`/`edit` also stay inside the armed spec scope. | Blocked; the scope part is open while not armed. |
 | `config-write-guard.ts` | Before `write`, `edit`, `ast_grep_replace` (apply) and `lsp_navigation` `rename`/`rename_file`/`executeCommand` (apply) | Asks the human before a write to protected config (entries under any `.pi` and under `~/.pi/agent` that later sessions load, execute or route); blocks without a UI. | Blocked |
 | `security-guard.ts` | Before every tool call, and on each prompt (`input`) | Blocks `.env` and credential paths, dangerous shell commands, protected-branch and force pushes, hook bypasses, and secrets in prompts. Shares one policy with the Claude hook and the global git hook. | Blocked, and prompts dropped |
 | `sandbox-bash.ts` | Every `bash` call and every user `!` command | Runs the command inside the nono OS sandbox: limits file reads/writes, env vars and sockets, and checks every `docker` call. | Blocked (bash refuses to run) |
@@ -67,7 +66,11 @@ Control:
 - `/gates` shows the status.
 - `/gates on` and `/gates off` toggle it. The choice is saved per session branch. A new branch starts with gates on.
 
-## Read boundary guard (`read-boundary-guard.ts`)
+## Boundary guard (`read-boundary-guard.ts`)
+
+One extension, two parts: the read part guards all six file tools, the scope part keeps `write`/`edit` inside the armed spec scope.
+
+### Read part
 
 Applies to `read`, `write`, `edit`, `grep`, `find`, `ls`. Paths are resolved through symlinks, so a symlink cannot escape.
 
@@ -75,10 +78,11 @@ Decision order:
 
 1. No path argument: block.
 2. Path under global PI (`~/.pi`, or `PI_CODING_AGENT_DIR`): read-only tools pass. `write` and `edit` are blocked.
-3. Path inside the working directory: pass.
-4. Path inside a system temp folder (`/tmp`, `/var/tmp`, `$TMPDIR`, the macOS per-user folder), any of these tools: pass.
-5. Path inside the bash read reach (project, caches, macOS `~/Projects`, `pi-local.json` read paths), read-only tools: pass.
-6. Otherwise: ask the user (Yes/No). Without a UI: block.
+3. `write` or `edit` with an armed spec scope: the Scope part runs first (see below); a violation blocks or asks, and a throw blocks.
+4. Path inside the working directory: pass.
+5. Path inside a system temp folder (`/tmp`, `/var/tmp`, `$TMPDIR`, the macOS per-user folder), any of these tools: pass.
+6. Path inside the bash read reach (project, caches, macOS `~/Projects`, `pi-local.json` read paths), read-only tools: pass.
+7. Otherwise: ask the user (Yes/No). Without a UI: block.
 
 No project file widens this. A `.pi/trust.json` allowlist existed until 2026-11-30 and is now ignored: the agent can write inside the project, so it could have granted itself any path. Standing reach is the human-owned `~/.config/nono/pi-local.json` (reads); writes outside the project always ask.
 
@@ -86,11 +90,11 @@ No project file widens this. A `.pi/trust.json` allowlist existed until 2026-11-
 
 Temp folders always count as temp, also when the working directory is inside one. A path that symlinks out of temp keeps its normal rule.
 
-## Write boundary guard (`write-boundary-guard.ts`)
+### Scope part
 
 Keeps `write` and `edit` inside the scope of the approved spec or plan. It is off until armed.
 
-### Arming
+#### Arming
 
 - Automatic: when a `write` or `edit` to `docs/specs/spec-*.md` or `docs/plans/plan-*.md` succeeds and no scope is armed, the guard arms itself from that file. The same holds one folder down: `docs/specs/<name>/spec-*.md` and `docs/plans/<name>/plan-*.md`. Other files in a document folder (research, reviews, `sub-plan-*`) never arm it.
 - Manual: `/scope <path-to-spec>`. Use this in a new session.
@@ -98,7 +102,7 @@ Keeps `write` and `edit` inside the scope of the approved spec or plan. It is of
 - If a scope is already armed, a new spec or plan does not replace it. The agent cannot rewrite its own boundary. Run `/scope off` first.
 - If the spec cannot be parsed and a scope is armed, the old scope stays. If none is armed, writes stay unrestricted and the guard tells you to fix the spec.
 
-### Scope format
+#### Scope format
 
 The spec needs a `Scope` heading (any level, optional number) with two labelled lists:
 
@@ -116,12 +120,13 @@ The spec needs a `Scope` heading (any level, optional number) with two labelled 
 Rules:
 
 - `Modify` needs at least one real entry. Placeholders (`...`, `none`, `tbd`, `path/to/file`) do not count.
+- An entry counts only when it is backticked or contains `/` or `.`. A bare first word of a prose bullet is dropped; the arm, re-arm and status reports list dropped entries as `Ignored (not path-like): …`.
 - `Forbid` is optional.
 - A plain path matches that file or everything under that folder.
 - `*` matches inside one path segment. `**` matches any number of segments. `?` matches one character.
 - The parser follows the spec template in `.pi/skills/plan/references/spec-template.md`. If the template's Scope section changes, change `lib/spec-scope.ts` with it. Otherwise the guard allows something different from what the spec says.
 
-### Decision order for each write
+#### Decision order for each write
 
 1. Inside the system temp directory (resolved): pass.
 2. Outside the working directory: block, or ask.
@@ -135,7 +140,7 @@ Rules:
 
 Forbid and containment are checked before any allowance, so no allowlist overrides a denial.
 
-### Changing the scope of an armed spec
+#### Changing the scope of an armed spec
 
 A write to the armed spec that changes its Modify or Forbid lists needs a Yes from the user.
 
@@ -153,7 +158,7 @@ The bash deny rules cannot reach the `write` and `edit` tools: they run in the P
 - Guarded tools: `write` and `edit`; `ast_grep_replace` with `apply: true`; `lsp_navigation` with `apply: true` and `operation` `rename` (the named file plus the whole workspace it may rewrite), `rename_file` (both the old and the new path) or `executeCommand` (names no target, so it counts as the whole workspace). Nested calls (codemode's `tools.write`, any event with a `parentToolCallId`) run the same check. Reads never block. A missing or unresolvable path blocks, and so does an internal error in the guard (fail closed).
 - With a UI the human sees a dialog with three choices: "Allow once" (this call only; the next protected call asks again), "Allow config edits for this session", or "No". No answer within 120 s blocks the call with `NEEDS_HUMAN` (not "declined": nobody refused). The session choice covers only the session's own project `.pi` — paths inside the session cwd; `~/.pi/agent` and other repos' `.pi` ask on every call. The flag lives in memory and resets on `session_start`.
 - Without a UI (subagents, print mode) the call is blocked with `NEEDS_HUMAN` in the reason, no dialog. There is no bypass flag or env var.
-- Stacks with the other guards: the read boundary guard blocks `write`/`edit` under `~/.pi` on its own (see Read boundary guard), and a protected edit outside the cwd can draw both prompts (accepted risk).
+- Stacks with the other guards: the boundary guard blocks `write`/`edit` under `~/.pi` on its own (see Boundary guard), and a protected edit outside the cwd can draw both prompts (accepted risk).
 - Linux: Landlock cannot deny inside the project folder, so the bash rules do not exist there; this tool guard is the only layer (known gap, accepted).
 - Real config roots only: `~/.pi/agent` always (even when the agent dir itself sits under a temp root); the session cwd's `.pi`; other `.pi` folders outside temp. A `.pi` shape under a system temp root outside the session's own real cwd is a staging copy — sandboxed bash can already write all of temp, so the exemption removes no real protection — and no dialog or block applies (`protectedConfigEntryForSession` in `lib/protected-config.ts`; the original `protectedConfigEntry` still feeds sync and the Seatbelt rules).
 - Delegation edit paths: a valid, unexpired delegation file's `editPaths` pre-approve exact hits (one resolved file) with no dialog, before the no-UI block; scope hits (`ast_grep_replace` directories/globs, `lsp_navigation` rename workspace, `executeCommand`) keep their dialog or block; the agent dir is never coverable. Fail closed: a missing, corrupt, expired, unsafe or agent-dir-reaching file covers nothing (see Run outside sandbox).
@@ -227,7 +232,7 @@ Default policy:
 
 The file tools follow the same read rule for the profile: a path the profile lets bash read, `read`, `grep`, `find` and `ls` may read without a prompt. Targets outside it keep the guard's prompt (TUI) or block (no UI). A path a lead granted with `sandbox_grant` is reachable from bash only; the file tools do not follow it. Dot-env files, credential paths and `~/.secrets` are refused by `security-guard`; the read-boundary guard blocks them too, without its prompt, since a "Yes" there could not help.
 
-**Owner folder deny.** The session profile also denies the software-factory owner folder `~/.local/state/software-factory/owner/` to bash: `factoryOwnerDeny` (in `lib/factory-owner.ts`, re-exported from `lib/sandbox-bash.ts`) puts the literal path and its real path into `filesystem.deny` with one difference from the cmux socket deny (`cmuxSocketDeny`): when the folder is missing, `factoryOwnerDeny` walks up to the deepest ancestor whose realpath succeeds and reattaches the missing tail onto its real spelling, so a symlinked ancestor (e.g. `~/.local`) is denied even when the folder is absent; only when no ancestor resolves does the literal path stand in — never no deny. `cmuxSocketDeny` instead uses a realpath that falls back to the literal path on any failure. Sandboxed bash is denied read, write, list and Unix-socket connect to the folder — in the main session and in sub-agent sessions. On macOS one deny entry blocks the pathname-socket connect too (same as the cmux deny). Verified against real nono 0.82.0 on macOS with `nono why --profile <rendered>`: a file inside the folder (`--path ~/.local/state/software-factory/owner/token --op read`) answers `DENIED` (`filesystem_deny`), and the Unix-socket connect on `owner.sock` answers `DENIED` (`filesystem_deny`, "Seatbelt blocks connect on the denied socket path") — and both hold with the folder absent at render time, so the directory deny covers the folder's contents and the socket connect, like the cmux deny. The folder holds the owner process's Unix socket (`owner.sock`), its token and its run history; a step agent that reached it could approve its own work. The file tools refuse the same folder with no dialog (see the Read boundary guard section above).
+**Owner folder deny.** The session profile also denies the software-factory owner folder `~/.local/state/software-factory/owner/` to bash: `factoryOwnerDeny` (in `lib/factory-owner.ts`, re-exported from `lib/sandbox-bash.ts`) puts the literal path and its real path into `filesystem.deny` with one difference from the cmux socket deny (`cmuxSocketDeny`): when the folder is missing, `factoryOwnerDeny` walks up to the deepest ancestor whose realpath succeeds and reattaches the missing tail onto its real spelling, so a symlinked ancestor (e.g. `~/.local`) is denied even when the folder is absent; only when no ancestor resolves does the literal path stand in — never no deny. `cmuxSocketDeny` instead uses a realpath that falls back to the literal path on any failure. Sandboxed bash is denied read, write, list and Unix-socket connect to the folder — in the main session and in sub-agent sessions. On macOS one deny entry blocks the pathname-socket connect too (same as the cmux deny). Verified against real nono 0.82.0 on macOS with `nono why --profile <rendered>`: a file inside the folder (`--path ~/.local/state/software-factory/owner/token --op read`) answers `DENIED` (`filesystem_deny`), and the Unix-socket connect on `owner.sock` answers `DENIED` (`filesystem_deny`, "Seatbelt blocks connect on the denied socket path") — and both hold with the folder absent at render time, so the directory deny covers the folder's contents and the socket connect, like the cmux deny. The folder holds the owner process's Unix socket (`owner.sock`), its token and its run history; a step agent that reached it could approve its own work. The file tools refuse the same folder with no dialog (see the Boundary guard section above).
 
 **Folder-swap denies (macOS).** Seatbelt checks a rename's source and target paths, never the parent folder, so a folder something trusts by its path could otherwise be moved away (`mv P x`) and a forged one moved into its place — carrying a forged skill approval list that earns later sessions `run_outside_sandbox` grants with no dialog. Every trusted folder therefore gets an exact-path write deny on itself and on every folder above it (never `/`): the session folder, the session's git checkout folder and every worktree folder of that repo (a worktree added mid-session is covered from the next command — the session's own repo via the pointer refresh, the library in every session: the audit rules are rebuilt before each command and never dropped, and a rebuild that fails or exceeds the limit blocks bash), and the library repo named in `~/.pi/agent/skill-import.json` plus each worktree registered under its `.git` (a library repo whose git entry is a file — the library itself a worktree — counts as the library and lists no worktree records). The git folder's worktree records are protected the same way — exact denies on `.git/worktrees` and each `.git/worktrees/<id>` (plus the record files), for the session's own repo and for the library repo from every session, whatever the library's `.git` is (a pointer file, or nothing there yet: the exact denies also block deleting the `.git` entry and creating a forged one) — so a complete forged record cannot be moved in and the record list cannot be made unreadable, while git keeps writing inside a record (a linked worktree's HEAD, index and logs). A missing library whose configured path runs through a symlinked folder is denied at its real spelling too, records included, and a missing library behind a dangling symlink is denied at the link's target, so a forged repo cannot be created where the link points. The deny matches only the folder path itself: renaming or deleting the folder, or changing its permissions or timestamps, fails with `Operation not permitted`, while creating, editing and removing files inside it keeps working — `git commit` is unaffected, and `git worktree add` is unaffected by these rules because it already fails in sandboxed bash: the new worktree's `gitdir` pointer record is write-denied, so use the `git_worktree` tool (it runs outside the sandbox). The times-and-mode side of the deny bites `rsync -a src/ ./` and `tar -xpf` into the session folder: they exit with an error when they set the times or mode of `./` (the files inside are written), so extract or sync into a subfolder instead. If a rule cannot be built — a quote or line break in one of those paths, or a library worktree record list that cannot be listed — bash stays off for the session with `NEEDS_HUMAN` and the cause named, never a warning-and-carry-on. Residual: Linux has no such rule (Landlock cannot deny inside a grant), and a session started in a parent folder can still swap a child project that is neither the session's repo nor the library (its `.pi` denies for later sessions there are bypassed by the swap). A library repo placed inside a folder every session may write (temp, `~/.pi-sandbox`) is not protected.
 
