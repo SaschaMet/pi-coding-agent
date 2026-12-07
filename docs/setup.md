@@ -635,7 +635,7 @@ graphify hook install
 
 ## 12. The audited-skill gate on day one
 
-Only skills with an entry in `.pi/skill-audit/ledger.json` — same name, whole-folder hash, verdict PASS or REVIEW — reach the model. The ledger ships with the repo, so skills work right after clone. There is no bypass flag; a missing or corrupt ledger blocks every skill.
+Only skills with an entry in `.pi/skill-audit/ledger.json` — same name, whole-folder hash, verdict PASS or REVIEW — reach the model. The ledger ships with the repo, so skills work right after clone. There is no bypass flag; a missing or corrupt ledger blocks every skill. The one exception is by path: a skill whose real path lies under `~/.mate/companions/` (Mate's companion clones) stays usable with a warning that names it, and gets no tool grants. The path sits outside every ledger root, so `/skill-import` cannot clear the warning. A symlink inside that folder that points elsewhere is still blocked.
 
 - **You edited a skill** (`.pi/skills/` or `.pi/skill-library/`): the gate blocks it until you re-audit it with `/skill-import --reaudit <name>`. After a push, `~/.pi/agent/skills/<name>` holds a byte-identical copy of the project skill; `--reaudit` treats it as the same skill (one audit, one dialog, one ledger entry) and still refuses when the copies differ in bytes.
 - **A skill with a `pi-permissions.json`**: the re-audit shows a second dialog listing its outside-sandbox commands. "Approve permissions" lets them run without a dialog while the skill is loaded; "Skip permissions" keeps the skill with dialogs as before. Example and rules: `examples/skill-permissions/README.md`.

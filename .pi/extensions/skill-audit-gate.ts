@@ -21,6 +21,7 @@ import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./
 	endAuditTurn,
 	endAuditTurnOnSettle,
 	isAgentDefinitionFile,
+	isMateCompanionSkill,
 	isProtectedAuditPath,
 	loadGateState,
 	recordRunPrompt,
@@ -65,6 +66,7 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	// Per-session caches: ledger parses and folder hashes, invalidated by mtime+size.
 	const cache = createGateCache();
 	let notified = false;
+	let companionNotified = false;
 
 	const notify = (ctx: ExtensionContext, message: string, level: "info" | "warning" | "error"): void => {
 		// Subagent sessions bind extensions in "print" mode and must stay silent (cmux-status pattern).
@@ -220,6 +222,7 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx: ExtensionContext) => {
 		notified = false;
+		companionNotified = false;
 		// A session boundary ends any audit turn registered for that session (F1).
 		if (ctx.sessionManager !== undefined) endAuditTurn(ctx.sessionManager);
 		// N1 (review 3): import the loader behind the registered Agent tool before any
@@ -242,13 +245,18 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 			const state = stateFor(ctx);
 			const keep: typeof event.systemPromptOptions.skills = [];
 			const blocked: string[] = [];
+			const companion: string[] = [];
 			let ledgerFailure: VerifyResult | undefined;
 			for (const skill of event.systemPromptOptions.skills) {
 				// F4: skills outside every root (settings paths, git packages, --skill) are
 				// dropped — they can never be audited where they sit.
 				const verdict = verifyLoadedSkillFile(state, skill.filePath);
 				if (verdict.ok) keep.push(skill);
-				else {
+				else if (isMateCompanionSkill(state, skill.filePath)) {
+					// Mate's own skills: loaded with a warning, never granted anything.
+					keep.push(skill);
+					companion.push(skill.name);
+				} else {
 					blocked.push(skill.name);
 					if (verdict.ledgerError) ledgerFailure ??= verdict;
 				}
@@ -256,6 +264,14 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 			// types.d.ts documents systemPromptOptions as mutable prompt sections that later
 			// handlers observe; only the skills array is replaced, never the prompt string.
 			event.systemPromptOptions.skills = keep;
+			if (!companionNotified && companion.length > 0) {
+				companionNotified = true;
+				notify(
+					ctx,
+					`skill-audit-gate: ${companion.length} Mate companion skill(s) not audited, loaded with a warning: ${companion.join(", ")}`,
+					"warning",
+				);
+			}
 			if (!notified) {
 				if (ledgerFailure !== undefined) {
 					// AC2: a failed trust store is the session-level error; it names the ledger path.
@@ -355,8 +371,10 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 				return undefined;
 			}
 			const verdict: VerifyResult = verifyPath(state, inputPath);
-			if (!verdict.ok) return { block: true, reason: `skill-audit-gate: ${verdict.reason}` };
-			if (event.toolName === "grep") {
+			// Mate companion skills stay readable (same real-path rule as the prompt filter); reads only.
+			const companionPath = READ_TOOLS.has(event.toolName) && isMateCompanionSkill(state, resolved);
+			if (!verdict.ok && !companionPath) return { block: true, reason: `skill-audit-gate: ${verdict.reason}` };
+			if (event.toolName === "grep" && !companionPath) {
 				// F3: rg runs --hidden and recurses, so a path above skill roots dumps every
 				// SKILL.md below it; only a fully verified tree below may pass.
 				const ancestor = verifyAncestorPath(state, resolved);
@@ -402,7 +420,7 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 				return { action: "handled" };
 			}
 			const verdict = verifyLoadedSkillFile(stateFor(ctx), filePath);
-			if (verdict.ok) return { action: "continue" };
+			if (verdict.ok || isMateCompanionSkill(stateFor(ctx), filePath)) return { action: "continue" };
 			notify(ctx, `skill-audit-gate: /skill:${name} refused: ${verdict.reason}`, "error");
 			return { action: "handled" };
 		} catch (error) {

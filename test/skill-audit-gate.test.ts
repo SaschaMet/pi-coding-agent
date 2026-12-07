@@ -2390,6 +2390,163 @@ describe("skill-audit-gate /skill: block (step 5)", () => {
 	});
 });
 
+describe("skill-audit-gate: Mate companion skills (kept with a warning)", () => {
+	let companions: string;
+	let mateSkillDir: string;
+	let homeSpy: ReturnType<typeof vi.spyOn>;
+
+	beforeEach(() => {
+		// The extension resolves the home folder through os.homedir(); point it at the fixture.
+		homeSpy = vi.spyOn(os, "homedir").mockReturnValue(home);
+		companions = path.join(home, ".mate", "companions");
+		mateSkillDir = makeSkill(path.join(companions, "eon-companion", ".agents", "skills", "mate-x"), "mate-x");
+	});
+
+	afterEach(() => {
+		homeSpy.mockRestore();
+	});
+
+	function mateSkill(dir = mateSkillDir, name = "mate-x"): Record<string, unknown> {
+		return { ...skillObject(name), name, filePath: path.join(dir, "SKILL.md"), baseDir: dir };
+	}
+
+	function commandsFor(pi: FakePi, name: string, file: string): void {
+		(pi as unknown as Record<string, unknown>).getCommands = () => [
+			{ name: `skill:${name}`, source: "skill", sourceInfo: { path: file } },
+		];
+	}
+
+	it("keeps an unaudited skill under ~/.mate/companions and names it in one warning", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const event = await emitStart(pi, [skillObject("audited"), mateSkill(), skillObject("unaudited")], ctx);
+		expect(event.systemPromptOptions.skills.map((s) => (s as { name: string }).name)).toEqual(["audited", "mate-x"]);
+		const messages = notifications.map((n) => n.message);
+		expect(
+			messages.some(
+				(m) => m === "skill-audit-gate: 1 Mate companion skill(s) not audited, loaded with a warning: mate-x",
+			),
+		).toBe(true);
+		// The blocked notice for the rest stays.
+		expect(messages.some((m) => m.includes("blocked (not audited): unaudited"))).toBe(true);
+	});
+
+	it("keeps a .claude/skills folder of a companion too, and warns once per session", async () => {
+		const claudeDir = makeSkill(path.join(companions, "eon-companion", ".claude", "skills", "any-name"), "any-name");
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		const event = await emitStart(pi, [mateSkill(claudeDir, "any-name")], ctx);
+		await emitStart(pi, [mateSkill(claudeDir, "any-name")], ctx);
+		expect(event.systemPromptOptions.skills).toHaveLength(1);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]!.level).toBe("warning");
+	});
+
+	it("subagent (print) sessions keep the skill silently", async () => {
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx("print");
+		const event = await emitStart(pi, [mateSkill()], ctx);
+		expect(event.systemPromptOptions.skills).toHaveLength(1);
+		expect(notifications).toEqual([]);
+	});
+
+	it("/skill:<name> runs for a companion skill", async () => {
+		const pi = registerGate();
+		commandsFor(pi, "mate-x", path.join(mateSkillDir, "SKILL.md"));
+		const { ctx } = makeCtx();
+		expect(await sendInput(pi, "/skill:mate-x", ctx)).toEqual({ action: "continue" });
+	});
+
+	it("reading a companion skill's files is allowed (read, grep, ls)", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "read", { path: path.join(mateSkillDir, "SKILL.md") }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "read", { path: path.join(mateSkillDir, "references", "a.md") }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "grep", { pattern: "body", path: mateSkillDir }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "ls", { path: path.dirname(mateSkillDir) }, ctx)).toBeUndefined();
+	});
+
+	it("a bash token naming a companion skill path is not refused as outside every root", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect(await toolCall(pi, "bash", { command: `cat ${path.join(mateSkillDir, "SKILL.md")}` }, ctx)).toBeUndefined();
+	});
+
+	it("a companion skill gets no grant", () => {
+		const verdict = verifiedSkillEntry(freshState(), path.join(mateSkillDir, "SKILL.md"), { uncached: true });
+		expect(verdict.ok).toBe(false);
+	});
+
+	it("a companion skill linked into a skill root with no ledger entry gets no grant", () => {
+		const linked = path.join(repo, ".agents", "skills", "mate-x");
+		fs.symlinkSync(mateSkillDir, linked, "dir");
+		const verdict = verifiedSkillEntry(freshState(), path.join(linked, "SKILL.md"), { uncached: true });
+		expect(verdict.ok).toBe(false);
+	});
+
+	it("a skill outside ~/.mate/companions stays blocked", async () => {
+		const rogueDir = makeSkill(path.join(home, "other-companions", "c", ".agents", "skills", "mate-x"), "mate-x");
+		const projectDir = makeSkill(path.join(repo, ".pi", "skills", "mate-x"), "mate-x");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		for (const dir of [rogueDir, projectDir]) {
+			const event = await emitStart(pi, [mateSkill(dir)], ctx);
+			expect(event.systemPromptOptions.skills, dir).toEqual([]);
+		}
+		commandsFor(pi, "mate-x", path.join(rogueDir, "SKILL.md"));
+		expect(await sendInput(pi, "/skill:mate-x", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("a symlink inside ~/.mate/companions that points outside stays blocked", async () => {
+		const outside = makeSkill(path.join(base, "elsewhere", "escape"), "escape");
+		const link = path.join(companions, "eon-companion", ".agents", "skills", "escape");
+		fs.symlinkSync(outside, link, "dir");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const event = await emitStart(pi, [mateSkill(link, "escape")], ctx);
+		expect(event.systemPromptOptions.skills).toEqual([]);
+		commandsFor(pi, "escape", path.join(link, "SKILL.md"));
+		expect(await sendInput(pi, "/skill:escape", ctx)).toEqual({ action: "handled" });
+	});
+
+	it("a bash token through a companion symlink that escapes stays refused", async () => {
+		fs.mkdirSync(path.join(base, "elsewhere"), { recursive: true });
+		const link = path.join(companions, "eon-companion", ".agents", "skills", "escape");
+		fs.symlinkSync(path.join(base, "elsewhere"), link, "dir");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect((await toolCall(pi, "bash", { command: `cat ${link}/x` }, ctx))?.block).toBe(true);
+	});
+
+	it("with cwd inside a companion clone, its unaudited skill files are readable and nameable in bash", async () => {
+		const clone = path.join(companions, "eon-companion");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		ctx.cwd = clone;
+		const file = path.join(mateSkillDir, "SKILL.md");
+		expect(await toolCall(pi, "read", { path: file }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "read", { path: ".agents/skills/mate-x/SKILL.md" }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "grep", { pattern: "body", path: path.join(clone, ".agents") }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "ls", { path: path.dirname(mateSkillDir) }, ctx)).toBeUndefined();
+		expect(await toolCall(pi, "bash", { command: `cat ${file}` }, ctx)).toBeUndefined();
+	});
+
+	it("a non-companion unaudited project skill is still refused with that cwd rule", async () => {
+		const rogue = makeSkill(path.join(base, "proj", ".agents", "skills", "rogue"), "rogue");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		ctx.cwd = path.join(base, "proj");
+		expect((await toolCall(pi, "read", { path: path.join(rogue, "SKILL.md") }, ctx))?.block).toBe(true);
+		expect((await toolCall(pi, "bash", { command: `cat ${path.join(rogue, "SKILL.md")}` }, ctx))?.block).toBe(true);
+	});
+
+	it("the trust store stays protected from writes", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		expect((await toolCall(pi, "write", { path: projectLedgerPath(repo), content: "{}" }, ctx))?.block).toBe(true);
+	});
+});
+
 describe("skill-audit-gate static checks", () => {
 	it("no bypass identifiers in the gate files (AC20)", () => {
 		const files = [
