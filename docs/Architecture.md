@@ -86,6 +86,8 @@ Typical session lifecycle:
 6. `InteractiveMode` takes over → processes user input → routes to tools/subagents
 7. Session state persisted to disk → available for resume via `continueRecent()`
 
+> **A truncated response can select a compaction.** Upstream Pi documents it: "A provider context-overflow error or an early final `stopReason: "length"` can select one compact-and-retry recovery attempt." — `node_modules/@earendil-works/pi-coding-agent/docs/compaction.md:39`. So an unrelated-looking compaction may trace back to a truncated response. The recovery runs after the run ends and before a new prompt; whether it fires on the next restart is not stated upstream.
+
 ## Architecture Diagrams
 
 ### Runtime
