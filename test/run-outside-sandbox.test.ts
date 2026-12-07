@@ -44,12 +44,14 @@ beforeEach(() => {
     fs.mkdirSync(delDir, { mode: 0o700 });
     fs.chmodSync(delDir, 0o700);
     auditPath = path.join(base, "audit", "run-outside-sandbox.jsonl");
-    for (const name of ["PI_DELEGATIONS_DIR", "PI_RUN_OUTSIDE_AUDIT", "OSR_TEST_API_KEY", "SANDBOX_RUNTIME", "CMUX_PI_HOOKS_DISABLED"]) {
+    for (const name of ["PI_DELEGATIONS_DIR", "PI_RUN_OUTSIDE_AUDIT", "OSR_TEST_API_KEY", "SANDBOX_RUNTIME", "CMUX_PI_HOOKS_DISABLED", "PI_AGENT_POLICY", "PI_ORCHESTRATOR_MANDATE", "PI_MANDATE_SNAPSHOT_DIR"]) {
         savedEnv[name] = process.env[name];
     }
     delete process.env.CMUX_PI_HOOKS_DISABLED;
     process.env.PI_DELEGATIONS_DIR = delDir;
     process.env.PI_RUN_OUTSIDE_AUDIT = auditPath;
+    // Hermetic default: no policy file unless a test writes one.
+    process.env.PI_AGENT_POLICY = path.join(base, "policy", "agent-policy.json");
     vi.spyOn(delegations, "agentWritableRoots").mockReturnValue([...systemTempRoots()]);
 });
 
@@ -68,6 +70,41 @@ function writeEntry(name: string, raw: unknown, mode = 0o600): string {
     const file = path.join(delDir, name);
     fs.writeFileSync(file, `${JSON.stringify(raw)}\n`, { mode });
     fs.chmodSync(file, mode);
+    return file;
+}
+
+// The policy fixture shape: mandate on by default, the suite's base folder as
+// the one project key (a real folder inside the home, not a trust store). A
+// test adds project keys for repos or command/editPath grants.
+const policyRaw = (options: { mandate?: Record<string, unknown>; projects?: Record<string, unknown> } = {}): Record<string, unknown> => ({
+    version: 1,
+    defaults: { mandate: options.mandate ?? {} },
+    projects: { [base]: {}, ...(options.projects ?? {}) },
+});
+
+// chmod after the write: creation modes are filtered by the umask, and the
+// unsafe-file case needs the exact bits. Points PI_AGENT_POLICY at the file.
+function writePolicy(raw: Record<string, unknown>, mode = 0o600): { file: string; sha256: string } {
+    const policyDir = path.join(base, "policy");
+    fs.mkdirSync(policyDir, { recursive: true, mode: 0o700 });
+    const file = path.join(policyDir, "agent-policy.json");
+    const text = `${JSON.stringify(raw, null, 2)}\n`;
+    fs.writeFileSync(file, text, { mode });
+    fs.chmodSync(file, mode);
+    process.env.PI_AGENT_POLICY = file;
+    return { file, sha256: crypto.createHash("sha256").update(text).digest("hex") };
+}
+
+// The legacy mandate file in its old shape: valid for the old loader, never
+// read by the new one. PI_ORCHESTRATOR_MANDATE points at it.
+function writeLegacyMandateFile(): string {
+    const legacyDir = path.join(base, "legacy");
+    fs.mkdirSync(legacyDir, { recursive: true, mode: 0o700 });
+    const file = path.join(legacyDir, "orchestrator-mandate.json");
+    const text = `${JSON.stringify({ version: 1, roots: [path.join(os.homedir(), ".pi-sandbox")] })}\n`;
+    fs.writeFileSync(file, text, { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+    process.env.PI_ORCHESTRATOR_MANDATE = file;
     return file;
 }
 
@@ -145,11 +182,67 @@ describe("run_outside_sandbox extension", () => {
         expect(readAudit().map((line) => line.phase)).toContain("refusal");
     });
 
-    it("interactive: no answer refuses with NEEDS_HUMAN", async () => {
+    it("interactive: a dialog that times out refuses with NEEDS_HUMAN naming the timeout", async () => {
+        // S1: the dialog branch records the clock before select; an undefined
+        // answer after the timeout window is a timeout, not a dismissal.
         const s = setup({ hasUI: true });
-        s.ui.select.mockResolvedValue(undefined);
-        await expect(s.run({ command: "printf ok", reason: "nobody answers" })).rejects.toThrow(/NEEDS_HUMAN/);
-        await expect(s.run({ command: "printf ok", reason: "nobody answers" })).rejects.toThrow(/no answer/);
+        let clock = 1_000_000;
+        vi.spyOn(Date, "now").mockImplementation(() => clock);
+        s.ui.select.mockImplementation(async () => {
+            clock += 120_000;
+            return undefined;
+        });
+        const error = await s.run({ command: "printf ok", reason: "nobody answers" }).then(
+            () => {
+                throw new Error("expected a refusal");
+            },
+            (e: Error) => e,
+        );
+        expect(error.message).toMatch(/NEEDS_HUMAN/);
+        expect(error.message).toMatch(/timed out/);
+    });
+
+    it("interactive: a dialog that closes early refuses with NEEDS_HUMAN naming the dismissal", async () => {
+        const s = setup({ hasUI: true });
+        let clock = 1_000_000;
+        vi.spyOn(Date, "now").mockImplementation(() => clock);
+        s.ui.select.mockImplementation(async () => {
+            clock += 5_000;
+            return undefined;
+        });
+        const error = await s.run({ command: "printf ok", reason: "the dialog closed" }).then(
+            () => {
+                throw new Error("expected a refusal");
+            },
+            (e: Error) => e,
+        );
+        expect(error.message).toMatch(/NEEDS_HUMAN/);
+        expect(error.message).toMatch(/closed without a choice/);
+    });
+
+    it("no UI: the refusal says the session has no UI", async () => {
+        // S1: the non-interactive refusal names why the route was taken.
+        const s = setup({ hasUI: false });
+        const error = await s.run({ command: "printf ok", reason: "no UI route" }).then(
+            () => {
+                throw new Error("expected a refusal");
+            },
+            (e: Error) => e,
+        );
+        expect(error.message).toMatch(/NEEDS_HUMAN/);
+        expect(error.message).toMatch(/no UI/i);
+    });
+
+    it("subagent: the refusal names the subagent rule", async () => {
+        const s = setup({ hasUI: true, prompt: () => `child ${SUBAGENT_TAG} subagent mode.` });
+        const error = await s.run({ command: "printf ok", reason: "subagent route" }).then(
+            () => {
+                throw new Error("expected a refusal");
+            },
+            (e: Error) => e,
+        );
+        expect(error.message).toMatch(/NEEDS_HUMAN/);
+        expect(error.message).toContain('only an entry with "subagents": true covers it');
     });
 
     it("interactive: the delegation file is not consulted", async () => {
@@ -434,6 +527,7 @@ describe("run_outside_sandbox extension", () => {
         s.ui.select.mockResolvedValue("Allow once");
         const commands = [
             "cat ~/.config/pi/delegations/a.json",
+            "cat ~/.config/pi/agent-policy.json",
             "echo x > $HOME/.config/nono/pi-local.json",
             "ls ~/.pi/agent/skill-audit",
             "cat .pi/skill-audit/ledger.json",
@@ -533,71 +627,242 @@ describe("run_outside_sandbox extension", () => {
         expect(ui.select).not.toHaveBeenCalled();
     });
 
-    it("the mandate file and the snapshot folder are vetoed like the store, with no dialog", async () => {
+    it("the agent policy file and the snapshot folder are vetoed like the store, with no dialog", async () => {
         // The file grants unsandboxed runs and the copies record what ran:
         // both are the agent's own leash, so the file tools never touch them,
-        // whatever a dialog would say.
-        const mandatePath = path.join(base, "mandate", "orchestrator-mandate.json");
+        // whatever a dialog would say — in UI and no-UI sessions alike.
+        const policyPath = path.join(base, "policy", "agent-policy.json");
         const snapDir = path.join(base, "snapshots");
-        const savedMandate = process.env.PI_ORCHESTRATOR_MANDATE;
+        const savedPolicy = process.env.PI_AGENT_POLICY;
         const savedSnap = process.env.PI_MANDATE_SNAPSHOT_DIR;
-        process.env.PI_ORCHESTRATOR_MANDATE = mandatePath;
+        process.env.PI_AGENT_POLICY = policyPath;
         process.env.PI_MANDATE_SNAPSHOT_DIR = snapDir;
         try {
-            fs.mkdirSync(snapDir, { mode: 0o700 });
+            fs.mkdirSync(snapDir, { recursive: true, mode: 0o700 });
             fs.writeFileSync(path.join(snapDir, "deadbeef01.sh"), "ls\n", { mode: 0o600 });
-            const pi = createFakePi();
-            runOutsideSandboxExtension(asExtensionAPI(pi));
-            const ui = createFakeUi();
-            const ctx = { cwd: workDir, hasUI: true, ui, sessionManager: {}, getSystemPrompt: () => "You are the lead session prompt." };
-            const call = (toolName: string, input: unknown) =>
-                Promise.all((pi.handlers.get("tool_call") ?? []).map((handler) => handler({ toolName, input }, ctx)));
-            for (const toolName of ["write", "edit"]) {
-                for (const target of [mandatePath, path.join(snapDir, "deadbeef01.sh")]) {
-                    const results = await call(toolName, { path: target, content: "x", oldText: "a", newText: "b" });
-                    const blocked = results.find((r: any) => r?.block);
-                    expect(blocked?.block, `${toolName} on ${target}`).toBe(true);
-                    expect(blocked?.reason).toContain("human-owned");
-                    expect(blocked?.reason).toContain("NEEDS_HUMAN");
+            for (const hasUI of [true, false]) {
+                const pi = createFakePi();
+                runOutsideSandboxExtension(asExtensionAPI(pi));
+                const ui = createFakeUi();
+                const ctx = { cwd: workDir, hasUI, ui, sessionManager: {}, getSystemPrompt: () => "You are the lead session prompt." };
+                const call = (toolName: string, input: unknown) =>
+                    Promise.all((pi.handlers.get("tool_call") ?? []).map((handler) => handler({ toolName, input }, ctx)));
+                for (const toolName of ["write", "edit"]) {
+                    for (const target of [policyPath, path.join(snapDir, "deadbeef01.sh")]) {
+                        const results = await call(toolName, { path: target, content: "x", oldText: "a", newText: "b" });
+                        const blocked = results.find((r: any) => r?.block);
+                        expect(blocked?.block, `${toolName} on ${target} (hasUI ${hasUI})`).toBe(true);
+                        expect(blocked?.reason).toContain("human-owned");
+                        expect(blocked?.reason).toContain("NEEDS_HUMAN");
+                    }
                 }
+                expect(ui.select).not.toHaveBeenCalled();
             }
             // A sibling the veto does not own stays writable by it.
-            const sibling = path.join(base, "mandate", "other.json");
-            expect((await call("write", { path: sibling, content: "x" })).every((r: any) => !r?.block)).toBe(true);
-            expect(ui.select).not.toHaveBeenCalled();
-        } finally {
-            if (savedMandate === undefined) delete process.env.PI_ORCHESTRATOR_MANDATE;
-            else process.env.PI_ORCHESTRATOR_MANDATE = savedMandate;
-            if (savedSnap === undefined) delete process.env.PI_MANDATE_SNAPSHOT_DIR;
-            else process.env.PI_MANDATE_SNAPSHOT_DIR = savedSnap;
-        }
-    });
-
-    it("the veto resolves a symlink and a dotdot spelling to the mandate file", async () => {
-        const mandateDir = path.join(base, "mandate");
-        const mandatePath = path.join(mandateDir, "orchestrator-mandate.json");
-        const savedMandate = process.env.PI_ORCHESTRATOR_MANDATE;
-        process.env.PI_ORCHESTRATOR_MANDATE = mandatePath;
-        try {
-            fs.mkdirSync(mandateDir, { mode: 0o700 });
-            fs.writeFileSync(mandatePath, "{}\n", { mode: 0o600 });
-            const link = path.join(workDir, "mandate-link.json");
-            fs.symlinkSync(mandatePath, link);
             const pi = createFakePi();
             runOutsideSandboxExtension(asExtensionAPI(pi));
             const ctx = { cwd: workDir, hasUI: true, ui: createFakeUi(), sessionManager: {}, getSystemPrompt: () => "You are the lead session prompt." };
             const call = (toolName: string, input: unknown) =>
                 Promise.all((pi.handlers.get("tool_call") ?? []).map((handler) => handler({ toolName, input }, ctx)));
-            for (const target of [link, "sub/../../mandate/orchestrator-mandate.json"]) {
+            const sibling = path.join(base, "policy", "other.json");
+            expect((await call("write", { path: sibling, content: "x" })).every((r: any) => !r?.block)).toBe(true);
+        } finally {
+            if (savedPolicy === undefined) delete process.env.PI_AGENT_POLICY;
+            else process.env.PI_AGENT_POLICY = savedPolicy;
+            if (savedSnap === undefined) delete process.env.PI_MANDATE_SNAPSHOT_DIR;
+            else process.env.PI_MANDATE_SNAPSHOT_DIR = savedSnap;
+        }
+    });
+
+    it("the legacy orchestrator-mandate.json path stays vetoed at its fixed path", async () => {
+        // The rollback and any unsynced checkout still run the old loader, and
+        // the file tools run as the human's uid: the legacy path keeps its veto
+        // entry even though the loader no longer reads it. With no override set,
+        // the veto's legacy path is the fixed one.
+        delete process.env.PI_ORCHESTRATOR_MANDATE;
+        const legacy = path.join(os.homedir(), ".config", "pi", "orchestrator-mandate.json");
+        for (const hasUI of [true, false]) {
+            const pi = createFakePi();
+            runOutsideSandboxExtension(asExtensionAPI(pi));
+            const ui = createFakeUi();
+            const ctx = { cwd: workDir, hasUI, ui, sessionManager: {}, getSystemPrompt: () => "You are the lead session prompt." };
+            const call = (toolName: string, input: unknown) =>
+                Promise.all((pi.handlers.get("tool_call") ?? []).map((handler) => handler({ toolName, input }, ctx)));
+            for (const toolName of ["write", "edit"]) {
+                const results = await call(toolName, { path: legacy, content: "x", oldText: "a", newText: "b" });
+                const blocked = results.find((r: any) => r?.block);
+                expect(blocked?.block, `${toolName} on the legacy path`).toBe(true);
+                expect(blocked?.reason).toContain("human-owned");
+                expect(blocked?.reason).toContain("NEEDS_HUMAN");
+            }
+            expect(ui.select).not.toHaveBeenCalled();
+        }
+    });
+
+    it("the veto follows the legacy override when it is set", async () => {
+        // The veto and /mandate status share one legacy-path helper: the env
+        // override when set, else the fixed path. With an override, the veto
+        // guards the override, not the fixed path.
+        const override = path.join(base, "legacy-override.json");
+        process.env.PI_ORCHESTRATOR_MANDATE = override;
+        const pi = createFakePi();
+        runOutsideSandboxExtension(asExtensionAPI(pi));
+        const ctx = { cwd: workDir, hasUI: true, ui: createFakeUi(), sessionManager: {}, getSystemPrompt: () => "You are the lead session prompt." };
+        const results = await Promise.all((pi.handlers.get("tool_call") ?? []).map((handler) => handler({ toolName: "write", input: { path: override, content: "x" } }, ctx)));
+        const blocked = results.find((r: any) => r?.block);
+        expect(blocked?.block).toBe(true);
+        expect(blocked?.reason).toContain("human-owned");
+        expect(blocked?.reason).toContain("legacy mandate file");
+    });
+
+    it("the veto resolves a symlink and a dotdot spelling to the policy file", async () => {
+        const policyDir = path.join(base, "policy");
+        const policyPath = path.join(policyDir, "agent-policy.json");
+        const savedPolicy = process.env.PI_AGENT_POLICY;
+        process.env.PI_AGENT_POLICY = policyPath;
+        try {
+            fs.mkdirSync(policyDir, { recursive: true, mode: 0o700 });
+            fs.writeFileSync(policyPath, "{}\n", { mode: 0o600 });
+            const link = path.join(workDir, "policy-link.json");
+            fs.symlinkSync(policyPath, link);
+            const pi = createFakePi();
+            runOutsideSandboxExtension(asExtensionAPI(pi));
+            const ctx = { cwd: workDir, hasUI: true, ui: createFakeUi(), sessionManager: {}, getSystemPrompt: () => "You are the lead session prompt." };
+            const call = (toolName: string, input: unknown) =>
+                Promise.all((pi.handlers.get("tool_call") ?? []).map((handler) => handler({ toolName, input }, ctx)));
+            for (const target of [link, "sub/../../policy/agent-policy.json"]) {
                 const results = await call("write", { path: target, content: "x" });
                 const blocked = results.find((r: any) => r?.block);
                 expect(blocked?.block, target).toBe(true);
                 expect(blocked?.reason).toContain("human-owned");
             }
         } finally {
-            if (savedMandate === undefined) delete process.env.PI_ORCHESTRATOR_MANDATE;
-            else process.env.PI_ORCHESTRATOR_MANDATE = savedMandate;
+            if (savedPolicy === undefined) delete process.env.PI_AGENT_POLICY;
+            else process.env.PI_AGENT_POLICY = savedPolicy;
         }
+    });
+});
+
+describe("run_outside_sandbox: agent policy commands", () => {
+    // D4: project commands run on the non-interactive route like delegation
+    // entries — the same matcher, the same subagent rule, the same refusal.
+    // The policy fixture lives under the suite's base; the project key is the
+    // session cwd's folder, so the matcher's cwdRoots containment holds.
+
+    const policyCommand = (commands: Record<string, unknown>, project: Record<string, unknown> = {}, key = workDir): string => {
+        const policy = writePolicy({
+            version: 1,
+            defaults: { mandate: {} },
+            projects: { [key]: { ...project, commands } },
+        });
+        return policy.file;
+    };
+
+    it("no UI: a policy command runs with decision delegation and id agent-policy:<key>", async () => {
+        policyCommand({ exact: ["printf ok"], expires: FAR_FUTURE });
+        const s = setup({ hasUI: false });
+        const result = await s.run({ command: "printf ok", reason: "a policy exact command" });
+        expect(textOf(result)).toMatch(/^exit 0\n/);
+        expect(result.details.decision).toBe("delegation");
+        expect(result.details.delegationId).toBe(`agent-policy:${fs.realpathSync(workDir)}`);
+        expect(s.ui.select).not.toHaveBeenCalled();
+        expect(readAudit().some((line) => line.delegationId === `agent-policy:${fs.realpathSync(workDir)}`)).toBe(true);
+    });
+
+    it("no UI: a policy prefix command runs", async () => {
+        policyCommand({ prefixes: ["printf"], expires: FAR_FUTURE });
+        const s = setup({ hasUI: false });
+        const result = await s.run({ command: "printf hello", reason: "a policy prefix command" });
+        expect(textOf(result)).toMatch(/^exit 0\n/);
+        expect(result.details.decision).toBe("delegation");
+        expect(result.details.delegationId).toBe(`agent-policy:${fs.realpathSync(workDir)}`);
+    });
+
+    it("no UI: a policy prefix never covers a command with shell syntax", async () => {
+        // The SHELL_SYNTAX rule is the delegation one: chaining or expansion
+        // after the prefix would delegate arbitrary code.
+        policyCommand({ prefixes: ["printf"], expires: FAR_FUTURE });
+        const s = setup({ hasUI: false });
+        await expect(s.run({ command: "printf ok; printf x", reason: "shell syntax after the prefix" })).rejects.toThrow(/NEEDS_HUMAN/);
+    });
+
+    it("no UI: a cwd outside the project key refuses and names both locations", async () => {
+        const file = policyCommand({ exact: ["printf ok"], expires: FAR_FUTURE });
+        const elsewhere = path.join(base, "elsewhere");
+        fs.mkdirSync(elsewhere, { mode: 0o700 });
+        const s = setup({ hasUI: false });
+        const error = await s.run({ command: "printf ok", reason: "outside the project key", cwd: elsewhere }).then(
+            () => {
+                throw new Error("expected a refusal");
+            },
+            (e: Error) => e,
+        );
+        expect(error.message).toMatch(/no delegation or agent-policy entry covers/);
+        expect(error.message).toContain(delDir);
+        expect(error.message).toContain(file);
+        expect(error.message).toMatch(/NEEDS_HUMAN\s*$/);
+    });
+
+    it("no UI: expired policy commands refuse naming the problem", async () => {
+        policyCommand({ exact: ["printf ok"], expires: "2000-01-01T00:00:00.000Z" });
+        const s = setup({ hasUI: false });
+        const error = await s.run({ command: "printf ok", reason: "expired policy commands" }).then(
+            () => {
+                throw new Error("expected a refusal");
+            },
+            (e: Error) => e,
+        );
+        expect(error.message).toMatch(/expired/i);
+        expect(error.message).toMatch(/NEEDS_HUMAN\s*$/);
+    });
+
+    it("cmux worker: a policy entry without subagents true does not cover the call", async () => {
+        process.env.CMUX_PI_HOOKS_DISABLED = "1";
+        policyCommand({ exact: ["printf ok"], expires: FAR_FUTURE });
+        const s = setup({ hasUI: true });
+        s.ui.select.mockResolvedValue("Allow once");
+        const error = await s.run({ command: "printf ok", reason: "worker with a policy entry" }).then(
+            () => undefined,
+            (e: Error) => e as Error,
+        );
+        expect(error?.message).toMatch(/NEEDS_HUMAN/);
+        expect(error?.message).toContain('only an entry with "subagents": true covers it');
+        expect(s.ui.select).not.toHaveBeenCalled();
+    });
+
+    it("subagent: a policy entry covers only with subagents true", async () => {
+        const tagged = () => setup({ hasUI: true, prompt: () => `child ${SUBAGENT_TAG} subagent mode.` });
+        policyCommand({ exact: ["printf ok"], expires: FAR_FUTURE });
+        const without = tagged();
+        await expect(without.run({ command: "printf ok", reason: "subagent without subagents true" })).rejects.toThrow(/NEEDS_HUMAN/);
+        expect(without.ui.select).not.toHaveBeenCalled();
+
+        policyCommand({ exact: ["printf ok"], expires: FAR_FUTURE }, { subagents: true });
+        const withFlag = tagged();
+        const result = await withFlag.run({ command: "printf ok", reason: "subagent with subagents true" });
+        expect(result.details.decision).toBe("delegation");
+        expect(result.details.delegationId).toBe(`agent-policy:${fs.realpathSync(workDir)}`);
+        expect(withFlag.ui.select).not.toHaveBeenCalled();
+    });
+
+    it("no UI: an unsafe policy file names its reason first", async () => {
+        // A corrupt delegation file adds a second problem; the policy problem
+        // must come first so delegation problems cannot push it out.
+        const corrupt = path.join(delDir, "corrupt.json");
+        fs.writeFileSync(corrupt, "{ not json\n", { mode: 0o600 });
+        fs.chmodSync(corrupt, 0o600);
+        writePolicy(policyRaw(), 0o666);
+        const s = setup({ hasUI: false });
+        const error = await s.run({ command: "printf ok", reason: "an unsafe policy file" }).then(
+            () => {
+                throw new Error("expected a refusal");
+            },
+            (e: Error) => e,
+        );
+        expect(error.message).toContain("chmod 600");
+        expect(error.message).toContain(corrupt);
+        expect(error.message.indexOf("chmod 600")).toBeLessThan(error.message.indexOf(corrupt));
+        expect(error.message).toMatch(/NEEDS_HUMAN\s*$/);
     });
 });
 
@@ -663,7 +928,7 @@ describe("run_outside_sandbox: skill permissions", () => {
         if (worker) process.env.CMUX_PI_HOOKS_DISABLED = "1";
         const s = setup(options);
         grant(s.ctx.sessionManager);
-        await expect(s.run({ command: "printf skill ok", reason: "run the skill fixture" })).rejects.toThrow(/no delegation covers/);
+        await expect(s.run({ command: "printf skill ok", reason: "run the skill fixture" })).rejects.toThrow(/no delegation or agent-policy entry covers/);
         expect(readAudit().some((line) => line.decision === "skill")).toBe(false);
         clearGrants(s.ctx.sessionManager);
     });
@@ -672,32 +937,26 @@ describe("run_outside_sandbox: skill permissions", () => {
 describe("run_outside_sandbox: mandate status", () => {
     // The status command and the loader wiring ship before any mandate pass: with
     // no file the status line says so, with a valid file it names the sha256, and
-    // an ordinary call still shows the dialog. The mandate fixture lives under
+    // an ordinary call still shows the dialog. The policy fixture lives under
     // the suite's ~/.pi-sandbox base, and the suite's agentWritableRoots spy
     // (system temp roots only) is what makes that folder count as human-owned
-    // for the mandate loader too — the loader must read its roots per call, the
-    // way the delegation loader does. The fixture's roots point at ~/.pi-sandbox
-    // itself: inside the home, present on this machine, and not a trust store.
+    // for the policy loader too — the loader must read its project keys per
+    // call, the way the delegation loader does. The fixture's project key is
+    // the suite's base folder: inside the home, present on this machine, and
+    // not a trust store.
 
-    let savedMandate: string | undefined;
+    let savedPolicy: string | undefined;
+    let savedLegacy: string | undefined;
     beforeEach(() => {
-        savedMandate = process.env.PI_ORCHESTRATOR_MANDATE;
+        savedPolicy = process.env.PI_AGENT_POLICY;
+        savedLegacy = process.env.PI_ORCHESTRATOR_MANDATE;
     });
     afterEach(() => {
-        if (savedMandate === undefined) delete process.env.PI_ORCHESTRATOR_MANDATE;
-        else process.env.PI_ORCHESTRATOR_MANDATE = savedMandate;
+        if (savedPolicy === undefined) delete process.env.PI_AGENT_POLICY;
+        else process.env.PI_AGENT_POLICY = savedPolicy;
+        if (savedLegacy === undefined) delete process.env.PI_ORCHESTRATOR_MANDATE;
+        else process.env.PI_ORCHESTRATOR_MANDATE = savedLegacy;
     });
-
-    const mandateFixture = (): { file: string; sha256: string } => {
-        const mandateDir = path.join(base, "mandate");
-        fs.mkdirSync(mandateDir, { mode: 0o700 });
-        const file = path.join(mandateDir, "orchestrator-mandate.json");
-        const text = `${JSON.stringify({ version: 1, roots: [path.join(os.homedir(), ".pi-sandbox")] })}\n`;
-        // chmod after the write: creation modes are filtered by the umask.
-        fs.writeFileSync(file, text, { mode: 0o600 });
-        fs.chmodSync(file, 0o600);
-        return { file, sha256: crypto.createHash("sha256").update(text).digest("hex") };
-    };
 
     // Whichever channel the command reports through, the fake harness captures
     // it: the fake UI's notify mock, and the fake pi's notify, messages and user
@@ -712,7 +971,10 @@ describe("run_outside_sandbox: mandate status", () => {
         ].join("\n");
 
     it("registers a mandate command; with no file /mandate status reports off (no file)", async () => {
-        process.env.PI_ORCHESTRATOR_MANDATE = path.join(base, "missing", "orchestrator-mandate.json");
+        process.env.PI_AGENT_POLICY = path.join(base, "missing", "agent-policy.json");
+        // Point the legacy override at a non-existing path under the test base so
+        // the hint never consults the real ~/.config location.
+        process.env.PI_ORCHESTRATOR_MANDATE = path.join(base, "no-legacy", "orchestrator-mandate.json");
         const s = setup({ hasUI: true });
         expect(s.pi.commands.has("mandate")).toBe(true);
         await s.pi.commands.get("mandate")!.handler("status", s.ctx);
@@ -720,16 +982,14 @@ describe("run_outside_sandbox: mandate status", () => {
     });
 
     it("with a valid file /mandate status reports file ok and the first 12 sha256 hex characters", async () => {
-        const mandate = mandateFixture();
-        process.env.PI_ORCHESTRATOR_MANDATE = mandate.file;
+        const policy = writePolicy(policyRaw());
         const s = setup({ hasUI: true });
         await s.pi.commands.get("mandate")!.handler("status", s.ctx);
-        expect(reportedText(s)).toContain(`mandate: file ok (${mandate.sha256.slice(0, 12)}`);
+        expect(reportedText(s)).toContain(`mandate: file ok (${policy.sha256.slice(0, 12)}`);
     });
 
     it("with a valid file an ordinary call still shows the dialog", async () => {
-        const mandate = mandateFixture();
-        process.env.PI_ORCHESTRATOR_MANDATE = mandate.file;
+        writePolicy(policyRaw());
         const s = setup({ hasUI: true });
         // The loader is wired (the command exists), but no call passes yet.
         expect(s.pi.commands.has("mandate")).toBe(true);
@@ -738,6 +998,31 @@ describe("run_outside_sandbox: mandate status", () => {
         expect(result.details.decision).toBe("dialog");
         expect(s.ui.select).toHaveBeenCalledTimes(1);
         expect(readAudit().every((line) => line.decision !== "mandate")).toBe(true);
+    });
+
+    it("a policy file without defaults.mandate reports the mandate off, not file ok", async () => {
+        // A file that carries commands or editPaths but no defaults.mandate is
+        // the mandate off: the status must not call it "file ok".
+        writePolicy({ version: 1, projects: { [base]: {} } });
+        const s = setup({ hasUI: true });
+        await s.pi.commands.get("mandate")!.handler("status", s.ctx);
+        const text = reportedText(s);
+        expect(text).toContain("mandate: off (no defaults.mandate in the policy)");
+        expect(text).not.toContain("file ok");
+    });
+
+    it("a legacy mandate file alone is not read and status names it", async () => {
+        // AC7: the loader reads only the policy file. The legacy file stays on
+        // disk for the rollback, and /mandate status is the one place the human
+        // looks: it names the legacy file when only it exists.
+        writeLegacyMandateFile();
+        process.env.PI_AGENT_POLICY = path.join(base, "missing", "agent-policy.json");
+        const s = setup({ hasUI: true });
+        await s.pi.commands.get("mandate")!.handler("status", s.ctx);
+        const text = reportedText(s);
+        expect(text).toContain("mandate: off (no file");
+        expect(text).toContain("orchestrator-mandate.json is no longer read");
+        expect(text).toContain("install ~/.config/pi/agent-policy.json");
     });
 });
 
@@ -757,6 +1042,7 @@ describe("run_outside_sandbox: mandate proof and pause", () => {
 
     beforeEach(() => {
         for (const name of [
+            "PI_AGENT_POLICY",
             "PI_ORCHESTRATOR_MANDATE",
             "PI_CODING_AGENT_DIR",
             "PI_MODEL_ROLES_LOCAL",
@@ -783,14 +1069,10 @@ describe("run_outside_sandbox: mandate proof and pause", () => {
     });
 
     const writeMandate = (): string => {
-        const mandateDir = path.join(base, "mandate");
-        fs.mkdirSync(mandateDir, { mode: 0o700 });
-        const file = path.join(mandateDir, "orchestrator-mandate.json");
-        const text = `${JSON.stringify({ version: 1, roots: [path.join(os.homedir(), ".pi-sandbox")] })}\n`;
-        fs.writeFileSync(file, text, { mode: 0o600 });
-        fs.chmodSync(file, 0o600);
-        process.env.PI_ORCHESTRATOR_MANDATE = file;
-        return file;
+        // The policy fixture: mandate on, the suite's base folder as the one
+        // project key. PI_AGENT_POLICY points at it.
+        const policy = writePolicy(policyRaw());
+        return policy.file;
     };
 
     // A temp role file with the four required roles plus an orchestrator role on
@@ -940,6 +1222,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     beforeEach(() => {
         for (const name of [
+            "PI_AGENT_POLICY",
             "PI_ORCHESTRATOR_MANDATE",
             "PI_CODING_AGENT_DIR",
             "PI_MODEL_ROLES_LOCAL",
@@ -965,25 +1248,7 @@ describe("run_outside_sandbox: mandate decision", () => {
         }
     });
 
-    // chmod after the write: creation modes are filtered by the umask, and the
-    // invalid-file case needs the exact bits.
-    const writeDecisionMandate = (raw: Record<string, unknown>, mode = 0o600): { file: string; sha256: string } => {
-        const mandateDir = path.join(base, "mandate");
-        fs.mkdirSync(mandateDir, { mode: 0o700 });
-        const file = path.join(mandateDir, "orchestrator-mandate.json");
-        const text = `${JSON.stringify(raw, null, 2)}\n`;
-        fs.writeFileSync(file, text, { mode });
-        fs.chmodSync(file, mode);
-        process.env.PI_ORCHESTRATOR_MANDATE = file;
-        return { file, sha256: crypto.createHash("sha256").update(text).digest("hex") };
-    };
-
-    // The roots hold the suite's base folder; the repo fixtures live in it.
-    const mandateRaw = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
-        version: 1,
-        roots: [base],
-        ...overrides,
-    });
+    // The project keys hold the suite's base folder; the repo fixtures live in it.
 
     // A temp git repo inside a root: the fence's write reach and the repo
     // entries match its real top. It carries an `origin` remote, because a
@@ -1079,7 +1344,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("a passing call runs the fence line, never the raw command, and records the mandate audit, notice and widget", async () => {
         const repo = makeRepo();
-        const mandate = writeDecisionMandate(mandateRaw());
+        const mandate = writePolicy(policyRaw());
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         const result = await s.run({ command: "git fetch origin", reason: "fetch under the mandate", cwd: repo });
@@ -1116,7 +1381,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("git status in the repo runs with the plain fence variant", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         const result = await s.run({ command: "git status", reason: "status under the mandate", cwd: repo });
@@ -1137,9 +1402,7 @@ describe("run_outside_sandbox: mandate decision", () => {
     ] as [string, string, string][])("a command with a hard class shows the dialog naming it: %s", async (_label, command, className) => {
         const repo = makeRepo();
         // The entry allows every soft class, so only the hard class can miss.
-        writeDecisionMandate(
-            mandateRaw({ repos: [{ path: repo, github: "example-org/example-repo", allow: ["delete", "merged-cleanup", "pr-merge"] }] }),
-        );
+        writePolicy(policyRaw({ projects: { [repo]: { github: "example-org/example-repo", allow: ["delete", "merged-cleanup", "pr-merge"] } } }));
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         const message = await missDialog(s, { command, reason: "a hard class asks the human", cwd: repo });
@@ -1158,7 +1421,7 @@ describe("run_outside_sandbox: mandate decision", () => {
     ] as [string, string][])("a default-denied soft class shows the dialog naming it: %s", async (command, className) => {
         const repo = makeRepo();
         // No repo entry: all soft classes keep their default deny.
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         const message = await missDialog(s, { command, reason: "a default-denied soft class", cwd: repo });
@@ -1171,7 +1434,7 @@ describe("run_outside_sandbox: mandate decision", () => {
         const repo = makeRepo();
         const other = path.join(base, "other");
         fs.mkdirSync(other, { mode: 0o700 });
-        writeDecisionMandate(mandateRaw({ repos: [{ path: repo, github: "example-org/example-repo", allow: ["delete"] }] }));
+        writePolicy(policyRaw({ projects: { [repo]: { github: "example-org/example-repo", allow: ["delete"] } } }));
         writeRoles();
         const inside = mandateSetup({ prepareFence: echoFence });
         const passResult = await inside.run({ command: "gh issue close 1", reason: "an allowed delete inside the repo", cwd: repo });
@@ -1189,7 +1452,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("a session without the flag shows the dialog with the missing proof", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: false } });
         const message = await missDialog(s, { command: "git fetch origin", reason: "a session without the flag", cwd: repo });
@@ -1201,7 +1464,7 @@ describe("run_outside_sandbox: mandate decision", () => {
     it("a cwd outside every root shows the dialog with 'outside roots'", async () => {
         const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "mandate-outside-"));
         try {
-            writeDecisionMandate(mandateRaw());
+            writePolicy(policyRaw());
             writeRoles();
             const s = mandateSetup({ prepareFence: echoFence });
             const message = await missDialog(s, { command: "git fetch origin", reason: "a cwd outside every root", cwd: elsewhere });
@@ -1214,7 +1477,7 @@ describe("run_outside_sandbox: mandate decision", () => {
     });
 
     it("a cwd inside a root but not in a git checkout shows the dialog with 'not a git checkout'", async () => {
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const plainFolder = path.join(base, "plain-folder");
         fs.mkdirSync(plainFolder, { mode: 0o700 });
@@ -1227,7 +1490,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("on linux the dialog names the missing in-root fence denies, before the rate limit", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw({ limits: { perHour: 1, perSession: 200 } }));
+        writePolicy(policyRaw({ mandate: { limits: { perHour: 1, perSession: 200 } } }));
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         const restore = stubPlatform("linux");
@@ -1245,7 +1508,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("the third pass within the hour hits the perHour rate limit", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw({ limits: { perHour: 2, perSession: 200 } }));
+        writePolicy(policyRaw({ mandate: { limits: { perHour: 2, perSession: 200 } } }));
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         for (let i = 0; i < 2; i++) {
@@ -1260,7 +1523,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("the third pass of the session hits the perSession rate limit", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw({ limits: { perHour: 30, perSession: 2 } }));
+        writePolicy(policyRaw({ mandate: { limits: { perHour: 30, perSession: 2 } } }));
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         for (let i = 0; i < 2; i++) {
@@ -1272,28 +1535,41 @@ describe("run_outside_sandbox: mandate decision", () => {
         expect(message).toContain("rate limit");
     });
 
-    it("an invalid mandate file shows the dialog naming the file problem", async () => {
+    it("an invalid policy file shows the dialog naming the file problem", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw(), 0o666);
+        writePolicy(policyRaw(), 0o666);
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
-        const message = await missDialog(s, { command: "git fetch origin", reason: "a group-writable mandate file", cwd: repo });
+        const message = await missDialog(s, { command: "git fetch origin", reason: "a group-writable policy file", cwd: repo });
         expect(message).toContain("mandate: not passed");
         expect(message).toContain("chmod 600");
     });
 
-    it("with no mandate file the dialog shows with no mandate line at all", async () => {
+    it("with no policy file the dialog shows with no mandate line at all", async () => {
         const repo = makeRepo();
-        process.env.PI_ORCHESTRATOR_MANDATE = path.join(base, "missing", "orchestrator-mandate.json");
+        process.env.PI_AGENT_POLICY = path.join(base, "missing", "agent-policy.json");
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         const message = await missDialog(s, { command: "git fetch origin", reason: "a plain fetch, no file present", cwd: repo });
         expect(message).not.toContain("mandate");
     });
 
+    it("a valid legacy mandate file alone is not read: the dialog shows", async () => {
+        // AC7: the mandate reads only the policy file. The legacy file stays on
+        // disk for the rollback but passes nothing on its own.
+        const repo = makeRepo();
+        writeLegacyMandateFile();
+        process.env.PI_AGENT_POLICY = path.join(base, "missing", "agent-policy.json");
+        writeRoles();
+        const s = mandateSetup({ prepareFence: echoFence });
+        const message = await missDialog(s, { command: "git fetch origin", reason: "only the legacy file exists", cwd: repo });
+        expect(message).not.toContain("mandate");
+        expect(echoFence).not.toHaveBeenCalled();
+    });
+
     it("an exception inside the decision shows the dialog with mandate error", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const classifySpy = vi.spyOn(commandEffects, "classify").mockImplementation(() => {
             throw new Error("classifier exploded");
@@ -1309,7 +1585,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("a fence that cannot start refuses the call with its reason and shows no dialog", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const fence = vi.fn((): any => ({ ok: false, reason: "nono cannot start the fence" }));
         const s = mandateSetup({ prepareFence: fence });
@@ -1325,7 +1601,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("a spawn error after a pass records a result line and never runs the command unfenced", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         // An env whose read throws: whichever path the runner takes with the
         // fence env (scrub it or hand it to spawn), the error surfaces inside
@@ -1353,7 +1629,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("useMandate false skips the mandate, shows the dialog with the note, and never classifies", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const classifySpy = vi.spyOn(commandEffects, "classify");
         try {
@@ -1384,7 +1660,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("a cmux worker keeps the delegation route with a valid mandate file, and no audit line decides mandate", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         process.env.CMUX_PI_HOOKS_DISABLED = "1";
         const s = mandateSetup({ prepareFence: echoFence });
@@ -1401,7 +1677,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("a subagent context keeps the delegation route with a valid mandate file", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const s = mandateSetup({
             prepareFence: echoFence,
@@ -1413,14 +1689,14 @@ describe("run_outside_sandbox: mandate decision", () => {
             },
             (e: Error) => e,
         );
-        expect(error.message).toMatch(/no delegation covers|NEEDS_HUMAN/);
+        expect(error.message).toMatch(/no delegation or agent-policy entry covers|NEEDS_HUMAN/);
         expect(s.ui.select).not.toHaveBeenCalled();
         expect(readAudit().every((line) => line.decision !== "mandate")).toBe(true);
     });
 
     it("a --no-sandbox session still refuses first, and a store-naming command never reaches the mandate", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const fenced = mandateSetup({ prepareFence: echoFence, flags: { "no-sandbox": true } });
         await expect(fenced.run({ command: "git fetch origin", reason: "already unsandboxed", cwd: repo })).rejects.toThrow(/use bash/);
@@ -1438,7 +1714,7 @@ describe("run_outside_sandbox: mandate decision", () => {
     // not go through the file system.
     it("a fetch from a remote the checkout does not configure misses naming opaque", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         const message = await missDialog(s, { command: "git fetch pl", reason: "an unconfigured remote", cwd: repo });
@@ -1448,7 +1724,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
     it("a push to a remote that differs only in case misses naming opaque", async () => {
         const repo = makeRepo();
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         const message = await missDialog(s, { command: "git push Origin HEAD:z", reason: "a case-folded remote", cwd: repo });
@@ -1460,7 +1736,7 @@ describe("run_outside_sandbox: mandate decision", () => {
         const repo = path.join(base, "noremote");
         fs.mkdirSync(repo, { mode: 0o700 });
         execSync("git init -q .", { cwd: repo, stdio: "ignore" });
-        writeDecisionMandate(mandateRaw());
+        writePolicy(policyRaw());
         writeRoles();
         const s = mandateSetup({ prepareFence: echoFence });
         const message = await missDialog(s, { command: "git fetch", reason: "no default remote", cwd: repo });
@@ -1508,7 +1784,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
         const scriptSetup = () => {
             const repo = makeRepo();
-            writeDecisionMandate(mandateRaw());
+            writePolicy(policyRaw());
             writeRoles();
             return { repo, s: mandateSetup({ prepareFence: runThroughFence }) };
         };
@@ -1768,9 +2044,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
         const mergeSetup = (prView: (argv: readonly string[]) => any) => {
             const repo = makeRepo();
-            writeDecisionMandate(
-                mandateRaw({ repos: [{ path: repo, github: GH, allow: ["pr-merge"] }] }),
-            );
+            writePolicy(policyRaw({ projects: { [repo]: { github: GH, allow: ["pr-merge"] } } }));
             writeRoles();
             return { repo, s: mandateSetup({ prepareFence: echoFence, prView }) };
         };
@@ -1823,7 +2097,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
         const denialSetup = (shellCommand: string) => {
             const repo = makeRepo();
-            writeDecisionMandate(mandateRaw());
+            writePolicy(policyRaw());
             writeRoles();
             const fence = vi.fn((): any => ({
                 ok: true as const,
@@ -1858,7 +2132,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
         it("a clean fenced run is unchanged: no note, no error, no field", async () => {
             const repo = makeRepo();
-            writeDecisionMandate(mandateRaw());
+            writePolicy(policyRaw());
             writeRoles();
             const s = mandateSetup({ prepareFence: echoFence });
             const result = await s.run({ command: "git fetch origin", reason: "a clean fetch", cwd: repo });
@@ -1872,7 +2146,7 @@ describe("run_outside_sandbox: mandate decision", () => {
 
         it("the dialog route with the same stderr gets no note and no field", async () => {
             const repo = makeRepo();
-            writeDecisionMandate(mandateRaw());
+            writePolicy(policyRaw());
             writeRoles();
             const s = mandateSetup({ prepareFence: echoFence });
             s.ui.select.mockResolvedValue("Allow once");
@@ -1887,6 +2161,84 @@ describe("run_outside_sandbox: mandate decision", () => {
             expect(textOf(result)).not.toContain(NOTE);
             expect(result.isError).toBeFalsy();
             expect(readAudit().find((line) => line.phase === "result").fenceDenied).toBeUndefined();
+        });
+    });
+
+    describe("orchestrator exact-command route (D7)", () => {
+        // The interactive branch consults the policy's exact commands only in a
+        // proven orchestrator session, only inside the project's path, and only
+        // under the mandate's rate limits. Prefix-only matches, non-orchestrator
+        // sessions, cwd outside the project path and over-rate calls all fall to
+        // the dialog with a policy-command reason line. The route runs raw:
+        // the fence never starts, so the real command's output is the proof.
+
+        const commandProject = (commands: Record<string, unknown>, key = workDir): void => {
+            writePolicy(policyRaw({ projects: { [key]: { commands } } }));
+        };
+
+        it("an exact match in a proven orchestrator session runs as policy-command", async () => {
+            const policy = writePolicy(policyRaw({ projects: { [workDir]: { commands: { exact: ["printf ok"], expires: FAR_FUTURE } } } }));
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence });
+            const result = await s.run({ command: "printf ok", reason: "a policy exact command" });
+            expect(result.details.decision).toBe("policy-command");
+            expect(textOf(result)).toContain("ok");
+            // The route runs raw: the fence never starts.
+            expect(echoFence).not.toHaveBeenCalled();
+            const attempt = readAudit().find((line) => line.phase === "attempt");
+            expect(attempt.decision).toBe("policy-command");
+            expect(attempt.delegationId).toBe(`agent-policy:${fs.realpathSync(workDir)}`);
+            // The attempt line carries the policy file's sha256, and the pass is
+            // shown with the same kind of notice a mandate pass shows.
+            expect(attempt.policySha256).toBe(policy.sha256);
+            const notice = s.ui.notify.mock.calls.find((call: any[]) => String(call[0]).includes("policy-command ran: printf ok"));
+            expect(notice).toBeDefined();
+            expect(notice?.[1]).toBe("warning");
+            expect(String(notice?.[0])).toContain(`(${workDir})`);
+        });
+
+        it("a policy-command pass counts against the rate limits", async () => {
+            writePolicy(
+                policyRaw({
+                    mandate: { limits: { perHour: 30, perSession: 1 } },
+                    projects: { [workDir]: { commands: { exact: ["printf ok"], expires: FAR_FUTURE } } },
+                }),
+            );
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence });
+            const first = await s.run({ command: "printf ok", reason: "the first policy command" });
+            expect(first.details.decision).toBe("policy-command");
+            const message = await missDialog(s, { command: "printf ok", reason: "a second policy command" });
+            expect(message).toContain("policy-command: not passed");
+            expect(message).toContain("rate limit");
+            expect(echoFence).not.toHaveBeenCalled();
+        });
+
+        it("a prefix-only match falls to the dialog", async () => {
+            commandProject({ prefixes: ["printf"], expires: FAR_FUTURE });
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence });
+            const message = await missDialog(s, { command: "printf ok", reason: "a prefix-only policy command" });
+            expect(message).toContain("policy-command: not passed");
+            expect(echoFence).not.toHaveBeenCalled();
+        });
+
+        it("without the orchestrator proof the route falls to the dialog", async () => {
+            commandProject({ exact: ["printf ok"], expires: FAR_FUTURE });
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: false } });
+            const message = await missDialog(s, { command: "printf ok", reason: "a session without the proof" });
+            expect(message).toContain("policy-command: not passed");
+            expect(echoFence).not.toHaveBeenCalled();
+        });
+
+        it("a cwd outside the project path falls to the dialog", async () => {
+            commandProject({ exact: ["printf ok"], expires: FAR_FUTURE });
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence });
+            const message = await missDialog(s, { command: "printf ok", reason: "outside the project path", cwd: base });
+            expect(message).toContain("policy-command: not passed");
+            expect(echoFence).not.toHaveBeenCalled();
         });
     });
 });

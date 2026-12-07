@@ -1224,6 +1224,11 @@ export function profileWritableRoots(profile: Json, vars: PathVars, access: Work
 /** pi-subagents puts this tag in every subagent system prompt (buildAgentPrompt); it is the hook for detecting child sessions. */
 export const SUBAGENT_TAG = '<active_agent name="';
 
+/** A cmux worker boots with this marker; the worker routes share this one test of it. */
+export function isCmuxWorker(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.CMUX_PI_HOOKS_DISABLED === "1";
+}
+
 export type GrantAccess = "read" | "write";
 
 export interface LeadGrant {

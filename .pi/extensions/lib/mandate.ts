@@ -182,6 +182,21 @@ export type MandateDecisionResult =
 
 const HOUR_MS = 60 * 60 * 1000;
 
+/**
+ * The rate check, shared by every route that records passes: the hour window
+ * slides (a pass older than an hour counts only against the session), and the
+ * session count is the whole list. One rule, so a second route cannot drift
+ * from the first.
+ */
+export function rateExceeded(
+	passesAt: readonly number[],
+	limits: { perHour: number; perSession: number },
+	now: number,
+): boolean {
+	const inHour = passesAt.filter((at) => now - at < HOUR_MS).length;
+	return inHour >= limits.perHour || passesAt.length >= limits.perSession;
+}
+
 // The remote git uses when a command names none.
 const DEFAULT_REMOTE = "origin";
 
@@ -589,11 +604,13 @@ export function mandateDecision(input: {
 	// 1. Session latch: a paused mandate is off before anything else.
 	if (input.latch.paused) return { kind: "miss", reason: "mandate paused (/mandate off)" };
 
-	// 2. File: a missing file is the normal off state (silent); any other
-	// problem is shown so the human can fix it.
+	// 2. File: a missing file or a policy without a mandate section is the
+	// normal off state (silent); any other problem is shown so the human can fix it.
 	const loaded = input.deps.loadMandate();
 	if (!loaded.ok) {
-		return loaded.reason === "no file" ? { kind: "miss" } : { kind: "miss", reason: loaded.reason };
+		return loaded.reason === "no file" || loaded.reason === "no mandate"
+			? { kind: "miss" }
+			: { kind: "miss", reason: loaded.reason };
 	}
 	if (!loaded.mandate.enabled) return { kind: "miss", reason: "mandate disabled (enabled false)" };
 
@@ -623,8 +640,7 @@ export function mandateDecision(input: {
 
 	// 7. Rate: counters live in memory only; the hour window slides.
 	const now = input.deps.now();
-	const inHour = input.rate.passesAt.filter((at) => now - at < HOUR_MS).length;
-	if (inHour >= loaded.mandate.limits.perHour || input.rate.passesAt.length >= loaded.mandate.limits.perSession) {
+	if (rateExceeded(input.rate.passesAt, loaded.mandate.limits, now)) {
 		return { kind: "miss", reason: "rate limit" };
 	}
 
@@ -779,7 +795,7 @@ export function mandateDecision(input: {
 		if (prAllowed) {
 			// The URL check needs a github to pin against; an undenied class
 			// must not open a merge to repos nobody vouched for.
-			if (prEntry === undefined) return prMiss("no repo entry pins github for this checkout");
+			if (prEntry === undefined || prEntry.github === undefined) return prMiss("no repo entry pins github for this checkout");
 			const invocation = mergeInvocation(prSegment.argv ?? []);
 			if (invocation === undefined) return prMiss("the merge command cannot be parsed");
 			if (invocation.auto) return prMiss("--auto merges when checks turn green with nobody watching");

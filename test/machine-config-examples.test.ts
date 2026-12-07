@@ -2,8 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import * as agentPolicy from "../.pi/extensions/lib/agent-policy.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
-import * as mandateFile from "../.pi/extensions/lib/mandate-file.ts";
 import * as modelRoles from "../.pi/extensions/lib/model-roles.ts";
 
 // The examples are copied by hand onto a second machine, so they must stay valid
@@ -40,45 +40,84 @@ describe("machine-config delegation example", () => {
     });
 });
 
-describe("machine-config orchestrator mandate example", () => {
-    const MANDATE_EXAMPLE = path.join(ROOT, "examples/machine-config/pi/orchestrator-mandate.json");
+describe("machine-config agent policy example", () => {
+    const POLICY_EXAMPLE = path.join(ROOT, "examples/machine-config/pi/agent-policy.json");
 
-    // parseRoots checks the roots on disk, so `~` resolves against a temp home that
-    // carries a Projects folder; the real home is never touched.
-    function tempHome(): { home: string; cleanup: () => void } {
-        const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mandate-example-"));
-        fs.mkdirSync(path.join(home, "Projects"), { recursive: true });
-        return { home, cleanup: () => fs.rmSync(home, { recursive: true, force: true }) };
+    // parseAgentPolicy checks the project keys on disk, so `~` resolves against
+    // a temp home that carries the example's project folders; the real home is
+    // never touched. The agent dir is a separate temp folder no editPath can reach.
+    function tempHome(): { home: string; agentDir: string; cleanup: () => void } {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-policy-example-"));
+        const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-policy-agentdir-"));
+        return { home, agentDir, cleanup: () => { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(agentDir, { recursive: true, force: true }); } };
     }
 
-    it("parses with the mandate loader", () => {
-        const { home, cleanup } = tempHome();
+    // The example's project keys must exist on disk for the parse; create each
+    // one under the temp home after reading the raw file.
+    function fillProjectFolders(home: string, raw: { projects?: Record<string, unknown> }): void {
+        for (const key of Object.keys(raw.projects ?? {})) {
+            fs.mkdirSync(key.replace(/^~/, home), { recursive: true });
+        }
+    }
+
+    it("grants nothing until the expires placeholder is replaced", () => {
+        const { home, agentDir, cleanup } = tempHome();
         try {
-            const parsed = mandateFile.parseMandate(fs.readFileSync(MANDATE_EXAMPLE, "utf8"), { home });
-            expect(parsed).toHaveProperty("mandate");
+            const raw = JSON.parse(fs.readFileSync(POLICY_EXAMPLE, "utf8")) as { projects?: Record<string, unknown> };
+            fillProjectFolders(home, raw);
+            const parsed = agentPolicy.parseAgentPolicy(fs.readFileSync(POLICY_EXAMPLE, "utf8"), { home, agentDir });
+            // The placeholder expires makes the whole file invalid: fail closed,
+            // so an unedited copy grants nothing.
+            expect(parsed.ok).toBe(false);
+        } finally {
+            cleanup();
+        }
+    });
+
+    it("parses once the placeholder is filled in", () => {
+        const { home, agentDir, cleanup } = tempHome();
+        try {
+            const raw = JSON.parse(fs.readFileSync(POLICY_EXAMPLE, "utf8")) as {
+                projects?: Record<string, { commands?: { expires?: string } }>;
+            };
+            fillProjectFolders(home, raw);
+            for (const project of Object.values(raw.projects ?? {})) {
+                if (project?.commands) project.commands.expires = "2099-01-01T00:00:00Z";
+            }
+            const parsed = agentPolicy.parseAgentPolicy(JSON.stringify(raw), { home, agentDir });
+            expect(parsed).toHaveProperty("ok", true);
         } finally {
             cleanup();
         }
     });
 
     it("names no real path, repo or owner", () => {
-        const raw = JSON.parse(fs.readFileSync(MANDATE_EXAMPLE, "utf8")) as {
-            roots: string[];
-            repos: { path: string; github: string }[];
+        const raw = JSON.parse(fs.readFileSync(POLICY_EXAMPLE, "utf8")) as {
+            projects: Record<string, { github?: string; editPaths?: string[] }>;
         };
-        for (const value of [...raw.roots, ...raw.repos.map((repo) => repo.path)]) {
-            const rest = value.slice("~/Projects".length);
+        for (const [key, project] of Object.entries(raw.projects)) {
+            const rest = key.slice("~/Projects".length);
             expect(rest === "" || rest.startsWith("/example-")).toBe(true);
+            for (const editPath of project.editPaths ?? []) {
+                const editRest = editPath.slice("~/Projects".length);
+                expect(editRest === "" || editRest.startsWith("/example-")).toBe(true);
+            }
+            if (project.github !== undefined) {
+                expect(project.github).toMatch(/^example-[^/\s]+\/example-[^/\s]+$/);
+            }
         }
-        for (const repo of raw.repos) {
-            expect(repo.github).toMatch(/^example-[^/\s]+\/example-[^/\s]+$/);
-        }
+    });
+
+    it("the old orchestrator-mandate example is gone", () => {
+        // The loader no longer reads it; a stale example misleads.
+        expect(fs.existsSync(path.join(ROOT, "examples/machine-config/pi/orchestrator-mandate.json"))).toBe(false);
     });
 
     it("is listed in the examples README with its target path", () => {
         const readme = fs.readFileSync(README, "utf8");
-        expect(readme).toContain("`pi/orchestrator-mandate.json`");
-        expect(readme).toContain("~/.config/pi/orchestrator-mandate.json");
+        expect(readme).toContain("`pi/agent-policy.json`");
+        expect(readme).toContain("~/.config/pi/agent-policy.json");
+        expect(readme).not.toContain("`pi/orchestrator-mandate.json`");
     });
 });
 

@@ -38,17 +38,19 @@ const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const ISO_PREFIX = /^\d{4}-\d{2}-\d{2}T/;
 const ALLOWED_KEYS = ["id", "expires", "note", "subagents", "exactCommands", "commandPrefixes", "cwdRoots", "editPaths"] as const;
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function errorMessage(error: unknown): string {
+export function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
 // Commands are stored trimmed: they are matched against the trimmed command, so a
 // stray space in the file cannot silently widen or narrow what the entry covers.
-function stringList(raw: unknown, field: string): { values: string[] } | { error: string } {
+// Exported because the agent policy file's command lists must be judged by the
+// same rule as a delegation file's.
+export function stringList(raw: unknown, field: string): { values: string[] } | { error: string } {
 	if (raw === undefined) return { values: [] };
 	if (!Array.isArray(raw)) return { error: `${field} must be a list of strings` };
 	const values: string[] = [];
@@ -374,7 +376,7 @@ export function isSubagentContext(ctx: { getSystemPrompt?: () => unknown }): boo
  */
 export function coveredByDelegationEditPaths(
 	hits: readonly { path: string; exact: boolean }[],
-	ctx: { dir: string; agentDir: string; realCwd: string; subagent?: boolean },
+	ctx: { dir: string; agentDir: string; realCwd: string; subagent?: boolean; extraEntries?: () => readonly DelegationEntry[] },
 ): boolean {
 	// No hits is no evidence of coverage; the guard asks only when hits exist.
 	if (hits.length === 0) return false;
@@ -384,7 +386,11 @@ export function coveredByDelegationEditPaths(
 	const loaded = loadDelegations(
 		delegationLoadContext({ dir: ctx.dir, agentDir: ctx.agentDir, realCwd: ctx.realCwd }),
 	);
-	return loaded.entries.some(
+	// The extra entries (e.g. from the agent policy) are asked for only now: a
+	// provider whose entries can never cover the hits is never consulted, and
+	// its entries obey the same rules as the loaded ones.
+	const extra = ctx.extraEntries?.() ?? [];
+	return [...loaded.entries, ...extra].some(
 		(entry) =>
 			(!ctx.subagent || entry.subagents) &&
 			hits.every((hit) => entry.editPaths.some((editPath) => isWithinRoot(hit.path, editPath))),

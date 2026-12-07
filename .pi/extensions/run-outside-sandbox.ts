@@ -14,6 +14,7 @@ import {
 	firstNonEmptyString,
 	getToolPath,
 	isShadowedProjectCopy,
+	isWithinRoot,
 	resolveInputPath,
 	resolvePathWithRealAncestor,
 } from "./lib/extension-helpers.ts";
@@ -25,10 +26,11 @@ import {
 	loadDelegations,
 	matchDelegationForCommand,
 } from "./lib/delegations.ts";
-import { loadMandate, mandateFile, snapshotFolder } from "./lib/mandate-file.ts";
-import { mandateDecision, wireMandate, type MandateDecisionResult, type MandatePrView } from "./lib/mandate.ts";
+import { agentPolicyFile, policyForSession, policyMandate, type AgentPolicyLoadResult } from "./lib/agent-policy.ts";
+import { snapshotFolder } from "./lib/mandate-file.ts";
+import { mandateDecision, rateExceeded, wireMandate, type MandateDecisionResult, type MandatePrView } from "./lib/mandate.ts";
 import { classify } from "./lib/command-effects.ts";
-import { prepareFence } from "./lib/sandbox-bash.ts";
+import { isCmuxWorker, prepareFence } from "./lib/sandbox-bash.ts";
 import { within } from "./lib/protected-config.ts";
 import { matchActiveSkillGrant } from "./lib/skill-permissions.ts";
 
@@ -41,6 +43,10 @@ const DEFAULT_TIMEOUT_SECONDS = 600;
 // The pipe cap kills runaway output; the tail cap keeps the model-facing text small.
 const STREAM_CAP_BYTES = 16 * 1024 * 1024;
 const STREAM_TAIL_BYTES = 64 * 1024;
+
+// The dialog's own timeout and the clock check that tells a timeout apart from
+// an early close: one constant feeds both, so the two cannot drift.
+const DIALOG_TIMEOUT_MS = 120_000;
 
 // The kernel's own refusal text, as macOS tools print it: the one signal a
 // fenced git run leaves when it exits 0 with a half-applied tree.
@@ -59,6 +65,7 @@ type RunParams = { command: string; reason: string; cwd?: string; timeout?: numb
 type Decision =
 	| { kind: "dialog"; mandateMiss?: string }
 	| { kind: "delegation"; id: string }
+	| { kind: "policy-command"; id: string; policySha256: string }
 	| { kind: "skill"; name: string }
 	| {
 			kind: "mandate";
@@ -90,12 +97,14 @@ type AuditLine = {
 	command: string;
 	cwd: string;
 	reason: string;
-	decision: "dialog" | "delegation" | "skill" | "mandate" | "refusal";
+	decision: "dialog" | "delegation" | "policy-command" | "skill" | "mandate" | "refusal";
 	delegationId?: string;
 	skill?: string;
 	classes?: string[];
 	repo?: string;
 	mandateSha256?: string;
+	/** The policy file's sha256, on a policy-command pass. */
+	policySha256?: string;
 	/** The checked text of a script copy, on both the attempt and result lines. */
 	snapshotSha256?: string;
 	model?: string;
@@ -154,8 +163,18 @@ function storeRefusal(store: string): string {
 		`run_outside_sandbox: the command names the human-owned store ${store}; `
 		+ "this tool never reads or writes that store, not even with a dialog or a delegation; "
 		+ "the human edits it by hand in a terminal "
-		+ "(~/.config/pi/delegations/, ~/.config/pi/audit/run-outside-sandbox.jsonl, "
+		+ "(~/.config/pi/delegations/, ~/.config/pi/agent-policy.json, ~/.config/pi/audit/run-outside-sandbox.jsonl, "
 		+ "~/.config/nono/pi-local.json, /skill-import); NEEDS_HUMAN"
+	);
+}
+
+// The legacy mandate file the old loader read: the env override when set, else
+// the fixed ~/.config path. One definition, so the store veto and the
+// /mandate status hint cannot drift about which file the rollback would read.
+function legacyMandateFile(): string {
+	return (
+		process.env.PI_ORCHESTRATOR_MANDATE?.trim() ||
+		path.join(os.homedir(), ".config", "pi", "orchestrator-mandate.json")
 	);
 }
 
@@ -508,7 +527,12 @@ export default function runOutsideSandboxExtension(
 		}
 	};
 
-	const mandateDecide = (params: RunParams, resolvedCwd: string, ctx: ExtensionContext): MandateDecisionResult => {
+	const mandateDecide = (
+		params: RunParams,
+		resolvedCwd: string,
+		ctx: ExtensionContext,
+		loaded: AgentPolicyLoadResult,
+	): MandateDecisionResult => {
 		// Fail closed: any error inside the decision is a miss that names it.
 		try {
 			return mandateDecision({
@@ -517,7 +541,9 @@ export default function runOutsideSandboxExtension(
 				latch: mandateSession.state(),
 				rate: { passesAt: mandateRate.passesAt },
 				deps: {
-					loadMandate: () => loadMandate(mandateFile(), { home: os.homedir() }),
+					// The mandate reads only the policy file; the load is shared with
+					// the orchestrator exact-command route so both judge one view.
+					loadMandate: () => policyMandate(loaded),
 					proof: () => proofFor(ctx),
 					classify: (text: string, cwd: string) => {
 						const classified = classify(text, cwd, os.homedir());
@@ -586,7 +612,7 @@ export default function runOutsideSandboxExtension(
 		}
 		// A cmux worker has a screen nobody watches, and another agent could answer its
 		// dialog with cmux send-key: it takes the delegation route like a subagent.
-		const worker = process.env.CMUX_PI_HOOKS_DISABLED === "1";
+		const worker = isCmuxWorker();
 		const subagent = isSubagentContext(ctx);
 		// The interactive lead session: a UI, not a subagent, not a cmux worker.
 		const interactive = ctx.hasUI && !subagent && !worker;
@@ -599,6 +625,11 @@ export default function runOutsideSandboxExtension(
 			});
 			if (skill !== undefined) return { kind: "skill", name: skill };
 		}
+		// One load of the policy per call: the mandate wiring, the orchestrator
+		// exact-command route and the delegation command matcher all judge the same
+		// view of the file, and the load stays per call so freshness is never lost
+		// to a cache across calls.
+		const policy = policyForSession({ cwd: ctx.cwd });
 		let mandateNote = "";
 		let mandateMiss: string | undefined;
 		if (interactive && params.useMandate === false) {
@@ -606,7 +637,7 @@ export default function runOutsideSandboxExtension(
 			mandateNote = "\nmandate: skipped by caller\n";
 			mandateMiss = "skipped by caller";
 		} else if (interactive) {
-			const mandate = mandateDecide(params, resolvedCwd, ctx);
+			const mandate = mandateDecide(params, resolvedCwd, ctx, policy.loaded);
 				if (mandate.kind === "pass") {
 				return {
 					kind: "mandate",
@@ -631,6 +662,38 @@ export default function runOutsideSandboxExtension(
 				mandateMiss = mandate.reason;
 			}
 		}
+		// The orchestrator exact-command route: in a proven orchestrator session an
+		// exact policy command runs raw, under the mandate's rate limits. Prefixes
+		// never qualify here, and the route stays silent when the mandate is off —
+		// the limits live there.
+		let policyCommandNote = "";
+		if (interactive && params.useMandate !== false && policy.loaded.ok) {
+			const mandateDefaults = policy.loaded.policy.defaults?.mandate;
+			if (mandateDefaults !== undefined && mandateDefaults.enabled) {
+				const proof = proofFor(ctx);
+				const realCwd = resolvePathWithRealAncestor(resolvedCwd);
+				const exactMatches = policy.entries.filter((entry) => entry.exactCommands.includes(params.command.trim()));
+				const entry = exactMatches.find((candidate) =>
+					candidate.cwdRoots.some((root) => isWithinRoot(realCwd, root)),
+				);
+				if (!proof.ok) {
+					policyCommandNote = `\npolicy-command: not passed — ${proof.missing}\n`;
+				} else if (entry === undefined) {
+					policyCommandNote = exactMatches.length > 0
+						? "\npolicy-command: not passed — cwd outside the project path\n"
+						: "\npolicy-command: not passed — no exact command entry covers it\n";
+				} else {
+					const now = Date.now();
+					if (rateExceeded(mandateRate.passesAt, mandateDefaults.limits, now)) {
+						policyCommandNote = "\npolicy-command: not passed — rate limit\n";
+					} else {
+						// The pass counts against the same counters as a mandate pass.
+						mandateRate.passesAt.push(now);
+						return { kind: "policy-command", id: entry.id, policySha256: policy.loaded.sha256 };
+					}
+				}
+			}
+		}
 		if (interactive) {
 			// Dialog always wins in an interactive lead session: the delegation files
 			// are never even read on this route.
@@ -640,14 +703,22 @@ export default function runOutsideSandboxExtension(
 				+ `folder: ${resolvedCwd}\n`
 				+ `reason: ${params.reason}\n\n`
 				+ "It runs unsandboxed from the pi host process; the call is audited and every guard still sees it."
-				+ mandateNote;
+				+ mandateNote
+				+ policyCommandNote;
 			// "No" first: a stray Enter, from a human or another agent's key press, declines.
-			const choice = await ctx.ui.select(message, ["No", "Allow once"], { timeout: 120_000 });
+			const dialogStartedAt = Date.now();
+			const choice = await ctx.ui.select(message, ["No", "Allow once"], { timeout: DIALOG_TIMEOUT_MS });
 			if (choice === "Allow once") return { kind: "dialog", mandateMiss };
 			if (choice === undefined) {
+				// An undefined answer is a timeout, a dismiss, or no UI that could
+				// show it: the elapsed clock tells the timeout apart.
+				const outcome =
+					Date.now() - dialogStartedAt >= DIALOG_TIMEOUT_MS - 1_000
+						? `no answer within ${DIALOG_TIMEOUT_MS / 1000} s (the dialog timed out)`
+						: "the dialog closed without a choice (dismissed, or the UI could not show it)";
 				return {
 					kind: "refusal",
-					reason: `run_outside_sandbox: no answer to the outside-sandbox dialog for ${params.command} (timeout or no human to ask); NEEDS_HUMAN`,
+					reason: `run_outside_sandbox: ${outcome} for ${params.command}; NEEDS_HUMAN`,
 				};
 			}
 			return {
@@ -665,24 +736,30 @@ export default function runOutsideSandboxExtension(
 				realCwd: resolvePathWithRealAncestor(ctx.cwd),
 			}),
 		);
-		const match = matchDelegationForCommand(loaded.entries, {
+		// The policy's commands join the delegation entries in the same matcher; the
+		// policy's problems lead the list so delegation problems cannot push them
+		// out of the slice.
+		const match = matchDelegationForCommand([...policy.entries, ...loaded.entries], {
 			command: params.command,
 			realCwd: resolvePathWithRealAncestor(resolvedCwd),
 			subagent: subagent || worker,
 			now: Date.now(),
 		});
 		if (match) return { kind: "delegation", id: match.id };
-		const problems = loaded.problems.slice(0, 3).map((problem) => cut(problem, 200));
+		const problems = [...policy.problems, ...loaded.problems].slice(0, 3).map((problem) => cut(problem, 200));
 		const problemText = problems.length > 0 ? ` Ignored files: ${problems.join("; ")}.` : "";
-		// A worker's matching entry without "subagents": true would otherwise read as "no delegation".
-		const workerNote = worker
+		// The refusal names why the route was taken: a worker's matching entry without
+		// "subagents": true would otherwise read as "no delegation".
+		const routeNote = worker
 			? ' This session is a cmux worker (CMUX_PI_HOOKS_DISABLED=1): only an entry with "subagents": true covers it.'
-			: "";
+			: subagent
+				? ' This session is a subagent: only an entry with "subagents": true covers it.'
+				: " This session has no UI, so no dialog can ask.";
 		return {
 			kind: "refusal",
 			reason: (
-				`run_outside_sandbox: no delegation covers ${params.command} in ${delegationsDir()}.${problemText}${workerNote} `
-				+ "A human writes a delegation JSON file by hand in that folder (documented in docs/reference/gates-and-guards.md) "
+				`run_outside_sandbox: no delegation or agent-policy entry covers ${params.command} in ${delegationsDir()} or ${agentPolicyFile()}.${problemText}${routeNote} `
+				+ "A human writes a delegation JSON file by hand in that folder or the agent policy file (documented in docs/reference/gates-and-guards.md) "
 				+ "and the call is retried; NEEDS_HUMAN"
 			),
 		};
@@ -730,7 +807,8 @@ export default function runOutsideSandboxExtension(
 				cwd: resolvedCwd,
 				reason: cut(params.reason, 400),
 				decision: decision.kind,
-				...(decision.kind === "delegation" ? { delegationId: decision.id } : {}),
+				...(decision.kind === "delegation" || decision.kind === "policy-command" ? { delegationId: decision.id } : {}),
+				...(decision.kind === "policy-command" ? { policySha256: decision.policySha256 } : {}),
 				...(decision.kind === "skill" ? { skill: decision.name } : {}),
 				...(decision.kind === "dialog" && decision.mandateMiss !== undefined ? { mandateMiss: decision.mandateMiss } : {}),
 				...(decision.kind === "mandate"
@@ -790,7 +868,7 @@ export default function runOutsideSandboxExtension(
 				(fenceDenied ? `${denialLine}${FENCE_DENIAL_NOTE}\n` : "");
 			const details = {
 				decision: decision.kind,
-				...(decision.kind === "delegation" ? { delegationId: decision.id } : {}),
+				...(decision.kind === "delegation" || decision.kind === "policy-command" ? { delegationId: decision.id } : {}),
 				...(decision.kind === "skill" ? { skill: decision.name } : {}),
 				command: params.command,
 				cwd: resolvedCwd,
@@ -801,7 +879,7 @@ export default function runOutsideSandboxExtension(
 			};
 			pi.appendEntry("run-outside-sandbox", {
 				decision: decision.kind,
-				...(decision.kind === "delegation" ? { delegationId: decision.id } : {}),
+				...(decision.kind === "delegation" || decision.kind === "policy-command" ? { delegationId: decision.id } : {}),
 				...(decision.kind === "skill" ? { skill: decision.name } : {}),
 				command: params.command,
 				cwd: resolvedCwd,
@@ -830,15 +908,22 @@ export default function runOutsideSandboxExtension(
 					[`Mandate on · ${mandateRuns} runs · last${mandateLastDenied ? " (denied)" : ""}: ${cut(mandateLast, 60)}`],
 				);
 			}
+			if (decision.kind === "policy-command") {
+				// A policy-command pass is shown like a mandate pass: the human sees it ran.
+				ctx.ui.notify(`policy-command ran: ${cut(params.command, 120)} (${resolvedCwd})`, "warning");
+			}
 			return { content: [{ type: "text", text }], details, ...(fenceDenied ? { isError: true } : {}) };
 		},
 	});
 
-	// Separation of duties: the delegation, audit and mandate files are
+	// Separation of duties: the delegation, audit and policy files are
 	// human-owned, so the agent's file tools are vetoed on them with no dialog
 	// — even an approving human cannot hand the agent its own leash to cut. The
-	// mandate file grants unsandboxed runs and the snapshot copies record what
-	// ran, so they belong in the same veto. Fail closed on any internal error.
+	// policy file grants unsandboxed runs and the snapshot copies record what
+	// ran, so they belong in the same veto. The legacy mandate path keeps its
+	// veto entry even though the loader no longer reads it: the rollback and any
+	// unsynced checkout still run the old loader, and the file tools run as the
+	// human's uid. Fail closed on any internal error.
 	pi.on("tool_call", async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
 		try {
 			const targets = vetoTargets(event.toolName, event.input);
@@ -848,7 +933,8 @@ export default function runOutsideSandboxExtension(
 			const guarded = [
 				{ at: resolvePathWithRealAncestor(auditFile()), kind: "delegation/audit store" },
 				{ at: resolvePathWithRealAncestor(delegationsDir()), kind: "delegation/audit store" },
-				{ at: resolvePathWithRealAncestor(mandateFile()), kind: "mandate file" },
+				{ at: resolvePathWithRealAncestor(agentPolicyFile()), kind: "agent policy file" },
+				{ at: resolvePathWithRealAncestor(legacyMandateFile()), kind: "legacy mandate file" },
 				{ at: resolvePathWithRealAncestor(snapshotFolder()), kind: "snapshot folder" },
 			];
 			for (const target of targets) {
@@ -897,13 +983,36 @@ export default function runOutsideSandboxExtension(
 				ctx.ui.notify(`mandate: unknown subcommand "${args.trim()}" (status, on, off)`, "warning");
 				return;
 			}
-			const loaded = loadMandate(mandateFile(), { home: os.homedir() });
-			const fileLine = loaded.ok
-				? `mandate: file ok (${loaded.sha256.slice(0, 12)})`
-				: `mandate: off (${loaded.reason})`;
+			const policy = policyForSession({ cwd: ctx.cwd });
+			const loaded = policy.loaded;
+			let fileLine: string;
+			let mandateOk = false;
+			if (loaded.ok) {
+				const mandateView = policyMandate(loaded);
+				if (mandateView.ok) {
+					fileLine = `mandate: file ok (${loaded.sha256.slice(0, 12)})`;
+					mandateOk = true;
+				} else {
+					// The file loaded but the mandate is off: the status must not call
+					// it fine. An absent defaults.mandate is the silent off state.
+					fileLine =
+						mandateView.reason === "no mandate"
+							? "mandate: off (no defaults.mandate in the policy)"
+							: `mandate: off (${mandateView.reason})`;
+				}
+			} else if (loaded.reason === "no file") {
+				// The legacy file is never read, but this is the one place the human
+				// looks: when the old loader's location still holds a file, an
+				// existsSync tells them it is no longer read.
+				fileLine = fs.existsSync(legacyMandateFile())
+					? "mandate: off (no file; ~/.config/pi/orchestrator-mandate.json is no longer read — install ~/.config/pi/agent-policy.json)"
+					: "mandate: off (no file)";
+			} else {
+				fileLine = `mandate: off (${loaded.reason})`;
+			}
 			const proof = proofFor(ctx);
 			const proofLine = proof.ok ? "proof ok" : `proof: ${proof.missing}`;
-			ctx.ui.notify(`${fileLine}\n${proofLine}`, loaded.ok && proof.ok ? "info" : "warning");
+			ctx.ui.notify(`${fileLine}\n${proofLine}`, mandateOk && proof.ok ? "info" : "warning");
 		},
 	});
 }
