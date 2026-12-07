@@ -16,7 +16,7 @@ const subagentSkillNames = skillNamesIn(subagentMd);
 const systemSkillNames = skillNamesIn(systemMd);
 
 // The skills SYSTEM.md names, and only these: the exact set the durable rules promise.
-const EXPECTED_SYSTEM_SKILLS = ["cmux-orchestration", "grill-me", "plan", "preflight-checklist", "tdd", "wizard"];
+const EXPECTED_SYSTEM_SKILLS = ["cmux-orchestration", "create-plan", "create-spec", "grill-me", "preflight-checklist", "tdd", "wizard"];
 
 function expectProjectSkill(skillName: string): void {
     const skillPath = path.join(process.cwd(), ".pi", "skills", skillName, "SKILL.md");

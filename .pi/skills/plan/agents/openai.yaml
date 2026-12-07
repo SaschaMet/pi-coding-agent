@@ -1,4 +1,0 @@
-interface:
-  display_name: "Create Spec"
-  short_description: "Research the repo and write a verification-ready spec before coding"
-  default_prompt: "Use $plan to research this repository and produce a concise spec with intent, explicit scope boundaries, Given/When/Then acceptance criteria, risks, rollback, and verification gates. Do not implement code."

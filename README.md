@@ -54,7 +54,7 @@ cd pi-coding-agent
 
 Pi here enforces a spec-gated workflow. Read `.pi/SYSTEM.md` and `AGENTS.md` for the full rules.
 
-- Every code change needs an approved spec or plan file first (`$plan`, then `$grill-me`).
+- Every code change needs an approved spec or plan file first (`$create-spec` or `$create-plan`, then `$grill-me`).
 - Write tests first (`tdd` skill).
 - After each run, `gates.ts` checks the final message: does it name every changed file, and does it claim "tests pass" only if a test ran? On a violation it warns the human. It never blocks completion. Toggle with `/gates on|off`.
 - `read-boundary-guard.ts` asks for approval when a path is outside the current directory. Without a UI, it blocks the path. Standing read reach comes from the human-owned `~/.config/nono/pi-local.json`; a `.pi/trust.json` in a project is ignored. The same extension also arms itself when a spec or plan is written, then limits writes to the spec's `Modify` list; in a new session, run `/scope <path-to-spec>`. `/scope off` disarms.

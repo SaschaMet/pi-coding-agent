@@ -126,4 +126,4 @@ One line: what this session added, what it removed. If it only added, say so.
 - **Open Issues**: Questions that could not be resolved in this session.
   Include a concrete next step (e.g., "benchmark under load", "check with security team").
 - **Recommended Next Steps**: Ordered by priority. Keep to 3–5 items.
-  When the plan is ready to be written up, suggest handing off to `$plan`.
+  When the plan is ready to be written up, suggest handing off to `$create-spec`.

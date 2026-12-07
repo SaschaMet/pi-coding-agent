@@ -78,4 +78,4 @@ Use this gate before finalizing a plan.
 
 - [ ] Plan is under 150 lines, excluding the TLDR, Metadata, Amendments, and AI-Notes sections.
 - [ ] No BDD or CARDS.
-- [ ] If the change spans more than 3 files or multiple modules, switched to the spec template.
+- [ ] If the change spans more than 3 files or multiple modules, escalated to `$create-spec`.

@@ -16,7 +16,7 @@ function filledTemplate(rel: string): string {
         .replace(/(\*\*Forbid:\*\*\n\n?)- `path\/or\/area`/, "$1- `src/secrets.ts`");
 }
 
-const TEMPLATES = ["plan/references/spec-template.md", "plan/references/plan-template.md"];
+const TEMPLATES = ["create-spec/references/spec-template.md", "create-plan/references/plan-template.md"];
 const LIVING_SECTIONS = ["Metadata", "Amendments", "AI-Notes"];
 
 function withoutSection(markdown: string, name: string): string {

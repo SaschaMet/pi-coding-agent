@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-const SCRIPT = path.join(import.meta.dirname, "..", ".pi", "skills", "plan", "scripts", "plan-view.mjs");
+const SCRIPT = path.join(import.meta.dirname, "..", ".pi", "skills", "plan-view", "scripts", "plan-view.mjs");
 
 interface RunResult {
 	status: number;

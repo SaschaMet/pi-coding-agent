@@ -1,6 +1,6 @@
 ---
 name: tdd
-description: Applies test-driven development (red-green-refactor) to code changes. Use when implementing a feature, fixing a bug, refactoring, or adding tests, even if the user never says "TDD". Not for docs-only changes, code review ($code-review), or writing specs and plans ($plan).
+description: Applies test-driven development (red-green-refactor) to code changes. Use when implementing a feature, fixing a bug, refactoring, or adding tests, even if the user never says "TDD". Not for docs-only changes, code review ($code-review), or writing specs and plans ($create-spec, $create-plan).
 ---
 
 # TDD

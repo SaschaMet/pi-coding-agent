@@ -4,6 +4,7 @@ Notable changes to this repository, newest first. Every PR adds one entry under 
 
 ## 2026-12-07
 
+- the planning skills are split back into `create-plan` and `create-spec`, and `plan` is removed
 - #98 — docs: note that a truncated response can select a compaction
 - #97 — chore: deny the four unreviewed install scripts
 - #95 — docs: CHANGELOG lines for #78, #93, #94; fix the stale spec-template pointer

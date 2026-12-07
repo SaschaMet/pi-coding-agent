@@ -124,7 +124,7 @@ Rules:
 - `Forbid` is optional.
 - A plain path matches that file or everything under that folder.
 - `*` matches inside one path segment. `**` matches any number of segments. `?` matches one character.
-- The parser follows the spec template in `.pi/skills/plan/references/spec-template.md`. If the template's Scope section changes, change `lib/spec-scope.ts` with it. Otherwise the guard allows something different from what the spec says.
+- The parser follows the spec template in `.pi/skills/create-spec/references/spec-template.md`. If the template's Scope section changes, change `lib/spec-scope.ts` with it. Otherwise the guard allows something different from what the spec says.
 
 #### Decision order for each write
 

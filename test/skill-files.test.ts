@@ -77,7 +77,10 @@ describe(".pi/skills structure", () => {
 
     it("every relative markdown link resolves to an existing file", () => {
         for (const skill of skills) {
-            const links = [...skill.text.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)];
+            // A link inside a fenced code block is documentation, not a link: the
+            // diagram-syntax examples show placeholder targets that never resolve.
+            const prose = skill.text.replace(/```[\s\S]*?```/g, "");
+            const links = [...prose.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)];
             for (const [, target] of links) {
                 if (/^(https?:\/\/|#)/.test(target)) continue;
                 // Placeholder targets (angle-bracket templates such as <doc>.assets/<id>.<type>.json
@@ -91,11 +94,12 @@ describe(".pi/skills structure", () => {
         }
     });
 
-    it("the merged plan skill exists with frontmatter name plan", () => {
-        const planFile = path.join(SKILLS, "plan", "SKILL.md");
-        expect(fs.existsSync(planFile), `${planFile} is missing — the plan skill has not been created`).toBe(true);
-        const { name } = parseFrontmatter({ folder: "plan", file: planFile, text: fs.readFileSync(planFile, "utf-8") });
-        expect(name).toBe("plan");
+    it("the two planning skills exist with frontmatter names matching their folders", () => {
+        for (const name of ["create-plan", "create-spec"]) {
+            const file = path.join(SKILLS, name, "SKILL.md");
+            expect(fs.existsSync(file), `${file} is missing`).toBe(true);
+            expect(parseFrontmatter({ folder: name, file, text: fs.readFileSync(file, "utf-8") }).name).toBe(name);
+        }
     });
 });
 

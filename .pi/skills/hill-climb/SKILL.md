@@ -1,6 +1,6 @@
 ---
 name: hill-climb
-description: Runs a measured hill-climb on any artifact (code, page, script, text, image, config). Turns "make X better" into a numeric criteria matrix the user confirms, measures a baseline with a task-specific verifier, then dispatches isolated cmux workers in rounds until every target is met, three rounds bring no gain, or the round budget is spent. Use when the user asks to optimize, tune, improve, or iterate on something until a measurable goal is reached, or says hill-climb or "keep improving until". Not for a single change with a known fix (do it), for subjective taste reviews (no number, no climb), or for spec writing (plan).
+description: Runs a measured hill-climb on any artifact (code, page, script, text, image, config). Turns "make X better" into a numeric criteria matrix the user confirms, measures a baseline with a task-specific verifier, then dispatches isolated cmux workers in rounds until every target is met, three rounds bring no gain, or the round budget is spent. Use when the user asks to optimize, tune, improve, or iterate on something until a measurable goal is reached, or says hill-climb or "keep improving until". Not for a single change with a known fix (do it), for subjective taste reviews (no number, no climb), or for spec writing (create-spec).
 disable-model-invocation: true
 ---
 

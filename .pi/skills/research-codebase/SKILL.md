@@ -1,0 +1,73 @@
+---
+name: research-codebase
+description: Writes a cited research document on how a codebase works. Use when a change needs entry points located, call paths traced, information flow mapped, or the closest existing implementation found before planning. Not for single-file changes that direct reading answers, and not for writing code or a spec.
+---
+
+# Research Codebase
+
+Produce a research document, not a plan and not code. Answer one question about how the codebase actually works, with citations an implementer can follow.
+
+**Important**: This is a research skill. Do not write implementation code. Do not write acceptance criteria or execution steps — that is `create-spec`.
+
+## Why this produces a file
+
+Research held only in conversation dies at the next compaction; a file in `docs/research/` is reviewable, resumable, and citable.
+
+## Step 1 - Frame the question
+
+State the one question this document answers, in a sentence. If the request implies several independent questions, write several documents or say which one you are answering.
+
+Output path: when the research serves a spec or plan, `docs/specs/<name>/research-{topic}.md` or `docs/plans/<name>/research-{topic}.md` (see **Artifact folder** in [../create-spec/SKILL.md](../create-spec/SKILL.md)). Otherwise `docs/research/research-{topic}.md`. Update an existing document in place when one covers the same question; do not create a near-duplicate.
+
+**Done when**: the question is one sentence and the output path is chosen.
+
+## Step 2 - Search wide, keep little
+
+Delegate the searching so the parent context stays clean:
+
+- Use the `research` role agent for file discovery, call-path tracing, and summarization. Give it the specific question; keep only its returned summary. If you are yourself a subagent, search directly; do not spawn another.
+- If `graphify-out/graph.json` exists at the repository root, query graphify first for architecture, ownership boundaries, dependency paths, and prior-art nodes. For architecture-heavy or cross-module questions with no graph, run `graphify <repo-root> --mode deep --no-viz` before reading files.
+- Work through [references/research-checklist.md](references/research-checklist.md).
+
+**Done when**: every checklist section is answered or marked not applicable.
+
+## Step 3 - Verify before recording
+
+Every claim in the document must come from something read, not inferred:
+
+- Cite `path/to/file.ts:42` for behavioral claims. A claim with no citation is an unknown, not a finding.
+- Trace the real entry point and call path, not the plausible one.
+- Name the closest existing implementation. It is the style guide for whatever comes next.
+- Distinguish what the code does from what its docs or names claim. Where they disagree, record both and say which you verified.
+
+**Done when**: every claim has a `file:line` citation or sits under Unknowns.
+
+## Step 4 - Write the document
+
+Use [references/research-doc-template.md](references/research-doc-template.md).
+
+### Mandatory sections
+
+1. **Question**: the one thing this document answers.
+2. **Answer**: the short version, up front.
+3. **Entry points**: where execution actually starts, cited.
+4. **Call paths and information flow**: how data moves between the relevant parts, cited.
+5. **Prior art**: closest existing implementation and the patterns to reuse.
+6. **Conventions and verification surface**: tests, commands, and checks that already exist here.
+7. **Unknowns and risks**: what remains unverified, and what would resolve it.
+8. **Resumption state**: end goal, approach, steps completed, current blockers.
+
+The resumption block is what lets a fresh session — or a different agent — pick this up without re-reading everything. Never leave it empty.
+
+## Step 5 - Hand off
+
+1. Write the document, then state its path and the answer in one or two lines.
+2. Surface unknowns explicitly — these are what the user must resolve before planning.
+3. Stop. Planning happens after the research is approved, per the workflow in `.pi/SYSTEM.md`.
+
+## Gotchas
+
+- Do not write a codebase tour. Cite only what the next phase needs.
+- An unverified guess recorded as a finding is the most expensive thing this skill can produce. Put it under Unknowns.
+- Do not resolve open questions by assumption. Record them and let the user answer.
+- Do not let the document drift into design. "Here is how it works" is research; "here is what we should build" is a spec.
