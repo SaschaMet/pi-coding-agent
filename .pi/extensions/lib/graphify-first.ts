@@ -562,10 +562,17 @@ function resolvesInsideCwd(operand: string, cwd: string): boolean {
  * Installed package code is not repository source: the graph describes the repo's
  * own files, so a resolved path with a node_modules segment is not a repo search.
  * Resolving first keeps a path that walks back out of node_modules counted.
+ *
+ * The carve-out applies only to a literal operand. A variable or a glob can expand
+ * into a path that walks back into source, so an operand that is not literal stays
+ * a repo search and fails closed. The check reads the path relative to the cwd, so
+ * a checkout that lives under some node_modules folder is still guarded.
  */
 function resolvesInsideRepo(operand: string, cwd: string): boolean {
     if (!resolvesInsideCwd(operand, cwd)) return false;
-    return !path.resolve(cwd, operand).split(path.sep).includes("node_modules");
+    if (operand.includes("$") || GLOB.test(operand)) return true;
+    const relative = path.relative(cwd, path.resolve(cwd, operand));
+    return !relative.split(path.sep).includes("node_modules");
 }
 
 /**
