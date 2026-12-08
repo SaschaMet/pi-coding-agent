@@ -36,6 +36,7 @@ All files under `.pi/` except:
 | `sandbox-run/` | Live per-session profile and docker config of running sandboxed sessions; deleting one kills that session's bash |
 | `sandbox.json` | Legacy srt policy override, per machine; ignored by nono; remove it by hand once the legacy srt sandbox has been retired on both machines |
 | `subagents.json` | pi-subagents scheduling policy, per machine. The repo copy pins `"schedulingEnabled": false` (project-local policy, applies to this repo only); the global `~/.pi/agent/subagents.json` needs the same key set once per machine, or the skill-audit gate blocks every `Agent`/`SubagentWorkflow` call in any other repo (fail closed) |
+| `plannotator.json` | Plannotator per-machine runtime settings (e.g. the agentTool flag), written by the extension at runtime; never mirrored in either direction |
 | `skill-import.json` | `/skill-import` config: holds the per-machine absolute repo path that `/skill-import` installs into; a push must not delete it, a pull must not copy it into the project |
 | `state` | Security-guard judged-call records: per-machine runtime state written by Pi's guard and deleted by the Claude Code hook |
 | `crashes.json` | pi's own crash log (uncaught-exception records), written by the runtime at the top level of the agent dir: per-machine, a push must not delete it, a pull must not import it into the repo |

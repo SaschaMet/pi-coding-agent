@@ -186,7 +186,7 @@ Check: run `/skill-import` in a Pi session in this repo; it answers with a usage
 
 ### 6.5 Extra sandbox grants — `~/.config/nono/pi-local.json` (optional)
 
-The one per-machine file that widens Pi's standing bash read reach. You own it; agents never write it. Grants only — any other key, a `deny` change, or invalid JSON blocks bash.
+The one per-machine file that widens Pi's standing bash read reach and the file tools' write reach: a write entry (`allow`, `write`, `allow_file`, `write_file`) also passes `write` and `edit` with no prompt. You own it; agents never write it. Grants only — any other key, a `deny` change, or invalid JSON blocks bash.
 
 ```json
 {
@@ -197,7 +197,7 @@ The one per-machine file that widens Pi's standing bash read reach. You own it; 
 }
 ```
 
-Allowed keys under `filesystem`: `allow`, `read`, `write`, `allow_file`, `read_file`, `write_file` (each a list of paths). Check: `/sandbox` in Pi shows `pi-local.json: loaded` with the extra paths.
+Allowed keys under `filesystem`: `allow`, `read`, `write`, `allow_file`, `read_file`, `write_file` (each a list of paths). nono accepts patterns in an entry, but the boundary guard compares paths literally, so a pattern entry is honoured by bash and ignored by the file tools. Check: `/sandbox` in Pi shows `pi-local.json: loaded` with the extra paths.
 
 ### 6.6 PII redaction key — `~/.local/state/pi-pii-redaction/hmac.key`
 

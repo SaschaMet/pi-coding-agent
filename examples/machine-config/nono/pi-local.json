@@ -1,5 +1,6 @@
 {
   "filesystem": {
-    "read": ["/Users/<you>/src"]
+    "read": ["/Users/<you>/src"],
+    "write": ["~/Projects/example-scratch"]
   }
 }

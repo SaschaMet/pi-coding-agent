@@ -436,10 +436,14 @@ function whenApplies(when: unknown, platform: NodeJS.Platform): boolean {
 }
 
 const READ_GRANT_FIELDS = ["allow", "read", "allow_file", "read_file"];
+// The entries that let a write through. nono 0.82.0: allow and allow_file are read+write,
+// write and write_file are write-only. Mirrors profileWritableRoots in lib/sandbox-bash.ts:1213;
+// not imported from there because this module must stay light for the read guard.
+const WRITE_GRANT_FIELDS = ["allow", "write", "allow_file", "write_file"] as const;
 
-function grantPaths(filesystem: unknown, platform: NodeJS.Platform): string[] {
+function grantPaths(filesystem: unknown, fields: readonly string[], platform: NodeJS.Platform): string[] {
    if (!isPlainObject(filesystem)) return [];
-   return READ_GRANT_FIELDS.flatMap((field) =>
+   return fields.flatMap((field) =>
       (Array.isArray(filesystem[field]) ? (filesystem[field] as unknown[]) : []).flatMap((entry) => {
          if (typeof entry === "string") return [entry];
          if (isPlainObject(entry) && typeof entry.path === "string" && whenApplies(entry.when, platform)) return [entry.path];
@@ -452,8 +456,9 @@ function grantPaths(filesystem: unknown, platform: NodeJS.Platform): string[] {
 // lands on the next call, and a changed path (env override) is a different key.
 const grantCache = new Map<string, { mtimeMs: number; size: number; paths: string[] }>();
 
-function cachedGrants(file: string, load: () => unknown, platform: NodeJS.Platform): string[] {
-   const key = `${file}\0${platform}`;
+function cachedGrants(file: string, fields: readonly string[], load: () => unknown, platform: NodeJS.Platform): string[] {
+   // The entry list is part of the key: a read lookup must never return write entries.
+   const key = `${file}\0${fields.join(",")}\0${platform}`;
    let stat: fs.Stats;
    try {
       stat = fs.statSync(file);
@@ -465,7 +470,7 @@ function cachedGrants(file: string, load: () => unknown, platform: NodeJS.Platfo
    if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.paths;
    let paths: string[] = [];
    try {
-      paths = grantPaths(load(), platform);
+      paths = grantPaths(load(), fields, platform);
    } catch {
       // unreadable or invalid: adds nothing, and is re-read only after the file changes
    }
@@ -479,12 +484,28 @@ function cachedGrants(file: string, load: () => unknown, platform: NodeJS.Platfo
  * tools pass there without a prompt. A missing or broken file adds nothing (the prompt stays).
  */
 export function bashReadRoots(vars: ProfilePathVars, platform: NodeJS.Platform = process.platform): string[] {
+   return rootsFor(vars, READ_GRANT_FIELDS, platform);
+}
+
+/**
+ * Folders sandboxed bash may write by profile grant: the base profile's allow and write
+ * entries for this platform plus pi-local.json write paths. The write and edit file tools
+ * pass there without a prompt, exactly as a shell command does. A missing or broken file
+ * adds nothing (the prompt stays).
+ */
+export function bashWriteRoots(vars: ProfilePathVars, platform: NodeJS.Platform = process.platform): string[] {
+   return rootsFor(vars, WRITE_GRANT_FIELDS, platform);
+}
+
+function rootsFor(vars: ProfilePathVars, fields: readonly string[], platform: NodeJS.Platform): string[] {
    const base = defaultBaseProfilePath();
    const localFile = defaultPiLocalPath();
    const raw = [
-      ...cachedGrants(base, () => (JSON.parse(fs.readFileSync(base, "utf8")) as Record<string, unknown>).filesystem, platform),
+      ...cachedGrants(base, fields, () => (JSON.parse(fs.readFileSync(base, "utf8")) as Record<string, unknown>).filesystem, platform),
       // an invalid pi-local.json blocks bash; here its paths simply keep the prompt
-      ...cachedGrants(localFile, () => loadPiLocal(localFile)?.filesystem, platform),
+      ...cachedGrants(localFile, fields, () => loadPiLocal(localFile)?.filesystem, platform),
    ];
-   return [...new Set(raw.map((entry) => expandProfilePath(entry, vars)).filter((p) => !p.includes("$") && path.isAbsolute(p)))];
+   // Sorted, not insertion order: a cache hit and a fresh parse must return the same list,
+   // and only a deterministic order gives callers that.
+   return [...new Set(raw.map((entry) => expandProfilePath(entry, vars)).filter((p) => !p.includes("$") && path.isAbsolute(p)))].sort();
 }

@@ -1362,6 +1362,24 @@ describe("sync-pi-config", () => {
 		expect(fs.existsSync(path.join(localPiDir, "subagents.json"))).toBe(false);
 	});
 
+	it("does not mirror Plannotator per-machine settings in either direction", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-plannotator-state-");
+		fs.writeFileSync(
+			path.join(globalAgentDir, "plannotator.json"),
+			"{\n  \"agentTool\": true\n}\n",
+			"utf-8",
+		);
+
+		const push = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(push.updated).toEqual([]);
+		expect(push.deleted).toEqual([]);
+		expect(fs.existsSync(path.join(globalAgentDir, "plannotator.json"))).toBe(true);
+
+		const pull = syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+		expect(pull.updated).toEqual([]);
+		expect(fs.existsSync(path.join(localPiDir, "plannotator.json"))).toBe(false);
+	});
+
 	it("does not delete target-only compact-tools notice markers during push", () => {
 		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-notices-");
 		fs.mkdirSync(path.join(globalAgentDir, "compact-tools-notices"), { recursive: true });

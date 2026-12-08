@@ -51,6 +51,9 @@ const EXCLUDED_TOP_LEVEL_PATHS = new Set([
 	// pi-subagents per-machine runtime settings (e.g. showModel display flags),
 	// written by the extension at runtime — never mirrored in either direction.
 	"subagents.json",
+	// Plannotator per-machine runtime settings (e.g. the agentTool flag),
+	// written by the extension at runtime — never mirrored in either direction.
+	"plannotator.json",
 	// Security-guard judged-call records — per-machine runtime state written by
 	// pi's guard and deleted by the Claude Code hook; never mirrored in either direction.
 	"state",

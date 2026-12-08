@@ -11,6 +11,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
 	bashReadRoots,
+	bashWriteRoots,
 	firstNonEmptyString,
 	isOutsideWorkingDirectory,
 	isShadowedProjectCopy,
@@ -107,10 +108,41 @@ function getToolPathInput(
 	return undefined;
 }
 
+/**
+ * One containment decision for both reach checks. A root that is itself a symlink grants
+ * nothing: nono follows a granted folder that was swapped for a link into the link's
+ * target, and this side must not. A root that cannot be stat'd (it does not exist yet)
+ * keeps the plain containment below, so a grant for a not-yet-created path still works,
+ * exactly as before.
+ */
+function withinGrantRoots(resolvedTarget: string, roots: readonly string[]): boolean {
+	return roots.some((root) => {
+		try {
+			if (fs.lstatSync(root).isSymbolicLink()) return false;
+		} catch {
+			// No stat, no symlink: the containment below decides.
+		}
+		return isWithinRoot(resolvedTarget, resolvePathWithRealAncestor(root));
+	});
+}
+
 function isWithinBashReadReach(resolvedTarget: string, cwd: string): boolean {
-	return bashReadRoots({ cwd, home: os.homedir(), tmpdir: os.tmpdir() }).some((root) =>
-		isWithinRoot(resolvedTarget, resolvePathWithRealAncestor(root)),
-	);
+	return withinGrantRoots(resolvedTarget, bashReadRoots({ cwd, home: os.homedir(), tmpdir: os.tmpdir() }));
+}
+
+function isWithinBashWriteReach(resolvedTarget: string, cwd: string): boolean {
+	// The human-owned stores are never writable through a grant, not even one that
+	// covers ~/.config: no agent may change where its own permissions come from. The
+	// two ~/.config stores mirror the list in run-outside-sandbox.ts:146-148 (copied,
+	// not imported — pulling the tool module in would load its graph); the third entry
+	// there, ~/.pi/agent/skill-audit, needs no line here: globalPiReadOnlyRoot already
+	// refuses every mutating tool under ~/.pi before this check.
+	const humanOwnedStores = [
+		path.join(os.homedir(), ".config", "pi"),
+		path.join(os.homedir(), ".config", "nono"),
+	].map(resolvePathWithRealAncestor);
+	if (humanOwnedStores.some((store) => isWithinRoot(resolvedTarget, store))) return false;
+	return withinGrantRoots(resolvedTarget, bashWriteRoots({ cwd, home: os.homedir(), tmpdir: os.tmpdir() }));
 }
 
 function resolveGlobalPiReadOnlyRoot(): string {
@@ -586,6 +618,12 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 					isWithinClaudeToolResults(inputPath, currentCwd) ||
 					isWithinMainCheckout(resolvedTarget, currentCwd))
 			)
+				return undefined;
+
+			// A standing write entry in the human-owned grant files lets write and edit
+			// through with no prompt, exactly as it lets sandboxed bash write there. The
+			// armed scope check above has already run; a read-only entry never passes here.
+			if (MUTATING_TOOLS.has(event.toolName) && isWithinBashWriteReach(resolvedTarget, currentCwd))
 				return undefined;
 
 			// No allowlist file inside the project: the agent can write there, so it could grant
