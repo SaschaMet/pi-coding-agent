@@ -3,8 +3,10 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-07
+- #100 — cache warming: force the warmer for big z.ai GLM prompts (zai-warm) and forward the bridge's cache metadata
 
 - the planning skills are split back into `create-plan` and `create-spec`, and `plan` is removed
+- #99 — feat: model-field-set script for safe models.json field edits
 - #98 — docs: note that a truncated response can select a compaction
 - #97 — chore: deny the four unreviewed install scripts
 - #95 — docs: CHANGELOG lines for #78, #93, #94; fix the stale spec-template pointer

@@ -2,26 +2,52 @@
   "schema": 1,
   "entries": [
     {
+      "key": "agents-skills:diagram",
+      "name": "diagram",
+      "locationKind": "agents-skills",
+      "treeSha256": "bb483e023cb78eefcf0eba6c70517408625cb6460ea124cb36eae896b9733da1",
+      "verdict": "REVIEW",
+      "auditedAt": "2026-12-07T19:30:12.772Z",
+      "source": "global",
+      "commit": null,
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
+    },
+    {
+      "key": "agents-skills:plannotator",
+      "name": "plannotator",
+      "locationKind": "agents-skills",
+      "treeSha256": "a7e6c321d6ca1862dad7b0666a05326f177ada554a9607ecff2f606bc285b3d9",
+      "verdict": "REVIEW",
+      "auditedAt": "2026-12-07T19:26:42.390Z",
+      "source": "global",
+      "commit": null,
+      "approvedBy": "human-dialog",
+      "riskTier": "L3"
+    },
+    {
       "key": "global-skills:cmux-orchestration",
       "name": "cmux-orchestration",
       "locationKind": "global-skills",
-      "treeSha256": "c387fc4704c0bea4d0ab57545678d93ecc3f721ad0e6218771db65d37c87cad7",
-      "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:04.771Z",
+      "treeSha256": "85c65edf1cbd449a0df574739f7322cf372011484e6304364a0d8b7da23d9bea",
+      "verdict": "REVIEW",
+      "auditedAt": "2026-12-08T07:25:18.947Z",
       "source": "global",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L3"
     },
     {
       "key": "global-skills:code-review",
       "name": "code-review",
       "locationKind": "global-skills",
-      "treeSha256": "6ebf25a3e26dab0db2bd65afdef7cfd5fa1c62bad94fa47d5637664cf98e22f6",
+      "treeSha256": "06c4cd2ac65eb366ba46f8ae0e5595dfc97cd96987c6d364a6ddf4c1acf09d7d",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:08:47.911Z",
+      "auditedAt": "2026-12-08T07:25:18.951Z",
       "source": "global",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "global-skills:create-plan",
@@ -622,11 +648,12 @@
       "name": "cmux-orchestration",
       "locationKind": "project-skills",
       "treeSha256": "85c65edf1cbd449a0df574739f7322cf372011484e6304364a0d8b7da23d9bea",
-      "verdict": "PASS",
-      "auditedAt": "2026-12-07T08:23:40.742Z",
+      "verdict": "REVIEW",
+      "auditedAt": "2026-12-08T07:25:18.942Z",
       "source": "local",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L3"
     },
     {
       "key": "project-skills:code-review",
@@ -634,10 +661,11 @@
       "locationKind": "project-skills",
       "treeSha256": "06c4cd2ac65eb366ba46f8ae0e5595dfc97cd96987c6d364a6ddf4c1acf09d7d",
       "verdict": "PASS",
-      "auditedAt": "2026-12-07T08:21:27.815Z",
+      "auditedAt": "2026-12-08T07:25:18.946Z",
       "source": "local",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "project-skills:create-plan",
