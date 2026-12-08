@@ -3,7 +3,8 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-08
-- cache warming: `scripts/cache-warm-metadata.sh` sets the promptCache TTL metadata for subscription models, with setup docs (step 6.14) and a removal mode
+- #102 — docs: CHANGELOG lines for #96 and #101; commit the Plannotator config follow-up
+- #101 — cache warming: `scripts/cache-warm-metadata.sh` sets the promptCache TTL metadata for subscription models, with setup docs (step 6.14) and a removal mode
 
 ## 2026-12-07
 - #100 — cache warming: force the warmer for big z.ai GLM prompts (zai-warm) and forward the bridge's cache metadata
@@ -12,6 +13,7 @@ Notable changes to this repository, newest first. Every PR adds one entry under 
 - #99 — feat: model-field-set script for safe models.json field edits
 - #98 — docs: note that a truncated response can select a compaction
 - #97 — chore: deny the four unreviewed install scripts
+- #96 — test: stop the audit-refusal flake from the random fixture suffix
 - #95 — docs: CHANGELOG lines for #78, #93, #94; fix the stale spec-template pointer
 - #94 — test: the sandbox denies the cmux socket
 - #93 — Wave 2026-12-07: policy file, simplification, security and feature PRs (#79-#92)
