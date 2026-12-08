@@ -10,7 +10,7 @@ const WORKSPACE_ID = "TEST-WORKSPACE-1";
 const STATE_KEY = `pi-${SURFACE_ID}`;
 const OK_EXEC = { stdout: "", stderr: "", code: 0, killed: false };
 const OPTS = { timeout: 3000 };
-const ENV_KEYS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID", "CMUX_PI_ROLE"] as const;
+const ENV_KEYS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID", "CMUX_PI_ROLE", "CMUX_PI_HOOKS_DISABLED", "CMUX_PI_LEAD"] as const;
 
 const WORKING_ARGS = ["set-status", STATE_KEY, "working", "--icon", "sparkle", "--color", "#ff9500"];
 const NEEDS_INPUT_ARGS = ["set-status", STATE_KEY, "needs input", "--icon", "bell.fill", "--color", "#ff3b30"];
@@ -195,6 +195,42 @@ describe("cmux sidebar pills", () => {
                 await fire(pi, event);
             }
             expect(stateCalls(execSpy).map((a) => a[2])).toEqual(["idle", "working", "needs input", "working", "done"]);
+        });
+    });
+
+    describe("notification gating", () => {
+        const NOTIFY_ARGS = ["notify", "--title", "π", "--body", "Needs input"];
+
+        /** Runs one prompt-start in a pane carrying `env`, returns the exec calls. */
+        const firePrompt = async (env: Record<string, string>): Promise<string[][]> => {
+            enterCmux();
+            for (const [k, v] of Object.entries(env)) process.env[k] = v;
+            const pi = register();
+            const execSpy = mockExec(pi, () => "");
+            await fire(pi, "agent_start");
+            execSpy.mockClear();
+            await fire(pi, "ui_prompt_start");
+            return argsOf(execSpy);
+        };
+
+        it("a plain worker sets the state and flashes but does not notify", async () => {
+            const calls = await firePrompt({ CMUX_PI_HOOKS_DISABLED: "1" });
+            expect(calls).toEqual([NEEDS_INPUT_ARGS, ["trigger-flash"]]);
+        });
+
+        it("a handsoff lead still notifies", async () => {
+            const calls = await firePrompt({ CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" });
+            expect(calls).toEqual([NEEDS_INPUT_ARGS, ["trigger-flash"], NOTIFY_ARGS]);
+        });
+
+        it("an orchestrator-role worker still notifies", async () => {
+            const calls = await firePrompt({ CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_ROLE: "orchestrator" });
+            expect(calls).toEqual([NEEDS_INPUT_ARGS, ["trigger-flash"], NOTIFY_ARGS]);
+        });
+
+        it("an unmarked human pane notifies", async () => {
+            const calls = await firePrompt({});
+            expect(calls).toEqual([NEEDS_INPUT_ARGS, ["trigger-flash"], NOTIFY_ARGS]);
         });
     });
 
