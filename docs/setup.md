@@ -372,6 +372,20 @@ chmod 600 ~/.config/pi/agent-policy.json
 
 The file is yours alone: the sandbox cannot write `~/.config`, and the loader checks owner, mode, symlink and location like a delegation file — anything off turns every grant in it off. Only a session you start yourself qualifies for the mandate (a pane booted through `cmux_orchestrate` carries the worker marker and fails the proof). Check: `/mandate status` prints `file ok` and `proof ok`; an allowed `git fetch` runs with no dialog and a `mandate ran:` notice; `/mandate off` brings the dialog back. Turn it off any time: delete the file (that removes the commands and editPaths grants too), set `defaults.mandate.enabled: false`, or `/mandate off`. Without the file nothing breaks — you answer the dialogs yourself. Rules, the fence and residual risks: [gates-and-guards.md](reference/gates-and-guards.md) ("Agent policy file", "Orchestrator mandate").
 
+### 6.14 Cache warming for subscription models — `~/.pi/agent/models.json` promptCache metadata (optional)
+
+Pi's built-in cache warmer keeps an idle session's prompt cache alive by re-sending the last request with a one-token output cap just before the declared cache lifetime expires — for up to 30 minutes of idling. It only arms when the model declares a `promptCache` lifetime, and for the two subscription providers that metadata is not there out of the box: the z.ai catalog declares none, and the claude-bridge models need the repo's package patch (applied automatically at session start, see [configuration.md](reference/configuration.md), `.pi/patches/`) plus a per-machine TTL override. Without it, a long session that sits idle re-bills its whole prompt on your next message — the `Cache miss after Xm idle: Nk tokens re-billed` notices.
+
+Set the metadata once, in a normal terminal (agents are denied models.json because it holds plain-text API keys):
+
+```bash
+bash scripts/cache-warm-metadata.sh
+```
+
+It writes `promptCache: {"short": 900, "long": 900}` (15 minutes, both tiers — the value this repo measured for z.ai's implicit cache; either tier applies, whichever `PI_CACHE_RETENTION` selects) into `modelOverrides` for the glm models under `zai` (and `zai-coding-cn` when that provider exists) and for the three Claude models under `claude-bridge` (that section is created when missing). The script never echoes the file, validates before and after, writes atomically, keeps the file mode, and makes **no backup on purpose** — a backup next to the keys could be pulled into the repo by a sync; the printed `old modelOverrides` block is the undo record. Undo with `bash scripts/cache-warm-metadata.sh --remove` (deletes only this script's keys).
+
+Check it worked: start a session on a claude-bridge model with a large context (100k+ tokens), run `/session` — the cache-warming line must not say `cache lifetime unavailable` — then leave it idle ~6 minutes: a `Cache warming: $x` notice appears and the next prompt is served from cache instead of re-billing. Warming covers idles up to 30 minutes (a pi limit, not configurable here). Caveat, measured on one account: z.ai's implicit cache sometimes dies within a few minutes even inside the 15-minute window; if warms for z.ai arrive cold, drop the forcing by deleting `.pi/extensions/zai-warm.ts` — the metadata stays and is harmless. `scripts/model-field-set.ts` cannot set these fields (`promptCache` is on its refused list — it changes what requests carry), which is why this script exists separately.
+
 ## 7. Claude models (optional)
 
 Use Claude models inside Pi through Claude Code:
@@ -379,6 +393,7 @@ Use Claude models inside Pi through Claude Code:
 1. Install Claude Code and log in: run `claude` and follow the prompt.
 2. The bridge is already installed (step 4).
 3. Start `pi`, run `/model`, and pick a `claude-bridge/...` model.
+4. Optional, once: the cache-warming metadata above ([6.14](#614-cache-warming-for-subscription-models--piagentmodelsjson-promptcache-metadata-optional)).
 
 Optional config: `~/.pi/agent/claude-bridge.json` (per-machine, never synced). Docs: <https://www.npmjs.com/package/pi-claude-bridge>.
 

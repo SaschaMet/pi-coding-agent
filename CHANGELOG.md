@@ -2,6 +2,9 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-08
+- cache warming: `scripts/cache-warm-metadata.sh` sets the promptCache TTL metadata for subscription models, with setup docs (step 6.14) and a removal mode
+
 ## 2026-12-07
 - #100 — cache warming: force the warmer for big z.ai GLM prompts (zai-warm) and forward the bridge's cache metadata
 
