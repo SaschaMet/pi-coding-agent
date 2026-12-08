@@ -3,6 +3,11 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-08
+- add-coding-standard: the standard it writes now asks for a per-PR changelog entry, an anti-overengineering rule, and a complexity ceiling measured with the linters already in the project
+- create-spec: a spec tells the agent to verify past the human's acceptance criteria — performance, accessibility, coverage, complexity and the regression surface — and points at hill-climb
+- cmux-status: a worker pane a nested agent booted no longer fires a desktop notification; human panes, handsoff leads and orchestrator-role workers still do
+- diagram-design: the skill library gains cathrynlavery/diagram-design (MIT, pinned at 6b8ce86) as the diagram authoring skill, carrying the two validators and the asset templates it needs
+- boundary-guard: the file tools follow the sandbox's write grants — a write entry in `~/.config/nono/pi-local.json` or the profile (`allow`, `write`, `allow_file`, `write_file`) also passes `write` and `edit` with no prompt; a symlink grant root and any path under `~/.config/pi` or `~/.config/nono` never pass
 - #106 — cache-warm script: the temp copy of models.json is private, removed on every exit path, and excluded from the sync
 - #104 — graphify guard: a repo search that walks back out of `node_modules` stays guarded, and a non-literal operand fails closed
 - z.ai cache: remove the futile zai-warm forcing (z.ai's cache is best-effort with no TTL; warms landed cold)

@@ -515,6 +515,12 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
         if (!active(ctx) || !agentRunning) return;
         setState(pi, "needsInput");
         runCmux(pi, ["trigger-flash"]);
+        // A worker pane is driven by an agent, not the human: its prompts are the
+        // orchestrator's to answer, so they stay off the desktop. A handsoff lead
+        // (CMUX_PI_LEAD=1) and an orchestrator-role worker still notify.
+        if (process.env.CMUX_PI_HOOKS_DISABLED === "1"
+            && process.env.CMUX_PI_LEAD !== "1"
+            && process.env.CMUX_PI_ROLE !== "orchestrator") return;
         runCmux(pi, ["notify", "--title", "π", "--body", "Needs input"]);
     });
 

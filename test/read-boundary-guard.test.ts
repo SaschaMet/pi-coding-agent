@@ -693,3 +693,173 @@ describe("read reach matches bash", () => {
 		expect(result?.block).toBe(true);
 	});
 });
+
+// Write and edit pass wherever sandboxed bash may write: the allow and write entries of
+// pi-local.json (the base profile stays absent here, so the grant file alone decides).
+describe("write reach matches bash", () => {
+	const savedLocal = process.env.PI_NONO_LOCAL;
+	let base: string;
+	let cwd: string;
+
+	function guard() {
+		const pi = createFakePi();
+		readBoundaryGuardExtension(pi as any);
+		const select = vi.fn(async (_title: string, _options: string[], _opts?: { timeout?: number }) => "No");
+		const run = (toolName: string, target: string, hasUI = false) =>
+			(pi.handlers.get("tool_call") ?? [])[0]({ toolName, input: { path: target } }, { hasUI, cwd, ui: { select } });
+		return { run, select };
+	}
+
+	function setupDirs() {
+		const fixtures = path.join(process.cwd(), "test", ".fixtures");
+		fs.mkdirSync(fixtures, { recursive: true });
+		base = fs.mkdtempSync(path.join(fixtures, "pi-write-reach-"));
+		cwd = path.join(base, "repo");
+		fs.mkdirSync(cwd);
+		process.env.PI_NONO_LOCAL = path.join(base, "pi-local.json");
+		process.env.PI_NONO_PROFILE = path.join(base, "no-profile.json");
+	}
+
+	const grant = (field: string, entry: string) => {
+		fs.writeFileSync(process.env.PI_NONO_LOCAL!, JSON.stringify({ filesystem: { [field]: [entry] } }));
+	};
+
+	afterEach(() => {
+		process.env.PI_NONO_PROFILE = path.join(FIXTURES, "no-profile.json");
+		if (savedLocal === undefined) delete process.env.PI_NONO_LOCAL;
+		else process.env.PI_NONO_LOCAL = savedLocal;
+		if (base) fs.rmSync(base, { recursive: true, force: true });
+	});
+
+	it.each(["allow", "write", "allow_file", "write_file"] as const)(
+		"lets write and edit into a %s entry without a prompt",
+		async (field) => {
+			setupDirs();
+			const granted = path.join(base, `granted-${field}`);
+			fs.mkdirSync(granted);
+			const target = path.join(granted, "file.txt");
+			fs.writeFileSync(target, "x");
+			grant(field, field.endsWith("file") ? target : granted);
+			const { run, select } = guard();
+			for (const tool of ["write", "edit"]) {
+				expect(await run(tool, target), `${tool} ${field}`).toBeUndefined();
+				expect(await run(tool, target, true), `${tool} ${field} with UI`).toBeUndefined();
+			}
+			expect(select).not.toHaveBeenCalled();
+		},
+	);
+
+	it("keeps the prompt for a write under a read-only entry and for a read under a write-only entry", async () => {
+		setupDirs();
+		const readDir = path.join(base, "read-only");
+		const writeDir = path.join(base, "write-only");
+		for (const d of [readDir, writeDir]) {
+			fs.mkdirSync(d);
+			fs.writeFileSync(path.join(d, "a.txt"), "x");
+		}
+		fs.writeFileSync(
+			process.env.PI_NONO_LOCAL!,
+			JSON.stringify({ filesystem: { read: [readDir], write: [writeDir] } }),
+		);
+		const { run } = guard();
+		expect((await run("write", path.join(readDir, "a.txt")))?.block).toBe(true);
+		expect((await run("read", path.join(writeDir, "a.txt")))?.block).toBe(true);
+		// the same entries pass their own direction
+		expect(await run("read", path.join(readDir, "a.txt"))).toBeUndefined();
+		expect(await run("write", path.join(writeDir, "a.txt"))).toBeUndefined();
+	});
+
+	it("prompts again when a granted folder is replaced by a symlink", async () => {
+		setupDirs();
+		const granted = path.join(base, "swapped");
+		const elsewhere = path.join(base, "elsewhere");
+		fs.mkdirSync(granted);
+		fs.mkdirSync(elsewhere);
+		fs.writeFileSync(path.join(granted, "a.txt"), "x");
+		fs.writeFileSync(path.join(elsewhere, "a.txt"), "x");
+		grant("allow", granted);
+		expect(await guard().run("read", path.join(granted, "a.txt"))).toBeUndefined();
+		expect(await guard().run("write", path.join(granted, "b.txt"))).toBeUndefined();
+
+		fs.rmSync(granted, { recursive: true });
+		fs.symlinkSync(elsewhere, granted);
+		const after = guard();
+		expect((await after.run("read", path.join(granted, "a.txt")))?.block).toBe(true);
+		expect((await after.run("write", path.join(granted, "b.txt")))?.block).toBe(true);
+	});
+
+	it("keeps the prompt for a write under the nono grant folder even when a grant covers ~/.config", async () => {
+		setupDirs();
+		const fakeHome = fs.mkdtempSync(path.join(base, "home-"));
+		const config = path.join(fakeHome, ".config");
+		fs.mkdirSync(path.join(config, "nono"), { recursive: true });
+		grant("allow", config);
+		const homedir = vi.spyOn(os, "homedir").mockReturnValue(fakeHome);
+		try {
+			const { run } = guard();
+			// the grant covers ~/.config: a write elsewhere under it passes...
+			expect(await run("write", path.join(config, "other.json"))).toBeUndefined();
+			// ...but the folder that holds the grants themselves never passes
+			expect((await run("write", path.join(config, "nono", "pi-local.json")))?.block).toBe(true);
+			expect((await run("edit", path.join(config, "nono", "pi-local.json")))?.block).toBe(true);
+		} finally {
+			homedir.mockRestore();
+		}
+	});
+
+	it("keeps the prompt for a write under the pi policy store even when a grant covers ~/.config", async () => {
+		setupDirs();
+		const fakeHome = fs.mkdtempSync(path.join(base, "home-"));
+		const config = path.join(fakeHome, ".config");
+		fs.mkdirSync(path.join(config, "pi", "delegations"), { recursive: true });
+		grant("allow", config);
+		const homedir = vi.spyOn(os, "homedir").mockReturnValue(fakeHome);
+		try {
+			const { run } = guard();
+			// the grant covers ~/.config: a write elsewhere under it passes...
+			expect(await run("write", path.join(config, "other.json"))).toBeUndefined();
+			// ...but the store holding agent-policy.json and the delegation files never
+			// passes: writing them would let an agent widen its own reach
+			expect((await run("write", path.join(config, "pi", "agent-policy.json")))?.block).toBe(true);
+			expect((await run("edit", path.join(config, "pi", "delegations", "net.json")))?.block).toBe(true);
+			// a symlinked spelling resolves into the store and stays blocked too
+			fs.symlinkSync(path.join(config, "pi"), path.join(config, "pi-link"));
+			expect((await run("write", path.join(config, "pi-link", "agent-policy.json")))?.block).toBe(true);
+		} finally {
+			homedir.mockRestore();
+		}
+	});
+
+	it("blocks a granted write outside the cwd when a spec scope is armed: the scope check runs first", async () => {
+		setupDirs();
+		const granted = path.join(base, "granted-scope-order");
+		fs.mkdirSync(granted);
+		const target = path.join(granted, "file.txt");
+		fs.writeFileSync(target, "x");
+		grant("allow", granted);
+
+		// control: with no scope armed the same grant lets the write through (AC1)
+		expect(await guard().run("write", target)).toBeUndefined();
+
+		// with a scope armed, the granted write stays blocked: checkScope runs before the
+		// write reach, so no standing entry widens an armed spec scope
+		fs.mkdirSync(path.join(cwd, "docs", "specs"), { recursive: true });
+		fs.writeFileSync(
+			path.join(cwd, "docs", "specs", "spec-order.md"),
+			"# Spec\n\n## 2. Scope\n\n**Modify:**\n- `src/**`\n\n## 3. Next\n",
+		);
+		const pi = createFakePi();
+		readBoundaryGuardExtension(pi as any);
+		await pi.commands.get("scope")!.handler("docs/specs/spec-order.md", { cwd });
+		const select = vi.fn(async () => "No");
+		const result = await (pi.handlers.get("tool_call") ?? [])[0](
+			{ toolName: "write", input: { path: target, content: "y" } },
+			{ hasUI: false, cwd, ui: { select } },
+		);
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain("outside the working directory");
+		expect(result?.reason).toContain("spec-order.md");
+		// the scope refusal needs no dialog choice
+		expect(select).not.toHaveBeenCalled();
+	});
+});

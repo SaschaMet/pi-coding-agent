@@ -96,6 +96,22 @@ Default slice order for a feature that spans layers:
 
 Forbidden: ordering steps by stack layer — all migrations, then all services, then the API, then the UI. That produces nothing observable until the end, which is where expensive rework hides. Left unsteered, this is the default an agent will produce; state the slice boundaries explicitly.
 
+### Verify beyond the acceptance criteria
+
+Acceptance criteria are written by a human and describe the task they asked for. They are not a
+proof that the result is good. Before writing them, decide what else has to hold, and give each
+one a command or a check that proves it:
+
+- **Performance** — a budget, not a feeling: a latency or throughput number, measured by a command.
+- **Accessibility** — the standard the surface must meet, checked by a tool, not by eye.
+- **Coverage** — which paths must be exercised, and the floor that proves it.
+- **Complexity** — a ceiling on how hard the code is allowed to be, measured by the linter.
+- **Regression surface** — what must not change, and the test that would catch it changing.
+
+Write these as criteria too, with their own verification command. A criterion with no command is
+an opinion. When the target is measurable and worth iterating on, [../hill-climb/SKILL.md](../hill-climb/SKILL.md)
+drives it in rounds until every target is met; name it in the spec when the work needs it.
+
 ### Spec quality requirements
 
 - Prefer concrete, testable language over ambiguous wording.
@@ -165,5 +181,6 @@ Size selects which design phases actually run. Do not run all of them for every 
 
 - [references/spec-template.md](references/spec-template.md) - output format.
 - [references/spec-quality-checklist.md](references/spec-quality-checklist.md) - validation gate.
+- [../hill-climb/SKILL.md](../hill-climb/SKILL.md) - drives a measurable target in rounds until every target is met.
 - [../research-codebase/SKILL.md](../research-codebase/SKILL.md) - produces the research document this spec builds on.
 - [../research-codebase/references/research-checklist.md](../research-codebase/references/research-checklist.md) - repository discovery checklist.

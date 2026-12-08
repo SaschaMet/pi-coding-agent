@@ -330,12 +330,13 @@
       "key": "library:add-coding-standard",
       "name": "add-coding-standard",
       "locationKind": "library",
-      "treeSha256": "5f7a7a90dd2b5ccfbacbf6bae659ec78de80c3bed23c2fdd437da41353847f51",
+      "treeSha256": "8b95034a1b1b7b2b36b1ba31999f8ec25609d801f70457406190098599716a4b",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:25.158Z",
+      "auditedAt": "2026-12-08T13:59:58.282Z",
       "source": "global",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L3"
     },
     {
       "key": "library:archify",
@@ -380,6 +381,18 @@
       "source": "global",
       "commit": null,
       "approvedBy": "human-dialog"
+    },
+    {
+      "key": "library:diagram-design",
+      "name": "diagram-design",
+      "locationKind": "library",
+      "treeSha256": "436680350c3a567aaf021f4e1fd59a392cf015356fe424c81e93f164d468991a",
+      "verdict": "REVIEW",
+      "auditedAt": "2026-12-08T14:02:44.660Z",
+      "source": "local",
+      "commit": null,
+      "approvedBy": "human-dialog",
+      "riskTier": "L3"
     },
     {
       "key": "library:high-perf-browser",
@@ -743,12 +756,13 @@
       "key": "project-skills:create-spec",
       "name": "create-spec",
       "locationKind": "project-skills",
-      "treeSha256": "42648377890a62ad700cbd074a6f4dbf54d8a3025fc9a0e6e4540f2de2562a61",
+      "treeSha256": "e8aaa2c1f3a7567767e9e37480f6fe92e22747606167982074140ff3175b15ba",
       "verdict": "PASS",
-      "auditedAt": "2026-12-07T08:22:42.454Z",
+      "auditedAt": "2026-12-08T14:01:08.541Z",
       "source": "local",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "project-skills:deslop",
