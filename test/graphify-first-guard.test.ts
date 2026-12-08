@@ -598,6 +598,15 @@ describe("graphify-first-guard: searches aimed at installed package code", () =>
         expect(await tool("grep", { pattern: "x", path: walkOut })).toEqual({ block: true, reason: BLOCK_REASON });
         expect(isTextSearchCommand(`grep -rn foo ${walkOut}`, tmpDir)).toBe(true);
     });
+
+    // A variable or a glob can expand into a path that walks back into source, so an
+    // operand that is not literal stays a repo search and fails closed.
+    it("still blocks an unresolved variable or glob after node_modules", () => {
+        expect(isTextSearchCommand("D=x; D=..; grep -rn foo node_modules/$D/src", tmpDir)).toBe(true);
+        expect(isTextSearchCommand("grep -rn foo node_modules/$UNSET_VAR/src", tmpDir)).toBe(true);
+        expect(isTextSearchCommand("grep -rn foo node_modules/$(echo ..)/src", tmpDir)).toBe(true);
+        expect(isTextSearchCommand("find node_modules/$D/src -name x", tmpDir)).toBe(true);
+    });
 });
 
 describe("lib/graphify-first: isRepoToolSearch", () => {
