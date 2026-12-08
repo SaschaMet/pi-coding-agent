@@ -394,7 +394,7 @@ describe("subagent delegation policy extension", () => {
 
         expect(Object.keys(sections).sort()).toEqual(["delegation_policy", "other", "provider_quota"]);
         expect(sections.delegation_policy).toBe(withoutSnapshot.delegation_policy);
-        expect(sections.provider_quota).toContain("93% used");
+        expect(sections.provider_quota).toContain("Claude 5h window is above 90% used");
     });
 
     // The section is removed by assigning nothing: Pi re-copies the sections every

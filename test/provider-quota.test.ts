@@ -80,8 +80,13 @@ const role = (name: string, model: string, alternatives: RoleOption[] = []): Rol
 // could produce, so an empty result is unambiguous.
 const singleClaudeRole = (): RoleDescription[] => [role("lead", "claude-bridge/claude-opus-5-5", [option("zai/glm-5.4")])];
 
-const CLAUDE_LINE = "- Claude (anthropic, claude-bridge): 5h 7% left, resets 2026-12-07 14:00 UTC; 7d 59% left, resets 2026-12-10 09:00 UTC.";
-const ZAI_LINE = "- z.ai (zai, zai-coding-cn): 5h 80% left, resets 2026-12-07 15:00 UTC; 7d 12% left, resets 2026-12-09 00:00 UTC.";
+// The section floors every printed percent into a bucket (QUOTA_RENDER_BUCKET):
+// a digit that moves re-sends the section and re-bills the cached prompt prefix.
+const CLAUDE_LINE = "- Claude (anthropic, claude-bridge): 5h 0% left, resets 2026-12-07 14:00 UTC; 7d 50% left, resets 2026-12-10 09:00 UTC.";
+const ZAI_LINE = "- z.ai (zai, zai-coding-cn): 5h 80% left, resets 2026-12-07 15:00 UTC; 7d 10% left, resets 2026-12-09 00:00 UTC.";
+// The /quota report keeps exact numbers: it goes to a notification, never model context.
+const CLAUDE_REPORT_LINE = "- Claude (anthropic, claude-bridge): 5h 7% left, resets 2026-12-07 14:00 UTC; 7d 59% left, resets 2026-12-10 09:00 UTC.";
+const ZAI_REPORT_LINE = "- z.ai (zai, zai-coding-cn): 5h 80% left, resets 2026-12-07 15:00 UTC; 7d 12% left, resets 2026-12-09 00:00 UTC.";
 
 // A window-level assertion has to look at one provider's line: each provider's
 // line carries its own "5h N% left", so a whole-section match would test the fixture.
@@ -171,17 +176,18 @@ describe("provider quota readings", () => {
         writeClaude(claudeSnapshot({ fiveHour: -7 }));
         writeZai(zaiSnapshot());
         let section = quotaSection(readQuotaReadings(NOW), undefined, NOW);
-        expect(section).toContain("- Claude (anthropic, claude-bridge): 7d 59% left, resets 2026-12-10 09:00 UTC.");
-        expect(section).not.toContain("5h 107% left");
+        expect(section).toContain("- Claude (anthropic, claude-bridge): 7d 50% left, resets 2026-12-10 09:00 UTC.");
+        // Bucketed, a leaked -7% window would print "100% left", so that is the leak text pinned here.
+        expect(section).not.toContain("5h 100% left");
 
         writeClaude(claudeSnapshot({ fiveHour: 250 }));
         section = quotaSection(readQuotaReadings(NOW), undefined, NOW);
-        expect(section).toContain("7d 59% left");
+        expect(section).toContain("7d 50% left");
         expect(providerLineOf(section, "Claude")).not.toMatch(/5h \d+% left/);
 
         writeClaude(claudeSnapshot({ fiveHourResetAt: 1e20 }));
         section = quotaSection(readQuotaReadings(NOW), undefined, NOW);
-        expect(section).toContain("7d 59% left");
+        expect(section).toContain("7d 50% left");
         expect(providerLineOf(section, "Claude")).not.toMatch(/5h \d+% left/);
 
         // The z.ai parser rejects above 100 too, so a corrupt credit figure drops
@@ -211,17 +217,17 @@ describe("provider quota readings", () => {
         writeClaude(claudeSnapshot({ fiveHourResetAt: NOW - 1000 }));
         writeZai(zaiSnapshot());
         let section = quotaSection(readQuotaReadings(NOW), undefined, NOW);
-        expect(section).toContain("7d 59% left");
+        expect(section).toContain("7d 50% left");
         expect(providerLineOf(section, "Claude")).not.toMatch(/5h \d+% left/);
 
         // A null reset never expires on its own, so its own length is the limit.
         writeClaude(claudeSnapshot({ fiveHourResetAt: null, updatedAt: NOW - 4 * HOUR }));
         section = quotaSection(readQuotaReadings(NOW), undefined, NOW);
-        expect(section).toContain("5h 7% left");
+        expect(section).toContain("5h 0% left");
 
         writeClaude(claudeSnapshot({ fiveHourResetAt: null, updatedAt: NOW - 6 * HOUR }));
         section = quotaSection(readQuotaReadings(NOW), undefined, NOW);
-        expect(section).toContain("7d 59% left");
+        expect(section).toContain("7d 50% left");
         expect(providerLineOf(section, "Claude")).not.toMatch(/5h \d+% left/);
 
         // Both windows gone leaves the provider without a line at all.
@@ -254,8 +260,25 @@ describe("provider quota readings", () => {
         writeZai(zaiSnapshot({ updatedAt: NOW }));
         expect(quotaSection(readQuotaReadings(NOW), roles, NOW)).toBe(first);
 
-        writeClaude(claudeSnapshot({ fiveHour: 94 }));
+        // 84% used prints 16% left, which floors to a different bucket than the
+        // fixture's 93% (7% left floors to 0), so the section must change. The
+        // crossing also drops the suggestion header — 84 is below the threshold
+        // the fixture's 93 clears — which only adds to the re-send.
+        writeClaude(claudeSnapshot({ fiveHour: 84 }));
         expect(quotaSection(readQuotaReadings(NOW), roles, NOW)).not.toBe(first);
+    });
+
+    it("renders an identical section for readings inside one bucket", () => {
+        writeClaude(claudeSnapshot());
+        writeZai(zaiSnapshot());
+        const before = quotaSection(readQuotaReadings(NOW), undefined, NOW);
+
+        // 93% used prints 7% left and 95% used prints 5% left; both floor into
+        // the same bucket, so the poll that moved the digit re-sends nothing.
+        writeClaude(claudeSnapshot({ fiveHour: 95 }));
+        const after = quotaSection(readQuotaReadings(NOW), undefined, NOW);
+
+        expect(after).toBe(before);
     });
 
     it("suggests each Claude-default role's first non-Claude alternative with quota left", () => {
@@ -294,7 +317,11 @@ describe("provider quota readings", () => {
             const readings = toReadings(claudeSnapshot({ fiveHour: used }), zaiSnapshot(), NOW);
             expect(claudeSuggestions(readings, roles)).toEqual([]);
             const section = quotaSection(readings, roles, NOW);
-            expect(section).toContain(CLAUDE_LINE.replace("7% left", `${100 - used}% left`));
+            // 11% and 10% left floor into the same bucket, so one literal covers
+            // both values; the threshold itself is pinned by the suggestions above.
+            expect(section).toContain(
+                "- Claude (anthropic, claude-bridge): 5h 10% left, resets 2026-12-07 14:00 UTC; 7d 50% left, resets 2026-12-10 09:00 UTC.",
+            );
             expect(section).not.toContain("`zai/glm-5.4`");
             expect(section).not.toContain("--fallback");
         }
@@ -400,8 +427,8 @@ describe("provider quota /quota command", () => {
 
         const text = await runQuota();
         expect(text).toContain("Provider quota — cached snapshots; /quota makes no network call.");
-        expect(text).toContain(CLAUDE_LINE);
-        expect(text).toContain(ZAI_LINE);
+        expect(text).toContain(CLAUDE_REPORT_LINE);
+        expect(text).toContain(ZAI_REPORT_LINE);
 
         const noReader = text.split("\n").find((line) => line.startsWith("No quota reader for:"));
         expect(noReader).toBeDefined();

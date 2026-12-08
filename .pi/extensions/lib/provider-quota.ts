@@ -29,6 +29,19 @@ export const QUOTA_SUGGEST_ABOVE = 90;
 /** A reading older than this is marked stale; stale readings still count for the rule. */
 export const STALE_AFTER_MS = 60 * 60 * 1000;
 
+/**
+ * The section's printed percentages are floored to a multiple of this many points.
+ * The section lives in the system prompt, the cached prefix of every request: a
+ * digit that moves rewrites the prompt and makes the provider re-bill the whole
+ * conversation. Only the printed text is bucketed — the rule, the suggestions
+ * and the /quota report keep the exact percent. Flooring, never rounding up: a
+ * printed figure must never overstate the quota that is left.
+ */
+export const QUOTA_RENDER_BUCKET = 10;
+
+const bucketPercent = (percent: number): number =>
+    Math.floor(percent / QUOTA_RENDER_BUCKET) * QUOTA_RENDER_BUCKET;
+
 /** The one stable line a quota failure falls back to: a silent failure reads as "no problem". */
 export const QUOTA_UNAVAILABLE = "Provider quota unavailable — treat provider quota as unknown, not as free.";
 
@@ -205,11 +218,15 @@ export function claudeSuggestions(readings: QuotaReadings, roles: RoleDescriptio
     return lines;
 }
 
-const providerLine = (reading: ProviderReading, now: number): string => {
+const providerLine = (
+    reading: ProviderReading,
+    now: number,
+    render: (n: number) => number = (n) => n,
+): string => {
     const windows = reading.windows
         .map(
             (window) =>
-                `${window.label} ${100 - window.percent}% left, resets ${window.resetAt === null ? "unknown" : formatUtc(window.resetAt)}`,
+                `${window.label} ${render(100 - window.percent)}% left, resets ${window.resetAt === null ? "unknown" : formatUtc(window.resetAt)}`,
         )
         .join("; ");
     const stale = now - reading.updatedAt > STALE_AFTER_MS ? ", stale (over 1 h old)" : "";
@@ -227,7 +244,9 @@ const providerBlock = (
 /**
  * The agent-facing section, or undefined when neither provider has a reading.
  * It carries no timestamp of its own: a changed section is re-sent in full and
- * breaks the provider cache, so it renders only what changes when a reading changes.
+ * breaks the provider cache, so it renders only what changes when a reading
+ * changes — and prints each percent floored to a bucket, so a move inside one
+ * re-sends nothing.
  */
 export function quotaSection(
     readings: QuotaReadings,
@@ -235,7 +254,7 @@ export function quotaSection(
     now: number,
 ): string | undefined {
     const providerLines = [readings.claude, readings.zai].flatMap((reading) =>
-        reading ? [providerLine(reading, now)] : [],
+        reading ? [providerLine(reading, now, bucketPercent)] : [],
     );
     if (providerLines.length === 0) return undefined;
     const lines = [
@@ -249,7 +268,7 @@ export function quotaSection(
     const suggestions = fiveHour ? claudeSuggestions(readings, roles) : [];
     if (fiveHour && suggestions.length > 0) {
         lines.push(
-            `- Claude 5h window is ${fiveHour.percent}% used (above ${QUOTA_SUGGEST_ABOVE}%): spawn these Claude-default roles on their first non-Claude alternative with quota left.`,
+            `- Claude 5h window is above ${QUOTA_SUGGEST_ABOVE}% used: spawn these Claude-default roles on their first non-Claude alternative with quota left.`,
             ...suggestions,
         );
     }
