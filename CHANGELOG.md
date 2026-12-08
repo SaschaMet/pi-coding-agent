@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-08
+- archify: removed from the skill library. `plan-view` now renders diagrams as diagram-design HTML, so nothing calls the archify binary any more; the historical research and security-review documents that name it stay as records of what was investigated
 - add-coding-standard: the standard it writes now asks for a per-PR changelog entry, an anti-overengineering rule, and a complexity ceiling measured with the linters already in the project
 - create-spec: a spec tells the agent to verify past the human's acceptance criteria — performance, accessibility, coverage, complexity and the regression surface — and points at hill-climb
 - cmux-status: a worker pane a nested agent booted no longer fires a desktop notification; human panes, handsoff leads and orchestrator-role workers still do
