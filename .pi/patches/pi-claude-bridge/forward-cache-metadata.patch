@@ -1,0 +1,22 @@
+Purpose: forward the catalog promptCache TTL and cost rates so pi's cache warmer can arm and price claude-bridge models
+Requires: src/models.ts maps catalog entries through a destructuring .map that drops promptCache and zeroes cost
+Reviewed-Version: 0.13.2
+--- a/src/models.ts
++++ b/src/models.ts
+@@ -65,12 +65,14 @@
+ 		})
+ 		// Forward thinkingLevelMap so pi-ai's per-model overrides (e.g. opus-4-8
+ 		// mapping xhigh→xhigh and max→max) are visible to the effort lookup.
+-		.map(({ id, name, reasoning, input, contextWindow, maxTokens, thinkingLevelMap }) => ({
++		.map(({ id, name, reasoning, input, contextWindow, maxTokens, thinkingLevelMap, promptCache, cost }) => ({
+ 			id,
+ 			name,
+ 			reasoning, input, contextWindow, maxTokens,
+ 			thinkingLevelMap,
+-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++			// The warmer needs the TTL; costs make its economics (and /cost) real.
++			promptCache,
++			cost: cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+ 		}));
+ }
+ 
