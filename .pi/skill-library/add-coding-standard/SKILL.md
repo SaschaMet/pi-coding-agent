@@ -29,6 +29,7 @@ Do not use for ordinary feature work, one-off lint fixes, generic code advice, o
 - Future agents can find the standard through `AGENTS.md` or an equivalent local instruction file.
 - The narrowest meaningful local and CI-oriented verification commands were run or documented if unavailable.
 - The global guard check result is reported (`ok`, or the `missing`/`warn` lines and the install commands for the user).
+- Every pull request adds one line to `CHANGELOG.md`: the PR title and number under the merge date, newest date first, written by the change that opens the PR.
 
 ## Workflow
 
@@ -68,6 +69,7 @@ Before Step 1, check whether `graphify-out/graph.json` exists at the target repo
 5. Implement only the selected standard:
    - normalize scripts to one fast local check, one full check, and one CI verification command where practical
    - keep pre-commit fast; put mutation, duplicate-code, cleanup, and heavier AI-risk checks in CI or nightly unless the repo is small
+   - measure code complexity by extending the linter already installed, never by adding a tool: ESLint's core `complexity` rule for TypeScript and JavaScript, Ruff's `C901` (mccabe) for Python. Set the ceiling per profile, report the count of functions over it in the gap analysis, and run the rule on changed files in the inner loop
    - add copy/paste detection where it fits: preserve existing duplicate-code tooling; otherwise prefer `jscpd@5`/`cpd` with `.jscpd.json`, `gitignore: true`, generated/build/vendor ignores, `threshold` reporter for blocking CI, and `ai` or `json` reporter for agent-readable diagnosis
    - start heuristic AI-risk checks in warning mode on legacy repos; make them blocking only after cleanup or explicit approval
    - prefer precise domain, inferred, generic, discriminated-union, branded, schema-derived, and readonly/container types over broad fallback types
@@ -94,6 +96,10 @@ Before Step 1, check whether `graphify-out/graph.json` exists at the target repo
    - run the narrowest commands that prove the new wiring works
    - fix issues introduced by the standard changes
    - report assumptions, skipped checks, and what is enforced locally versus in CI
+7. Record the change:
+   - every pull request adds one line to the repository's `CHANGELOG.md`: the PR title and number under the merge date, newest date first
+   - the change that opens the PR writes its own line; do not leave it to a later cleanup PR
+   - local file only: no GitHub API, no release-notes automation, no paid plan feature
 
 ## Decision Table
 
@@ -114,6 +120,8 @@ Before Step 1, check whether `graphify-out/graph.json` exists at the target repo
 ## Gotchas
 
 - Do not ask for information the repository or existing graphify graph can answer. Inspect first.
+- Do not overengineer. A check nobody runs is worse than no check: a suite that takes 40 minutes gets skipped, and skipping it defeats the purpose. Run heavy checks only on changed code, and keep the number of tests proportional to the complexity of what they test.
+- Do not add a complexity, coverage, or mutation tool the repo's existing linter or test runner cannot express. Extend what is installed; add a tool only when nothing present can do the job.
 - Do not add a second formatter, linter, package manager, test runner, or CI command when one can be extended.
 - Do not delete or rewrite tests just to satisfy cleanup. Prove they are stale or obsolete first.
 - Do not refactor every detected clone blindly. Use copy/paste reports to gate new duplication and target meaningful domain duplication first.

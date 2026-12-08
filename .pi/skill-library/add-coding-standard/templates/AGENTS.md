@@ -31,5 +31,8 @@ Special rules:
 - Do not read, search, list, or change `.env` when it exists. Use `.env.example` for documenting required variables.
 - Use warning mode first for heuristic AI-risk scripts on legacy repos.
 - Keep pre-commit fast; heavy checks belong in CI/nightly.
+- Do not overengineer: a check that takes 40 minutes gets skipped, which defeats its purpose. Run heavy checks on changed code only, and keep tests proportional to complexity.
+- Every pull request adds one line to `CHANGELOG.md`: title and number under the merge date, newest date first. Local file only, no GitHub API.
+- Measure code complexity with the linter already installed (ESLint `complexity`, Ruff `C901`); do not add a separate complexity tool.
 - Do not add competing tools when the existing formatter, linter, type checker, test runner, or CI command can be extended.
 - Do not add new layers or cross-layer shortcuts without repo evidence or an approved spec.

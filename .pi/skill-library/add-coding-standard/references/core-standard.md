@@ -9,6 +9,7 @@ For small tools, internal automations, and low-risk libraries.
 Required:
 - formatting
 - linting
+- code complexity measured with the installed linter (ESLint `complexity`, Ruff `C901`): functions over the ceiling produce a warning
 - strict typing
 - narrowest practical static types
 - CARDS Clarity and Domain Integrity through clear names, precise types, and boundary validation for invalid inputs
@@ -22,6 +23,7 @@ For production apps, APIs, services, and internal applications with business dat
 Additional requirements:
 - integration tests
 - coverage threshold
+- complexity ceiling enforced on changed files: functions over the ceiling block the check
 - mutation tests for critical modules
 - duplicate-code threshold with copy/paste reports in CI
 - architecture documentation that captures CARDS Alignment, Resilience, Domain Integrity, and Separation for meaningful module boundaries
@@ -33,6 +35,7 @@ For internet-facing or sensitive-data systems.
 Additional requirements:
 - stricter mutation expectations on critical modules
 - changed-line coverage enforcement
+- complexity ceiling that blocks over-ceiling functions on changed files and reports them
 - stricter duplicate-code threshold and SARIF/CI annotation where supported
 - cleanup checks for tests and artifacts in CI
 - stronger logging/audit requirements
