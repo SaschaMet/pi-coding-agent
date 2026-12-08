@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-08
+- #106 — cache-warm script: the temp copy of models.json is private, removed on every exit path, and excluded from the sync
 - #104 — graphify guard: a repo search that walks back out of `node_modules` stays guarded, and a non-literal operand fails closed
 - z.ai cache: remove the futile zai-warm forcing (z.ai's cache is best-effort with no TTL; warms landed cold)
 - #102 — docs: CHANGELOG lines for #96 and #101; commit the Plannotator config follow-up
