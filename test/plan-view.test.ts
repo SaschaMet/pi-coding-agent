@@ -288,69 +288,81 @@ const DATAFLOW = JSON.stringify({
 	flows: [{ from: "a", to: "b", label: "writes" }],
 });
 
-describe("archify diagrams", () => {
+const DIAGRAM_HTML = [
+	"<!doctype html>",
+	'<html lang="en">',
+	'<head><meta charset="utf-8"><title>Flow</title></head>',
+	"<body>",
+	'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40" role="img"><title>flow</title><rect width="120" height="40" /></svg>',
+	"</body>",
+	"</html>",
+].join("\n");
+
+describe("diagram-design diagrams", () => {
 	const doc = "docs/plans/plan-demo.md";
 	const page = () => path.join(repo, "docs/plans/plan-demo.html");
 
-	it("renders a diagram to a sibling asset and embeds it in a sandboxed iframe", () => {
-		write("docs/plans/plan-demo.assets/flow.dataflow.json", DATAFLOW);
-		const { res, html } = render(doc, "# Demo\n\n![Plan flow](plan-demo.assets/flow.dataflow.json)\n");
+	it("embeds a diagram-design HTML file in a sandboxed iframe", () => {
+		write("docs/plans/plan-demo.assets/flow.html", DIAGRAM_HTML);
+		const { res, html } = render(doc, "# Demo\n\n![Plan flow](plan-demo.assets/flow.html)\n");
 		expect(res.stderr).toBe("");
 		expect(res.status).toBe(0);
-		expect(fs.readFileSync(path.join(repo, "docs/plans/plan-demo.assets/flow.html"), "utf-8")).toContain("<svg");
 		expect(html).toContain('<iframe sandbox="allow-scripts" src="plan-demo.assets/flow.html"');
 		expect(html).toMatch(/<figcaption>Plan flow<\/figcaption>/);
-		expect(fs.readdirSync(path.join(repo, "docs/plans/plan-demo.assets")).sort()).toEqual([
-			"flow.dataflow.json",
-			"flow.html",
-		]);
+		expect(fs.readFileSync(path.join(repo, "docs/plans/plan-demo.assets/flow.html"), "utf-8")).toBe(DIAGRAM_HTML);
+		expect(fs.readdirSync(path.join(repo, "docs/plans/plan-demo.assets")).sort()).toEqual(["flow.html"]);
 	}, 30_000);
 
 	it("lists every violation, exits 2, and keeps the previous page", () => {
 		render(doc, "# Demo\n");
 		const before = fs.readFileSync(page(), "utf-8");
-		write("docs/plans/plan-demo.assets/bad.dataflow.json", '{"schema_version":1,"diagram_type":"dataflow"}');
-		write("docs/secret.dataflow.json", DATAFLOW);
-		write("docs/plans/plan-demo.assets/flow.unknown.json", DATAFLOW);
+		write("docs/plans/plan-demo.assets/bad.name.html", DIAGRAM_HTML);
+		write("docs/secret.html", DIAGRAM_HTML);
 		const md = [
 			"# Demo",
-			"![a](../secret.dataflow.json)",
-			"![b](plan-demo.assets/flow.unknown.json)",
-			"![c](plan-demo.assets/missing.dataflow.json)",
-			"![d](plan-demo.assets/bad.dataflow.json)",
+			"![a](../secret.html)",
+			"![b](plan-demo.assets/bad.name.html)",
+			"![c](plan-demo.assets/missing.html)",
 		].join("\n\n");
 		const { res } = render(doc, md);
 		expect(res.status).toBe(2);
-		for (const ref of ["../secret.dataflow.json", "flow.unknown.json", "missing.dataflow.json", "bad.dataflow.json"]) {
+		for (const ref of ["../secret.html", "bad.name.html", "missing.html"]) {
 			expect(res.stderr).toContain(ref);
 		}
 		expect(fs.readFileSync(page(), "utf-8")).toBe(before);
-		expect(fs.existsSync(path.join(repo, "docs/plans/plan-demo.assets/bad.html"))).toBe(false);
+	}, 30_000);
+
+	it("rejects a leftover .json diagram reference", () => {
+		write("docs/plans/plan-demo.assets/flow.dataflow.json", DATAFLOW);
+		const { res } = render(doc, "![flow](plan-demo.assets/flow.dataflow.json)\n");
+		expect(res.status).toBe(2);
+		expect(res.stderr).toContain("flow.dataflow.json");
+		expect(res.stderr).toContain(".html");
 	}, 30_000);
 
 	it("rejects an asset symlink that points outside the assets folder", () => {
-		write("docs/outside.dataflow.json", DATAFLOW);
+		write("docs/outside.html", DIAGRAM_HTML);
 		fs.mkdirSync(path.join(repo, "docs/plans/plan-demo.assets"), { recursive: true });
 		fs.symlinkSync(
-			path.join(repo, "docs/outside.dataflow.json"),
-			path.join(repo, "docs/plans/plan-demo.assets/link.dataflow.json"),
+			path.join(repo, "docs/outside.html"),
+			path.join(repo, "docs/plans/plan-demo.assets/link.html"),
 		);
-		const { res } = render(doc, "![l](plan-demo.assets/link.dataflow.json)\n");
+		const { res } = render(doc, "![l](plan-demo.assets/link.html)\n");
 		expect(res.status).toBe(2);
-		expect(res.stderr).toContain("link.dataflow.json");
+		expect(res.stderr).toContain("link.html");
 	});
 
-	it("rejects two diagrams that share an id", () => {
-		write("docs/plans/plan-demo.assets/flow.dataflow.json", DATAFLOW);
-		write("docs/plans/plan-demo.assets/flow.workflow.json", DATAFLOW);
-		const md = "![a](plan-demo.assets/flow.dataflow.json)\n\n![b](plan-demo.assets/flow.workflow.json)\n";
-		const { res } = render(doc, md);
-		expect(res.status).toBe(2);
-		expect(res.stderr).toContain("flow.workflow.json");
+	it("embeds two diagrams that name different files", () => {
+		write("docs/plans/plan-demo.assets/before.html", DIAGRAM_HTML);
+		write("docs/plans/plan-demo.assets/after.html", DIAGRAM_HTML);
+		const md = "![Before](plan-demo.assets/before.html)\n\n![After](plan-demo.assets/after.html)\n";
+		const { res, html } = render(doc, md);
+		expect(res.status).toBe(0);
+		expect(html.match(/<iframe sandbox=/g)).toHaveLength(2);
 	});
 
 	it("leaves diagram references inside code blocks and other images as text", () => {
-		const md = "```md\n![a](plan-demo.assets/x.dataflow.json)\n```\n\n![pic](shot.png)\n";
+		const md = "```md\n![a](plan-demo.assets/x.html)\n```\n\n![pic](shot.png)\n";
 		const { res, html } = render(doc, md);
 		expect(res.status).toBe(0);
 		expect(html).not.toContain("<iframe");

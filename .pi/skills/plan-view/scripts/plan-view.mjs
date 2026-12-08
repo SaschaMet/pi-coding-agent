@@ -7,7 +7,6 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 class Fail extends Error {
    constructor(code, message) {
@@ -20,9 +19,7 @@ class Fail extends Error {
 // guard never sees this script's writes.
 const INPUT_RE = /^docs\/(plans|specs)\/(?:[^/]+\/)?[^/]+\.md$/;
 
-const ARCHIFY_TYPES = ["architecture", "workflow", "sequence", "dataflow", "lifecycle"];
-const ASSET_RE = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.json$/;
-const ARCHIFY_TIMEOUT_MS = 60_000;
+const ASSET_RE = /^([A-Za-z0-9_-]+)\.html$/;
 
 // ---------------------------------------------------------------- inline
 
@@ -75,7 +72,10 @@ const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const HEADING_RE = /^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
 const FENCE_RE = /^\s*(`{3,}|~{3,})\s*([\w+-]*)/;
 const QUOTE_RE = /^\s{0,3}>/;
-const DIAGRAM_RE = /^!\[([^\]\n]*)\]\(([^)\s]+\.json)\)\s*$/;
+const DIAGRAM_RE = /^!\[([^\]\n]*)\]\(([^)\s]+\.html)\)\s*$/;
+// A line that held only a .json reference (the old pipeline's format) still parses
+// as a diagram, so validation fails it instead of silently dropping the diagram.
+const STALE_DIAGRAM_RE = /^!\[([^\]\n]*)\]\(([^)\s]+\.json)\)\s*$/;
 const MARKER_RE = /^\[( |x|X|wip|f)\]\s+(.*)$/;
 const MARKERS = { " ": "idle", x: "done", X: "done", wip: "wip", f: "failed" };
 
@@ -99,6 +99,7 @@ function startsBlock(lines, i) {
       QUOTE_RE.test(line) ||
       LIST_RE.test(line) ||
       DIAGRAM_RE.test(line) ||
+      STALE_DIAGRAM_RE.test(line) ||
       isTableStart(lines, i)
    );
 }
@@ -189,7 +190,7 @@ function parseBlocks(lines) {
          i = next;
          continue;
       }
-      const diagram = line.match(DIAGRAM_RE);
+      const diagram = line.match(DIAGRAM_RE) ?? line.match(STALE_DIAGRAM_RE);
       if (diagram) {
          blocks.push({ type: "diagram", caption: diagram[1], ref: diagram[2] });
          i++;
@@ -489,78 +490,37 @@ function resolveInput(arg) {
    return { real, rel };
 }
 
-function archifyBin() {
-   // Same layout in the project (.pi) and the global runtime (~/.pi/agent).
-   const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
-   const bin = path.join(here, "..", "..", "..", "skill-library", "archify", "bin", "archify.mjs");
-   if (!fs.existsSync(bin)) throw new Fail(2, `archify not found at ${bin}`);
-   return bin;
-}
-
-function archify(bin, args) {
-   const res = spawnSync(process.execPath, [bin, ...args], { encoding: "utf8", timeout: ARCHIFY_TIMEOUT_MS });
-   if (res.error) return `archify ${args[0]} failed: ${res.error.message}`;
-   if (res.status !== 0) return `archify ${args[0]} failed:\n${(res.stderr || res.stdout).trim()}`;
-   return null;
-}
-
 function diagramBlocks(blocks) {
    return blocks.flatMap((b) => (b.type === "diagram" ? [b] : b.type === "quote" ? diagramBlocks(b.blocks) : []));
 }
 
 /**
- * Checks every reference before archify writes anything, and renders to temp
- * files, so a bad reference never leaves a half-updated page. Returns the
- * renames the caller applies once the page is built.
+ * Checks every reference before anything is written, so a bad reference never
+ * leaves a half-updated page. A diagram is diagram-design output: one
+ * self-contained HTML file the author already wrote, so nothing is rendered
+ * here — the page embeds the file as-is. On success each diagram block carries
+ * the iframe src; on failure one Fail(2) lists every violation.
  */
-function renderDiagrams(blocks, docReal) {
+function checkDiagrams(blocks, docReal) {
    const diagrams = diagramBlocks(blocks);
-   if (!diagrams.length) return [];
+   if (!diagrams.length) return;
    const docDir = path.dirname(docReal);
    const base = path.basename(docReal, ".md");
    const assetsDir = path.join(docDir, `${base}.assets`);
    const errors = [];
-   const jobs = [];
-   const ids = new Set();
    for (const d of diagrams) {
       const fail = (why) => errors.push(`  - ${d.ref}: ${why}`);
       const file = path.resolve(docDir, d.ref);
       const name = path.basename(file).match(ASSET_RE);
       if (path.dirname(file) !== assetsDir) fail(`must be a file directly inside ${base}.assets/`);
-      else if (!name || !ARCHIFY_TYPES.includes(name[2])) fail(`name must be <id>.<type>.json, type one of ${ARCHIFY_TYPES.join(", ")}`);
+      else if (d.ref.endsWith(".json")) fail("diagrams are .html files (diagram-design output), not .json");
+      else if (!name) fail("name must be <id>.html");
       else if (!fs.existsSync(file)) fail("file not found");
       else if (fs.realpathSync(assetsDir) !== assetsDir || path.dirname(fs.realpathSync(file)) !== assetsDir) {
          fail(`resolves outside ${base}.assets/`);
-      } else if (ids.has(name[1])) fail(`id "${name[1]}" is used by another diagram`);
-      else {
-         ids.add(name[1]);
-         jobs.push({ d, file, id: name[1], type: name[2] });
-      }
-   }
-   const bin = jobs.length ? archifyBin() : null;
-   for (const job of jobs) {
-      const err = archify(bin, ["validate", job.type, job.file]);
-      if (err) errors.push(`  - ${job.d.ref}: ${err.replace(/\n/g, "\n    ")}`);
+      } else d.src = [`${base}.assets`, path.basename(file)].map(encodeURIComponent).join("/");
    }
    if (errors.length) throw new Fail(2, `diagram references are invalid:\n${errors.join("\n")}`);
-
-   const renames = jobs.map((job) => ({
-      job,
-      tmp: path.join(assetsDir, `.${job.id}.${process.pid}.tmp.html`),
-      out: path.join(assetsDir, `${job.id}.html`),
-   }));
-   try {
-      for (const { job, tmp } of renames) {
-         fs.rmSync(tmp, { force: true });
-         const err = archify(bin, ["render", job.type, job.file, tmp]);
-         if (err) throw new Fail(2, `  - ${job.d.ref}: ${err}`);
-         job.d.src = [`${base}.assets`, `${job.id}.html`].map(encodeURIComponent).join("/");
-      }
-   } catch (err) {
-      for (const { tmp } of renames) fs.rmSync(tmp, { force: true });
-      throw err;
-   }
-   return renames;
 }
 
 /** A temp file plus rename never follows a symlink planted at the output path. */
@@ -588,10 +548,9 @@ function render(opts) {
    const { real, rel } = resolveInput(opts.doc);
    const source = fs.readFileSync(real, "utf8");
    const blocks = parseBlocks(source.split(/\r?\n/));
-   const renames = renderDiagrams(blocks, real);
+   checkDiagrams(blocks, real);
    const warn = (message) => process.stderr.write(`warning: ${message}\n`);
    const page = buildPage({ blocks, source, rel, renderedAt: new Date().toISOString(), warn });
-   for (const { tmp, out } of renames) fs.renameSync(tmp, out);
    const out = real.replace(/\.md$/, ".html");
    writeAtomic(out, page);
    process.stdout.write(`${out}\n`);
