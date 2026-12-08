@@ -45,6 +45,11 @@
 set -euo pipefail
 
 F="${PI_MODELS_FILE:-$HOME/.pi/agent/models.json}"
+# The temp copy below holds the whole document, API keys included. Keep it
+# private from the moment it exists and remove it on every exit path: under
+# `set -e` a failed jq or chmod, or a Ctrl-C, would otherwise leave it on disk.
+umask 077
+trap 'rm -f "$F.tmp"' EXIT
 REMOVE=0
 CACHE_CONTROL=0
 for ARG in "$@"; do
@@ -67,7 +72,10 @@ if [ "$CACHE_CONTROL" = "1" ]; then
   ZAI=$(jq -cn --argjson z "$ZAI" '$z | map_values(.compat = {cacheControlFormat: "anthropic"})')
 fi
 
-MODE=$(stat -f %Lp "$F" 2>/dev/null || stat -c %a "$F")
+# GNU stat reads the mode with -c and BSD stat with -f. Trying -c first keeps
+# Linux off the fallback: there `stat -f` prints file-system info and succeeds,
+# so MODE would become junk, chmod would fail, and the temp file would survive.
+MODE=$(stat -c %a "$F" 2>/dev/null || stat -f %Lp "$F")
 
 show() {
   # Prints one provider's modelOverrides subtree — never keys.

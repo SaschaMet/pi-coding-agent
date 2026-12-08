@@ -16,6 +16,8 @@ const EXCLUDED_TOP_LEVEL_PATHS = new Set([
 	"sessions",
 	"npm",
 	"models.json",
+	// The cache-warming script's temp copy of models.json — holds the same keys.
+	"models.json.tmp",
 	"trust.json",
 	"AGENTS.md",
 	// Project MCP server approval store — per-machine runtime state, never mirrored.
