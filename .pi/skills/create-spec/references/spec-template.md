@@ -58,19 +58,18 @@ of lists — changes what the guard allows, with no compile error. Change the pa
 > The only home for diff previews and diagrams.
 > Diff preview: one `diff` block per file per step, real path in a `@@ path` line, up to 3 context lines, at most 40 lines per file. Past 40 lines, show the key hunks and list the rest in one line. No preview needs a one-line reason. The preview is a sketch; the acceptance criteria stay the contract.
 > Caption each diff in one line: `Step N — path — what changes`.
-> Diagrams (Medium+: before/after flow; Small: only when a flow changes) are archify JSON files, embedded by a line that holds only an image reference. The page renderer
-> (plan-view) draws these offline; Mermaid blocks stay plain text. File rule: `<doc>.assets/<id>.<type>.json`,
-> `<type>` one of `architecture`, `workflow`, `sequence`, `dataflow`, `lifecycle`. JSON format:
-> `node <skill-library>/archify/bin/archify.mjs guide` (`<skill-library>` is `.pi/skill-library` in this repo,
-> `~/.pi/agent/skill-library` globally). No diagram needed → use the Changed Flows table in 6.1.
+> Diagrams (Medium+: before/after flow; Small: only when a flow changes) are diagram-design HTML files, embedded by a line that holds only an image reference. The page renderer
+> (plan-view) embeds these offline; Mermaid blocks stay plain text. File rule: `<doc>.assets/<id>.html`,
+> a self-contained HTML file with inline SVG written with the `diagram-design` skill
+> (`.pi/skill-library` in this repo, `~/.pi/agent/skill-library` globally). No diagram needed → use the Changed Flows table in 6.1.
 
 **Flow before:**
 
-![Flow before the change](spec-{feature-name}.assets/before.workflow.json)
+![Flow before the change](spec-{feature-name}.assets/before.html)
 
 **Flow after:**
 
-![Flow after the change](spec-{feature-name}.assets/after.workflow.json)
+![Flow after the change](spec-{feature-name}.assets/after.html)
 
 Step 1 — `path/to/file` — {what changes}
 

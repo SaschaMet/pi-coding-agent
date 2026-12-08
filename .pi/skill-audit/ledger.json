@@ -64,12 +64,13 @@
       "key": "global-skills:create-spec",
       "name": "create-spec",
       "locationKind": "global-skills",
-      "treeSha256": "f38e826e127300457d7e0d1e21bc9a0cf0b54056b49d775f51d16f935caea4e1",
+      "treeSha256": "69a6980063674c53490064980219c749a7770d047a42b4727d6b746ac0431057",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:25.107Z",
+      "auditedAt": "2026-12-08T17:50:16.391Z",
       "source": "global",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "global-skills:deslop",
@@ -196,12 +197,13 @@
       "key": "global-skills:plan-view",
       "name": "plan-view",
       "locationKind": "global-skills",
-      "treeSha256": "8ba233fcf4ba314b2468efe9fd98230dcff42130d326c7fe5a01171131557994",
+      "treeSha256": "d3e425402c48b3b38c77c675d544a4497019d2c5123f37933e1cfc30b2c63e21",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:11:47.400Z",
+      "auditedAt": "2026-12-08T17:50:16.392Z",
       "source": "global",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "global-skills:preflight-checklist",
@@ -756,9 +758,9 @@
       "key": "project-skills:create-spec",
       "name": "create-spec",
       "locationKind": "project-skills",
-      "treeSha256": "e8aaa2c1f3a7567767e9e37480f6fe92e22747606167982074140ff3175b15ba",
+      "treeSha256": "69a6980063674c53490064980219c749a7770d047a42b4727d6b746ac0431057",
       "verdict": "PASS",
-      "auditedAt": "2026-12-08T14:01:08.541Z",
+      "auditedAt": "2026-12-08T17:50:16.389Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog",
@@ -889,12 +891,13 @@
       "key": "project-skills:plan-view",
       "name": "plan-view",
       "locationKind": "project-skills",
-      "treeSha256": "8ba233fcf4ba314b2468efe9fd98230dcff42130d326c7fe5a01171131557994",
+      "treeSha256": "1c05687335c9140a6160612b493ff60d5050ad7c7a04264a558d0014a5da374f",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:11:47.399Z",
+      "auditedAt": "2026-12-08T17:50:16.389Z",
       "source": "local",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "project-skills:preflight-checklist",

@@ -142,11 +142,11 @@ Source: project-local `.pi/skills/`, moved to the library 2026-10-30.
 
 ### Architecture diagrams
 
-Source: [tt-a1i/archify](https://github.com/tt-a1i/archify) (MIT) — partial copy (65 files: SKILL.md, bin/, scripts/, renderers/, schemas/, examples/, references/, assets/, migrations/, recipes/, delta/, LICENSE, THIRD_PARTY_NOTICES.md) at commit `a07fa1d5b2a10cbea110c5a2be2817397a301cdc` (2026-09-13). Security-reviewed 2026-09-14 (report: `docs/security/archify-skill-security-review.md`). Excluded: `examples/*.html`, `scripts/check-update.mjs`, `scripts/update-contract.mjs`, `skill-release.json`, `scripts/generate-*.mjs`, `brand-marks/`, `package.json`/lockfile (zero runtime npm deps — all imports are `node:` builtins or relative).
+Source: [cathrynlavery/diagram-design](https://github.com/cathrynlavery/diagram-design) (MIT) — 83 files staged from it at commit `6b8ce869315da52c66f9b396fdaeeb0792281949`.
 
-| Skill     | What it does                                                                                                                              |
-| --------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `archify` | Render validated architecture, workflow, sequence, data-flow, and lifecycle diagrams as self-contained interactive HTML (inline SVG, dark/light themes, PNG/JPEG/WebP/SVG/WebM export). Accepts plain language or pasted Mermaid. |
+| Skill            | What it does                                                                                                                              |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `diagram-design` | Create diagrams as self-contained HTML files with inline SVG — 54 visual types on an editorial design system, plus .drawio, Mermaid, .excalidraw, and PlantUML import. plan-view embeds the HTML file as-is; no renderer runs. |
 
 ### Frontend design taste
 

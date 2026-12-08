@@ -30,15 +30,16 @@ Exit codes:
 
 ## Diagrams
 
-A line that holds only a diagram reference embeds an archify diagram:
+A line that holds only a diagram reference embeds one self-contained HTML file:
 
 ```md
-![Plan flow after the change](plan-x.assets/flow.dataflow.json)
+![Plan flow after the change](plan-x.assets/flow.html)
 ```
 
-- The JSON file must sit directly in `<doc>.assets/` and be named `<id>.<type>.json`. `<type>` is one of `architecture`, `workflow`, `sequence`, `dataflow`, `lifecycle`. Each `<id>` is used once per document.
-- The script runs `archify validate`, then `archify render` to `<doc>.assets/<id>.html`, and embeds that file in a sandboxed iframe with the caption below it.
-- For the JSON format, run `node <skill-library>/archify/bin/archify.mjs guide`, where `<skill-library>` is `../../skill-library` from `<skill-dir>`.
+- The HTML file must sit directly in `<doc>.assets/` and be named `<id>.html`, where `<id>` is letters, digits, `_` or `-`. Each `<id>` is used once per document.
+- A `.json` reference is rejected: diagrams are HTML files, not JSON.
+- The script renders nothing. It embeds the file as-is in a sandboxed iframe with the caption below it.
+- To author the file, use the diagram-design skill at `../../skill-library/diagram-design` from `<skill-dir>`.
 - Other images and Mermaid blocks stay text.
 
 ## Diff blocks
