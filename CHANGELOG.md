@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-08
+- z.ai cache: remove the futile zai-warm forcing (z.ai's cache is best-effort with no TTL; warms landed cold)
 - #102 — docs: CHANGELOG lines for #96 and #101; commit the Plannotator config follow-up
 - #101 — cache warming: `scripts/cache-warm-metadata.sh` sets the promptCache TTL metadata for subscription models, with setup docs (step 6.14) and a removal mode
 

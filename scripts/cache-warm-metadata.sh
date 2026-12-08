@@ -24,19 +24,36 @@
 #     claude-bridge: its models come from the bridge extension, so the
 #     override section is created when missing.
 #   - Idempotent: rerunning merges; --remove deletes exactly the keys this
-#     script owns and leaves any other overrides alone.
+#     script owns and leaves any other overrides alone (whole model entries
+#     drop, so the compat from --cache-control goes with the promptCache).
+#
+# The --cache-control flag is a measured A/B experiment, not a fix: it also
+# sets compat.cacheControlFormat "anthropic" on the glm models, which makes
+# pi's openai-completions transport attach Anthropic-style cache_control
+# markers to the request (system message content, last tool, last message).
+# z.ai documents no such parameter for its OpenAI-compatible endpoint, so
+# whether it honors the markers is unknown — compare cached_tokens and the
+# Cache miss notices before/after. The claude-bridge models never get compat:
+# the bridge is not an openai-completions API.
 #
 # Usage:
-#   scripts/cache-warm-metadata.sh            set/merge the TTL overrides
-#   scripts/cache-warm-metadata.sh --remove   undo (remove only this script's keys)
+#   scripts/cache-warm-metadata.sh                 set/merge the TTL overrides
+#   scripts/cache-warm-metadata.sh --cache-control  also set compat.cacheControlFormat
+#                                                   on the glm models (A/B experiment)
+#   scripts/cache-warm-metadata.sh --remove         undo (remove only this script's keys)
 #   PI_MODELS_FILE=/path/to/file scripts/cache-warm-metadata.sh   tests / dry runs
 set -euo pipefail
 
 F="${PI_MODELS_FILE:-$HOME/.pi/agent/models.json}"
 REMOVE=0
-if [ "${1:-}" = "--remove" ]; then REMOVE=1; elif [ $# -gt 0 ]; then
-  echo "usage: $0 [--remove]" >&2; exit 2
-fi
+CACHE_CONTROL=0
+for ARG in "$@"; do
+  case "$ARG" in
+    --remove) REMOVE=1 ;;
+    --cache-control) CACHE_CONTROL=1 ;;
+    *) echo "usage: $0 [--cache-control] [--remove]" >&2; exit 2 ;;
+  esac
+done
 [ -f "$F" ] || { echo "missing $F" >&2; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 1; }
 jq empty "$F" || { echo "$F is not valid JSON" >&2; exit 1; }
@@ -44,6 +61,11 @@ jq empty "$F" || { echo "$F is not valid JSON" >&2; exit 1; }
 # The z.ai catalog keys these as models; the bridge registers its models by id.
 ZAI='{"glm-5.3":{"promptCache":{"short":900,"long":900}},"glm-5.4":{"promptCache":{"short":900,"long":900}}}'
 BR='{"claude-opus-5-5":{"promptCache":{"short":900,"long":900}},"claude-fable-5-2":{"promptCache":{"short":900,"long":900}},"claude-sonnet-5-5":{"promptCache":{"short":900,"long":900}}}'
+# One key is the whole experiment: pi merges the override's compat over the
+# model's, so cacheControlFormat alone turns on the cache_control markers.
+if [ "$CACHE_CONTROL" = "1" ]; then
+  ZAI=$(jq -cn --argjson z "$ZAI" '$z | map_values(.compat = {cacheControlFormat: "anthropic"})')
+fi
 
 MODE=$(stat -f %Lp "$F" 2>/dev/null || stat -c %a "$F")
 

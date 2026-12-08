@@ -107,4 +107,52 @@ describe("cache-warm-metadata.sh", () => {
 		expect(() => run(file)).toThrow();
 		expect(fs.readFileSync(file, "utf8")).toBe(before);
 	});
+
+	it("--cache-control also sets compat.cacheControlFormat on the z.ai models but not the claude-bridge models", () => {
+		const file = writeFixture(fixtureDoc());
+		run(file, ["--cache-control"]);
+		const providers = (read(file).providers as Record<string, Record<string, unknown>>);
+		expect(providers.zai.modelOverrides).toEqual({
+			"glm-5.3": { promptCache: { short: 900, long: 900 }, compat: { cacheControlFormat: "anthropic" } },
+			"glm-5.4": { promptCache: { short: 900, long: 900 }, compat: { cacheControlFormat: "anthropic" } },
+		});
+		expect(providers["claude-bridge"].modelOverrides).toEqual({
+			"claude-opus-5-5": { promptCache: { short: 900, long: 900 } },
+			"claude-fable-5-2": { promptCache: { short: 900, long: 900 } },
+			"claude-sonnet-5-5": { promptCache: { short: 900, long: 900 } },
+		});
+	});
+
+	it("--remove after --cache-control removes the promptCache and compat keys and keeps foreign overrides", () => {
+		const doc = fixtureDoc();
+		(doc.providers as Record<string, Record<string, unknown>>).zai.modelOverrides = {
+			"glm-9.9": { compat: { zaiToolStream: true } },
+		};
+		const file = writeFixture(doc);
+		run(file, ["--cache-control"]);
+		run(file, ["--remove"]);
+		const zai = (read(file).providers as Record<string, Record<string, unknown>>).zai;
+		expect(zai.modelOverrides).toEqual({ "glm-9.9": { compat: { zaiToolStream: true } } });
+	});
+
+	it("--cache-control --remove together also removes both key sets", () => {
+		const file = writeFixture(fixtureDoc());
+		run(file, ["--cache-control"]);
+		run(file, ["--cache-control", "--remove"]);
+		const providers = (read(file).providers as Record<string, Record<string, unknown>>);
+		expect(providers.zai.modelOverrides).toEqual({});
+		expect(providers["claude-bridge"].modelOverrides).toEqual({});
+	});
+
+	it("a plain run without the flag adds no compat", () => {
+		const file = writeFixture(fixtureDoc());
+		run(file);
+		const doc = read(file);
+		expect(JSON.stringify(doc)).not.toContain("cacheControlFormat");
+		const zai = (doc.providers as Record<string, Record<string, unknown>>).zai;
+		expect(zai.modelOverrides).toEqual({
+			"glm-5.3": { promptCache: { short: 900, long: 900 } },
+			"glm-5.4": { promptCache: { short: 900, long: 900 } },
+		});
+	});
 });
