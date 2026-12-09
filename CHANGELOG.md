@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-09
+- #112 — hindsight-repo: a folder inside no git repository gets its own memory bank when the folder pi starts in holds `piSettings.json` with `useMemory: true`; nothing walks up past a missing `.git`, so a parent's file never opts a folder in
 - #111 — hindsight-repo: a linked worktree with no `piSettings.json` of its own falls back to the main checkout's opt-in (its own file, even invalid, always wins, so a worktree can still opt out); a comma is refused in the main checkout path too; the worktree opt-in rules are restated in `hindsight.md`, `configuration.md`, the extensions AGENTS.md, and the `hindsight-memory` skill (ledger re-recorded)
 - #110 — coding-workflow: a new Attack step runs the `adversarial` role on every plan or spec before the grill (optional again after implementation); `create-spec` and `create-plan` require a final docs-and-changelog step; each workflow step names its model role. Slash commands: /code and /c open VS Code in the session's current directory; /plan and /p dispatch the agent to open Plannotator on the current code changes or the latest spec/plan
 

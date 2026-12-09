@@ -149,11 +149,61 @@ describe("hindsight repo wrapper", () => {
         expect(hindsightEnv()).toEqual([]);
     });
 
-    it("loads nothing outside a git repository", async () => {
-        const dir = join(scratch, "plain");
-        mkdirSync(dir);
-        writeFileSync(join(dir, "piSettings.json"), ON);
-        await load(dir);
+    // No `.git` anywhere above: the start folder is its own root, only through its own file.
+    function plainFolder(name: string, settings?: string): string {
+        const root = join(scratch, name);
+        mkdirSync(root);
+        if (settings !== undefined) writeFileSync(join(root, "piSettings.json"), settings);
+        return root;
+    }
+
+    it("treats a folder outside any git repository as its own root through its own file", async () => {
+        await load(plainFolder("bare"));
+        expect(recorder.loads).toHaveLength(0);
+        expect(hindsightEnv()).toEqual([]);
+
+        const own = plainFolder("own", ON);
+        await load(own);
+        expect(recorder.loads).toHaveLength(1);
+        expect(process.env.HINDSIGHT_OPT_IN_ONLY).toBe("true");
+        expect(process.env.HINDSIGHT_OPT_IN_PATHS).toBe(own);
+        expect(process.env.HINDSIGHT_BANK_ID).toBe(expectedBank(own));
+    });
+
+    it("never walks up past a missing .git: a parent's file does not opt a plain folder in", async () => {
+        const parent = plainFolder("outer", ON);
+        const child = join(parent, "inner");
+        mkdirSync(child);
+        await load(child);
+
+        expect(recorder.loads).toHaveLength(0);
+        expect(hindsightEnv()).toEqual([]);
+    });
+
+    const invalidOwnFiles: [string, (folder: string) => void][] = [
+        ["a string", (folder) => writeFileSync(join(folder, "piSettings.json"), '{ "useMemory": "true" }')],
+        [
+            "a symlink",
+            (folder) => {
+                const target = join(scratch, "elsewhere.json");
+                writeFileSync(target, ON);
+                symlinkSync(target, join(folder, "piSettings.json"));
+            },
+        ],
+        ["a file over 4 KB", (folder) => writeFileSync(join(folder, "piSettings.json"), JSON.stringify({ useMemory: true, pad: "x".repeat(4096) }))],
+        ["a directory", (folder) => mkdirSync(join(folder, "piSettings.json"))],
+    ];
+    it.each(invalidOwnFiles)("loads nothing for a plain folder whose own file is %s", async (_label, spoil) => {
+        const folder = plainFolder("invalid");
+        spoil(folder);
+        await load(folder);
+
+        expect(recorder.loads).toHaveLength(0);
+        expect(hindsightEnv()).toEqual([]);
+    });
+
+    it("loads nothing for a plain folder whose path contains a comma", async () => {
+        await load(plainFolder("a,b", ON));
 
         expect(recorder.loads).toHaveLength(0);
         expect(hindsightEnv()).toEqual([]);

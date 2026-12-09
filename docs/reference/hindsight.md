@@ -17,7 +17,7 @@ The agent-facing procedure is the `hindsight-memory` skill. This page holds the 
 | Runtime | `~/.hindsight/coding-agents/` | The official pi extension, installed by `npx @vectorize-io/hindsight-coding-agents@0.8.8 install pi`. |
 | Wrapper | `.pi/extensions/hindsight-repo.ts` | Reads `piSettings.json`, sets the bank id, loads the runtime, limits it to trusted interactive sessions. |
 | Personal bank | `.pi/extensions/hindsight-personal.ts` | Tool `personal_remember` and the `user_profile` prompt section. |
-| Opt-in file | `piSettings.json` at a repo's top folder | `{ "useMemory": true }` turns repo memory on for that repo. |
+| Opt-in file | `piSettings.json` at a repo's top folder, or in a folder that is inside no git repository | `{ "useMemory": true }` turns memory on for that folder. |
 | Runtime skill | `.pi/skills/hindsight-coding-agent/` | Written by the installer and tracked here. See "Tracked third-party skill". |
 
 ## Setup on a new machine
@@ -42,11 +42,12 @@ Docker, the installer and the sync are human steps. Sandboxed bash runs Docker o
 ## Opting a repository in or out
 
 - **In:** put `piSettings.json` with `{ "useMemory": true }` at the repo's top folder (the folder that holds `.git`).
-- **Out:** set `"useMemory": false` or delete the file (in a linked worktree deleting is not enough — it then inherits the main checkout's file, so set `"useMemory": false` there). Every other state is off: a missing file, invalid JSON, the string `"true"`, a symlink, a file over 4 KB, a comma in the worktree or the main checkout path, or no git repo.
+  A folder that is inside no git repository opts in only through that file in the folder pi starts in; a file in a parent folder does not count.
+- **Out:** set `"useMemory": false` or delete the file (in a linked worktree deleting is not enough — it then inherits the main checkout's file, so set `"useMemory": false` there). Every other state is off: a missing file, invalid JSON, the string `"true"`, a symlink, a file over 4 KB, a comma in the worktree or the main checkout path, or a folder inside no git repository whose start folder holds no file of its own.
 - **A cloned repo can carry the file** and so switch memory on for itself. That repo's text then goes to its own bank on this machine. Check `piSettings.json` in repos you clone.
 - **Memory is decided when pi starts.** Start pi inside the repo. A pi started elsewhere has no repo memory for its whole run.
 - **Linked worktrees** share the main checkout's bank and read their own top folder's `piSettings.json` first; a worktree with no file of its own falls back to the main checkout's. The worktree's own file, even invalid, always wins — so a worktree can still opt out with `"useMemory": false`.
-- **Bank name:** `coding-agent::<main checkout folder>-<first 8 hex of the SHA-256 of its absolute path>`. Two repos with the same folder name never share a bank.
+- **Bank name:** `coding-agent::<main checkout folder>-<first 8 hex of the SHA-256 of its absolute path>`; for a folder inside no git repository, its own folder name and path. Two repos with the same folder name never share a bank.
 - **A moved repo starts a new, empty bank.** Delete the old one in the web UI.
 
 ## Which sessions get memory
