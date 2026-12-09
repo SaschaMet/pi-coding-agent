@@ -42,10 +42,10 @@ Docker, the installer and the sync are human steps. Sandboxed bash runs Docker o
 ## Opting a repository in or out
 
 - **In:** put `piSettings.json` with `{ "useMemory": true }` at the repo's top folder (the folder that holds `.git`).
-- **Out:** set `"useMemory": false` or delete the file. Every other state is off: a missing file, invalid JSON, the string `"true"`, a symlink, a file over 4 KB, a path with a comma, or no git repo.
+- **Out:** set `"useMemory": false` or delete the file (in a linked worktree deleting is not enough — it then inherits the main checkout's file, so set `"useMemory": false` there). Every other state is off: a missing file, invalid JSON, the string `"true"`, a symlink, a file over 4 KB, a comma in the worktree or the main checkout path, or no git repo.
 - **A cloned repo can carry the file** and so switch memory on for itself. That repo's text then goes to its own bank on this machine. Check `piSettings.json` in repos you clone.
 - **Memory is decided when pi starts.** Start pi inside the repo. A pi started elsewhere has no repo memory for its whole run.
-- **Linked worktrees** read their own top folder's `piSettings.json` and share the main checkout's bank.
+- **Linked worktrees** share the main checkout's bank and read their own top folder's `piSettings.json` first; a worktree with no file of its own falls back to the main checkout's. The worktree's own file, even invalid, always wins — so a worktree can still opt out with `"useMemory": false`.
 - **Bank name:** `coding-agent::<main checkout folder>-<first 8 hex of the SHA-256 of its absolute path>`. Two repos with the same folder name never share a bank.
 - **A moved repo starts a new, empty bank.** Delete the old one in the web UI.
 
