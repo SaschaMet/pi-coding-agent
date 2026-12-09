@@ -16,7 +16,7 @@ Project-local PI coding agent "parity stack". A git-tracked config + runtime tha
 
 ## Local Contracts
 
-Durable rules (communication, safety, research, the 10-step coding workflow, comments) live only in `.pi/SYSTEM.md`, which every session loads. Do not restate them here. Added for this repo:
+Durable rules (communication, safety, research, the coding workflow, comments) live only in `.pi/SYSTEM.md`, which every session loads. Do not restate them here. Added for this repo:
 
 - Language: always English.
 - Principles: Secure by Default, Privacy by Design, Separation of Duties, Fail-Safe Defaults (fail to the most restrictive state), Simplicity/Minimization.

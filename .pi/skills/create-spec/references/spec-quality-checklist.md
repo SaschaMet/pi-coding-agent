@@ -95,6 +95,7 @@ Use this gate before finalizing a spec.
 ## 8. Handoff Clarity
 
 - [ ] Implementation steps identify exact file targets.
+- [ ] The last Execution Step updates the docs the change makes stale and adds a changelog entry in the repo's own convention, creating root `CHANGELOG.md` (with its own diff preview) only when none exists.
 - [ ] Every change has a diff preview in Changes at a Glance within 40 lines per file, or a one-line reason why not.
 - [ ] Verifier can validate without hidden assumptions.
 - [ ] Open questions are isolated from approved requirements.

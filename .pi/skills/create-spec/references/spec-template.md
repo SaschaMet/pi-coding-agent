@@ -110,6 +110,7 @@ One paragraph for what changes and why now.
 > Status markers: `[ ]` idle · `[wip]` in progress · `[x]` done · `[f]` failed. Only the owner session (the one that armed this document) sets them; workers report updates in their final report.
 > Diffs live in Changes at a Glance, captioned with the same step number.
 > Validate loop: run the current step's Validate commands. Do not start the next step until all pass. After 2 failed fixes on one command, mark it `[f]`, stop, and report.
+> Last step: update the docs the change makes stale and add the changelog entry (create-spec, Spec quality requirements).
 
 ### Step 1: ...
 - Files: `path/to/file`
@@ -181,6 +182,7 @@ One paragraph for what changes and why now.
 - [ ] Invariants and Contracts respected, including any CARDS lines.
 - [ ] All acceptance criteria pass.
 - [ ] Verification evidence captured.
+- [ ] Stale docs updated and a changelog entry added.
 - [ ] Risks and rollback documented.
 
 ## 10. Open Questions / Deferred Decisions

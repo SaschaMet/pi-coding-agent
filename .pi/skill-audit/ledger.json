@@ -744,23 +744,36 @@
       "riskTier": "L2"
     },
     {
+      "key": "project-skills:coding-workflow",
+      "name": "coding-workflow",
+      "locationKind": "project-skills",
+      "treeSha256": "76900d8e09c8edd66bfb602ae79e8c95c350abce7ea1fd82e444bb42b02c7d28",
+      "verdict": "PASS",
+      "auditedAt": "2026-12-08T20:49:36.810Z",
+      "source": "local",
+      "commit": null,
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
+    },
+    {
       "key": "project-skills:create-plan",
       "name": "create-plan",
       "locationKind": "project-skills",
-      "treeSha256": "28265ff31ff74ba01a5e850f123b8635e3a387d42dfb4799faeb63bf25499bdc",
+      "treeSha256": "f46c55a48f949c839a34a24751dda4c74e56d86e2beed1bd3c8db0fd28a07f75",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:45.390Z",
+      "auditedAt": "2026-12-09T07:29:13.420Z",
       "source": "local",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "project-skills:create-spec",
       "name": "create-spec",
       "locationKind": "project-skills",
-      "treeSha256": "69a6980063674c53490064980219c749a7770d047a42b4727d6b746ac0431057",
+      "treeSha256": "c18264a81d8cfeb095e672f4c5d278ced00c5fea03226e1542c1ce880cc3bcbb",
       "verdict": "PASS",
-      "auditedAt": "2026-12-08T17:50:16.389Z",
+      "auditedAt": "2026-12-09T06:15:58.270Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog",

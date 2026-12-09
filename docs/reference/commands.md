@@ -60,6 +60,10 @@ These register only from the **global** copy in `~/.pi/agent/extensions/` — ru
 | `/trace` | `debug.ts` | Trace a value backwards through the call chain to its origin | a value or error text; prompts if omitted |
 | `/pii` | `.pi/local-packages/pii-redaction.ts` | PII redaction toggle and status (analyzer health, tag count) | `on` \| `off`; none reports status |
 | `/overlay` | `overlay.ts` | Manage overlays — private pi packages holding the skills, agents and docs only you have: list the links and what each loads, link one, unlink one | `list` (the default) \| `link <path> --project\|--global`, `unlink <path> --project\|--global`; the scope flag is required |
+| `/code` | `vscode.ts` | Open VS Code in the session's current directory (detached `code` CLI, falling back to `open -a` on macOS) | none |
+| `/c` | `vscode.ts` | Shorthand for `/code` — same handler | none |
+| `/plan` | `plan-review.ts` | Open Plannotator on the current code changes or the latest plan/spec: dispatches the session agent with a fixed prompt, then notifies | none |
+| `/p` | `plan-review.ts` | Shorthand for `/plan` — same handler | none |
 
 Debug workflow detail: [.pi/docs/debug-extension-guide.md](../../.pi/docs/debug-extension-guide.md).
 
