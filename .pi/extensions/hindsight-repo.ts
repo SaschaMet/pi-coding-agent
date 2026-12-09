@@ -62,17 +62,22 @@ function mainCheckout(root: string): string {
 
 // No `git` subprocess: the first folder upward that holds a `.git` file or folder is the top folder.
 function findRepo(start: string): Repo | undefined {
-    let dir = resolve(start);
+    const own = resolve(start);
+    let dir = own;
     for (;;) {
         try {
             lstatSync(join(dir, ".git"));
             return { root: dir, mainRoot: mainCheckout(dir) };
         } catch {
             const parent = dirname(dir);
-            if (parent === dir) return undefined;
+            if (parent === dir) break;
             dir = parent;
         }
     }
+    // With no `.git` anywhere above, the start folder is the top folder only through its own
+    // opt-in file: nothing walks up past a missing `.git`, so a file in a parent never opts a
+    // folder in.
+    return pathPresent(join(own, SETTINGS_FILE)) ? { root: own, mainRoot: own } : undefined;
 }
 
 // Only the boolean true opts in; a string, a number, or a parse error is off.
@@ -116,8 +121,9 @@ export function createHindsightRepo(runtimePath = RUNTIME, cwd = () => process.c
     return async function hindsightRepo(pi: ExtensionAPI): Promise<void> {
         if (isShadowedProjectCopy(import.meta.url)) return;
         const repo = findRepo(cwd());
-        // Fail closed: no repo, a comma in either the worktree or the main checkout path (the
-        // runtime splits its path lists on commas), or anything but the boolean true.
+        // Fail closed: no repository and no plain folder holding its own file, a comma in either
+        // the worktree or the main checkout path (the runtime splits its path lists on commas), or
+        // anything but the boolean true.
         if (!repo || repo.root.includes(",") || repo.mainRoot.includes(",")) return;
         // A linked worktree shares the main checkout's bank (bankId hashes mainRoot), so a worktree
         // with no opt-in file of its own falls back to the main checkout's. The worktree's own
