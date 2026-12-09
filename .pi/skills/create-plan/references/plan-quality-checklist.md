@@ -51,6 +51,7 @@ Use this gate before finalizing a plan.
 - [ ] Each change has a description.
 - [ ] No vague wording (`refactor`, `cleanup`, `improve`).
 - [ ] Every change has a diff preview in Changes at a Glance within 40 lines per file, or a one-line reason why not.
+- [ ] The last Change updates stale docs and adds a changelog entry in the repo's own convention (root `CHANGELOG.md` only when none exists).
 
 ## 4. Tests
 
@@ -78,4 +79,4 @@ Use this gate before finalizing a plan.
 
 - [ ] Plan is under 150 lines, excluding the TLDR, Metadata, Amendments, and AI-Notes sections.
 - [ ] No BDD or CARDS.
-- [ ] If the change spans more than 3 files or multiple modules, escalated to `$create-spec`.
+- [ ] If the change spans more than 3 files or multiple modules, escalated to `$create-spec` (the final docs-and-changelog change does not count).

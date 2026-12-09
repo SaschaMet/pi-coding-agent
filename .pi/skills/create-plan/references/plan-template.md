@@ -77,6 +77,7 @@ One-liner: what changes and why.
 
 > Status markers: `[ ]` idle · `[wip]` in progress · `[x]` done · `[f]` failed. Only the owner session (the one that armed this document) sets them; workers report updates in their final report. After 2 failed fixes on one change, mark it `[f]`, stop, and report.
 > Diffs live in Changes at a Glance, captioned with the same change number.
+> Last change: update the docs the change makes stale and add the changelog entry (create-plan, Plan quality requirements).
 
 - [ ] Change 1: `file.ts` — description
 - [ ] Change 2: `file.ts` — description
@@ -106,6 +107,7 @@ One-liner: what changes and why.
 
 - [ ] All changes applied
 - [ ] All tests pass
+- [ ] Stale docs updated and a changelog entry added
 - [ ] No regressions
 
 ## Amendments

@@ -26,7 +26,7 @@ Do not proceed to Step 2 until the graph has been queried, when one exists.
 
 Read the files that will change. Confirm:
 
-1. The change is truly small (1-3 files, single behavior).
+1. The change is truly small (1-3 files, single behavior). The final docs-and-changelog change does not count toward the 3 files.
 2. No existing plan or spec already covers this change — if one exists, update it in place instead of creating a duplicate.
 3. Test commands and verification paths are known.
 
@@ -62,6 +62,7 @@ Keep it under 150 lines, not counting TLDR, Metadata, Amendments, and AI-Notes. 
 ### Plan quality requirements
 
 - Every change must have a corresponding test or verification step.
+- **The last Change updates docs and the changelog**, by the rule in `$create-spec` (Spec quality requirements): stale docs updated, one changelog entry in the repo's own convention, root `CHANGELOG.md` created (with its own diff preview) only when none exists.
 - Scope must be minimal (1-3 files).
 - No vague criteria (`fast`, `better`, `clean`).
 - If the change is irreversible, note the rollback path.

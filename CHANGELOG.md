@@ -2,6 +2,9 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-09
+- #110 — coding-workflow: a new Attack step runs the `adversarial` role on every plan or spec before the grill (optional again after implementation); `create-spec` and `create-plan` require a final docs-and-changelog step; each workflow step names its model role. Slash commands: /code and /c open VS Code in the session's current directory; /plan and /p dispatch the agent to open Plannotator on the current code changes or the latest spec/plan
+
 ## 2026-12-08
 - provider-quota: the section's printed percentages are floored into 10-point buckets and the suggestion header drops its live number, so a refreshing quota snapshot no longer rewrites the system prompt and re-bills the cached prompt prefix; the dispatch rule and the /quota report keep exact values
 - archify: removed from the skill library. `plan-view` now renders diagrams as diagram-design HTML, so nothing calls the archify binary any more; the historical research and security-review documents that name it stay as records of what was investigated

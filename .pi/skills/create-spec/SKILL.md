@@ -115,6 +115,7 @@ drives it in rounds until every target is met; name it in the spec when the work
 ### Spec quality requirements
 
 - Prefer concrete, testable language over ambiguous wording.
+- **The last Execution Step updates docs and the changelog.** It updates every doc and example the change makes stale (`README.md`, `docs/`, `AGENTS.md` files, skills) and adds one changelog entry. First look for the repo's own convention: a `CHANGELOG*`, `HISTORY*`, or `NEWS*` file, a `.changeset/` folder, or a changelog rule in `AGENTS.md` or `CONTRIBUTING.md`; any hit wins. With none, the entry goes into a new root `CHANGELOG.md`: a `## YYYY-MM-DD` heading, then `- <area>: <what changed>`. The new file gets its own diff preview in Changes at a Glance, so the human can drop it at approval. When no doc is stale, the step says so and names the grep that proved it.
 - **Every change has a diff preview** in Changes at a Glance: one `diff` block per file per step, captioned `Step N — path — what changes`, real path in a `@@ path` line, up to 3 context lines, at most 40 lines per file; past 40 lines, the key hunks and a one-line list of the rest. No preview needs a one-line reason (new file over 40 lines, generated code, binary). The preview is a sketch, not the contract: if the shipped code behaves differently, the implementer adds a `decision` AI-Note.
 - Include exact paths, API names, and expected outputs.
 - Grade outcomes, not implementation paths: acceptance criteria should describe observable behavior.
@@ -150,6 +151,7 @@ Each spec or plan owns one folder: `docs/specs/<name>/` or `docs/plans/<name>/`.
 | Research for this document | `research-<topic>.md` |
 | Grill summary | `grill-summary-<row>.md` (`<row>` = Grill Status row number) |
 | Code review | `code-review-<YYYY-MM-DD>.md` (second run on the same day: `-2`, …) |
+| Adversarial report | `adversarial-<YYYY-MM-DD>.md` (second run on the same day: `-2`, …) |
 | Sub-plan | `sub-plan-<topic>.md` |
 | Visual diff page | `visual-diff-<YYYY-MM-DD>.html` (copy of the run's `visual-diff.html`) |
 | Worker or subagent report | `reports/<task>.md` (copy of `$TMPDIR/pi-reports/<task>.md`) |
