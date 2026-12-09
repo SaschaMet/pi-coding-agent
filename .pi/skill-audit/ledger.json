@@ -882,12 +882,13 @@
       "key": "project-skills:hindsight-memory",
       "name": "hindsight-memory",
       "locationKind": "project-skills",
-      "treeSha256": "530a47ed5aefa6e27e235ff117d7699bbb614c8628ff285da5ecec0f7276579f",
-      "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:04.762Z",
+      "treeSha256": "874d7d14168b8b2fc1ae393b89ddca20676dfc2f6c4f110250463322a3009507",
+      "verdict": "REVIEW",
+      "auditedAt": "2026-12-09T09:55:28.147Z",
       "source": "local",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L3"
     },
     {
       "key": "project-skills:package-patches",

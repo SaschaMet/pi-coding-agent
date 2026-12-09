@@ -194,16 +194,63 @@ describe("hindsight repo wrapper", () => {
         expect(process.env.HINDSIGHT_BANK_ID).not.toBe(first);
     });
 
-    it("reads piSettings.json in a linked worktree's own top folder", async () => {
+    it("falls back to the main checkout's opt-in when a linked worktree has no own file", async () => {
         const main = repo("proj", ON);
-        const offWorktree = worktree(main, "proj-off");
-        await load(offWorktree);
+        const fallback = worktree(main, "proj-off");
+        await load(fallback);
+        expect(recorder.loads).toHaveLength(1);
+        expect(process.env.HINDSIGHT_OPT_IN_PATHS).toBe(fallback);
+        expect(process.env.HINDSIGHT_BANK_ID).toBe(expectedBank(main));
+
+        for (const key of hindsightEnv()) delete process.env[key];
+        const plainMain = repo("other");
+        await load(worktree(plainMain, "other-off"));
+        expect(recorder.loads).toHaveLength(1);
+        expect(hindsightEnv()).toEqual([]);
+    });
+
+    it("reads a linked worktree's own file first, whatever the main checkout says", async () => {
+        const main = repo("proj", ON);
+        const ownOn = worktree(main, "own-on", ON);
+        await load(ownOn);
+        expect(recorder.loads).toHaveLength(1);
+        expect(process.env.HINDSIGHT_OPT_IN_PATHS).toBe(ownOn);
+
+        for (const key of hindsightEnv()) delete process.env[key];
+        await load(worktree(main, "own-off", '{ "useMemory": false }'));
+        expect(recorder.loads).toHaveLength(1);
+        expect(hindsightEnv()).toEqual([]);
+
+        const absentMain = repo("plain");
+        await load(worktree(absentMain, "own-only", ON));
+        expect(recorder.loads).toHaveLength(2);
+        expect(process.env.HINDSIGHT_OPT_IN_PATHS).toBe(join(scratch, "own-only"));
+    });
+
+    it("loads nothing when a linked worktree's own file is invalid, even with the main checkout on", async () => {
+        const main = repo("proj", ON);
+        const linked = worktree(main, "wt-symlink");
+        const target = join(scratch, "elsewhere.json");
+        writeFileSync(target, ON);
+        symlinkSync(target, join(linked, "piSettings.json"));
+        await load(linked);
         expect(recorder.loads).toHaveLength(0);
         expect(hindsightEnv()).toEqual([]);
 
-        const plainMain = repo("other");
-        await load(worktree(plainMain, "other-on", ON));
-        expect(recorder.loads).toHaveLength(1);
+        const badMain = repo("bad-main", "{ useMemory: true");
+        await load(worktree(badMain, "bad-main-wt"));
+        expect(recorder.loads).toHaveLength(0);
+    });
+
+    it("loads nothing when the worktree root or the main checkout path contains a comma", async () => {
+        const main = repo("proj", ON);
+        await load(worktree(main, "a,b"));
+        expect(recorder.loads).toHaveLength(0);
+        expect(hindsightEnv()).toEqual([]);
+
+        const commaMain = repo("c,m", ON);
+        await load(worktree(commaMain, "comma-main-wt"));
+        expect(recorder.loads).toHaveLength(0);
     });
 
     it.each(blockedSessions)("skips memory injection and write-back in a non-interactive or untrusted session: %s", async (_label, ctx) => {

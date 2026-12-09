@@ -222,7 +222,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Path**: `piSettings.json` at a repository's top folder (this repo ships `{"useMemory": true}`).
 - **Synced**: n/a (repo-level file, not part of `.pi/`).
 - **Who writes it**: you, per repository.
-- **Keys**: `useMemory`. **Only the exact boolean `true` opts in.** Off is: `"true"` as a string, any other value, invalid JSON, a missing file, a symlink, a file over 4 KB, a repo path containing a comma, or no git repo.
+- **Keys**: `useMemory`. **Only the exact boolean `true` opts in.** Off is: `"true"` as a string, any other value, invalid JSON, a missing file, a symlink, a file over 4 KB, a comma in the worktree or the main checkout path, or no git repo.
 - **Purpose**: switches this repo's Hindsight memory bank on. The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS`, `HINDSIGHT_BANK_ID`, and (when unset) `HINDSIGHT_API_URL` (`http://127.0.0.1:8888`), `HINDSIGHT_SERVER_MODE` (`self-hosted`) and `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` (`10`; a human-set value wins). Bank id: `coding-agent::<main-checkout-folder>-<first 8 hex of the SHA-256 of its absolute path>`; linked worktrees share the main checkout's bank.
 - **Clone warning**: a cloned repo can carry this file and switch memory on for itself — its text then goes to its own bank on your machine. Check `piSettings.json` in repos you clone. Full behavior: [hindsight.md](hindsight.md).
 

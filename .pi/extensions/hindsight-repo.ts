@@ -36,6 +36,17 @@ function smallFile(path: string): Stats | undefined {
     }
 }
 
+// Presence, not validity: readUseMemory decides validity, and a present-but-invalid file in a
+// worktree must not fall through to the main checkout's.
+function pathPresent(path: string): boolean {
+    try {
+        lstatSync(path);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 // A linked worktree's `.git` file names `<main>/.git/worktrees/<name>`; anything else (a submodule) is its own main checkout.
 function mainCheckout(root: string): string {
     const marker = join(root, ".git");
@@ -105,8 +116,16 @@ export function createHindsightRepo(runtimePath = RUNTIME, cwd = () => process.c
     return async function hindsightRepo(pi: ExtensionAPI): Promise<void> {
         if (isShadowedProjectCopy(import.meta.url)) return;
         const repo = findRepo(cwd());
-        // Fail closed: no repo, a comma in the path (the runtime splits its path list on it), or anything but the boolean true.
-        if (!repo || repo.root.includes(",") || !readUseMemory(join(repo.root, SETTINGS_FILE))) return;
+        // Fail closed: no repo, a comma in either the worktree or the main checkout path (the
+        // runtime splits its path lists on commas), or anything but the boolean true.
+        if (!repo || repo.root.includes(",") || repo.mainRoot.includes(",")) return;
+        // A linked worktree shares the main checkout's bank (bankId hashes mainRoot), so a worktree
+        // with no opt-in file of its own falls back to the main checkout's. The worktree's own
+        // file, when present, always wins — even invalid — so a worktree can still opt out and a
+        // broken file never switches memory on.
+        const own = join(repo.root, SETTINGS_FILE);
+        const settings = pathPresent(own) ? own : join(repo.mainRoot, SETTINGS_FILE);
+        if (!readUseMemory(settings)) return;
         process.env.HINDSIGHT_OPT_IN_ONLY = "true";
         process.env.HINDSIGHT_OPT_IN_PATHS = repo.root;
         process.env.HINDSIGHT_BANK_ID = bankId(repo.mainRoot);

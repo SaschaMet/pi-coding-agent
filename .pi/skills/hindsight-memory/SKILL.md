@@ -30,7 +30,7 @@ The config must exist before step 3, or the installer may pick the vendor cloud.
 ## Opt a repo in or out
 
 - In: `piSettings.json` at the repo's top folder with `{ "useMemory": true }`. Only the boolean `true` counts.
-- Out: `"useMemory": false`, or delete the file.
+- Out: `"useMemory": false`, or delete the file. In a linked worktree deleting is not enough — it then inherits the main checkout's file, so set `"useMemory": false` there.
 - Either way, the user restarts pi inside the repo: the opt-in is read once at launch.
 - Before opting a cloned repo in, tell the user that the file, once committed, opts in everyone who clones it.
 
