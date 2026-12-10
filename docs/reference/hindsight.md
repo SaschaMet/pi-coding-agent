@@ -82,7 +82,7 @@ The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS` and `HINDSIGH
 - Start and stop only with `npm run hindsight:up` and `npm run hindsight:down`, never a bare `docker compose -f hindsight-compose.yml …`: compose refuses to read the file without the three secret variables, which only the npm scripts supply.
 - Auth: `/v1/default/banks` answers 401 without the token and 200 with it.
 - In pi: `hindsight_diagnose` reports the resolved bank, config location, API endpoint and non-secret overrides. `hindsight_sync_status` reports whether the repo's bank is seeded and which extractions are still running.
-- **A down server warns at start:** in an interactive, trusted, opted-in session the wrapper probes `http://127.0.0.1:8888/health` at session start and retries once 10 s later; when both fail it shows a warning (`Hindsight memory is down: … Check: docker ps --filter name=hindsight`). A server that answers on the retry, or a session without memory, stays silent.
+- **A down server warns at start:** in an interactive, trusted, opted-in session the wrapper probes `<HINDSIGHT_API_URL>/health` — loopback `http://127.0.0.1:8888` is only the default — at session start and retries once 10 s later; when both fail it shows a warning (`Hindsight memory is down: … Check: docker ps --filter name=hindsight`). A server that answers on the retry, or a session without memory, stays silent.
 - Web UI: `http://127.0.0.1:9999` lists banks and memories.
 
 ## Troubleshooting

@@ -136,7 +136,12 @@ async function warnWhenMemoryDown(ctx: ExtensionContext): Promise<void> {
     };
     const first = await failure();
     if (first === undefined) return;
-    await new Promise<void>((resolve) => setTimeout(resolve, HEALTH_RETRY_MS));
+    // Unref'd so a pending retry cannot hold the event loop on a quick quit; the optional call
+    // covers timer mocks without an unref.
+    await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, HEALTH_RETRY_MS);
+        timer.unref?.();
+    });
     const second = await failure();
     if (second === undefined) return;
     ctx.ui.notify(
