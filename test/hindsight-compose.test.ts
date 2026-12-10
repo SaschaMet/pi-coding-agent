@@ -5,8 +5,9 @@ import { describe, expect, it } from "vitest";
 // An unclean shutdown can leave the embedded PostgreSQL's replication-origin checkpoint at
 // 0 bytes, after which it refuses every start. With replication origins disabled it never
 // reads that file, so the server comes back on a dirty volume without manual repair.
-// Anchored, indentation-exact regexes instead of a YAML parser: the only YAML package in
-// node_modules is an undeclared leftover a fresh npm ci would drop, so the test imports none.
+// Anchored, indentation-exact regexes instead of a YAML parser: this repo declares no yaml
+// package — the one in node_modules is hoisted from another package's dependency tree, and
+// importing it would rely on that tree's shape.
 describe("hindsight-compose.yml", () => {
     const compose = () => readFileSync(join(process.cwd(), "hindsight-compose.yml"), "utf8");
 

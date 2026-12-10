@@ -94,7 +94,7 @@ The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS` and `HINDSIGH
   ERROR:  Application startup failed. Exiting.
   ```
 
-  An unclean shutdown had left `pg_logical/replorigin_checkpoint` in the `hindsight-data` volume at 0 bytes, so the bundled database refuses every start (43 failed startups on 2026-12-10; a restart alone does not fix it). Repair, in your terminal:
+  An unclean shutdown had left `pg_logical/replorigin_checkpoint` in the `pi-coding-agent_hindsight-data` volume at 0 bytes, so the bundled database refuses every start (43 failed startups on 2026-12-10; a restart alone does not fix it). Repair, in your terminal:
 
   1. `npm run hindsight:down`.
   2. Back the volume up first — it holds session text: `docker run --rm -v pi-coding-agent_hindsight-data:/data:ro ghcr.io/vectorize-io/hindsight:1.2.3 tar czf - -C /data . > "$TMPDIR/hindsight-data-$(date +%F).tgz"`, then `chmod 600` the archive.
