@@ -1,6 +1,6 @@
 Purpose: forward the catalog promptCache TTL and cost rates so pi's cache warmer can arm and price claude-bridge models
 Requires: src/models.ts maps catalog entries through a destructuring .map that drops promptCache and zeroes cost
-Reviewed-Version: 0.13.2
+Reviewed-Version: 0.13.3
 --- a/src/models.ts
 +++ b/src/models.ts
 @@ -65,12 +65,14 @@
