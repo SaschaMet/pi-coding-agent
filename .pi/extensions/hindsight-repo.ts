@@ -117,6 +117,34 @@ function gatedApi(pi: ExtensionAPI): ExtensionAPI {
     }) as ExtensionAPI;
 }
 
+// The 2026-12-10 outage was silent: the memory tools were listed, calls failed, and nothing at
+// session start said the server was dead. One probe, retried once for a server still booting,
+// makes a down server visible without blocking startup or sending a token.
+const HEALTH_TIMEOUT_MS = 2000;
+const HEALTH_RETRY_MS = 10_000;
+
+async function warnWhenMemoryDown(ctx: ExtensionContext): Promise<void> {
+    const url = `${process.env.HINDSIGHT_API_URL ?? "http://127.0.0.1:8888"}/health`;
+    // "HTTP nnn" for a refused status, "no answer" for a network error.
+    const failure = async (): Promise<string | undefined> => {
+        try {
+            const response = await fetch(url, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
+            return response.ok ? undefined : `HTTP ${response.status}`;
+        } catch {
+            return "no answer";
+        }
+    };
+    const first = await failure();
+    if (first === undefined) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, HEALTH_RETRY_MS));
+    const second = await failure();
+    if (second === undefined) return;
+    ctx.ui.notify(
+        `Hindsight memory is down: ${url} gave ${second}. Check: docker ps --filter name=hindsight — repair: docs/reference/hindsight.md`,
+        "warning",
+    );
+}
+
 export function createHindsightRepo(runtimePath = RUNTIME, cwd = () => process.cwd()) {
     return async function hindsightRepo(pi: ExtensionAPI): Promise<void> {
         if (isShadowedProjectCopy(import.meta.url)) return;
@@ -148,6 +176,14 @@ export function createHindsightRepo(runtimePath = RUNTIME, cwd = () => process.c
         } catch {
             // Memory is an optimization: a missing or broken runtime must not stop a session.
         }
+        // Registered after the runtime's own handlers, so their order is untouched. The probe
+        // runs off the start-up path and a failure never throws into the session.
+        pi.on("session_start", (_event, ctx) => {
+            if (!allowed(ctx)) return;
+            setImmediate(() => {
+                void warnWhenMemoryDown(ctx).catch(() => undefined);
+            });
+        });
     };
 }
 

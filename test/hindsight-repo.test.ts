@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHindsightRepo } from "../.pi/extensions/hindsight-repo.ts";
-import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
+import { asExtensionAPI, createFakePi, type FakePi } from "./helpers/fake-pi.ts";
 
 type Recorder = { loads: unknown[]; calls: string[] };
 const RECORDER = "__hindsightRepoFakeRuntime";
@@ -393,6 +393,121 @@ describe("hindsight repo wrapper", () => {
         await load(repo("proj", ON));
 
         expect(hindsightEnv().sort()).toEqual([...ENV_KEYS].sort());
+    });
+
+    // A silent outage is the failure mode that motivated the probe: tools listed, calls failing,
+    // nothing at session start saying the memory server is down. The warning must not fire for
+    // a session that has no memory (blocked) or a server that answers on the retry.
+    describe("session-start down warning", () => {
+        beforeEach(() => {
+            // The single retry lands 10 s after the first failure; fake timers drive it without a real wait.
+            vi.useFakeTimers();
+        });
+
+        afterEach(() => {
+            vi.unstubAllGlobals();
+            vi.useRealTimers();
+        });
+
+        // Every session_start handler runs: the wrapper registers its probe after the runtime's
+        // own handler, so the probe is exercised without pinning the registration order.
+        async function startSession(pi: FakePi & Record<string, any>, ctx: unknown): Promise<void> {
+            for (const handler of pi.handlers.get("session_start") ?? []) {
+                await handler({ type: "session_start" }, ctx);
+            }
+        }
+
+        it("warns once, at warning level, when the health probe fails twice", async () => {
+            const fetchMock = vi.fn(async () => new Response("down", { status: 503 }));
+            vi.stubGlobal("fetch", fetchMock);
+            const pi = await load(repo("warn-down", ON));
+            const notify = vi.fn();
+            await startSession(pi, { ...interactive, ui: { notify } });
+
+            await vi.advanceTimersByTimeAsync(1);
+            // The first probe has run: one fetch, and no warning before the retry.
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+            expect(notify).not.toHaveBeenCalled();
+
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            expect(fetchMock).toHaveBeenNthCalledWith(
+                1,
+                "http://127.0.0.1:8888/health",
+                { signal: expect.any(AbortSignal) },
+            );
+            expect(fetchMock).toHaveBeenNthCalledWith(
+                2,
+                "http://127.0.0.1:8888/health",
+                { signal: expect.any(AbortSignal) },
+            );
+            expect(notify).toHaveBeenCalledTimes(1);
+            const [text, level] = notify.mock.calls[0];
+            expect(text).toMatch(/^Hindsight memory is down/);
+            expect(text).toContain("http://127.0.0.1:8888/health");
+            expect(text).toContain("gave HTTP 503");
+            expect(text).toContain("docker ps --filter name=hindsight");
+            expect(level).toBe("warning");
+
+            // One warning per session: no further probe or repeat after both attempts failed.
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            expect(notify).toHaveBeenCalledTimes(1);
+        });
+
+        it("stays silent when the retry after 10 s answers 200", async () => {
+            const fetchMock = vi.fn()
+                .mockResolvedValueOnce(new Response("down", { status: 503 }))
+                .mockResolvedValueOnce(new Response(null, { status: 200 }));
+            vi.stubGlobal("fetch", fetchMock);
+            const pi = await load(repo("warn-recovered", ON));
+            const notify = vi.fn();
+            await startSession(pi, { ...interactive, ui: { notify } });
+
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            expect(notify).not.toHaveBeenCalled();
+        });
+
+        it("probes once, silently, when the server answers 200 at once", async () => {
+            const fetchMock = vi.fn(async () => new Response(null, { status: 200 }));
+            vi.stubGlobal("fetch", fetchMock);
+            const pi = await load(repo("warn-up", ON));
+            const notify = vi.fn();
+            await startSession(pi, { ...interactive, ui: { notify } });
+
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+            expect(notify).not.toHaveBeenCalled();
+        });
+
+        it.each(blockedSessions)(
+            "fetches nothing in a non-interactive or untrusted session: %s",
+            async (_label, ctx) => {
+                const fetchMock = vi.fn();
+                vi.stubGlobal("fetch", fetchMock);
+                const pi = await load(repo("warn-blocked", ON));
+                await startSession(pi, ctx);
+
+                await vi.advanceTimersByTimeAsync(30_000);
+                expect(fetchMock).not.toHaveBeenCalled();
+            },
+        );
+
+        it("never throws into the session when the probe itself throws", async () => {
+            const fetchMock = vi.fn(() => Promise.reject(new Error("connection refused")));
+            vi.stubGlobal("fetch", fetchMock);
+            const pi = await load(repo("warn-error", ON));
+            const notify = vi.fn();
+            await startSession(pi, { ...interactive, ui: { notify } });
+
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            expect(notify).toHaveBeenCalledTimes(1);
+            const [text, level] = notify.mock.calls[0];
+            expect(text).toContain("gave no answer");
+            expect(level).toBe("warning");
+        });
     });
 
     // One documented location per setting: the wrapper's variables and the test-only overrides.
