@@ -14,7 +14,8 @@
             ],
             "alternatives": [
                 {
-                    "model": "zai/glm-5.4"
+                    "model": "zai/glm-5.4",
+                    "thinking": "high"
                 },
                 {
                     "model": "zai/glm-5.3",
@@ -23,18 +24,16 @@
                 {
                     "model": "iqRouter/grunt",
                     "thinking": [
-                        "high",
-                        "xhigh"
+                        "high"
                     ]
                 }
             ]
         },
         "review": {
-            "description": "Reviews a diff, spec or plan with fresh context and returns a verdict with only the findings that affect correctness, security or stated requirements. It never edits code. Use high for security boundaries and large diffs, medium otherwise.",
+            "description": "Reviews a diff, spec or plan with fresh context and returns a verdict with only the findings that affect correctness, security or stated requirements. It never edits code. For security boundaries and large diffs, pick an alternative that runs at high.",
             "model": "claude-bridge/claude-opus-5-5",
             "thinking": [
-                "medium",
-                "high"
+                "medium"
             ],
             "alternatives": [
                 {
@@ -42,34 +41,34 @@
                     "thinking": "high"
                 },
                 {
-                    "model": "zai/glm-5.4"
+                    "model": "zai/glm-5.4",
+                    "thinking": "high"
                 },
                 {
                     "model": "iqRouter/grunt",
                     "thinking": [
-                        "high",
-                        "xhigh"
+                        "high"
                     ]
                 }
             ]
         },
         "implementation": {
             "description": "Writes code, tests and docs inside an approved plan, test first, and reports the commands it ran with their output. It never widens scope or approves its own work. Pick the Claude alternative for subtle TypeScript or a task the default failed twice.",
-            "model": "zai/glm-5.3",
+            "model": "iqRouter/grunt",
             "thinking": [
                 "medium",
                 "high"
             ],
             "alternatives": [
                 {
-                    "model": "iqRouter/grunt",
-                    "thinking": [
-                        "high",
-                        "xhigh"
-                    ]
+                    "model": "zai/glm-5.3",
+                    "thinking": "high"
                 },
                 {
-                    "model": "claude-bridge/claude-sonnet-5-5"
+                    "model": "claude-bridge/claude-sonnet-5-5",
+                    "thinking": [
+                        "medium"
+                    ]
                 }
             ]
         },
@@ -89,11 +88,11 @@
             ]
         },
         "adversarial": {
-            "description": "Judges a spec, code quality of a diff or implementation: duplication, DRY, KISS, architecture, performance and so on. Never edits.",
+            "description": "Judges a spec, code quality of a diff or implementation: duplication, DRY, KISS, architecture, performance, and code shape (plain control flow, small functions, smallest scope, no metaprogramming where plain code works). Never edits.",
             "model": "iqRouter/grunt",
             "thinking": [
                 "high",
-                "xhigh"
+                "medium"
             ],
             "alternatives": [
                 {
@@ -101,8 +100,7 @@
                     "thinking": "high"
                 },
                 {
-                    "model": "claude-bridge/claude-sonnet-5-5",
-                    "thinking": "high"
+                    "model": "claude-bridge/claude-sonnet-5-5"
                 }
             ]
         }

@@ -21,7 +21,7 @@
                   {
                     "type": "terminal",
                     "name": "worker-1",
-                    "command": "npm run agent -- --new-session --model zai/glm-5.3:high",
+                    "command": "npm run agent -- --new-session --model iqRouter/grunt:medium",
                     "focus": true
                   }
                 ]
@@ -33,7 +33,7 @@
                   {
                     "type": "terminal",
                     "name": "worker-2",
-                    "command": "npm run agent -- --new-session --model zai/glm-5.3:high"
+                    "command": "npm run agent -- --new-session --model iqRouter/grunt:medium"
                   }
                 ]
               }

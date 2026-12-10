@@ -3,7 +3,7 @@
   "roles": {
     "notes-writer": {
       "model": "zai/glm-5.3",
-      "thinking": ["high", "xhigh"],
+      "thinking": "high",
       "description": "Long-form notes in the user's own voice",
       "alternatives": [{ "model": "claude-bridge/claude-sonnet-5-5", "thinking": "high" }]
     }

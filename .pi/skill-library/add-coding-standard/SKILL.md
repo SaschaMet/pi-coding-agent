@@ -22,6 +22,7 @@ Do not use for ordinary feature work, one-off lint fixes, generic code advice, o
 - CARDS architecture guardrails are documented where the repo has meaningful architecture boundaries: Clarity, Alignment, Resilience, Domain Integrity, and Separation.
 - Strict typing is enforced as an agent behavior: use the narrowest practical types and avoid `any`, `unknown`, dynamic/object escape hatches, or broad casts unless no safer boundary type exists.
 - Code comments are minimal: no doc comments on functions, methods, or classes by default. At most one short comment per non-obvious block, and only for a `why` (constraint, workaround, invariant). Never paraphrase code into prose.
+- Code-shape rules from [references/code-shape.md](references/code-shape.md) are wired at the profile's level: rules the installed linter can express are configured; the rest are listed in the target `AGENTS.md` as review questions.
 - No lint or doc-lint rule is added or kept that requires documentation comments.
 - Linting and typecheck rules are treated as quality gates. AI agents must not add or expand lint ignore rules, lint-disable comments, ignored type errors, weakened lint config, or broad ignore patterns to pass checks; any exception requires explicit repository-owner/user approval.
 - A universal agent session-end lint hook is installed or adapted so an existing linter/check runs when the agent session ends, reports informational results, always exits successfully, and passes silently when none exists.
@@ -45,7 +46,7 @@ Before Step 1, check whether `graphify-out/graph.json` exists at the target repo
    - existing architecture boundaries, dependency direction, domain invariants, invalid-state handling, and separation between domain, orchestration, IO, and presentation
    - graphify evidence when available: god nodes, surprising connections, community boundaries, dependency paths, and duplicate or cross-cutting hotspots relevant to the standard
 2. Load references:
-   - Always read [references/core-standard.md](references/core-standard.md), [references/initialization-workflow.md](references/initialization-workflow.md), and [references/ai-assisted-development.md](references/ai-assisted-development.md).
+   - Always read [references/core-standard.md](references/core-standard.md), [references/initialization-workflow.md](references/initialization-workflow.md), [references/ai-assisted-development.md](references/ai-assisted-development.md), and [references/code-shape.md](references/code-shape.md).
    - For TypeScript browser apps, read [references/typescript-frontend.md](references/typescript-frontend.md).
    - For TypeScript services, CLIs, workers, and Node libraries, read [references/typescript-backend.md](references/typescript-backend.md).
    - For Python repos, read [references/python.md](references/python.md).
@@ -69,7 +70,7 @@ Before Step 1, check whether `graphify-out/graph.json` exists at the target repo
 5. Implement only the selected standard:
    - normalize scripts to one fast local check, one full check, and one CI verification command where practical
    - keep pre-commit fast; put mutation, duplicate-code, cleanup, and heavier AI-risk checks in CI or nightly unless the repo is small
-   - measure code complexity by extending the linter already installed, never by adding a tool: ESLint's core `complexity` rule for TypeScript and JavaScript, Ruff's `C901` (mccabe) for Python. Set the ceiling per profile, report the count of functions over it in the gap analysis, and run the rule on changed files in the inner loop
+   - measure code complexity and code shape (length, nesting, parameters; ceilings in [references/code-shape.md](references/code-shape.md)) by extending the linter already installed, never by adding a tool: ESLint's core `complexity` rule for TypeScript and JavaScript, Ruff's `C901` (mccabe) for Python. Set the ceiling per profile, report the count of functions over it in the gap analysis, and run the rule on changed files in the inner loop
    - add copy/paste detection where it fits: preserve existing duplicate-code tooling; otherwise prefer `jscpd@5`/`cpd` with `.jscpd.json`, `gitignore: true`, generated/build/vendor ignores, `threshold` reporter for blocking CI, and `ai` or `json` reporter for agent-readable diagnosis
    - start heuristic AI-risk checks in warning mode on legacy repos; make them blocking only after cleanup or explicit approval
    - prefer precise domain, inferred, generic, discriminated-union, branded, schema-derived, and readonly/container types over broad fallback types

@@ -55,6 +55,7 @@ Roles: each step names the role from **Model roles** that does its delegated wor
 11. **Clean up:** remove temp branches and files. Ask before destructive steps.
 
 - Comments: why, not what. Never reference other files or tickets.
+- Code shape: retry, poll, wait, pagination and stream loops get a bound or timeout, in the loop header or as a named constant or config; a loop over a list is bounded by it. Caches, queues, buffers get a size limit. Handle every error and promise; a fail-safe catch returning the safest value counts.
 - Test runners: at most 8 workers (`vitest --maxWorkers=8`, `jest --maxWorkers=8`, `pytest -n 8`, `go test -p 8`) unless the repo's `AGENTS.md` says otherwise. Pi sets `TEST_WORKERS=8` for every session; repo test scripts read it, so run the repo's own test command and do not override it. Why: several agents may run tests at once; 8 of 16 cores leaves room for the rest. While coding, run only the touched test files; the full suite runs once in the gate.
 - Only a human can skip a step. Record the override (date and reason) in the file or the summary.
 - When compacting, keep: the armed plan or spec path, the list of modified files, open To-Dos, and the gate command.
