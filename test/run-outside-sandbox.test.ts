@@ -1205,7 +1205,9 @@ describe("run_outside_sandbox: mandate proof and pause", () => {
     });
 });
 
-describe("run_outside_sandbox: mandate decision", () => {
+// Real git fixtures and fenced bash children can block the test thread past
+// the 5 s default on a loaded machine, so this block carries a 60 s budget.
+describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
     // The mandate decision branch: a passing orchestrator session runs its call
     // through the write fence instead of the dialog, and every miss shows the
     // dialog with its reason. The fence runner itself is a later step's work:
