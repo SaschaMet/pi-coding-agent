@@ -4,6 +4,7 @@ Notable changes to this repository, newest first. Every PR adds one entry under 
 
 ## 2026-12-10
 - #113 — hindsight: keep PostgreSQL starting after an unclean shutdown and warn when memory is down. `hindsight-compose.yml` passes `max_active_replication_origins=0` so startup never reads `pg_logical/replorigin_checkpoint` (the 0-byte file after the 2026-12-10 reboot crash-looped 43 starts; `max_replication_slots=0` does not help, verified on the image's PostgreSQL 18.1); `hindsight-repo.ts` probes `/health` at session start, retries once after 10 s and warns when both fail; `hindsight.md` gains the Troubleshooting entry, the upgrade check and the session-start warning
+- #114 — test: explicit 60 s timeouts for the blocks that stall on real git and fs. the blocks in `test/run-outside-sandbox.test.ts`, `test/visual-diff.test.ts` and `test/skill-import.test.ts` that spawn real git and bash children or do synchronous file work carry an explicit 60 s timeout, so a machine stall of a few seconds no longer fails them
 
 ## 2026-12-09
 - #112 — hindsight-repo: a folder inside no git repository gets its own memory bank when the folder pi starts in holds `piSettings.json` with `useMemory: true`; nothing walks up past a missing `.git`, so a parent's file never opts a folder in

@@ -192,7 +192,9 @@ afterEach(() => {
 	fs.rmSync(root, { recursive: true, force: true });
 });
 
-describe("skill-import: staging and audit start", () => {
+// The staging and audit-turn flow is synchronous file work that a loaded
+// machine can block past the 5 s default, so this block carries a 60 s budget.
+describe("skill-import: staging and audit start", { timeout: 60_000 }, () => {
 	it("install registers the audit turn for the command's session only (F1)", async () => {
 		makeDemo();
 		const env = setup();

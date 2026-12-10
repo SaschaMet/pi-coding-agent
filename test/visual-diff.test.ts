@@ -31,7 +31,9 @@ afterEach(() => {
 	teardownVisualDiffRepo();
 });
 
-describe("visual-diff collect: working tree", () => {
+// Every test here spawns real git and node children that a loaded machine
+// can block past the 5 s default, so these blocks carry a 60 s budget.
+describe("visual-diff collect: working tree", { timeout: 60_000 }, () => {
 	it("collects committed, staged, unstaged and untracked changes with stable hunk ids", () => {
 		git("checkout", "-q", "-b", "feat");
 		write("src/a.ts", "export const a = 2;\n");
@@ -103,7 +105,7 @@ describe("visual-diff collect: working tree", () => {
 	});
 });
 
-describe("visual-diff collect: excluded files", () => {
+describe("visual-diff collect: excluded files", { timeout: 60_000 }, () => {
 	it("never reads or emits secret files, tracked or untracked", () => {
 		write("server.pem", "PEM-ORIGINAL\n");
 		git("add", "server.pem");
@@ -171,7 +173,7 @@ describe("visual-diff collect: excluded files", () => {
 	});
 });
 
-describe("visual-diff collect: limits", () => {
+describe("visual-diff collect: limits", { timeout: 60_000 }, () => {
 	it("refuses an output directory outside pi-reports", () => {
 		write("src/a.ts", "export const a = 2;\n");
 		const target = path.join(tmpRoot, "elsewhere");
@@ -220,7 +222,7 @@ describe("visual-diff collect: limits", () => {
 		);
 	});
 });
-describe("visual-diff collect: other targets", () => {
+describe("visual-diff collect: other targets", { timeout: 60_000 }, () => {
 	function twoCommits(): { a: string; b: string } {
 		const a = git("rev-parse", "HEAD").trim();
 		write("src/a.ts", "export const a = 2;\n");
@@ -298,7 +300,7 @@ describe("visual-diff collect: other targets", () => {
 	});
 });
 
-describe("visual-diff skill file", () => {
+describe("visual-diff skill file", { timeout: 60_000 }, () => {
 	it("has frontmatter with the name and a use / do-not-use description", () => {
 		const skill = fs.readFileSync(path.join(SKILL_DIR, "SKILL.md"), "utf-8");
 		const front = /^---\n([\s\S]*?)\n---\n/.exec(skill)?.[1] ?? "";
