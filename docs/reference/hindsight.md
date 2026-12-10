@@ -82,7 +82,26 @@ The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS` and `HINDSIGH
 - Start and stop only with `npm run hindsight:up` and `npm run hindsight:down`, never a bare `docker compose -f hindsight-compose.yml …`: compose refuses to read the file without the three secret variables, which only the npm scripts supply.
 - Auth: `/v1/default/banks` answers 401 without the token and 200 with it.
 - In pi: `hindsight_diagnose` reports the resolved bank, config location, API endpoint and non-secret overrides. `hindsight_sync_status` reports whether the repo's bank is seeded and which extractions are still running.
+- **A down server warns at start:** in an interactive, trusted, opted-in session the wrapper probes `<HINDSIGHT_API_URL>/health` — loopback `http://127.0.0.1:8888` is only the default — at session start and retries once 10 s later; when both fail it shows a warning (`Hindsight memory is down: … Check: docker ps --filter name=hindsight`). A server that answers on the retry, or a session without memory, stays silent.
 - Web UI: `http://127.0.0.1:9999` lists banks and memories.
+
+## Troubleshooting
+
+- **The server crash-loops after an unclean reboot.** The log ends every attempt with:
+
+  ```
+  PANIC:  could not read file "pg_logical/replorigin_checkpoint": read 0 of 4
+  ERROR:  Application startup failed. Exiting.
+  ```
+
+  An unclean shutdown had left `pg_logical/replorigin_checkpoint` in the `pi-coding-agent_hindsight-data` volume at 0 bytes, so the bundled database refuses every start (43 failed startups on 2026-12-10; a restart alone does not fix it). Repair, in your terminal:
+
+  1. `npm run hindsight:down`.
+  2. Back the volume up first — it holds session text: `docker run --rm -v pi-coding-agent_hindsight-data:/data:ro ghcr.io/vectorize-io/hindsight:1.2.3 tar czf - -C /data . > "$TMPDIR/hindsight-data-$(date +%F).tgz"`, then `chmod 600` the archive.
+  3. Remove the 0-byte file through a one-off container, which refuses to touch a missing or non-empty file: `docker run --rm -v pi-coding-agent_hindsight-data:/data ghcr.io/vectorize-io/hindsight:1.2.3 sh -c 'f=/data/instances/hindsight/data/pg_logical/replorigin_checkpoint; if [ -f "$f" ] && [ ! -s "$f" ]; then rm "$f" && echo "removed zero-length $f"; else echo "not removed: missing or not empty"; exit 1; fi'`.
+  4. `npm run hindsight:up`, then re-run the health check.
+
+  The database recreates the file on the next start. The one-off containers use the pinned image already on this machine (read-only for the backup): nothing is pulled and no host folder is bound, so the repo's docker guard allows them. Use the full volume name `pi-coding-agent_hindsight-data`: the short `hindsight-data` makes Docker create a stray empty volume that owns nothing. Prevention: `HINDSIGHT_API_DATABASE_URL: "pg0?max_active_replication_origins=0"` in `hindsight-compose.yml` — with no replication origins, startup never reads the checkpoint file, so a dirty shutdown cannot wedge the server again. The setting is live when `docker exec hindsight python3 -c "import pg0; print(pg0.Pg0(name='hindsight').execute('SHOW max_active_replication_origins;'))"` prints 0; 10 means the container was created before the setting reached the compose file — re-create it with `npm run hindsight:down && npm run hindsight:up`.
 
 ## Switching memory off
 
@@ -151,7 +170,7 @@ Set on 2026-11-26. iqRouter answered `503 busy` ("llm backends oversubscribed"),
 
 ## Upgrades
 
-- **Server:** check the newest release, change the `image:` tag in `hindsight-compose.yml` (never `:latest`), then `npm run hindsight:down && npm run hindsight:up`. Re-run the health and auth checks. The image tag is `1.2.3` for GitHub release `v1.2.3`.
+- **Server:** check the newest release, change the `image:` tag in `hindsight-compose.yml` (never `:latest`), then `npm run hindsight:down && npm run hindsight:up`. Re-run the health and auth checks. Also confirm the setting is live after the re-create: `docker exec hindsight python3 -c "import pg0; print(pg0.Pg0(name='hindsight').execute('SHOW max_active_replication_origins;'))"` must print `0` — a PostgreSQL release without that parameter refuses to start when it is passed, so the setting — and with it the crash-loop protection — must survive every image upgrade. The image tag is `1.2.3` for GitHub release `v1.2.3`.
 - **Runtime:**
   1. Install the new pinned version with the `install pi` command above.
   2. Remove the settings entry with the `jq` command.

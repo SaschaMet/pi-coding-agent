@@ -42,6 +42,16 @@ services:
       # A job can fan out several calls; this caps calls, not jobs.
       HINDSIGHT_API_LLM_MAX_CONCURRENT: "3"
       HINDSIGHT_API_LLM_REASONING_EFFORT: "low"
+      # After an unclean reboot the bundled database can refuse every start
+      # (43 crash-looped restarts on 2026-12-10):
+      #   PANIC:  could not read file "pg_logical/replorigin_checkpoint":
+      #   read 0 of 4
+      #   ERROR:  Application startup failed. Exiting.
+      # Zero replication origins make startup skip reading that file, so a
+      # dirty shutdown can no longer wedge the server. max_replication_slots=0
+      # does not help (verified on the image's PostgreSQL 18.1); the query
+      # string reaches the database as -c options on every instance start.
+      HINDSIGHT_API_DATABASE_URL: "pg0?max_active_replication_origins=0"
       # A local process or web page could otherwise write text that
       # reaches every prompt.
       HINDSIGHT_API_TENANT_EXTENSION: >-

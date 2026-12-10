@@ -2,6 +2,9 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-10
+- #113 — hindsight: keep PostgreSQL starting after an unclean shutdown and warn when memory is down. `hindsight-compose.yml` passes `max_active_replication_origins=0` so startup never reads `pg_logical/replorigin_checkpoint` (the 0-byte file after the 2026-12-10 reboot crash-looped 43 starts; `max_replication_slots=0` does not help, verified on the image's PostgreSQL 18.1); `hindsight-repo.ts` probes `/health` at session start, retries once after 10 s and warns when both fail; `hindsight.md` gains the Troubleshooting entry, the upgrade check and the session-start warning
+
 ## 2026-12-09
 - #112 — hindsight-repo: a folder inside no git repository gets its own memory bank when the folder pi starts in holds `piSettings.json` with `useMemory: true`; nothing walks up past a missing `.git`, so a parent's file never opts a folder in
 - #111 — hindsight-repo: a linked worktree with no `piSettings.json` of its own falls back to the main checkout's opt-in (its own file, even invalid, always wins, so a worktree can still opt out); a comma is refused in the main checkout path too; the worktree opt-in rules are restated in `hindsight.md`, `configuration.md`, the extensions AGENTS.md, and the `hindsight-memory` skill (ledger re-recorded)
