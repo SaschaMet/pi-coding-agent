@@ -2,10 +2,10 @@
     "roles": {
         "research": {
             "description": "Reads code, docs and the web and returns a cited summary; never edits files. Low for lookups, medium when the result feeds a document.",
-            "model": "zai/glm-5.3",
+            "model": "claude-bridge/claude-haiku-5-5",
             "thinking": ["low", "medium"],
             "alternatives": [
-                { "model": "claude-bridge/claude-haiku-5-5" },
+                { "model": "zai/glm-5.3", "thinking": "low" },
                 { "model": "iqRouter/grunt", "thinking": "low" }
             ]
         },
@@ -16,7 +16,7 @@
         "copywriter": {
             "description": "Writes customer-facing text in its own voice; never edits code.",
             "model": "zai/glm-5.3",
-            "thinking": "medium",
+            "thinking": "high",
             "systemPrompt": "~/Projects/example-overlay/.pi/agents/copywriter/SYSTEM.md"
         }
     }

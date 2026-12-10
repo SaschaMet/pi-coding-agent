@@ -33,6 +33,6 @@ Special rules:
 - Keep pre-commit fast; heavy checks belong in CI/nightly.
 - Do not overengineer: a check that takes 40 minutes gets skipped, which defeats its purpose. Run heavy checks on changed code only, and keep tests proportional to complexity.
 - Every pull request adds one line to `CHANGELOG.md`: title and number under the merge date, newest date first. Local file only, no GitHub API.
-- Measure code complexity with the linter already installed (ESLint `complexity`, Ruff `C901`); do not add a separate complexity tool.
+- Measure code complexity and shape with the linter already installed (ESLint `complexity`, `max-depth`, `max-lines-per-function`, `max-params`; Ruff `C901`, `PLR1702`, `PLR0915`, `PLR0913`); do not add a separate tool. Every retry, poll, wait, pagination and stream loop has a bound or timeout, either in the loop header or as a named constant or config value (a loop over a finite collection is bounded by it); every cache, queue and buffer a size limit; every recursion a depth cap. A catch that deliberately returns the safest value counts as handling the error if it names the exception types it expects.
 - Do not add competing tools when the existing formatter, linter, type checker, test runner, or CI command can be extended.
 - Do not add new layers or cross-layer shortcuts without repo evidence or an approved spec.
