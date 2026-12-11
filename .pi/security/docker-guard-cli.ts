@@ -116,6 +116,81 @@ export function checkNamedVolumes(policy: typeof Policy, argv: string[], listVol
 	return undefined;
 }
 
+/**
+ * The `--check` decision: walk a real call's policy path up to the first command it would run and
+ * report that decision. It runs nothing: no daemon call, no docker binary (it does read the cwd and
+ * resolve symlinks for the policy's path checks). Undecided means the real call would first ask
+ * the daemon (a compose verb needing the resolved config).
+ */
+export function explainCheck(policy: typeof Policy, argv: string[], workdir: string, host: Policy.DockerHost): { text: string; code: number } {
+	const decision = policy.checkDockerArgs(argv, workdir, host, undefined, { cwd: process.cwd(), realpath: realish });
+	if (decision.allow) return { text: "allowed", code: 0 };
+	if (decision.reason === policy.COMPOSE_CONFIG_NEEDED) return { text: `undecided without the daemon: ${decision.reason}`, code: 125 };
+	return { text: `docker refused: ${decision.reason}`, code: 126 };
+}
+
+/** The filesystem bits the pre-spawn checks need; injected so tests cover each check. */
+export interface PreSpawnFs {
+	exists: (p: string) => boolean;
+	listDir: (dir: string) => string[];
+}
+
+/**
+ * The checks a real call makes before its first spawn: the rendered docker config, a real docker
+ * binary, and no credential helper on the sandbox PATH. Returns the refusal reason the real path
+ * would give, or the docker binary it found. Both the real path and `--check` call this.
+ */
+export function preSpawnRefusal(policy: typeof Policy, host: Policy.DockerHost, fs: PreSpawnFs): { reason: string } | { docker: string } {
+	if (!fs.exists(path.join(CONFIG_DIR, "config.json"))) {
+		return { reason: `NEEDS_HUMAN: docker config not rendered — run node ${CLI_PATH} --render-docker-config outside the sandbox` };
+	}
+	const docker = REAL_DOCKER[host].find((p) => fs.exists(p));
+	if (!docker) return { reason: `real docker binary not found (looked in ${REAL_DOCKER[host].join(", ")})` };
+	const helpers = policy.credentialHelpersIn(policy.sandboxPath(CONFIG_DIR), fs.listDir);
+	if (helpers.length) return { reason: `NEEDS_HUMAN: credential helper on the sandbox PATH (${helpers.join(", ")}); docker would call it for every pull` };
+	return { docker };
+}
+
+/**
+ * The full `--check` decision, in the order a real call makes it: the policy walk, then the checks
+ * before the first spawn (rendered config, docker binary, credential helper), then the questions
+ * only the daemon can answer (a compose config to render, a named-volume list). Runs nothing.
+ */
+export function explainCheckWithPreSpawn(policy: typeof Policy, argv: string[], workdir: string, host: Policy.DockerHost, fs: PreSpawnFs): { text: string; code: number } {
+	const decision = explainCheck(policy, argv, workdir, host);
+	if (decision.code === 126) return decision;
+	const pre = preSpawnRefusal(policy, host, fs);
+	if ("reason" in pre) return { text: `docker refused: ${pre.reason}`, code: 126 };
+	if (decision.code === 125) return decision;
+	const names = policy.runNamedVolumes(argv);
+	if (names.length > 0) return { text: `undecided without the daemon: named volume(s) ${names.join(", ")} must exist (docker volume ls)`, code: 125 };
+	return decision;
+}
+
+/** The tail of a child's stderr, bounded like the streaming tail. */
+const stderrTail = (text: string): string => text.slice(-STDERR_TAIL);
+
+/**
+ * Reads the resolved compose config a container-creating verb needs. The spawn is injected so tests
+ * never reach the daemon or the real docker binary; a failed child refuses with the tail of its
+ * stderr, so the reason says what docker said.
+ */
+export function readComposeConfig(
+	policy: typeof Policy,
+	argv: string[],
+	runConfig: (args: string[]) => { status: number | null; stdout: string; stderr: string },
+): { config: unknown } | { reason: string } {
+	const configArgs = policy.composeConfigArgs(argv);
+	if (!configArgs) return { reason: policy.COMPOSE_CONFIG_NEEDED };
+	const res = runConfig(configArgs);
+	if (res.status !== 0) return { reason: `docker compose config failed (exit ${res.status ?? "signal"}): ${stderrTail(res.stderr)}` };
+	try {
+		return { config: JSON.parse(res.stdout) };
+	} catch {
+		return { reason: "docker compose config did not return JSON" };
+	}
+}
+
 function flagValue(args: string[], name: string): string | undefined {
 	const i = args.indexOf(name);
 	return i === -1 ? undefined : args[i + 1];
@@ -174,6 +249,18 @@ function runWatchingStderr(docker: string, argv: string[], env: NodeJS.ProcessEn
 
 async function main(policy: typeof Policy): Promise<number> {
 	const argv = toolArgs();
+	if (argv[0] === "--check") {
+		// Explain mode: walk a real call's path up to the first command it would run, and print
+		// that decision instead of running anything.
+		const host = hostOf(process.platform);
+		if (!host) return guard.refuse(`unsupported platform ${process.platform}`);
+		const { workdir, why } = resolveWorkdir();
+		if (!workdir) return guard.refuse(`workdir unknown (${why})`);
+		const result = explainCheckWithPreSpawn(policy, argv.slice(argv[1] === "--" ? 2 : 1), workdir, host, { exists: fs.existsSync, listDir });
+		guard.markDecided();
+		toCaller(guard.caller.outFd, `${result.text}\n`);
+		return result.code;
+	}
 	if (argv[0] === "--render-docker-config") {
 		guard.markDecided();
 		return renderDockerConfig(policy, argv.slice(1));
@@ -188,30 +275,15 @@ async function main(policy: typeof Policy): Promise<number> {
 	let decision = policy.checkDockerArgs(argv, workdir, host, undefined, options);
 	if (!decision.allow && decision.reason !== policy.COMPOSE_CONFIG_NEEDED) return guard.refuse(decision.reason);
 
-	if (!fs.existsSync(path.join(CONFIG_DIR, "config.json"))) {
-		return guard.refuse(`NEEDS_HUMAN: docker config not rendered — run node ${CLI_PATH} --render-docker-config outside the sandbox`);
-	}
-	const docker = REAL_DOCKER[host].find((p) => fs.existsSync(p));
-	if (!docker) return guard.refuse(`real docker binary not found (looked in ${REAL_DOCKER[host].join(", ")})`);
-	const realDocker = fs.realpathSync(docker);
+	const pre = preSpawnRefusal(policy, host, { exists: fs.existsSync, listDir });
+	if ("reason" in pre) return guard.refuse(pre.reason);
+	const realDocker = fs.realpathSync(pre.docker);
 	const env = cleanEnv(policy);
-	const helpers = policy.credentialHelpersIn(env.PATH ?? "", listDir);
-	if (helpers.length) {
-		return guard.refuse(`NEEDS_HUMAN: credential helper on the sandbox PATH (${helpers.join(", ")}); docker would call it for every pull`);
-	}
 
 	if (!decision.allow) {
-		const configArgs = policy.composeConfigArgs(argv);
-		if (!configArgs) return guard.refuse(decision.reason);
-		const res = spawnSync(realDocker, configArgs, { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
-		if (res.status !== 0) return guard.refuse(`docker compose config failed (exit ${res.status ?? "signal"}); run it yourself to see why`);
-		let config: unknown;
-		try {
-			config = JSON.parse(res.stdout);
-		} catch {
-			return guard.refuse("docker compose config did not return JSON");
-		}
-		decision = policy.checkDockerArgs(argv, workdir, host, config, options);
+		const read = readComposeConfig(policy, argv, (args) => spawnSync(realDocker, args, { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
+		if ("reason" in read) return guard.refuse(read.reason);
+		decision = policy.checkDockerArgs(argv, workdir, host, read.config, options);
 		if (!decision.allow) return guard.refuse(decision.reason);
 	}
 

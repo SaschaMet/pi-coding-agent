@@ -307,6 +307,46 @@ describe("checkDockerArgs: AC10c Mac everyday forms", () => {
 	});
 });
 
+describe("checkDockerArgs: AC41 a service's security_opt only passes no-new-privileges:true", () => {
+	for (const host of HOSTS) {
+		it(`${host}: allows security_opt ["no-new-privileges:true"]; an empty list stays a no-op`, () => {
+			expect(check(["compose", "up", "-d"], host, { config: fixtureConfig({ service: { security_opt: ["no-new-privileges:true"] } }) })).toEqual({ allow: true });
+			expect(check(["compose", "up", "-d"], host, { config: fixtureConfig({ service: { security_opt: [] } }) })).toEqual({ allow: true });
+		});
+		it(`${host}: refuses any other security_opt value with today's text`, () => {
+			// The rule is exact: one different character, a case variant, or a non-array is refused.
+			const values: unknown[] = [
+				["seccomp=unconfined"],
+				["no-new-privileges:true", "seccomp=unconfined"],
+				["seccomp=unconfined", "no-new-privileges:true"],
+				["no-new-privileges:false"],
+				["no-new-privileges:true "],
+				["NO-NEW-PRIVILEGES:TRUE"],
+				"no-new-privileges:true",
+				{ "no-new-privileges": "true" },
+			];
+			for (const value of values) {
+				const config = fixtureConfig({ service: { security_opt: value } });
+				expect(refused(check(["compose", "up", "-d"], host, { config }))).toMatch(/security_opt is not allowed/);
+			}
+		});
+	}
+});
+
+describe("checkDockerArgs: AC42 system df and system info are read-only on the Mac", () => {
+	it("mac: allows system df and system info", () => {
+		expect(check(["system", "df"], "mac")).toEqual({ allow: true });
+		expect(check(["system", "info"], "mac")).toEqual({ allow: true });
+	});
+	it("mac: refuses every other system verb (system prune stays refused)", () => {
+		expect(refused(check(["system", "prune"], "mac"))).toBeTypeOf("string");
+		expect(refused(check(["system", "prune", "-v"], "mac"))).toBeTypeOf("string");
+	});
+	it("server: system stays human-only on the server", () => {
+		expect(refused(check(["system", "df"], "server"))).toMatch(/^NEEDS_HUMAN/);
+	});
+});
+
 describe("private registries and the rendered docker config", () => {
 	it("refuses docker login/logout on both hosts as NEEDS_HUMAN", () => {
 		expect(PRIVATE_REGISTRY_REASON).toBe("NEEDS_HUMAN: docker login/pull for private registries runs outside the sandbox");
@@ -546,7 +586,8 @@ describe("docker-guard-cli.ts and the launcher", () => {
 		withDir((dir) => {
 			const res = cli(["run", "-v", "/:/h", "alpine"], dir);
 			expect(res.status).toBe(126);
-			expect(res.stderr.trim()).toBe("docker refused: bind source / is outside the project folder");
+			// Step 16 (AC44) rewords the path refusal; match the behaviour (bind source, project folder), not the sentence.
+			expect(res.stderr.trim()).toMatch(/^docker refused: bind source \/ .*project folder/);
 		});
 	});
 
