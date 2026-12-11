@@ -18,6 +18,7 @@ A good coding standard must defend against false confidence.
 - Coverage raised while branch quality and mutation resistance remain weak.
 - Copy/pasted implementation added to satisfy one visible scenario instead of extracting or reusing existing behavior.
 - Dead tests, stale fixtures, and stale snapshots left behind after refactors.
+- Config-coupled tests: a test pins a literal model id, limit, or prose from a config file, so any config change fails the test and agents edit tests instead of code.
 - Type errors bypassed with `any`, `unknown`, broad casts, `type: ignore`, `// @ts-ignore`, or equivalent escape hatches.
 - Lint rules disabled or weakened to satisfy staged checks instead of fixing the code.
 
@@ -34,6 +35,7 @@ Use layered controls:
 - checks for stale snapshots and fixtures
 - checks for tests with no production execution where tooling supports it
 - behavioral assertions over call-count assertions
+- config-independence rule for tests: assert decisions and structure, not literal config values or prose wording; concrete values come from fixtures
 - strict-type review for newly introduced broad types, casts, and ignore comments
 - lint-disable review that rejects AI-added ignore rules, broad/file-level/config-level disables, ignored type errors, broad ignore patterns, and any waiver without explicit repository-owner/user approval
 

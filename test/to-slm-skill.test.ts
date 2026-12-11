@@ -14,6 +14,8 @@ function readSkill(): { body: string } {
 }
 
 describe("to-slm skill", () => {
+    // Contract test, not a wording test: these words are the approval tokens an agent
+    // matches to start work. Changing them changes the contract, so pinning them is right.
     it("names the approval words that start work", () => {
         const { body } = readSkill();
         for (const word of ["yes", "approved", "go"]) {
