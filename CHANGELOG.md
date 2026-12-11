@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-11
+- #132 — docs sweep and changelog. The 2026-12-08 lines without a number get theirs (#103, #108, #109 by the pull request that added each line; #105 and #107 a line of their own), so changelog:check --since 2026-12-08 exits 0; stale docs fixed: the 90 s sleep limit and the close default in .pi/extensions/AGENTS.md, the same close claim in gates-and-guards.md, the guarded .Config.Entrypoint note in tool-upgrades.md, no zAI alternative for the research role in the machine-config example, and the changelog scripts in Architecture.md
 - #126 — docker guard: a guard that explains itself. `guard docker --check -- <argv>` prints the guard's decision (`allowed`, `docker refused: <reason>`, or `undecided without the daemon`) and runs nothing; a compose service's `security_opt` passes only when every entry is exactly `no-new-privileges:true`; `system df` and `system info` pass on the Mac; a path refusal says the guard reads only the project folder and that a `sandbox_grant` does not reach it; a failed compose check prints the tail of the child's stderr.
 - #130 — bounded waits: sleep limit 90 s with open workers, stale dialog wording fixed. The sleep limit while worker panes are open rises from 30 to 90 seconds; the two tests that pinned the number 30 read the limit from the module and assert the decision; the stale wording that a worker dialog closes after about 120 s is replaced by the step-2 behaviour (a dialog waits until someone answers it, so a long sleep delays your reaction to it) in the module comment, the [SLEEP] reason and the docs.
 - #131 — run_outside_sandbox: the standing grants come first (agent-friction step 14). useMandate leaves the schema; the described skipMandate asks the human and skips the skill route, the mandate and exact commands; after a mandated run whose write the fence denied on its own deny list, the tool offers one dialog for the same command outside the fence (none for a snapshotted script, a pinned merge or an aborted call), audited as a dialog pass with afterFenceDenied
@@ -31,16 +32,18 @@ Notable changes to this repository, newest first. Every PR adds one entry under 
 - #110 — coding-workflow: a new Attack step runs the `adversarial` role on every plan or spec before the grill (optional again after implementation); `create-spec` and `create-plan` require a final docs-and-changelog step; each workflow step names its model role. Slash commands: /code and /c open VS Code in the session's current directory; /plan and /p dispatch the agent to open Plannotator on the current code changes or the latest spec/plan
 
 ## 2026-12-08
-- provider-quota: the section's printed percentages are floored into 10-point buckets and the suggestion header drops its live number, so a refreshing quota snapshot no longer rewrites the system prompt and re-bills the cached prompt prefix; the dispatch rule and the /quota report keep exact values
-- archify: removed from the skill library. `plan-view` now renders diagrams as diagram-design HTML, so nothing calls the archify binary any more; the historical research and security-review documents that name it stay as records of what was investigated
-- add-coding-standard: the standard it writes now asks for a per-PR changelog entry, an anti-overengineering rule, and a complexity ceiling measured with the linters already in the project
-- create-spec: a spec tells the agent to verify past the human's acceptance criteria — performance, accessibility, coverage, complexity and the regression surface — and points at hill-climb
-- cmux-status: a worker pane a nested agent booted no longer fires a desktop notification; human panes, handsoff leads and orchestrator-role workers still do
-- diagram-design: the skill library gains cathrynlavery/diagram-design (MIT, pinned at 6b8ce86) as the diagram authoring skill, carrying the two validators and the asset templates it needs
-- boundary-guard: the file tools follow the sandbox's write grants — a write entry in `~/.config/nono/pi-local.json` or the profile (`allow`, `write`, `allow_file`, `write_file`) also passes `write` and `edit` with no prompt; a symlink grant root and any path under `~/.config/pi` or `~/.config/nono` never pass
+- #109 — provider-quota: the section's printed percentages are floored into 10-point buckets and the suggestion header drops its live number, so a refreshing quota snapshot no longer rewrites the system prompt and re-bills the cached prompt prefix; the dispatch rule and the /quota report keep exact values
+- #109 — archify: removed from the skill library. `plan-view` now renders diagrams as diagram-design HTML, so nothing calls the archify binary any more; the historical research and security-review documents that name it stay as records of what was investigated
+- #108 — add-coding-standard: the standard it writes now asks for a per-PR changelog entry, an anti-overengineering rule, and a complexity ceiling measured with the linters already in the project
+- #108 — create-spec: a spec tells the agent to verify past the human's acceptance criteria — performance, accessibility, coverage, complexity and the regression surface — and points at hill-climb
+- #108 — cmux-status: a worker pane a nested agent booted no longer fires a desktop notification; human panes, handsoff leads and orchestrator-role workers still do
+- #108 — diagram-design: the skill library gains cathrynlavery/diagram-design (MIT, pinned at 6b8ce86) as the diagram authoring skill, carrying the two validators and the asset templates it needs
+- #108 — boundary-guard: the file tools follow the sandbox's write grants — a write entry in `~/.config/nono/pi-local.json` or the profile (`allow`, `write`, `allow_file`, `write_file`) also passes `write` and `edit` with no prompt; a symlink grant root and any path under `~/.config/pi` or `~/.config/nono` never pass
+- #107 — docs: CHANGELOG line for #106.
 - #106 — cache-warm script: the temp copy of models.json is private, removed on every exit path, and excluded from the sync
+- #105 — docs: CHANGELOG line for #104.
 - #104 — graphify guard: a repo search that walks back out of `node_modules` stays guarded, and a non-literal operand fails closed
-- z.ai cache: remove the futile zai-warm forcing (z.ai's cache is best-effort with no TTL; warms landed cold)
+- #103 — z.ai cache: remove the futile zai-warm forcing (z.ai's cache is best-effort with no TTL; warms landed cold)
 - #102 — docs: CHANGELOG lines for #96 and #101; commit the Plannotator config follow-up
 - #101 — cache warming: `scripts/cache-warm-metadata.sh` sets the promptCache TTL metadata for subscription models, with setup docs (step 6.14) and a removal mode
 

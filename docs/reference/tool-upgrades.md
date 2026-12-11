@@ -44,7 +44,7 @@ The image pin lives in `headroom-compose.yml`. The native pipx CLI is a manual f
 3. (you) Save the current reply: `curl -fsS -X POST http://127.0.0.1:8788/v1/compress -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"ping"}],"model":"gpt-4o"}' > "$TMPDIR/compress-before.json"`.
 4. Pin the new tag (the Docker tag drops the release's `v`).
 5. (you) `docker compose -f headroom-compose.yml pull && docker compose -f headroom-compose.yml up -d`, then check:
-   - `docker inspect --format '{{.Config.Image}} {{.Config.Entrypoint}}' headroom` → new tag, `[headroom proxy]`; `docker ps` → `healthy`
+   - `docker inspect --format '{{.Config.Image}} {{.Config.Entrypoint}}' headroom` → new tag, `[headroom proxy]`; `docker ps` → `healthy` (a normal terminal: a guarded agent session refuses `.Config.Entrypoint`, so an agent checks the tag with `--format '{{.Config.Image}}'` and the entrypoint with the `--help` call below)
    - `lsof -nP -iTCP:8788 -sTCP:LISTEN` → only `com.docker…`
    - `docker exec headroom headroom proxy --help` lists `--lossless`, `--no-cache`, `--log-file`, `--log-messages`, `--no-ccr-proactive-expansion`
    - the same `curl` piped to `jq -S keys` equals `jq -S keys "$TMPDIR/compress-before.json"`
