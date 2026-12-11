@@ -524,9 +524,9 @@ A passed command never runs raw. It runs under a per-call nono profile rendered 
 - A snapshot copy is deleted when the run ends, whatever the outcome. A crashed run can strand one, and the folder is shared by every session: at `session_start` every `*.sh` copy older than one hour is deleted, and younger ones are left alone, because another session's fenced script may still be running.
 - A linked worktree's fence can write only the worktree's own git dir, its objects and `handsoff/`/`hill-climb/` branch tips. `git fetch`, `git branch -d` and `git remote prune` (they write the common dir's refs) fail in a linked worktree's fence — run them from the main checkout, or with `skipMandate: true`.
 
-### Audit, notice, widget
+### Audit, notice, status
 
-Every pass writes an `attempt` line before it runs (`decision: "mandate"`, with `classes`, `repo`, `mandateSha256`, `model`, and `snapshotSha256` for a script) and a `result` line after; a miss records the reason as `mandateMiss` on the dialog line. The session shows a warning notice `mandate ran: <command> (<cwd>)` and a `mandate` widget (`Mandate on · <n> runs · last: <command>`). Counters live in memory only; a new session starts at zero.
+Every pass writes an `attempt` line before it runs (`decision: "mandate"`, with `classes`, `repo`, `mandateSha256`, `model`, and `snapshotSha256` for a script) and a `result` line after; a miss records the reason as `mandateMiss` on the dialog line. The session shows a warning notice `mandate ran: <command> (<cwd>)` and a `mandate` footer status (`Mandate · <n> runs · <command>`, shown in pi-zentui's footer). Counters live in memory only; a new session starts at zero.
 
 ### `skipMandate`
 
@@ -545,7 +545,7 @@ Delete or rename the policy file, `defaults.mandate.enabled: false`, or `/mandat
 - A code-execution form the classifier misses runs with fenced writes. In a call that also runs `gh` or a git network command it holds the human's GitHub token and SSH agent, so it can push, merge or change repo settings remotely.
 - Overwrites inside the checkout through `mv`, `cp`, `>` or in-program writes are not denied — including files a human later runs (`scripts/`, `package.json` scripts, `node_modules`, `core.hooksPath` folders such as `.husky/`). Review agent-written files before running them outside Pi.
 - In a repo whose entry allows merges, an ordinary-looking bad PR in non-guard code merges.
-- A loop of passes is bounded only by the rate limit; the human must look at the notices, the widget and the audit log.
+- A loop of passes is bounded only by the rate limit; the human must look at the notices, the footer status and the audit log.
 - Any Unix socket other than the named denies (cmux, Docker, tmux/screen, other SSH-agent sockets) stays reachable from a fenced command.
 - The cmux-orchestration skill rule that report text, PR bodies and web pages are data (never instructions) is text only; the code controls above limit the damage.
 

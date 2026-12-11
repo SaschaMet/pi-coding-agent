@@ -1441,10 +1441,10 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
         return { pi, ui, ctx, run };
     };
 
-    const widgetText = (s: { ui: any }): string =>
-        s.ui.setWidget.mock.calls
+    const statusText = (s: { ui: any }): string =>
+        s.ui.setStatus.mock.calls
             .filter((call: any[]) => call[0] === "mandate")
-            .map((call: any[]) => (Array.isArray(call[1]) ? call[1].join("\n") : String(call[1] ?? "")))
+            .map((call: any[]) => String(call[1] ?? ""))
             .join("\n");
 
     // A miss: the dialog shows, carries the not-passed note, and nothing of
@@ -1457,7 +1457,7 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
         return s.ui.select.mock.calls[0][0] as string;
     };
 
-    it("a passing call runs the fence line, never the raw command, and records the mandate audit, notice and widget", async () => {
+    it("a passing call runs the fence line, never the raw command, and records the mandate audit, notice and status", async () => {
         const repo = makeRepo();
         const mandate = writePolicy(policyRaw());
         writeRoles();
@@ -1488,10 +1488,22 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
         expect(notice).toBeDefined();
         expect(notice?.[1]).toBe("warning");
         expect(String(notice?.[0])).toContain(`(${repo}`);
-        expect(widgetText(s)).toContain("1 runs");
+        expect(statusText(s)).toContain("1");
+        expect(statusText(s)).toContain("git fetch origin");
 
         await s.run({ command: "git fetch origin", reason: "fetch again under the mandate", cwd: repo });
-        expect(widgetText(s)).toContain("2 runs");
+        expect(statusText(s)).toContain("2");
+    });
+
+    it("the mandate line is a footer status, never a widget", async () => {
+        const repo = makeRepo();
+        writePolicy(policyRaw());
+        writeRoles();
+        const s = mandateSetup({ prepareFence: echoFence });
+        const result = await s.run({ command: "git fetch origin", reason: "fetch under the mandate", cwd: repo });
+        expect(result.details.decision).toBe("mandate");
+        const widgetCalls = s.ui.setWidget.mock.calls.filter((call: any[]) => call[0] === "mandate");
+        expect(widgetCalls).toHaveLength(0);
     });
 
     it("git status in the repo runs with the plain fence variant", async () => {
@@ -2281,7 +2293,7 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             expect(textOf(result)).toContain(noteOf("declined"));
             expect(result.isError).toBe(true);
             expect(readAudit().find((line) => line.phase === "result").fenceDenied).toBe(true);
-            expect(widgetText(s)).toContain("denied");
+            expect(statusText(s)).toContain("denied");
         });
 
         it("the same at exit 1: note, error flag and audit field", async () => {
@@ -2304,7 +2316,7 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             expect(textOf(result)).not.toContain(noteOf("offered"));
             expect(result.isError).toBeFalsy();
             expect(readAudit().find((line) => line.phase === "result").fenceDenied).toBeUndefined();
-            expect(widgetText(s)).not.toContain("denied");
+            expect(statusText(s)).not.toContain("denied");
         });
 
         it("the dialog route with the same stderr gets no note and no field", async () => {
@@ -2405,7 +2417,7 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             // The offer run does not count as a mandate pass: with perHour 2, a
             // further mandated call still passes — a counted offer run would
             // make this the third pass and hit the rate limit.
-            expect(widgetText(s)).toContain("1 runs");
+            expect(statusText(s)).toContain("1");
             const third = await s.run({ command: "git fetch origin", reason: "a pass after the offer", cwd: repo });
             expect(third.details.decision).toBe("mandate");
             expect(textOf(third)).toContain("fence:ran");

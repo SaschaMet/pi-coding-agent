@@ -1208,9 +1208,10 @@ export default function runOutsideSandboxExtension(
 				// Every pass is shown and counted, in memory only.
 				ctx.ui.notify(`mandate ran: ${cut(params.command, 120)} (${resolvedCwd})`, "warning");
 				mandateRecord(params.command, fenceDenied);
-				ctx.ui.setWidget(
+				// The footer (pi-zentui) truncates and colors the status itself, so the line stays short.
+				ctx.ui.setStatus(
 					"mandate",
-					[`Mandate on · ${mandateRuns} runs · last${mandateLastDenied ? " (denied)" : ""}: ${cut(mandateLast, 60)}`],
+					`Mandate · ${mandateRuns} ${mandateRuns === 1 ? "run" : "runs"}${mandateLastDenied ? " (denied)" : ""} · ${cut(mandateLast, 40)}`,
 				);
 			}
 			if (decision.kind === "policy-command") {
