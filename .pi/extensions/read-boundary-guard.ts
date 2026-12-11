@@ -411,8 +411,8 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 		if (!ctx.hasUI) {
 			return { block: true, reason: `${reason} (no UI for approval)` };
 		}
-		// Pi's native dialog timeout: an unanswered prompt closes as "No".
-		const choice = await ctx.ui.select(`${question}\n\n${reason}`, ["Yes", "No"], { timeout: 120_000 });
+		// The dialog waits for an answer; a dismissal still blocks.
+		const choice = await ctx.ui.select(`${question}\n\n${reason}`, ["Yes", "No"]);
 		if (choice === undefined) {
 			return { block: true, reason: `${reason} ${NO_ANSWER}` };
 		}
@@ -660,11 +660,10 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 				? [ALLOW_ONCE, ALLOW_FILE, dirOption, DENY]
 				: [ALLOW_ONCE, ALLOW_FILE, DENY];
 
+			// The dialog waits for an answer; a dismissal still blocks.
 			const choice = await ctx.ui.select(
 				`Allow ${event.toolName} outside current directory?\n\nPath: ${inputPath}\nCWD: ${currentCwd}`,
 				options,
-				// Pi's native dialog timeout: an unanswered prompt closes as "No".
-				{ timeout: 120_000 },
 			);
 			if (choice === undefined) {
 				return { block: true, reason: NO_ANSWER };

@@ -223,15 +223,14 @@ async function dialogResult(
 			.map((hit) => hit.path)
 			.join("\n")}`,
 		["Allow once", "Allow config edits for this session", "No"],
-		// An unanswered prompt closes without a choice, and a session with a dialog surface
-		// but no human behind it (an in-process subagent) resolves undefined at once. That is
-		// not a refusal, so it is reported as NEEDS_HUMAN, never as "declined".
-		{ timeout: 120_000 },
+		// The dialog waits until answered; a dismissal, or a session with a dialog
+		// surface but no human behind it (an in-process subagent), resolves undefined.
+		// That is not a refusal, so it is reported as NEEDS_HUMAN, never as "declined".
 	);
 	if (choice === undefined) {
 		return {
 			block: true,
-			reason: `config-write-guard: no answer to the protected-config dialog for ${toolName} on ${hits[0].path} (timeout or no human to ask); NEEDS_HUMAN`,
+			reason: `config-write-guard: no answer to the protected-config dialog for ${toolName} on ${hits[0].path} (dismissed, or no human to ask); NEEDS_HUMAN`,
 		};
 	}
 	if (

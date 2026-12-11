@@ -467,11 +467,11 @@ describe("tool-guards: cmux escape guard", () => {
 
         expect(await call(NEW_SPLIT_COMMAND)).toBeUndefined();
         expect(ui.select).toHaveBeenCalledTimes(1);
-        const [title, options, config] = ui.select.mock.calls[0] as unknown as [string, string[], { timeout: number }];
+        const [title, options, config] = ui.select.mock.calls[0] as unknown as [string, string[], { timeout?: number } | undefined];
         expect(title).toContain("touch /tmp/x");
         expect(title).toContain(NEW_SPLIT_COMMAND);
         expect(options).toEqual(["Allow once", "No"]);
-        expect(config.timeout).toBe(120_000);
+        expect(config?.timeout).toBeUndefined();
     });
 
     it("blocks as declined on No and as NEEDS_HUMAN on no answer", async () => {

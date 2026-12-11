@@ -833,7 +833,7 @@ describe("cmux_orchestrate human gate (pane dialog, worker rule)", () => {
         expect(message).toContain("tail -f /tmp/log");
         expect(message).toContain("watch the build log");
         expect(options).toEqual(["No", "Allow once"]);
-        expect(dialogOptions?.timeout).toBe(120_000);
+        expect(dialogOptions?.timeout).toBeUndefined();
         expect(s.calls).toEqual([
             {
                 command: "cmux",

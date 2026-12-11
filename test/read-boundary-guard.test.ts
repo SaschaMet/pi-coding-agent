@@ -679,8 +679,8 @@ describe("read reach matches bash", () => {
 		expect((await run("write", path.join(os.homedir(), "Projects", "other", "x.txt")))?.block).toBe(true);
 	});
 
-	// AC15b: an unanswered prompt closes as "No" through Pi's native dialog timeout.
-	it("asks with Pi's native 120 s timeout and blocks when it runs out", async () => {
+	// AC15b: the dialog carries no timeout; an unanswered prompt still closes as "No".
+	it("asks without a timeout and blocks when the dialog closes without an answer", async () => {
 		setupDirs();
 		const pi = createFakePi();
 		readBoundaryGuardExtension(pi as any);
@@ -689,7 +689,7 @@ describe("read reach matches bash", () => {
 			{ toolName: "read", input: { path: "/opt/pi-read-reach-outside/x.txt" } },
 			{ hasUI: true, cwd, ui: { select } },
 		);
-		expect(select.mock.calls[0][2]).toEqual({ timeout: 120_000 });
+		expect((select.mock.calls[0][2] as { timeout?: number } | undefined)?.timeout).toBeUndefined();
 		expect(result?.block).toBe(true);
 	});
 });

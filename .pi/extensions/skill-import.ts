@@ -247,7 +247,7 @@ const SKIP_PERMISSIONS = "Skip permissions";
 /**
  * The second, separate approval: the skill stays usable when this is skipped, so a
  * human can trust a skill's text without its standing permissions. Only a click on
- * "Approve permissions" returns the fingerprint; Skip, timeout and errors return nothing.
+ * "Approve permissions" returns the fingerprint; Skip, a dismissal and errors return nothing.
  */
 async function askPermissionApproval(ctx: ExtensionContext, name: string, parsed: ParseResult | undefined): Promise<string | undefined> {
     if (parsed === undefined || !parsed.ok) return undefined;
@@ -266,7 +266,7 @@ async function askPermissionApproval(ctx: ExtensionContext, name: string, parsed
         ...(parsed.permissions.note ? [`Note from the skill: ${parsed.permissions.note}`] : []),
     ].join("\n");
     try {
-        const choice = await ctx.ui.select(message, [APPROVE_PERMISSIONS, SKIP_PERMISSIONS], { timeout: 120_000 });
+        const choice = await ctx.ui.select(message, [APPROVE_PERMISSIONS, SKIP_PERMISSIONS]);
         return choice === APPROVE_PERMISSIONS ? parsed.sha256 : undefined;
     } catch {
         return undefined;

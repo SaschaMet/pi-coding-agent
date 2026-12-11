@@ -163,7 +163,7 @@ describe("config write guard extension", () => {
 		expect(prompt).toContain("Allow write on protected config?");
 		expect(prompt).toContain(".pi/extensions/a.ts");
 		expect(options).toEqual(["Allow once", "Allow config edits for this session", "No"]);
-		expect(opts).toEqual({ timeout: 120_000 });
+		expect(opts?.timeout).toBeUndefined();
 	});
 
 	it("blocks with NEEDS_HUMAN when the dialog closes without an answer", async () => {
@@ -179,7 +179,6 @@ describe("config write guard extension", () => {
 
 		expect(result?.block).toBe(true);
 		expect(result?.reason).toContain("no answer to the protected-config dialog");
-		expect(result?.reason).toContain("(timeout or no human to ask)");
 		expect(result?.reason).toContain("NEEDS_HUMAN");
 		expect(result?.reason).not.toContain("declined");
 	});

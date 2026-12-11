@@ -182,42 +182,54 @@ describe("run_outside_sandbox extension", () => {
         expect(readAudit().map((line) => line.phase)).toContain("refusal");
     });
 
-    it("interactive: a dialog that times out refuses with NEEDS_HUMAN naming the timeout", async () => {
-        // S1: the dialog branch records the clock before select; an undefined
-        // answer after the timeout window is a timeout, not a dismissal.
+    it("interactive: the dialog carries no timeout and an answer after a long wait runs like an immediate one", async () => {
+        // AC5: the dialog waits until answered or dismissed. A slow answer is
+        // not a timeout: the run and its audit match an immediate answer.
+        const immediate = setup({ hasUI: true });
+        immediate.ui.select.mockResolvedValue("Allow once");
+        await immediate.run({ command: "printf ok", reason: "immediate answer baseline" });
+        const immediateLines = readAudit();
+
         const s = setup({ hasUI: true });
         let clock = 1_000_000;
         vi.spyOn(Date, "now").mockImplementation(() => clock);
         s.ui.select.mockImplementation(async () => {
-            clock += 120_000;
-            return undefined;
+            clock += 10 * 60_000;
+            return "Allow once";
         });
-        const error = await s.run({ command: "printf ok", reason: "nobody answers" }).then(
-            () => {
-                throw new Error("expected a refusal");
-            },
-            (e: Error) => e,
-        );
-        expect(error.message).toMatch(/NEEDS_HUMAN/);
-        expect(error.message).toMatch(/timed out/);
+        const result = await s.run({ command: "printf ok", reason: "answered after ten minutes" });
+        expect(textOf(result)).toMatch(/^exit 0\n/);
+        expect(result.details.decision).toBe("dialog");
+        // The dialog asks without a positive timeout: Pi starts no countdown.
+        expect((s.ui.select.mock.calls[0][2] as { timeout?: number } | undefined)?.timeout).toBeUndefined();
+        const waitedLines = readAudit().slice(immediateLines.length);
+        expect(waitedLines.map((line) => line.phase)).toEqual(immediateLines.map((line) => line.phase));
+        expect(waitedLines.map((line) => line.decision)).toEqual(immediateLines.map((line) => line.decision));
     });
 
-    it("interactive: a dialog that closes early refuses with NEEDS_HUMAN naming the dismissal", async () => {
-        const s = setup({ hasUI: true });
-        let clock = 1_000_000;
-        vi.spyOn(Date, "now").mockImplementation(() => clock);
-        s.ui.select.mockImplementation(async () => {
-            clock += 5_000;
-            return undefined;
-        });
-        const error = await s.run({ command: "printf ok", reason: "the dialog closed" }).then(
-            () => {
-                throw new Error("expected a refusal");
-            },
-            (e: Error) => e,
-        );
-        expect(error.message).toMatch(/NEEDS_HUMAN/);
-        expect(error.message).toMatch(/closed without a choice/);
+    it("interactive: a dismissal after any wait refuses with the same NEEDS_HUMAN reason", async () => {
+        // AC6: an undefined answer is always "closed without a choice", whatever
+        // the clock said while the dialog waited.
+        const dismissAfter = async (waitMs: number): Promise<string> => {
+            const s = setup({ hasUI: true });
+            let clock = 1_000_000;
+            vi.spyOn(Date, "now").mockImplementation(() => clock);
+            s.ui.select.mockImplementation(async () => {
+                clock += waitMs;
+                return undefined;
+            });
+            const error = await s.run({ command: "printf ok", reason: "the dialog closed" }).then(
+                () => {
+                    throw new Error("expected a refusal");
+                },
+                (e: Error) => e,
+            );
+            expect(error.message).toMatch(/NEEDS_HUMAN/);
+            return error.message;
+        };
+        const afterTenMinutes = await dismissAfter(10 * 60_000);
+        const afterFiveSeconds = await dismissAfter(5_000);
+        expect(afterTenMinutes).toBe(afterFiveSeconds);
     });
 
     it("no UI: the refusal says the session has no UI", async () => {

@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-11
+- #118 — dialogs wait and remind. The seven "allow" dialogs (`run_outside_sandbox`, the protected-config guard, the cmux-escape guard, the two read/write boundary dialogs, skill permissions, the cmux `pane` verb) no longer time out after 120 s; `cmux-status` repeats its desktop notification every 5 minutes while a question waits, at most 12 times, from the session that shows it and never from a worker pane, and stops when the question settles or the session shuts down; the docs lose the 120 s wording
 - #116 — docker guard: no volume created by a mount. A named-volume mount on `docker run`/`create` (`-v`/`--volume name:…`, `--mount type=volume,src=name,…`) is refused when the volume does not exist or the volume list cannot be read (fail closed), because mounting a missing named volume would create it; anonymous volumes and compose verbs are not checked.
 
 ## 2026-12-10

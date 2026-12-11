@@ -37,7 +37,6 @@ const BLOCK_REASON =
 const STOP_REASON = "[LOOP] Repeated a blocked call. The run is aborted so the user can step in.";
 
 const PROBE_ARGS = ["top", "--all", "--processes", "--format", "tsv"];
-const DIALOG_TIMEOUT_MS = 120_000;
 /** The open-worker registry cmux-orchestrate.ts owns: surfaces this session booted and has not closed. Only the count is read here. */
 const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
 
@@ -96,10 +95,9 @@ async function escapeVerdict(pi: ExtensionAPI, ctx: ExtensionContext, command: s
     const choice = await ctx.ui.select(
         `Run outside the sandbox?\n\n${shown}\n\nBash command:\n${command}\n\nThis runs in a cmux pane with no sandbox and no pi guard.`,
         ["Allow once", "No"],
-        { timeout: DIALOG_TIMEOUT_MS },
     );
     if (choice === "Allow once") return undefined;
-    // An unanswered dialog (timeout, or a session with no human behind it) is not a refusal.
+    // A dismissed dialog, or a session with no human behind it, is not a refusal.
     return { block: true, reason: escapeReason(pi, findings, choice === undefined ? "NEEDS_HUMAN" : "The user declined.", probeFailed) };
 }
 
@@ -125,7 +123,7 @@ export default function toolGuards(pi: ExtensionAPI): void {
         const input = event.input as { command?: unknown; cmd?: unknown };
         const command = input.command ?? input.cmd;
         if (event.toolName === "bash" || event.toolName === OUTSIDE_TOOL) {
-            // The sleep rule comes first: a lead that sleeps in bash misses worker dialogs, which close after about 120 s (task 349c).
+            // The sleep rule comes first: a lead that sleeps in bash reacts late to worker dialogs, which wait until someone answers them (task 349c).
             const sleep = typeof command === "string" ? sleepRefusal(command, openWorkerCount()) : undefined;
             if (sleep) return { block: true, reason: sleep };
             if (isReadonlySession(pi.getActiveTools())) {

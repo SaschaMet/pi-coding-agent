@@ -35,6 +35,12 @@ const EXEC_TIMEOUT_MS = 3000;
 // write heals within one tick.
 const REASSERT_MS = 30_000;
 
+// A question stays until it is answered: the desktop reminder repeats while it
+// waits, so a question in a pane nobody watches is not lost. The repeats stop
+// after the limit, and the question then waits silently.
+export const REMINDER_INTERVAL_MS = 5 * 60_000;
+export const REMINDER_LIMIT = 12;
+
 // The cmux gate guarantees a surface id, so the key is always per pane.
 const stateKey = (): string => `pi-${process.env.CMUX_SURFACE_ID}`;
 const TABS_KEY = "pi-tabs";
@@ -257,6 +263,16 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
     const runningSubagents = new Set<string>();
     // Any subagent failure since the last typed input reddens the settled pill.
     let sawFailure = false;
+
+    // The waiting-question reminder: one interval per open question, stopped
+    // when the question settles or the session shuts down.
+    let reminder: ReturnType<typeof setInterval> | undefined;
+    let reminders = 0;
+    const stopReminder = (): void => {
+        if (reminder) clearInterval(reminder);
+        reminder = undefined;
+        reminders = 0;
+    };
 
     // The pill between runs: "agents (N)" while background work is in
     // flight, else "done", or "failed" when any of it failed. During a run
@@ -492,6 +508,8 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
     });
 
     pi.on("session_shutdown", async (_event, ctx) => {
+        // The reminder is per registration, so a print-mode child's late shutdown stops only its own (never started) timer.
+        stopReminder();
         // A print-mode child session shares this module and shuts down long
         // after it ends; its late shutdown must not stop the pill owner's
         // reassert loop or wipe the owner's last state.
@@ -521,10 +539,24 @@ export default function cmuxStatusExtension(pi: ExtensionAPI): void {
         if (process.env.CMUX_PI_HOOKS_DISABLED === "1"
             && process.env.CMUX_PI_LEAD !== "1"
             && process.env.CMUX_PI_ROLE !== "orchestrator") return;
-        runCmux(pi, ["notify", "--title", "π", "--body", "Needs input"]);
+        const notify = (): void => runCmux(pi, ["notify", "--title", "π", "--body", "Needs input"]);
+        notify();
+        stopReminder();
+        reminder = setInterval(() => {
+            reminders += 1;
+            if (reminders > REMINDER_LIMIT) {
+                stopReminder();
+                return;
+            }
+            notify();
+        }, REMINDER_INTERVAL_MS);
+        reminder.unref?.();
     });
 
     pi.on("ui_prompt_end", (_event, ctx) => {
+        // Stop first: agent_end may have come before this event, and the gate
+        // below would then skip the stop and leave the reminder running.
+        stopReminder();
         if (!active(ctx) || !agentRunning) return;
         setState(pi, "working");
     });
