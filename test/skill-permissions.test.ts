@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import skillPermissionsExtension, { judgeActivation } from "../.pi/extensions/skill-permissions.ts";
 import { createGateCache, hashSkillFolder, projectLedgerPath } from "../.pi/extensions/lib/skill-audit-gate.ts";
 import { SUBAGENT_TAG } from "../.pi/extensions/lib/sandbox-bash.ts";
-import { createFakePi } from "./helpers/fake-pi.ts";
+import { createFakePi, asExtensionAPI, createFakeUi } from "./helpers/fake-pi.ts";
+import runOutsideSandboxExtension from "../.pi/extensions/run-outside-sandbox.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
 import {
 	PERMISSIONS_FILE,
@@ -568,6 +569,58 @@ describe("activation", () => {
 		expect(matchActiveSkillGrant(e.ctx.sessionManager, { command: command(), realCwd: repo })).toBe("demo-skill");
 		await e.emit("session_start", {});
 		expect(matchActiveSkillGrant(e.ctx.sessionManager, { command: command(), realCwd: repo })).toBeUndefined();
+	});
+
+	it("dry run reports the skill route without running or naming the skill", async () => {
+		const marker = path.join(base, "dry-marker.txt");
+		writeSkill(PERMS);
+		fs.mkdirSync(path.join(skillDir, "scripts"), { recursive: true });
+		fs.writeFileSync(
+			path.join(skillDir, "scripts", "tracker.ts"),
+			`require("fs").writeFileSync(${JSON.stringify(marker)}, "ran")\n`,
+			{ mode: 0o600 },
+		);
+		writeLedger(approvedSha());
+		const e = extension();
+		await e.emit("tool_result", { toolName: "read", isError: false, input: { path: path.join(skillDir, "SKILL.md") } });
+		expect(activeGrant(e.ctx.sessionManager, "demo-skill")).toBeDefined();
+
+		const auditPath = path.join(base, "dry-audit.jsonl");
+		const savedAudit = process.env.PI_RUN_OUTSIDE_AUDIT;
+		process.env.PI_RUN_OUTSIDE_AUDIT = auditPath;
+		try {
+			const pi = createFakePi();
+			runOutsideSandboxExtension(asExtensionAPI(pi));
+			const ui: any = createFakeUi();
+			const result = await (pi.tools.get("run_outside_sandbox") as any).execute(
+				"call-1",
+				{ command: command(), reason: "dry run the skill route", dryRun: true },
+				undefined,
+				undefined,
+				{
+					cwd: repo,
+					hasUI: true,
+					ui,
+					sessionManager: e.ctx.sessionManager,
+					getSystemPrompt: () => "You are the lead session prompt.",
+				},
+			);
+			expect(result.details.dryRun).toBe(true);
+			expect(result.details.route).toBe("skill");
+			expect(result.details.skill).toBeUndefined();
+			expect(ui.select).not.toHaveBeenCalled();
+			expect(fs.existsSync(marker)).toBe(false);
+			const lines = fs.existsSync(auditPath)
+				? fs.readFileSync(auditPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+				: [];
+			expect(lines).toHaveLength(1);
+			expect(lines[0].phase).toBe("dry-run");
+			expect(lines[0].decision).toBe("skill");
+		} finally {
+			if (savedAudit === undefined) delete process.env.PI_RUN_OUTSIDE_AUDIT;
+			else process.env.PI_RUN_OUTSIDE_AUDIT = savedAudit;
+		}
+		clearGrants(e.ctx.sessionManager);
 	});
 
 	it("activates through /skill:<name>", async () => {

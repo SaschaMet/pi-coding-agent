@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { copySystemMdToClaudeMd, syncManagedPiDirectory } from "../scripts/sync-pi-config.ts";
 import { cleanupTmpRoots, listFiles, runSyncScript, setupRoots, tmpRoots, writeJson } from "./helpers/sync-pi-config.ts";
 
@@ -170,6 +170,34 @@ describe("sync-pi-config", () => {
 					os.homedir = originalHomeDir;
 				}
 			});
+
+			// A root can read a 0o000 file, so the unreadable case would test nothing there.
+			it.skipIf(process.getuid?.() === 0)("copySystemMdToClaudeMd dry run reports an unreadable CLAUDE.md; a real push throws", () => {
+				const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sync-dry-unreadable-"));
+				tmpRoots.push(root);
+				fs.mkdirSync(path.join(root, ".pi"), { recursive: true });
+				fs.writeFileSync(path.join(root, ".pi", "SYSTEM.md"), "# Test\n");
+				fs.mkdirSync(path.join(root, ".claude"));
+				const target = path.join(root, ".claude", "CLAUDE.md");
+				fs.writeFileSync(target, "# Old\n");
+				fs.chmodSync(target, 0o000);
+
+				const originalHomeDir = os.homedir;
+				os.homedir = () => root;
+				const logs: string[] = [];
+				const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+					logs.push(args.map(String).join(" "));
+				});
+				try {
+					expect(copySystemMdToClaudeMd(root, { dryRun: true })).toBe("skipped");
+					expect(logs.filter((line) => line.includes(target))).toHaveLength(1);
+					expect(() => copySystemMdToClaudeMd(root, { dryRun: false })).toThrow();
+				} finally {
+					logSpy.mockRestore();
+					os.homedir = originalHomeDir;
+					fs.chmodSync(target, 0o644);
+				}
+			});
 		});
 
 		// Cases that test main() (banner, exit codes, usage, --allow-delete gating,
@@ -198,6 +226,25 @@ describe("sync-pi-config", () => {
 				expect(treeSnapshot(agentDir)).toEqual(beforeAgent);
 				expect(treeSnapshot(home)).toEqual(beforeHome);
 				expect(fs.existsSync(path.join(home, ".claude"))).toBe(false);
+			});
+
+			it.skipIf(process.getuid?.() === 0)("push --dry-run exits 0 with an unreadable CLAUDE.md and still prints the lists", { timeout: 120_000 }, () => {
+				const { cwd, home, agentDir } = setupCliFixture("pi-sync-dry-unreadable-cli-");
+				fs.mkdirSync(path.join(home, ".claude"));
+				const target = path.join(home, ".claude", "CLAUDE.md");
+				fs.writeFileSync(target, "# Old\n");
+				fs.chmodSync(target, 0o000);
+
+				let result;
+				try {
+					result = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+				} finally {
+					fs.chmodSync(target, 0o644);
+				}
+
+				expect(result.status).toBe(0);
+				expect(result.stdout).toContain("Would update files");
+				expect(result.stdout).toContain("Would delete files");
 			});
 
 			it("push --dry-run lists protected config changes before the summary", { timeout: 120_000 }, () => {
