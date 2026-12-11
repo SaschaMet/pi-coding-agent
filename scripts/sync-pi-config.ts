@@ -97,7 +97,7 @@ const CLAUDE_MD_FILENAME = "CLAUDE.md";
 export function copySystemMdToClaudeMd(
 	projectRoot: string,
 	{ dryRun = false }: SyncOptions = {},
-): boolean {
+): boolean | "skipped" {
 	const sourcePath = path.join(projectRoot, SYSTEM_MD_RELATIVE_PATH);
 	if (!fs.existsSync(sourcePath)) return false;
 
@@ -108,7 +108,15 @@ export function copySystemMdToClaudeMd(
 
 	let wouldCopy = true;
 	if (fs.existsSync(targetPath)) {
-		const targetBuf = fs.readFileSync(targetPath);
+		let targetBuf: Buffer;
+		try {
+			targetBuf = fs.readFileSync(targetPath);
+		} catch (error) {
+			// A dry run must still print its lists from inside the sandbox; a push fails closed.
+			if (!dryRun) throw error;
+			console.log(`${targetPath}: unreadable here, its comparison is skipped; rerun the dry run outside the sandbox before a push.`);
+			return "skipped";
+		}
 		wouldCopy = !sourceBuf.equals(targetBuf);
 	}
 	if (!wouldCopy) return false;
@@ -751,7 +759,10 @@ export async function main(): Promise<void> {
 		console.log("No changes.");
 	}
 
-	if (copySystemMdToClaudeMd(projectRoot, { dryRun })) {
+	const claudeCopy = copySystemMdToClaudeMd(projectRoot, { dryRun });
+	if (claudeCopy === "skipped") {
+		// The unreadable-target notice already named the file.
+	} else if (claudeCopy) {
 		console.log(
 			`${dryRun ? "Would copy" : "Copied"} SYSTEM.md -> ${resolveClaudeConfigDir()}/${CLAUDE_MD_FILENAME}`,
 		);

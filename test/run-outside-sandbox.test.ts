@@ -149,6 +149,15 @@ describe("run_outside_sandbox extension", () => {
         expect(schema.properties.timeout.maximum).toBe(1800);
     });
 
+    it("the tool schema accepts dryRun and still rejects unknown keys", () => {
+        const pi = createFakePi();
+        runOutsideSandboxExtension(asExtensionAPI(pi));
+        const schema = (pi.tools.get("run_outside_sandbox") as any).parameters;
+        expect(schema.additionalProperties).toBe(false);
+        expect(schema.properties.dryRun).toMatchObject({ type: "boolean" });
+        expect(schema.required).toEqual(["command", "reason"]);
+    });
+
     it("interactive: Allow once runs the command after a dialog naming command, cwd and reason", async () => {
         const s = setup({ hasUI: true });
         s.ui.select.mockResolvedValue("Allow once");
@@ -230,6 +239,84 @@ describe("run_outside_sandbox extension", () => {
         const afterTenMinutes = await dismissAfter(10 * 60_000);
         const afterFiveSeconds = await dismissAfter(5_000);
         expect(afterTenMinutes).toBe(afterFiveSeconds);
+    });
+
+    it("dry run fails a refused route with the same reason as the real call", async () => {
+        // AC10: a refused route fails like a refusal today, but the audit gains
+        // only the one dry-run line — no refusal line.
+        const s = setup({ hasUI: true });
+        const command = "cat ~/.config/pi/agent-policy.json";
+        const real = await s.run({ command, reason: "the real store refusal" }).then(
+            () => {
+                throw new Error("expected a refusal");
+            },
+            (e: Error) => e,
+        );
+        const refusalsAfterReal = readAudit().filter((line) => line.phase === "refusal").length;
+        const dry = await s.run({ command, reason: "the dry store refusal", dryRun: true }).then(
+            () => {
+                throw new Error("expected a refusal");
+            },
+            (e: Error) => e,
+        );
+        expect(dry.message).toBe(real.message);
+        expect(dry.message).toMatch(/NEEDS_HUMAN/);
+        expect(s.ui.select).not.toHaveBeenCalled();
+        const lines = readAudit();
+        expect(lines.at(-1)?.phase).toBe("dry-run");
+        expect(lines.at(-1)?.decision).toBe("refusal");
+        expect(lines.filter((line) => line.phase === "refusal")).toHaveLength(refusalsAfterReal);
+    });
+
+    it("dry run reports the dialog route without opening it or running", async () => {
+        const marker = path.join(workDir, "dry-marker.txt");
+        const s = setup({ hasUI: true });
+        // The mock only matters if a dry run wrongly opens the dialog: then the
+        // command would run and the assertions below would fail cleanly.
+        s.ui.select.mockResolvedValue("Allow once");
+        const result = await s.run({ command: `touch ${marker}`, reason: "dry run the dialog route", dryRun: true });
+        expect(result.details.dryRun).toBe(true);
+        expect(result.details.route).toBe("dialog");
+        expect(s.ui.select).not.toHaveBeenCalled();
+        expect(fs.existsSync(marker)).toBe(false);
+        const lines = readAudit();
+        expect(lines).toHaveLength(1);
+        expect(lines[0].phase).toBe("dry-run");
+        expect(lines[0].decision).toBe("dialog");
+        // A dry run writes no session entry: nothing ran, nothing to record.
+        expect(s.pi.entries).toHaveLength(0);
+    });
+
+    it("dry run reports the delegation route without an id or a run", async () => {
+        const marker = path.join(base, "dry-marker.txt");
+        writeEntry("dry-delegation.json", { id: "dry-delegation", expires: FAR_FUTURE, exactCommands: [`touch ${marker}`] });
+        const s = setup({ hasUI: false });
+        const result = await s.run({ command: `touch ${marker}`, reason: "dry run the delegation route", dryRun: true });
+        expect(result.details.dryRun).toBe(true);
+        expect(result.details.route).toBe("delegation");
+        expect(result.details.delegationId).toBeUndefined();
+        expect(fs.existsSync(marker)).toBe(false);
+        const lines = readAudit();
+        expect(lines).toHaveLength(1);
+        expect(lines[0].phase).toBe("dry-run");
+        expect(lines[0].decision).toBe("delegation");
+    });
+
+    it("a truthy non-boolean dryRun is not a dry run: the dialog still asks and No declines", async () => {
+        // Only the boolean true is a dry run: a truthy string must not skip the
+        // dialog, or the command would run with no approval at all.
+        const marker = path.join(workDir, "dry-marker.txt");
+        const s = setup({ hasUI: true });
+        s.ui.select.mockResolvedValue("No");
+        const error = await s.run({ command: `touch ${marker}`, reason: "a truthy non-boolean dryRun", dryRun: "yes" }).then(
+            () => {
+                throw new Error("expected a refusal");
+            },
+            (e: Error) => e,
+        );
+        expect(error.message).toMatch(/declined/);
+        expect(s.ui.select).toHaveBeenCalledTimes(1);
+        expect(fs.existsSync(marker)).toBe(false);
     });
 
     it("no UI: the refusal says the session has no UI", async () => {
@@ -1820,6 +1907,24 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             expect(snapFiles()).toEqual([]);
         });
 
+        it("dry run reports the mandate route without running, notifying or leaving a copy", async () => {
+            const { repo, s } = scriptSetup();
+            fs.writeFileSync(path.join(repo, "x.sh"), "git status\n", { mode: 0o600 });
+            const result = await s.run({ command: "bash x.sh", reason: "dry run the mandate route", cwd: repo, dryRun: true });
+            expect(result.details.dryRun).toBe(true);
+            expect(result.details.route).toBe("mandate");
+            expect(runThroughFence).not.toHaveBeenCalled();
+            expect(s.ui.select).not.toHaveBeenCalled();
+            const ran = s.ui.notify.mock.calls.filter((call: any[]) => /ran:/.test(String(call[0])));
+            expect(ran).toHaveLength(0);
+            // The lone script call's snapshot copy leaves no file behind.
+            expect(snapFiles()).toEqual([]);
+            const lines = readAudit();
+            expect(lines).toHaveLength(1);
+            expect(lines[0].phase).toBe("dry-run");
+            expect(lines[0].decision).toBe("mandate");
+        });
+
         it("runs the private copy in the fence, records snapshotSha256, and deletes the copy (AC18)", async () => {
             const { repo, s } = scriptSetup();
             // The mark is an untracked file's name, so a git-only script prints it:
@@ -2229,6 +2334,41 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             expect(message).toContain("policy-command: not passed");
             expect(message).toContain("rate limit");
             expect(echoFence).not.toHaveBeenCalled();
+        });
+
+        it("dry run reports the policy-command route without running, counting or notifying", async () => {
+            // AC9: the route is decided exactly as a real call decides it, with
+            // no side effect: nothing runs, no pass is counted, no notice shows.
+            const marker = path.join(base, "dry-marker.txt");
+            writePolicy(
+                policyRaw({
+                    mandate: { limits: { perHour: 2, perSession: 200 } },
+                    projects: { [workDir]: { commands: { exact: [`touch ${marker}`], expires: FAR_FUTURE } } },
+                }),
+            );
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence });
+            for (let i = 0; i < 2; i++) {
+                const dry = await s.run({ command: `touch ${marker}`, reason: `dry run ${i + 1}`, dryRun: true });
+                expect(dry.details.dryRun).toBe(true);
+                expect(dry.details.route).toBe("policy-command");
+                expect(dry.details.delegationId).toBeUndefined();
+                expect(fs.existsSync(marker)).toBe(false);
+            }
+            // One dry-run line per dry run, none of the run phases.
+            const lines = readAudit();
+            expect(lines.filter((line) => line.phase === "dry-run")).toHaveLength(2);
+            expect(lines.some((line) => line.phase === "attempt" || line.phase === "result")).toBe(false);
+            expect(lines.every((line) => line.decision === "policy-command")).toBe(true);
+            // No pass notice: the route never ran.
+            const ran = s.ui.notify.mock.calls.filter((call: any[]) => /ran:/.test(String(call[0])));
+            expect(ran).toHaveLength(0);
+            // The rate counter is unchanged: with the limit at two passes, the
+            // real call after two dry runs still passes (a counted dry run would
+            // make it the third pass and hit the limit).
+            const real = await s.run({ command: `touch ${marker}`, reason: "the real call after the dry runs" });
+            expect(real.details.decision).toBe("policy-command");
+            expect(fs.existsSync(marker)).toBe(true);
         });
 
         it("a prefix-only match falls to the dialog", async () => {

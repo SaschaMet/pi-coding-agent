@@ -56,7 +56,7 @@ const FENCE_DENIAL_NOTE =
 // bash hides.
 export const SECRET_ENV_PATTERNS = ["*TOKEN*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*API_KEY*", "*_KEY", "*CREDENTIAL*", "*AUTH*"];
 
-type RunParams = { command: string; reason: string; cwd?: string; timeout?: number; useMandate?: boolean };
+type RunParams = { command: string; reason: string; cwd?: string; timeout?: number; dryRun?: boolean; useMandate?: boolean };
 
 type Decision =
 	| { kind: "dialog"; mandateMiss?: string }
@@ -88,7 +88,7 @@ type RunResult = {
 
 type AuditLine = {
 	v: 1;
-	phase: "attempt" | "result" | "refusal";
+	phase: "attempt" | "result" | "refusal" | "dry-run";
 	at: string;
 	command: string;
 	cwd: string;
@@ -595,7 +595,12 @@ export default function runOutsideSandboxExtension(
 		return run;
 	};
 
-	const decide = async (params: RunParams, resolvedCwd: string, ctx: ExtensionContext): Promise<Decision> => {
+	// The cwd check both the real path and a dry run make before deciding.
+	const isDirectory = (cwd: string): boolean => fs.existsSync(cwd) && fs.statSync(cwd).isDirectory();
+	const cwdRefusal = (cwd: string): string =>
+		`run_outside_sandbox: the working folder ${cwd} is not an existing directory; NEEDS_HUMAN`;
+
+	const decide = async (params: RunParams, resolvedCwd: string, ctx: ExtensionContext, dryRun: boolean): Promise<Decision> => {
 		if (pi.getFlag("no-sandbox") === true) {
 			return {
 				kind: "refusal",
@@ -683,14 +688,18 @@ export default function runOutsideSandboxExtension(
 					if (rateExceeded(mandateRate.passesAt, mandateDefaults.limits, now)) {
 						policyCommandNote = "\npolicy-command: not passed — rate limit\n";
 					} else {
-						// The pass counts against the same counters as a mandate pass.
-						mandateRate.passesAt.push(now);
+						// The pass counts against the same counters as a mandate pass; a
+						// dry run decides the same route but counts nothing.
+						if (!dryRun) mandateRate.passesAt.push(now);
 						return { kind: "policy-command", id: entry.id, policySha256: policy.loaded.sha256 };
 					}
 				}
 			}
 		}
 		if (interactive) {
+			// A dry run reports the dialog route without opening it: the question it
+			// exists to avoid never reaches the human.
+			if (dryRun) return { kind: "dialog", mandateMiss };
 			// Dialog always wins in an interactive lead session: the delegation files
 			// are never even read on this route.
 			const message =
@@ -757,6 +766,46 @@ export default function runOutsideSandboxExtension(
 		};
 	};
 
+	// A dry run answers "which route would this command take?": it decides exactly
+	// as a real call decides — including the decision's own reads (git, `gh pr
+	// view`); a mandate pass's snapshot copy is written by the decision and
+	// deleted here before the audit line — writes one audit line, and runs
+	// nothing: no dialog, no command, no rate pass, no notice. A refused route
+	// still throws its reason, but the audit keeps the single dry-run line
+	// instead of a refusal line.
+	const dryRunReport = async (params: RunParams, resolvedCwd: string, ctx: ExtensionContext) => {
+		const decision: Decision = !isDirectory(resolvedCwd)
+			? { kind: "refusal", reason: cwdRefusal(resolvedCwd) }
+			: await decide(params, resolvedCwd, ctx, true);
+		if (decision.kind === "mandate" && decision.snapshot !== undefined) {
+			try {
+				fs.rmSync(decision.snapshot.file, { force: true });
+			} catch {
+				// Best effort: the session-start sweep is the backstop.
+			}
+		}
+		try {
+			appendAudit({
+				v: 1,
+				phase: "dry-run",
+				at: new Date().toISOString(),
+				command: cut(params.command, 2000),
+				cwd: resolvedCwd,
+				reason: decision.kind === "refusal" ? cut(decision.reason, 400) : cut(params.reason, 400),
+				decision: decision.kind,
+			});
+		} catch (error) {
+			// A refusal stays a refusal when its line cannot be written, like refuse().
+			if (decision.kind === "refusal") throw new Error(decision.reason);
+			throw new Error(`run_outside_sandbox: the audit line could not be written (${errorMessage(error)}); NEEDS_HUMAN`);
+		}
+		if (decision.kind === "refusal") throw new Error(decision.reason);
+		return {
+			content: [{ type: "text" as const, text: `dry run: route ${decision.kind}; nothing ran` }],
+			details: { dryRun: true, route: decision.kind, command: params.command, cwd: resolvedCwd },
+		};
+	};
+
 	pi.registerTool({
 		name: "run_outside_sandbox",
 		label: "run outside sandbox (audited)",
@@ -766,13 +815,16 @@ export default function runOutsideSandboxExtension(
 			+ "timeout is in seconds (default 600, range 1..1800). Every guard still sees the call "
 			+ "and every call is audited. A refusal ends with NEEDS_HUMAN. Prefer sandboxed bash; "
 			+ "pushes and gh stay in bash. A command covered by the approved pi-permissions.json of a skill "
-			+ "loaded in this session runs without the dialog; write it exactly as the skill says.",
+			+ "loaded in this session runs without the dialog; write it exactly as the skill says. "
+			+ "dryRun: true reports the route the command would take (mandate, policy-command, skill, delegation or dialog) and runs nothing; a refused command fails with its refusal reason (audit decision: refusal).",
 		parameters: Type.Object(
 			{
 				command: Type.String({ minLength: 1 }),
 				reason: Type.String({ minLength: 3 }),
 				cwd: Type.Optional(Type.String()),
 				timeout: Type.Optional(Type.Number({ minimum: 1, maximum: 1800 })),
+				// true answers "which route would this command take?" and runs nothing.
+				dryRun: Type.Optional(Type.Boolean()),
 				// false asks for the human even when the mandate would pass.
 				useMandate: Type.Optional(Type.Boolean()),
 			},
@@ -783,11 +835,12 @@ export default function runOutsideSandboxExtension(
 			// before execute runs, so the cast only names the shape the schema already proved.
 			const params = rawParams as unknown as RunParams;
 			const resolvedCwd = path.resolve(ctx.cwd, params.cwd ?? ctx.cwd);
-			if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
-				return refuse(params, resolvedCwd, `run_outside_sandbox: the working folder ${resolvedCwd} is not an existing directory; NEEDS_HUMAN`);
+			if (params.dryRun === true) return dryRunReport(params, resolvedCwd, ctx);
+			if (!isDirectory(resolvedCwd)) {
+				return refuse(params, resolvedCwd, cwdRefusal(resolvedCwd));
 			}
 			const timeoutSeconds = params.timeout ?? DEFAULT_TIMEOUT_SECONDS;
-			const decision = await decide(params, resolvedCwd, ctx);
+			const decision = await decide(params, resolvedCwd, ctx, false);
 			if (decision.kind === "refusal") {
 				return refuse(params, resolvedCwd, decision.reason);
 			}
