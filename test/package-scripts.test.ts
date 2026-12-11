@@ -31,6 +31,18 @@ describe("package scripts", () => {
         expect(scripts["test:coverage"]).toBe("tsx scripts/test-run.ts --coverage");
     });
 
+    it("defines changelog:line and changelog:check, each naming a scripts/*.ts file that exists", () => {
+        // Structure, not the exact string: the script must point at a real file.
+        const { scripts } = readPackageJson();
+        for (const name of ["changelog:line", "changelog:check"]) {
+            const command = scripts[name];
+            expect(command, `${name} must be defined`).toBeDefined();
+            const match = command?.match(/scripts\/[\w-]+\.ts/);
+            expect(match, `${name} must name a scripts/*.ts file`).not.toBeNull();
+            expect(fs.existsSync(path.join(process.cwd(), match![0])), `${name} target must exist`).toBe(true);
+        }
+    });
+
     it("test/AGENTS.md says npm test works in a sandboxed worktree and names the subset command", () => {
         const agents = fs.readFileSync(path.join(process.cwd(), "test", "AGENTS.md"), "utf-8");
         expect(agents).not.toContain("works only from the main checkout");

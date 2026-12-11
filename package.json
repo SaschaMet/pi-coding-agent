@@ -14,6 +14,8 @@
         "gate": "tsx scripts/gate.ts",
         "pi:patch-retry": "tsx scripts/patch-retry.ts",
         "pi:package-patches": "tsx scripts/pi-package-patches.ts",
+        "changelog:line": "tsx scripts/changelog-line.ts",
+        "changelog:check": "tsx scripts/changelog-check.ts",
         "worktree:gc": "bash scripts/worktree-gc.sh",
         "typecheck": "tsc --noEmit",
         "test": "tsx scripts/test-run.ts",
