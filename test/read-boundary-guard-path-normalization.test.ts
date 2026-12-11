@@ -13,7 +13,9 @@ vi.mock("../.pi/extensions/lib/extension-helpers.ts", async (importOriginal) => 
 	isWithinTempDir: () => false,
 }));
 const savedNono = { profile: process.env.PI_NONO_PROFILE, local: process.env.PI_NONO_LOCAL };
+let FIXTURE_PARENT: string;
 beforeAll(() => {
+	FIXTURE_PARENT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-path-norm-")));
 	process.env.PI_NONO_PROFILE = path.join(os.tmpdir(), `pi-no-profile-${process.pid}.json`);
 	process.env.PI_NONO_LOCAL = path.join(os.tmpdir(), `pi-no-pi-local-${process.pid}.json`);
 });
@@ -22,12 +24,13 @@ afterAll(() => {
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
 	}
+	fs.rmSync(FIXTURE_PARENT, { recursive: true, force: true });
 });
 
 // pi's file tools strip a leading `@` and decode `file://` URLs before they open a path,
 // so the guard must check that same path, not the literal argument.
 function setup() {
-	const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-path-norm-")));
+	const parent = fs.mkdtempSync(path.join(FIXTURE_PARENT, "case-"));
 	const cwd = path.join(parent, "project");
 	fs.mkdirSync(cwd);
 	const pi = createFakePi();

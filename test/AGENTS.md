@@ -16,6 +16,7 @@ Vitest unit + integration suites for guards, sync, delegation policy, spec scope
 - Use `createFakePi` for extension tests; do not start a real PI session in unit tests.
 - Fail-safe assertions: assert the guard blocks the disallowed action AND allows the allowed one. Test both paths.
 - Tests are self-contained and deterministic: build a tmp dir (`fs.mkdtempSync`), clean up, and never depend on real `~/.pi/agent` state.
+- Tests prove behaviour, not config: a config change (a model id, a limit, a wording) touches no test. Logic tests use synthetic fixtures and assert decisions; values a test needs (limits, names, routes) are read from the module under test. Live config is read only by drift or invariant tests that check structure and referential integrity.
 - Keep tests colocated by feature, mirroring the subject name (`test/<feature>.test.ts`).
 
 ## Work Guidance
@@ -41,6 +42,8 @@ Vitest unit + integration suites for guards, sync, delegation policy, spec scope
 - The git_worktree tool links `node_modules/` and `.pi/npm/` and copies `graphify-out/graph.json` from the main checkout into every worktree it adds, so `npm run typecheck` and `npm test` run there; remove unlinks both links first. Sandbox bash cannot create the `.pi/npm` link itself (writes under `.pi` are denied) — use the tool.
 - `.gitignore` spells both without a trailing slash (`.pi/npm`, not `.pi/npm/`): a slash-terminated pattern matches directories only, never a link, and the link then shows untracked and blocks `git worktree remove`.
 - Outside-cwd fixtures in `read-boundary-guard.test.ts` live in `os.tmpdir()` with the temp exemption mocked off. Never move them under the repo: when the repo is itself a linked worktree, `isWithinMainCheckout` exempts every repo path from the prompt, and the outside-cwd tests stop testing what they claim.
+- `npm ls` in a worktree reports linked packages as `extraneous` because `node_modules` is a link into the main checkout; that is cosmetic.
+- The write-reach fixtures (like the outside-cwd ones) live in `os.tmpdir()` with the temp exemption off, never under the repo.
 - `npm test` works in a sandboxed worktree: the package script already passes `--configLoader runner`. For a subset, run `npx vitest run <files> --configLoader runner --maxWorkers=8` and keep the flag: vite's default loader writes its bundled config to `node_modules/.vite-temp` through the link, which the sandbox denies (`Startup Error … EPERM`); the runner loader skips that write.
 - A sandboxed vitest run in a worktree prints an `fsModuleCache … EPERM` warning: the cache write follows the link into the main checkout, outside the worktree session's write roots. The warning is cosmetic; the run still passes.
 - A worktree created before the links existed may hold a real `node_modules` folder from a vitest cache run. From an unsandboxed shell: remove it and let a fresh `git_worktree add` create the links, or link both folders by hand.

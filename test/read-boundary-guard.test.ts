@@ -698,8 +698,20 @@ describe("read reach matches bash", () => {
 // pi-local.json (the base profile stays absent here, so the grant file alone decides).
 describe("write reach matches bash", () => {
 	const savedLocal = process.env.PI_NONO_LOCAL;
+	// Under the repo a worktree session exempts these paths; temp with the exemption off keeps the prompt.
+	let parent: string;
 	let base: string;
 	let cwd: string;
+
+	beforeAll(() => {
+		parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-write-reach-")));
+	});
+	afterAll(() => {
+		fs.rmSync(parent, { recursive: true, force: true });
+	});
+	beforeEach(() => {
+		tempSwitch.off = true;
+	});
 
 	function guard() {
 		const pi = createFakePi();
@@ -711,9 +723,7 @@ describe("write reach matches bash", () => {
 	}
 
 	function setupDirs() {
-		const fixtures = path.join(process.cwd(), "test", ".fixtures");
-		fs.mkdirSync(fixtures, { recursive: true });
-		base = fs.mkdtempSync(path.join(fixtures, "pi-write-reach-"));
+		base = fs.mkdtempSync(path.join(parent, "case-"));
 		cwd = path.join(base, "repo");
 		fs.mkdirSync(cwd);
 		process.env.PI_NONO_LOCAL = path.join(base, "pi-local.json");
@@ -725,6 +735,7 @@ describe("write reach matches bash", () => {
 	};
 
 	afterEach(() => {
+		tempSwitch.off = false;
 		process.env.PI_NONO_PROFILE = path.join(FIXTURES, "no-profile.json");
 		if (savedLocal === undefined) delete process.env.PI_NONO_LOCAL;
 		else process.env.PI_NONO_LOCAL = savedLocal;
