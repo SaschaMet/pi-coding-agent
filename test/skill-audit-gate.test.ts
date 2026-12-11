@@ -2206,6 +2206,82 @@ export function loadCustomAgents(cwd) {
 		});
 	});
 
+	// A command that only prints its words reads nothing, so a trust-folder path named
+	// there is a label, not a read. Only the whole command is exempt; every other shape
+	// keeps today's veto.
+	describe("printed paths are not reads (echo/printf)", () => {
+		const ALLOWED = [
+			"echo .git/config",
+			"printf '%s' .git/config",
+			"printf '%s\\n' .git/config .pi/skill-audit/ledger.json",
+			'echo "see .git/config"',
+			"echo -n .git/config",
+			// A variable set in a shell that exits reads nothing.
+			"printf -v x .pi/skill-audit/ledger.json",
+			// A comment holds no metacharacter, so nothing after `#` executes.
+			"echo .git/config # cat .git/config",
+		];
+		const BLOCKED = [
+			// A substitution runs a command; the path is read.
+			'echo "$(cat .git/config)"',
+			// A redirect writes the path.
+			"echo x > .git/config",
+			// A second command reads the path.
+			"echo .git/config; cat .git/config",
+			"echo() { cat \"$1\"; }; echo .git/config",
+			"echo .git/config && cat .git/config",
+			"echo .git/config\ncat .git/config",
+			// A pipeline hands the words to another program.
+			"echo .git/config | tee .git/config",
+			"ls .git | sort -o.git/config",
+			// A background job is another command.
+			"echo .git/config &",
+			// A heredoc body is code the gate cannot classify.
+			"echo .git/config <<'EOF'\nx\nEOF",
+			// An expansion or a variable may hide a path.
+			"echo $X .git/config",
+			"echo `cat .git/config`",
+			// A different verb, or the same verb spelled so it is not `echo`.
+			"command echo .git/config",
+			"builtin echo .git/config",
+			"PATH=/tmp echo .git/config",
+			"\\echo .git/config",
+			"/bin/echo .git/config",
+			// A glob names unknown paths.
+			"echo .git/*",
+			// A value glued to a flag is never a printed word.
+			"printf --x=.git/config",
+			// Fail closed: a metacharacter after a comment still refuses.
+			"echo .git/config # > .git/config",
+		];
+
+		beforeEach(() => {
+			fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+		});
+
+		it.each(ALLOWED)("allows a printed path: %s", async (command) => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			expect(await toolCall(pi, "bash", { command }, ctx), command).toBeUndefined();
+		});
+
+		it.each(BLOCKED)("still blocks %s", async (command) => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			const blocked = await toolCall(pi, "bash", { command }, ctx);
+			expect(blocked?.block, command).toBe(true);
+		});
+
+		it("a printed skill path skips the skill verdict; a read keeps its own", async () => {
+			const pi = registerGate();
+			const { ctx } = makeCtx();
+			expect(await toolCall(pi, "bash", { command: "echo .pi/skills/unaudited/SKILL.md" }, ctx)).toBeUndefined();
+			// `cat` is a read-only pipeline today, so its verdict is already undefined; the
+			// exemption must not change it.
+			expect(await toolCall(pi, "bash", { command: "cat .pi/skills/unaudited/SKILL.md" }, ctx)).toBeUndefined();
+		});
+	});
+
 	it("N6: git read commands may not write the ledger through --output or -o", async () => {
 		const pi = registerGate();
 		const { ctx } = makeCtx();
