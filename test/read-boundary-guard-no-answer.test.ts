@@ -13,7 +13,9 @@ vi.mock("../.pi/extensions/lib/extension-helpers.ts", async (importOriginal) => 
 	isWithinTempDir: () => false,
 }));
 const savedNono = { profile: process.env.PI_NONO_PROFILE, local: process.env.PI_NONO_LOCAL };
+let FIXTURE_PARENT: string;
 beforeAll(() => {
+	FIXTURE_PARENT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-read-boundary-no-answer-")));
 	process.env.PI_NONO_PROFILE = path.join(os.tmpdir(), `pi-no-profile-${process.pid}.json`);
 	process.env.PI_NONO_LOCAL = path.join(os.tmpdir(), `pi-no-pi-local-${process.pid}.json`);
 });
@@ -22,11 +24,12 @@ afterAll(() => {
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
 	}
+	fs.rmSync(FIXTURE_PARENT, { recursive: true, force: true });
 });
 
 async function askOutsideRead(answer: string | undefined) {
 	const tmp = fs.mkdtempSync(
-		path.join(os.tmpdir(), "pi-read-boundary-no-answer-"),
+		path.join(FIXTURE_PARENT, "case-"),
 	);
 	const pi = createFakePi();
 	readBoundaryGuardExtension(pi as any);

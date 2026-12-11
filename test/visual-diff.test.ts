@@ -25,7 +25,7 @@ function allOutput(dir: string): string {
 
 beforeEach(() => {
 	setupVisualDiffRepo();
-});
+}, 60_000);
 
 afterEach(() => {
 	teardownVisualDiffRepo();

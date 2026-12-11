@@ -12,7 +12,9 @@ vi.mock("../.pi/extensions/lib/extension-helpers.ts", async (importOriginal) => 
 	isWithinTempDir: () => false,
 }));
 const savedNono = { profile: process.env.PI_NONO_PROFILE, local: process.env.PI_NONO_LOCAL };
+let FIXTURE_PARENT: string;
 beforeAll(() => {
+	FIXTURE_PARENT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-grants-")));
 	process.env.PI_NONO_PROFILE = path.join(os.tmpdir(), `pi-no-profile-${process.pid}.json`);
 	process.env.PI_NONO_LOCAL = path.join(os.tmpdir(), `pi-no-pi-local-${process.pid}.json`);
 });
@@ -21,6 +23,7 @@ afterAll(() => {
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
 	}
+	fs.rmSync(FIXTURE_PARENT, { recursive: true, force: true });
 });
 
 const ONCE = "Yes, once";
@@ -30,7 +33,7 @@ const isDirOption = (option: string) => /^Yes, everything under .+ for the sessi
 // A project dir and a sibling outside it, both under a fresh temp parent so a directory
 // grant never reaches the home directory or the filesystem root.
 function setup() {
-	const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-grants-")));
+	const parent = fs.mkdtempSync(path.join(FIXTURE_PARENT, "case-"));
 	const cwd = path.join(parent, "project");
 	const outside = path.join(parent, "outside");
 	fs.mkdirSync(cwd);

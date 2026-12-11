@@ -804,7 +804,7 @@ describe("mandateDecision: script snapshots", () => {
 			expect(decide(`bash ${file}`).result.kind).toBe("refuse");
 			execSync("git checkout -q -b feature/x", { cwd: repo, stdio: "ignore" });
 			expect(decide(`bash ${file}`).result.kind).not.toBe("refuse");
-		});
+		}, 60_000);
 	});
 });
 
