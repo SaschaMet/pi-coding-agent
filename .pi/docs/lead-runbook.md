@@ -13,7 +13,8 @@ How a lead runs a delegated "fix everything" brief end to end: one spec, many st
 7. Security steps: one `adversarial` pass (the `Agent` tool) and one `review` worker on the default Opus model, in parallel. Routine steps: one `review` worker. Save each report verbatim. Fix every correctness or REFACTOR FIRST finding (test first for a behaviour bug), amend, rerun.
 8. Validate: the step's own commands, then `npm run gate -- --expect-drift` in the worktree. Paste the tail with exit codes.
 9. Preflight (`$preflight-checklist`), then push, open the PR, amend the PR number into the changelog line, push again with `--force-with-lease` on your own branch.
-10. Write the step report, print `READY_TO_MERGE step<n> #<pr>`, signal. Stop: the merge is the orchestrator's, after the human's yes.
+10. Write the step report, print `READY_TO_MERGE step<n> #<pr>`, signal. Stop work on this step: the merge is the orchestrator's, after the human's yes. A wait on a human does not end your turn: go on with every other step that does not depend on it, needs no human, and is not held by an ask, wait or stop rule.
+11. After your pull request merged, unless the brief excludes it, clean up without asking (`.pi/SYSTEM.md`, standing approval (e)): its branch, local and remote, when the tip is the head that merged; its worktree when `git status` there is clean (never `--force`, never `rm -rf`); your files under `$TMPDIR` outside `$TMPDIR/pi-reports/`. Anything else destructive still asks, including a worktree that is not clean.
 
 ## Commands that need a dialog or another session
 
