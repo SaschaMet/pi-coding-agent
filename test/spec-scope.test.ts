@@ -30,7 +30,7 @@ function h2Names(markdown: string): string[] {
 describe("templates", () => {
     it.each(TEMPLATES)("%s parses to the lists of its Scope section", (rel) => {
         expect(parseScopeSection(filledTemplate(rel))).toEqual({
-            lists: { modify: ["src/**"], forbid: ["src/secrets.ts"] },
+            lists: { modify: ["src/**", "CHANGELOG.md"], forbid: ["src/secrets.ts"] },
         });
     });
 
@@ -84,7 +84,7 @@ describe("templates", () => {
             "",
         ].join("\n");
         expect(parseScopeSection(filledTemplate(rel) + note)).toEqual({
-            lists: { modify: ["src/**"], forbid: ["src/secrets.ts"] },
+            lists: { modify: ["src/**", "CHANGELOG.md"], forbid: ["src/secrets.ts"] },
         });
     });
 });
@@ -95,7 +95,7 @@ describe("parseScopeSection", () => {
             "# Spec\n\n## 2. Scope\n\n**Modify:**\n- `src/**`\n- `package.json`\n\n**Forbid:**\n- `src/secrets.ts`\n\n## 3. Next\n",
         );
 
-        expect(parsed).toEqual({ lists: { modify: ["src/**", "package.json"], forbid: ["src/secrets.ts"] } });
+        expect(parsed).toEqual({ lists: { modify: ["src/**", "package.json", "CHANGELOG.md"], forbid: ["src/secrets.ts"] } });
     });
 
     it("reports a missing Scope section", () => {
@@ -110,7 +110,7 @@ describe("parseScopeSection", () => {
 
     it("returns an empty Forbid list when the spec omits it", () => {
         const parsed = parseScopeSection("# Spec\n\n## 2. Scope\n\n**Modify:**\n- `src/**`\n");
-        expect(parsed).toEqual({ lists: { modify: ["src/**"], forbid: [] } });
+        expect(parsed).toEqual({ lists: { modify: ["src/**", "CHANGELOG.md"], forbid: [] } });
     });
 });
 
@@ -127,7 +127,7 @@ describe("Scope list entries", () => {
                 ),
             ),
         ).toEqual({
-            lists: { modify: ["src/**", "package.json", "Makefile"], forbid: [".pi/settings.json", ".pi/nono/**"] },
+            lists: { modify: ["src/**", "package.json", "Makefile", "CHANGELOG.md"], forbid: [".pi/settings.json", ".pi/nono/**"] },
             ignored: ["Update", "Two", "Claude", "Weakening", "Two"],
         });
     });
