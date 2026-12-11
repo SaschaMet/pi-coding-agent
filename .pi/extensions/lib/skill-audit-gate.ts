@@ -1761,6 +1761,96 @@ function gitRevisionPath(token: string): string | undefined {
 	return remainder;
 }
 
+/** A glob or a line break ends the exempt shape wherever it appears: a glob names paths
+ * the gate cannot resolve, and a newline separates commands. */
+const PRINT_HARD = /[*?[\]\r\n]/;
+
+/** A metacharacter that ends the printed words outside a quote: a separator, a redirect,
+ * a group, a substitution or an escape. Inside a single quote none of them is special. */
+const PRINT_METACHARS = /[;&|(){}<>`$\\]/;
+
+/**
+ * True only when the whole raw command is one simple `echo` or `printf` of literal words.
+ * Those verbs print their arguments and read nothing, so a trust-folder path named there
+ * is a label, not a read. Every doubt returns false (fail closed): a separator, a
+ * redirect, a substitution, a second command or an open quote can hide a read or a write.
+ * A backslash is fatal outside quotes only — inside a quoted span it is literal text,
+ * which is how `printf '%s\n'` spells a format.
+ */
+function wholeCommandOnlyPrints(command: string): boolean {
+	const text = command.replace(/^[ \t]+|[ \t]+$/g, "");
+	if (text === "" || PRINT_HARD.test(text)) return false;
+	const verb = text.split(/[ \t]+/)[0];
+	if (verb !== "echo" && verb !== "printf") return false;
+	return onlyLiteralWords(text);
+}
+
+/** One scan for the exempt shape: no metacharacter outside a quote, no quote left open.
+ * A `$` or a backtick inside double quotes still substitutes, so it stays fatal there. */
+function onlyLiteralWords(text: string): boolean {
+	let quote: string | undefined;
+	for (const ch of text) {
+		if (quote === "'") {
+			if (ch === "'") quote = undefined;
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') quote = undefined;
+			else if (ch === "$" || ch === "`" || ch === "\\") return false;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			continue;
+		}
+		if (PRINT_METACHARS.test(ch)) return false;
+	}
+	return quote === undefined;
+}
+
+/** Where a bash token came from; the printed-word exemption only clears `shell` tokens. */
+type TokenOrigin = "glued" | "shell" | "expanded" | "heredoc";
+
+interface TaggedToken {
+	rawToken: string;
+	where: string;
+	origin: TokenOrigin;
+}
+
+function tagTokens(tokens: string[], origin: TokenOrigin): TaggedToken[] {
+	return tokens.map((rawToken) => ({ rawToken, where: "", origin }));
+}
+
+/** A heredoc body is code the gate cannot classify, so its tokens are labelled. */
+function heredocTokens(body: HeredocBody): TaggedToken[] {
+	return tokenizeCommand(body.text).map((rawToken) => ({
+		rawToken,
+		where: ` in a heredoc body (read by '${body.consumer}')`,
+		origin: "heredoc",
+	}));
+}
+
+// A value glued to a flag token (`--output=.git/HEAD`) is the one path shape the path
+// veto cannot see on its own: the token cleans to itself and resolves to no protected
+// path. Every shell token that starts with `-` and carries `=` therefore contributes
+// its value part as an extra path token — scannable and unscannable commands alike
+// (`;`, `&&`, `>`), whether or not a flag was refused. A path split across a variable
+// (`x=.pi; … --output=$x/skill-audit/…`) is the other shape: the leading literal
+// assignments expand every known `$NAME` into one extra token (the original stays).
+function bashTokens(shellTokens: string[], expandedTokens: string[], bodies: HeredocBody[]): TaggedToken[] {
+	const gluedValues = [...shellTokens, ...expandedTokens]
+		.map((rawToken) => stripShellNoise(toPosix(rawToken)))
+		.filter((cleaned) => cleaned.startsWith("-") && cleaned.includes("="))
+		.map((cleaned) => stripShellNoise(cleaned.slice(cleaned.indexOf("=") + 1)))
+		.filter((value) => value !== "");
+	return [
+		...tagTokens(gluedValues, "glued"),
+		...tagTokens(shellTokens, "shell"),
+		...tagTokens(expandedTokens, "expanded"),
+		...bodies.flatMap((body) => heredocTokens(body)),
+	];
+}
+
 /**
  * One bash command, one verdict. Every token is resolved against the session cwd and
  * classified, so paths reach the gate through symlinks or a custom agent dir even without
@@ -1790,29 +1880,14 @@ export function bashCommandReason(state: GateState, command: string): string | u
 		ledgerReadable = true;
 		shellText = pipeline.expanded;
 	}
-	// A value glued to a flag token (`--output=.git/HEAD`) is the one path shape the path
-	// veto cannot see on its own: the token cleans to itself and resolves to no protected
-	// path. Every shell token that starts with `-` and carries `=` therefore contributes
-	// its value part as an extra path token — scannable and unscannable commands alike
-	// (`;`, `&&`, `>`), whether or not a flag was refused. A path split across a variable
-	// (`x=.pi; … --output=$x/skill-audit/…`) is the other shape: the leading literal
-	// assignments expand every known `$NAME` into one extra token (the original stays).
 	const shellTokens = tokenizeCommand(shellText);
 	const expandedTokens = expandVariables(shellTokens, leadingAssignments(command));
-	const gluedValues = [...shellTokens, ...expandedTokens]
-		.map((rawToken) => stripShellNoise(toPosix(rawToken)))
-		.filter((cleaned) => cleaned.startsWith("-") && cleaned.includes("="))
-		.map((cleaned) => stripShellNoise(cleaned.slice(cleaned.indexOf("=") + 1)))
-		.filter((value) => value !== "");
-	const tokens = [
-		...gluedValues.map((rawToken) => ({ rawToken, where: "" })),
-		...shellTokens.map((rawToken) => ({ rawToken, where: "" })),
-		...expandedTokens.map((rawToken) => ({ rawToken, where: "" })),
-		...bodies.flatMap((body) =>
-			tokenizeCommand(body.text).map((rawToken) => ({ rawToken, where: ` in a heredoc body (read by '${body.consumer}')` })),
-		),
-	];
-	for (const { rawToken, where } of tokens) {
+	const onlyPrints = wholeCommandOnlyPrints(command);
+	const tokens = bashTokens(shellTokens, expandedTokens, bodies);
+	for (const { rawToken, where, origin } of tokens) {
+		// `echo` and `printf` only print their words, so a trust-folder path named there is
+		// read by nothing; only a whole command of literal words is exempt.
+		if (origin === "shell" && onlyPrints) continue;
 		const token = toPosix(rawToken);
 		const hasMarker = SKILL_ROOT_MARKERS.some((marker) => token.includes(marker));
 		if (hasMarker && /[*?[]/.test(token)) {
