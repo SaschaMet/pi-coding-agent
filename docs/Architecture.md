@@ -33,6 +33,7 @@ Structural overview of the system. Read before any change to understand componen
 | Hindsight | `hindsight-compose.yml`, `scripts/hindsight-up.sh`, `.pi/extensions/hindsight-repo.ts`, `.pi/extensions/hindsight-personal.ts` | Memory server in Docker (API `127.0.0.1:8888`, web UI `:9999`); per-repo banks opt in via `piSettings.json`, personal bank via `hindsight-personal.ts`; see `docs/reference/hindsight.md` |
 | MCP Gateways | `.pi/mcp.json`, `scripts/mcp-gateway-run.sh`, `scripts/mcp-gateways-install.sh` | Shared Docker MCP gateways on localhost: context7 (8812), fetch_web_search (8813); see `docs/reference/mcp-gateways.md` |
 | Smoke Check | `scripts/smoke.ts` | Extension/resource discovery smoke check (`npm run smoke`) |
+| Changelog tools | `scripts/changelog-line.ts`, `scripts/changelog-check.ts` | `npm run changelog:line` adds a pull request's line under its merge date; `npm run changelog:check` lists merged pull requests without a line (preflight and before a merge, not the gate) |
 | Tests | `test/` | Unit and integration tests covering guards, sync, delegation, and quality gates; `helpers/fake-pi.ts` fake runtime |
 | Documentation | `docs/` | Architecture overview and reference docs |
 
