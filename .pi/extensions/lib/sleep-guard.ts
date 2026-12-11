@@ -1,15 +1,15 @@
 /**
  * The sleep rule for bash and run_outside_sandbox commands: how long one command would block
- * on purpose, and the refusal text while this session has worker panes open. A lead that sleeps
- * in bash misses worker dialogs, which close after about 120 s (spec cmux-reliability, task
- * 349c); cmux_orchestrate wait is the sanctioned way to wait. Pure: no cmux call, no I/O —
- * tool-guards.ts owns the open-worker count and applies the rule.
+ * on purpose, and the refusal text while this session has worker panes open. A worker dialog
+ * waits until someone answers it, so a long sleep delays your reaction to it (spec
+ * cmux-reliability, task 349c); cmux_orchestrate wait is the sanctioned way to wait. Pure: no
+ * cmux call, no I/O — tool-guards.ts owns the open-worker count and applies the rule.
  */
 import { allSegments, bareName } from "./cmux-guard.ts";
 import type { Token } from "./bash-mutations.ts";
 
 /** The most one command may sleep while worker panes are open: the shortest wait budget, so anything longer has a better tool. */
-export const SLEEP_LIMIT_SECONDS = 30;
+export const SLEEP_LIMIT_SECONDS = 90;
 
 // Words that wrap the real command: strip them (plus their flags and duration operands) to find it. gtimeout is GNU timeout.
 const WRAPPERS = new Set(["timeout", "gtimeout", "nice", "nohup", "env", "command", "time", "caffeinate", "sudo", "exec", "stdbuf", "arch", "builtin"]);
@@ -349,7 +349,7 @@ export function sleepRefusal(command: string, openWorkers: number): string | und
     const duration = seconds === Infinity ? "an unbounded time" : `${seconds} s`;
     return (
         `[SLEEP] This command would block ${duration} on purpose while this session has ${openWorkers} open worker pane${openWorkers === 1 ? "" : "s"}. ` +
-        "A worker dialog closes after about 120 s, so a longer sleep can make you miss it. " +
+        "A worker dialog waits until someone answers it, so a long sleep delays your reaction to it. " +
         "Poll with cmux_orchestrate wait (timeoutSeconds 10, 30, 60 or 90), repeated; or close the workers first."
     );
 }
