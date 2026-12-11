@@ -20,7 +20,8 @@ const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as 
 
 /**
  * The wait budgets the schema allows, shortest first. 10 s serves a short check between two
- * dispatches; 90 s is the longest, so one wait never outlives a worker dialog (~120 s).
+ * dispatches; 90 s is the longest, so a caller looping on wait notices a waiting worker
+ * dialog within one wait.
  */
 const WAIT_TIMEOUTS = [10, 30, 60, 90] as const;
 const WAIT_MAX_TIMEOUT_SECONDS = WAIT_TIMEOUTS[WAIT_TIMEOUTS.length - 1];
@@ -63,7 +64,12 @@ export const VERB_PARAMETERS = Type.Union(
             { additionalProperties: false },
         ),
         Type.Object(
-            { verb: Type.Literal("send"), surface: Type.String(), text: Type.String({ minLength: 1 }) },
+            {
+                verb: Type.Literal("send"),
+                surface: Type.String(),
+                text: Type.String({ minLength: 1 }),
+                budgetSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 86_400 })),
+            },
             { additionalProperties: false },
         ),
         Type.Object(
@@ -141,6 +147,13 @@ export const TOOL_PARAMETERS = Type.Object(
         lead: Type.Optional(Type.Boolean({ description: "boot: a handsoff lead that may spawn its own workers (pi only)" })),
         cwd: Type.Optional(Type.String({ description: "boot" })),
         text: Type.Optional(Type.String({ minLength: 1, description: "send (required): pasted into the pane's input box and submitted with one Enter" })),
+        budgetSeconds: Type.Optional(
+            Type.Integer({
+                minimum: 1,
+                maximum: 86_400,
+                description: "send: restarts the surface's clock and appends the time tag; the budget the tag names",
+            }),
+        ),
         key: Type.Optional(Type.Union([Type.Literal("enter"), Type.Literal("escape"), Type.Literal("ctrl+c")], { description: "send-key (required)" })),
         force: Type.Optional(Type.Boolean({ description: "close" })),
         token: Type.Optional(Type.String({ minLength: 1, description: "signal, wait (required; a wait target carries its own)" })),
@@ -385,6 +398,42 @@ export function textRisk(text: string): string | undefined {
         return "the text holds a \\x or octal byte escape; send plain prose only";
     }
     return undefined;
+}
+
+/** The time tag the send verb appends: whole seconds since the clock started, and the budget when one is known. */
+export function timeTag(elapsedSeconds: number, budgetSeconds?: number): string {
+    return budgetSeconds === undefined
+        ? `[time: ${elapsedSeconds}s elapsed]`
+        : `[time: ${elapsedSeconds}s elapsed of ${budgetSeconds}s budget]`;
+}
+
+/**
+ * The text to paste: the tag appended unless the text already holds one or the surface has
+ * no recorded clock (a pane booted by an earlier session has no start to count from).
+ */
+export function withTimeTag(
+    text: string,
+    clock: { startedAt: number; budgetSeconds?: number } | undefined,
+    nowMs: number,
+): string {
+    if (clock === undefined || text.includes("[time:")) return text;
+    const elapsed = Math.floor((nowMs - clock.startedAt) / 1000);
+    return `${text} ${timeTag(elapsed, clock.budgetSeconds)}`;
+}
+
+// A pane that holds fewer lines than asked must say so: the lead cannot tell a short
+// history from a truncated read.
+export function shortReadNote(shown: number, requested: number): string | undefined {
+    return shown < requested ? `the pane holds ${shown} lines of the ${requested} requested` : undefined;
+}
+
+// The pi footer carries the running model as provider/model:level; wait answers carry it so
+// the lead compares it with the model it booted. Only a thinking level counts as the suffix.
+const MODEL_LINE = /[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*:(minimal|low|medium|high|xhigh|max)\b/g;
+
+/** The last provider/model:level token on a screen, or undefined when it shows none. */
+export function modelLineOf(screen: string): string | undefined {
+    return [...screen.matchAll(MODEL_LINE)].at(-1)?.[0];
 }
 
 /** The surface ref a CLI reply names, or undefined when it names none. */
