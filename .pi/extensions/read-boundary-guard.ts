@@ -31,6 +31,7 @@ import {
 // boundary would fail open. The leaf keeps the load graph small; lib/sandbox-bash.ts re-exports
 // the same function for the profile callers.
 import { factoryOwnerDeny } from "./lib/factory-owner.ts";
+import { shouldStandDown } from "./lib/danger.ts";
 // Case-insensitive containment for darwin, where APFS ignores case: `~/.Local/...` is the same
 // folder as `~/.local/...` and must not slip through the owner deny.
 import { within } from "./lib/protected-config.ts";
@@ -529,6 +530,7 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 			event: ToolCallEvent,
 			ctx,
 		): Promise<ToolCallEventResult | undefined> => {
+			if (shouldStandDown(ctx)) return undefined;
 			if (!GUARDED_TOOLS.has(event.toolName)) return undefined;
 
 			const inputPath = getToolPathInput(

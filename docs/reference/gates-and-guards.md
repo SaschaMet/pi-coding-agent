@@ -356,6 +356,14 @@ Accepted risks:
 
 Rollback: delete `.pi/extensions/sandbox-bash.ts` (and its global copy), or start pi with `--no-sandbox`.
 
+## Danger mode (`danger.ts`)
+
+`--danger` at startup or `/danger` mid-session turns danger mode on for the top-level session: the sandbox stops wrapping bash, every guard stands down, and the tool set becomes bash + Agent + codemode (Agent kept so the session can delegate; codemode kept so the session can batch tool calls through scripts, which reach only the active tools). MCP servers, other extensions and skills stay loaded.
+
+Isolation: pi-subagents runs children in-process, so a process-global flag would leak into them. `shouldStandDown(ctx)` in `lib/danger.ts` is `isDangerMode() && !isSubagentContext(ctx)` — a subagent's tool calls never stand down, so subagents keep the sandbox, the guards, and their default tool set. `isSubagentContext` fails closed (an unreadable prompt counts as a subagent), so the failure direction is "guards stay on". The seven guards stand down at their blocking hooks (`tool_call`, plus `input` for skill-audit-gate and security-guard); `sandbox-bash.ts` bypasses nono for the top-level session only (`start()` short-circuits to off, and the registered `bash` tool delegates to a plain local bash tool).
+
+One-way per session; state is per-process and never persisted, so stopping and resuming returns every guard, the sandbox, and the full tool set. A subagent can never switch danger on for itself (`/danger` refuses a subagent context). Bookkeeping and advisory hooks (session_start grant clearing, tool_result recording, skill filtering) stay active — only the action-blocking hooks stand down.
+
 ## Run outside sandbox (`run-outside-sandbox.ts`)
 
 One sanctioned route for a command that legitimately must run outside nono (`git worktree add`, the `pi:sync-global` dry run that EPERMs reading `~/.pi/agent`, full gate runs). The sync dry run no longer aborts on an unreadable `~/.claude/CLAUDE.md`: it prints one notice naming the file and still prints both lists; a real push still fails. Logic in `lib/delegations.ts` (the fail-closed delegation loader); the extension registers the `run_outside_sandbox` tool and vetoes file-tool writes into the store. Every call — allowed or refused — is audited.

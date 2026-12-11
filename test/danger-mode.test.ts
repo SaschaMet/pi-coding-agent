@@ -72,11 +72,11 @@ describe("danger mode: activation", () => {
 		expect(pi.getActiveTools()).toEqual([]);
 	});
 
-	it("/danger activates on confirm: danger on, tools bash + Agent", async () => {
+	it("/danger activates on confirm: danger on, tools bash + Agent + codemode", async () => {
 		const pi = setupDanger();
 		await pi.commands.get("danger")!.handler("", makeCtx(false));
 		expect(isDangerMode()).toBe(true);
-		expect(pi.getActiveTools()).toEqual(["bash", "Agent"]);
+		expect(pi.getActiveTools()).toEqual(["bash", "Agent", "codemode"]);
 	});
 
 	it("/danger does nothing when the confirm is declined", async () => {
@@ -92,7 +92,7 @@ describe("danger mode: activation", () => {
 		const pi = setupDanger({ danger: true });
 		await fire(pi, "session_start", makeCtx(false))();
 		expect(isDangerMode()).toBe(true);
-		expect(pi.getActiveTools()).toEqual(["bash", "Agent"]);
+		expect(pi.getActiveTools()).toEqual(["bash", "Agent", "codemode"]);
 	});
 
 	it("a session without the flag stays guarded with unrestricted tools (resume)", async () => {
@@ -106,14 +106,14 @@ describe("danger mode: activation", () => {
 describe("danger mode: before_agent_start re-assert", () => {
 	beforeEach(() => resetDangerState());
 
-	it("re-asserts bash + Agent once after a competing tools restore", async () => {
+	it("re-asserts bash + Agent + codemode once after a competing tools restore", async () => {
 		const pi = setupDanger({ danger: true });
 		const ctx = makeCtx(false);
 		await fire(pi, "session_start", ctx)();
 		// Simulate tools.ts restoring a stale selection after activation.
 		pi.setActiveTools(["read", "write", "edit"]);
 		await fire(pi, "before_agent_start", ctx)();
-		expect(pi.getActiveTools()).toEqual(["bash", "Agent"]);
+		expect(pi.getActiveTools()).toEqual(["bash", "Agent", "codemode"]);
 	});
 
 	it("does not re-assert again, so a mid-session /tools change sticks", async () => {

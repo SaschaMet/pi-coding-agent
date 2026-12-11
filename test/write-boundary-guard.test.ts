@@ -704,7 +704,7 @@ describe("writes to the armed spec", () => {
 
         expect(messages(pi)).toMatch(/widens[\s\S]*re-grill/i);
         expect(await deployBlocked(pi)).toBe(false);
-        expect(pi.entries.at(-1)?.data?.scope?.modify).toEqual(["src/**", "package.json", "scripts/**"]);
+        expect(pi.entries.at(-1)?.data?.scope?.modify).toEqual(["src/**", "package.json", "scripts/**", "CHANGELOG.md"]);
     });
 
     it("labels removing a Forbid entry as widening", async () => {
