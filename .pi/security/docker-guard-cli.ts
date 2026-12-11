@@ -94,6 +94,28 @@ function hostOf(platform: string): Policy.DockerHost | undefined {
 	return platform === "darwin" ? "mac" : platform === "linux" ? "server" : undefined;
 }
 
+// The volumes the daemon knows. undefined means the list could not be read: the caller fails closed.
+function realListVolumes(docker: string, env: NodeJS.ProcessEnv): Set<string> | undefined {
+	const res = spawnSync(docker, ["volume", "ls", "--format", "{{.Name}}"], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
+	if (res.error || res.status !== 0) return undefined;
+	return new Set((res.stdout ?? "").split("\n").map((line) => line.trim()).filter(Boolean));
+}
+
+/**
+ * Refuses a named-volume mount whose volume does not exist, or whose list could not be read
+ * (fail closed): mounting a missing named volume makes the daemon create it, even read-only.
+ * The volume list is injected so tests never reach the daemon; nothing to check → no daemon call.
+ */
+export function checkNamedVolumes(policy: typeof Policy, argv: string[], listVolumes: () => Set<string> | undefined): string | undefined {
+	const names = policy.runNamedVolumes(argv);
+	if (names.length === 0) return undefined;
+	const existing = listVolumes();
+	const missing = names.filter((name) => !existing?.has(name));
+	if (existing === undefined) return `volume list could not be checked; mounting ${missing.join(", ")} might create it — run docker volume ls yourself, or create the volume on purpose`;
+	if (missing.length > 0) return `volume ${missing.join(", ")} does not exist; mounting it would create it — use the full compose name (docker volume ls), or create it on purpose`;
+	return undefined;
+}
+
 function flagValue(args: string[], name: string): string | undefined {
 	const i = args.indexOf(name);
 	return i === -1 ? undefined : args[i + 1];
@@ -192,6 +214,9 @@ async function main(policy: typeof Policy): Promise<number> {
 		decision = policy.checkDockerArgs(argv, workdir, host, config, options);
 		if (!decision.allow) return guard.refuse(decision.reason);
 	}
+
+	const volumeReason = checkNamedVolumes(policy, argv, () => realListVolumes(realDocker, env));
+	if (volumeReason) return guard.refuse(volumeReason);
 
 	if (policy.mayPull(argv)) {
 		const run = await runWatchingStderr(realDocker, argv, env);
