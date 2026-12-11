@@ -5,6 +5,7 @@ import type {
     ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { isShadowedProjectCopy, readLastCustomEntry } from "./lib/extension-helpers.ts";
+import { shouldStandDown } from "./lib/danger.ts";
 import { graphExists, hasBypassMarker, isGraphifyUse, isRepoToolSearch, textSearchVerdict } from "./lib/graphify-first.ts";
 
 const GRAPHIFY_FIRST_REGISTERED = Symbol.for("pi.extensions.graphify-first.registered");
@@ -80,6 +81,7 @@ export default function graphifyFirstGuard(pi: ExtensionAPI): void {
     };
 
     pi.on("tool_call", async (event: ToolCallEvent, ctx): Promise<ToolCallEventResult | undefined> => {
+        if (shouldStandDown(ctx)) return undefined;
         let unseen: string | undefined;
         if (event.toolName === "bash") {
             const kind = classifyBash(event.input, ctx.cwd);

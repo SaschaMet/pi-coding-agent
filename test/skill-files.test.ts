@@ -94,12 +94,11 @@ describe(".pi/skills structure", () => {
         }
     });
 
-    it("the two planning skills exist with frontmatter names matching their folders", () => {
-        for (const name of ["create-plan", "create-spec"]) {
-            const file = path.join(SKILLS, name, "SKILL.md");
-            expect(fs.existsSync(file), `${file} is missing`).toBe(true);
-            expect(parseFrontmatter({ folder: name, file, text: fs.readFileSync(file, "utf-8") }).name).toBe(name);
-        }
+    it("the planning skill exists with frontmatter name matching its folder", () => {
+        const name = "create-spec";
+        const file = path.join(SKILLS, name, "SKILL.md");
+        expect(fs.existsSync(file), `${file} is missing`).toBe(true);
+        expect(parseFrontmatter({ folder: name, file, text: fs.readFileSync(file, "utf-8") }).name).toBe(name);
     });
 });
 

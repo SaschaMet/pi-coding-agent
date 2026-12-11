@@ -13,6 +13,7 @@ import type {
 import type * as GuardCore from "../security/guard-core.ts";
 import type * as PolicyModule from "../security/policy.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { shouldStandDown } from "./lib/danger.ts";
 
 const SECURITY_GUARD_REGISTERED = Symbol.for(
 	"pi.extensions.security-guard.registered",
@@ -136,6 +137,7 @@ export default function securityGuardExtension(pi: ExtensionAPI): void {
 	pi.on(
 		"tool_call",
 		async (event: ToolCallEvent, ctx): Promise<ToolCallEventResult | undefined> => {
+			if (shouldStandDown(ctx)) return undefined;
 			const guard = await loaded;
 			if (!guard.ok) return { block: true, reason: loadFailureReason(guard.error) };
 			try {
@@ -164,6 +166,7 @@ export default function securityGuardExtension(pi: ExtensionAPI): void {
 	// PI swallows a throwing input handler and sends the prompt on, so every
 	// failure here returns "handled" itself.
 	pi.on("input", async (event: InputEvent, ctx): Promise<InputEventResult> => {
+		if (shouldStandDown(ctx)) return { action: "continue" };
 		try {
 			const guard = await loaded;
 			if (!guard.ok) {

@@ -10,6 +10,7 @@ import {
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
+import { shouldStandDown } from "./lib/danger.ts";
 	import {
 	agentConfigDisablesGate,
 	agentDefinitionNonCompliance,
@@ -314,6 +315,7 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	});
 
 	pi.on("tool_call", async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
+		if (shouldStandDown(ctx)) return undefined;
 		try {
 			if (SUBAGENT_TOOLS.has(event.toolName)) {
 				// N5 (review 3): a scheduled job fires later from pi-subagents' own timer, against
@@ -400,6 +402,7 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 	});
 
 	pi.on("input", async (event, ctx: ExtensionContext) => {
+		if (shouldStandDown(ctx)) return { action: "continue" };
 		// Runs before Pi expands /skill: commands (agent-session.js runs input handlers
 		// before _expandSkillCommand), so an unverified skill's bytes never enter the context.
 		try {

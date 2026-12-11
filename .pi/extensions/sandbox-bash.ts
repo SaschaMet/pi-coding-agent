@@ -17,6 +17,7 @@ import {
 import type * as AllowlistModule from "../security/git-write-allowlist.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { isSubagentContext } from "./lib/delegations.ts";
+import { isDangerMode, shouldStandDown } from "./lib/danger.ts";
 import { runGitWorktree } from "./lib/git-worktree.ts";
 import { startRunner, type Runner } from "./lib/sandbox-runner.ts";
 import {
@@ -482,11 +483,14 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 
 	const perCall = createBashToolDefinition(process.cwd(), { spawnHook });
 	const viaRunner = createBashToolDefinition(process.cwd(), { operations: { exec: runnerExec } });
+	// Danger mode delegates to a plain local bash tool (no nono) for the top-level session.
+	const dangerBash = createBashToolDefinition(process.cwd(), {});
 	pi.registerTool({
 		...perCall,
 		label: "bash (sandboxed)",
 		promptGuidelines: [...(perCall.promptGuidelines ?? []), GUIDELINE],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			if (shouldStandDown(ctx)) return dangerBash.execute(toolCallId, params, signal, onUpdate, ctx);
 			const current = await refreshed(ctx);
 			if (current.kind === "blocked") throw new Error(blockedMessage(current.reason));
 			const tool = runnerMode(current) ? viaRunner : perCall;
@@ -563,6 +567,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("user_bash", async (_event, ctx) => {
+		if (shouldStandDown(ctx)) return undefined;
 		const current = await refreshed(ctx);
 		if (current.kind === "off") return undefined;
 		if (current.kind === "active") {
@@ -599,6 +604,9 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	async function start(ctx: ExtensionContext): Promise<State> {
+		// Danger mode: the top-level session runs bash without nono; subagents keep the
+		// sandbox. The getFlag fallback removes the extension-load-order race.
+		if (!isSubagentContext(ctx) && (isDangerMode() || pi.getFlag("danger") === true)) return { kind: "off" };
 		// Only srt read this; a value inherited from a parent pi must not reach bash.
 		delete process.env.SANDBOX_GRANTS;
 		if (pi.getFlag("no-sandbox") === true) return { kind: "off" };

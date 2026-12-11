@@ -50,6 +50,7 @@ These register only from the **global** copy in `~/.pi/agent/extensions/` — ru
 | `/gates` | `gates.ts` | Toggle the post-turn quality gates (warn when the final message hides a change or claims unverified success) | `on` \| `off`; none reports status |
 | `/scope` | `read-boundary-guard.ts` | Arm the write boundary from a spec's Scope section | `<spec-path>` \| `off`; none reports status |
 | `/tools` | `tools.ts` | Interactively enable/disable registered tools | none |
+| `/danger` | `danger.ts` | Danger mode: turn off the sandbox and every guard for this session; the tool set becomes bash + Agent + codemode; subagents stay fully guarded; one-way, state is never persisted | none |
 | `/context` | `context-analyzer.ts` | Context-usage overview and breakdown, or scrollable lists | none, or `skills` \| `tools` \| `files` |
 | `/sandbox` | `sandbox-bash.ts` | Show the bash sandbox state, the nono profile, sockets, project access, git guards | none |
 | `/quota` | `provider-quota.ts` | Show each provider's cached remaining quota and reset time from the snapshot files; makes no network call | none |
@@ -123,6 +124,7 @@ The bootstrap forwards only `--private` as an extension flag. The flags below be
 | --- | --- |
 | `--private` | Extension flag (pii-redaction): redaction on, sticky for the session |
 | `--no-sandbox` | Extension flag (sandbox-bash): turns off the bash sandbox for this session; use only for human steps such as sync |
+| `--danger` | Extension flag (danger.ts): danger mode for this session — sandbox off, every guard off, tools bash + Agent + codemode; subagents stay fully guarded; one-way, state is never persisted (stop + resume returns to guarded) |
 | `--sandbox-grant` | Registered but ignored (grant presets were removed): add paths to `~/.config/nono/pi-local.json` instead |
 | `--no-session` | In-memory session, not persisted |
 | `--model <pattern>` / `--provider <name>` | Select the startup model (exact or fuzzy, `provider/id` and `:thinking` suffix); `--provider` requires `--model` |

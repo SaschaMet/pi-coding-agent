@@ -102,6 +102,18 @@ export function parseScopeSection(specText: string): ScopeParseResult {
     }
 
     const forbid = extractLabelledList(scopeSection, "Forbid");
+    
+    // Always include CHANGELOG.md in the modify list, since every change requires a changelog entry.
+    // Remove it from the forbid list if present, to avoid conflicts.
+    const changelogPath = "CHANGELOG.md";
+    if (!modify.entries.includes(changelogPath)) {
+        modify.entries.push(changelogPath);
+    }
+    const forbidIndex = forbid.entries.indexOf(changelogPath);
+    if (forbidIndex >= 0) {
+        forbid.entries.splice(forbidIndex, 1);
+    }
+    
     const lists = { modify: modify.entries, forbid: forbid.entries };
     const ignored = [...modify.ignored, ...forbid.ignored];
     return ignored.length > 0 ? { lists, ignored } : { lists };

@@ -17,6 +17,7 @@ import {
 	systemTempRoots,
 } from "./lib/extension-helpers.ts";
 import { coveredByDelegationEditPaths, delegationsDir, isSubagentContext } from "./lib/delegations.ts";
+import { shouldStandDown } from "./lib/danger.ts";
 import { policyForSession } from "./lib/agent-policy.ts";
 import { isCmuxWorker } from "./lib/sandbox-bash.ts";
 import { protectedConfigEntryForSession } from "./lib/protected-config.ts";
@@ -275,6 +276,7 @@ export default function configWriteGuard(pi: ExtensionAPI): void {
 			event: ToolCallEvent,
 			ctx: ExtensionContext,
 		): Promise<ToolCallEventResult | undefined> => {
+			if (shouldStandDown(ctx)) return undefined;
 			try {
 				// Same resolution the file tools use (symlinks of existing ancestors, ~,
 				// file://), so a link into protected config is judged as the file it names.
