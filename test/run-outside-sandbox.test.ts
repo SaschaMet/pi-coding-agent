@@ -2398,4 +2398,164 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             expect(echoFence).not.toHaveBeenCalled();
         });
     });
+
+    describe("/orchestrator: the flag granted in the session", () => {
+        // AC33/AC34/AC35 at the command level: the grant lives in the session,
+        // so the same call decides differently before and after it. The proof
+        // reads the live env, so the markers are cleared per test by the
+        // enclosing describe's beforeEach.
+
+        const orchestratorCommand = (s: ReturnType<typeof mandateSetup>) => s.pi.commands.get("orchestrator")!;
+
+        // The notices one command call produced, as { text, level } pairs.
+        const noticesSince = (s: ReturnType<typeof mandateSetup>, at: number): { text: string; level: unknown }[] =>
+            (s.ui.notify.mock.calls as unknown[][]).slice(at).map((call) => ({ text: String(call[0]), level: call[1] }));
+
+        // The `flag:` line one status-style command printed.
+        const flagLine = async (s: ReturnType<typeof mandateSetup>, command: string, arg: string): Promise<string> => {
+            const at = s.ui.notify.mock.calls.length;
+            await s.pi.commands.get(command)!.handler(arg, s.ctx);
+            const lines = noticesSince(s, at).flatMap((notice) => notice.text.split("\n"));
+            const line = lines.find((text) => /^flag:/.test(text));
+            if (line === undefined) throw new Error(`no flag: line from /${command} ${arg}`);
+            return line;
+        };
+
+        it("AC33: /orchestrator on grants in-session: the call decides mandate with no dialog", async () => {
+            const repo = makeRepo();
+            writePolicy(policyRaw());
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: false } });
+            // Before the grant the call reaches the dialog.
+            const message = await missDialog(s, { command: "git fetch origin", reason: "fetch before the grant", cwd: repo });
+            expect(message).toContain("mandate: not passed");
+            // The grant itself reports at info level.
+            const at = s.ui.notify.mock.calls.length;
+            await orchestratorCommand(s).handler("on", s.ctx);
+            const notices = noticesSince(s, at);
+            expect(notices.length).toBeGreaterThan(0);
+            expect(notices.every((notice) => notice.level === "info")).toBe(true);
+            // The same call now decides mandate, with no second dialog.
+            const selects = s.ui.select.mock.calls.length;
+            const result = await s.run({ command: "git fetch origin", reason: "fetch after the grant", cwd: repo });
+            expect(result.details.decision).toBe("mandate");
+            expect(s.ui.select.mock.calls.length).toBe(selects);
+            expect(echoFence).toHaveBeenCalledTimes(1);
+        });
+
+        it("a bare /orchestrator grants exactly like on", async () => {
+            const repo = makeRepo();
+            writePolicy(policyRaw());
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: false } });
+            // Before the grant the call reaches the dialog.
+            const message = await missDialog(s, { command: "git fetch origin", reason: "fetch before the bare grant", cwd: repo });
+            expect(message).toContain("mandate: not passed");
+            // The bare form grants exactly like `on`.
+            const selects = s.ui.select.mock.calls.length;
+            await orchestratorCommand(s).handler("", s.ctx);
+            const result = await s.run({ command: "git fetch origin", reason: "fetch after the bare grant", cwd: repo });
+            expect(result.details.decision).toBe("mandate");
+            expect(s.ui.select.mock.calls.length).toBe(selects);
+            expect(echoFence).toHaveBeenCalledTimes(1);
+        });
+
+        it("AC34: in a session the proof rejects, /orchestrator on warns and grants nothing", async () => {
+            const repo = makeRepo();
+            writePolicy(policyRaw());
+            writeRoles();
+            process.env.CMUX_PI_LEAD = "1";
+            try {
+                const s = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: false } });
+                const at = s.ui.notify.mock.calls.length;
+                await orchestratorCommand(s).handler("on", s.ctx);
+                const notices = noticesSince(s, at);
+                expect(notices.length).toBeGreaterThan(0);
+                expect(notices.every((notice) => notice.level === "warning")).toBe(true);
+                const message = await missDialog(s, { command: "git fetch origin", reason: "fetch after the refused grant", cwd: repo });
+                expect(message).toContain("mandate: not passed");
+            } finally {
+                delete process.env.CMUX_PI_LEAD;
+            }
+        });
+
+        it("AC35: /orchestrator off revokes the grant; the call asks again", async () => {
+            const repo = makeRepo();
+            writePolicy(policyRaw());
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: false } });
+            await orchestratorCommand(s).handler("on", s.ctx);
+            const pass = await s.run({ command: "git fetch origin", reason: "fetch while granted", cwd: repo });
+            expect(pass.details.decision).toBe("mandate");
+            await orchestratorCommand(s).handler("off", s.ctx);
+            const message = await missDialog(s, { command: "git fetch origin", reason: "fetch after the revoke", cwd: repo });
+            expect(message).toContain("mandate: not passed");
+        });
+
+        it("AC35: /orchestrator off in a session started with --orchestrator warns and points at /mandate off", async () => {
+            const repo = makeRepo();
+            writePolicy(policyRaw());
+            writeRoles();
+            // The launch flag stays for the life of the session: the off
+            // command cannot clear it, so it must not claim a revoke.
+            const s = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: true } });
+            const at = s.ui.notify.mock.calls.length;
+            await orchestratorCommand(s).handler("off", s.ctx);
+            const notices = noticesSince(s, at);
+            expect(notices.length).toBeGreaterThan(0);
+            expect(notices.every((notice) => notice.level === "warning")).toBe(true);
+            expect(notices.some((notice) => notice.text.includes("--orchestrator"))).toBe(true);
+            expect(notices.some((notice) => notice.text.includes("/mandate off"))).toBe(true);
+            // The proof still passes: the next mandated call decides mandate.
+            const selects = s.ui.select.mock.calls.length;
+            const result = await s.run({ command: "git fetch origin", reason: "fetch after off with the launch flag", cwd: repo });
+            expect(result.details.decision).toBe("mandate");
+            expect(s.ui.select.mock.calls.length).toBe(selects);
+        });
+
+        it("AC35: both status commands print a flag line that differs across the three states", async () => {
+            writePolicy(policyRaw());
+            writeRoles();
+            const none = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: false } });
+            const noneFlag = await flagLine(none, "orchestrator", "status");
+            expect(noneFlag).toContain("pi -o");
+            expect(noneFlag).toContain("/orchestrator");
+            // /mandate status carries the same line in the same state.
+            expect(await flagLine(none, "mandate", "status")).toBe(noneFlag);
+
+            const granted = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: false } });
+            await orchestratorCommand(granted).handler("on", granted.ctx);
+            const grantedFlag = await flagLine(granted, "orchestrator", "status");
+
+            const launch = mandateSetup({ prepareFence: echoFence });
+            const launchFlag = await flagLine(launch, "orchestrator", "status");
+            expect(launchFlag).toContain("--orchestrator");
+
+            expect(new Set([noneFlag, grantedFlag, launchFlag]).size).toBe(3);
+        });
+
+        it("/orchestrator status never grants", async () => {
+            const repo = makeRepo();
+            writePolicy(policyRaw());
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: false } });
+            await orchestratorCommand(s).handler("status", s.ctx);
+            const message = await missDialog(s, { command: "git fetch origin", reason: "fetch after a status", cwd: repo });
+            expect(message).toContain("mandate: not passed");
+        });
+
+        it("an unknown subcommand warns and grants nothing", async () => {
+            const repo = makeRepo();
+            writePolicy(policyRaw());
+            writeRoles();
+            const s = mandateSetup({ prepareFence: echoFence, flags: { orchestrator: false } });
+            const at = s.ui.notify.mock.calls.length;
+            await orchestratorCommand(s).handler("bogus", s.ctx);
+            const notices = noticesSince(s, at);
+            expect(notices.length).toBeGreaterThan(0);
+            expect(notices.every((notice) => notice.level === "warning")).toBe(true);
+            const message = await missDialog(s, { command: "git fetch origin", reason: "fetch after an unknown subcommand", cwd: repo });
+            expect(message).toContain("mandate: not passed");
+        });
+    });
 });

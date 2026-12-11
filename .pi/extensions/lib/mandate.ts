@@ -12,11 +12,12 @@ import { GH_MERGE_PATH, gitRemoteOperands, gitSubcommandAt } from "./command-eff
 import { HARD_CLASSES, SOFT_CLASSES, snapshotFolder, type Mandate } from "./mandate-file.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "./protected-config.ts";
 
-// The orchestrator proof, the /mandate pause, and the session wiring behind
-// them. The proof is a pure decision over facts the caller gathers fresh at
-// every decision (flag, session facts, env); only the pause carries state
-// between calls. Fail closed: every missing marker, and every error folded
-// into the facts, means the session is not the orchestrator.
+// The orchestrator proof, the /mandate pause, the /orchestrator grant, and the
+// session wiring behind them. The proof is a pure decision over facts the
+// caller gathers fresh at every decision (flag, session facts, env); only the
+// pause and the grant carry state between calls. Fail closed: every missing
+// marker, and every error folded into the facts, means the session is not the
+// orchestrator.
 
 // Flags that change how a push runs, not where it lands.
 const PUSH_PLAIN_FLAGS = new Set([
@@ -24,7 +25,7 @@ const PUSH_PLAIN_FLAGS = new Set([
 ]);
 
 export interface ProofFacts {
-	/** The --orchestrator CLI flag, true only in a session the human started. */
+	/** The --orchestrator CLI flag or the /orchestrator grant: true only in a session the human started with the flag or granted by typing the command. */
 	flag: boolean;
 	/** The human-presence evidence, exactly what leadEvidence judges. */
 	lead: LeadFacts;
@@ -48,15 +49,18 @@ export function orchestratorProof(facts: ProofFacts): { ok: true } | { ok: false
 export interface MandateLatchState {
 	/** True after /mandate off until /mandate on. */
 	paused: boolean;
+	/** True after /orchestrator on until /orchestrator off; in memory, for the life of the session. */
+	granted: boolean;
 }
 
 /**
- * The session latch: the /mandate off pause. The pause is the only state the
- * latch carries between calls; every other proof fact is re-read per call, so
- * the proof never looks at a stale session.
+ * The session latch: the /mandate off pause and the /orchestrator grant. These
+ * two are the only state the latch carries between calls; every other proof
+ * fact is re-read per call, so the proof never looks at a stale session.
  */
 export class MandateSession {
 	private paused = false;
+	private granted = false;
 
 	off(): void {
 		this.paused = true;
@@ -66,20 +70,30 @@ export class MandateSession {
 		this.paused = false;
 	}
 
+	grant(): void {
+		this.granted = true;
+	}
+
+	revoke(): void {
+		this.granted = false;
+	}
+
 	state(): MandateLatchState {
-		return { paused: this.paused };
+		return { paused: this.paused, granted: this.granted };
 	}
 }
 
 /**
  * The mandate's session wiring: the --orchestrator flag, the /mandate pause,
- * and a proof that re-reads the live session (env, session facts) on every
- * call — only the pause state persists. The extension keeps the /mandate
- * command and the pass decision.
+ * the /orchestrator grant, and a proof that re-reads the live session (env,
+ * session facts) on every call — only the pause and the grant persist. The
+ * extension keeps the /mandate and /orchestrator commands and the pass
+ * decision.
  */
 export function wireMandate(pi: ExtensionAPI): {
 	session: MandateSession;
-	proofFor: (ctx: ExtensionContext) => { ok: true } | { ok: false; missing: string };
+	proofFor: (ctx: ExtensionContext, opts?: { granted?: boolean }) => { ok: true } | { ok: false; missing: string };
+	flagSource: () => string;
 } {
 	const session = new MandateSession();
 	pi.registerFlag("orchestrator", {
@@ -106,15 +120,26 @@ export function wireMandate(pi: ExtensionAPI): {
 		systemPrompt: safelyRead(() => ctx.getSystemPrompt(), undefined),
 	});
 
-	const proofFor = (ctx: ExtensionContext): { ok: true } | { ok: false; missing: string } =>
+	const proofFor = (ctx: ExtensionContext, opts: { granted?: boolean } = {}) =>
 		orchestratorProof({
-			flag: pi.getFlag("orchestrator") === true,
+			// The flag, or the grant the human typed in this session. The other four facts
+			// are still re-read on every call.
+			flag: pi.getFlag("orchestrator") === true || session.state().granted || opts.granted === true,
 			lead: leadFacts(ctx),
 			env: process.env,
 			paused: session.state().paused,
 		});
 
-	return { session, proofFor };
+	// Where the flag fact comes from, for the status lines: the launch flag, the
+	// in-session grant, or none with both ways to get it.
+	const flagSource = (): string =>
+		pi.getFlag("orchestrator") === true
+			? "--orchestrator"
+			: session.state().granted
+				? "granted by /orchestrator"
+				: "none (start with pi -o, or type /orchestrator)";
+
+	return { session, proofFor, flagSource };
 }
 
 export interface MandateClassifiedSegment {

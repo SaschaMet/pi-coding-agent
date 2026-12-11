@@ -589,6 +589,17 @@ describe("cmux_orchestrate fleet refusals (fail closed)", () => {
         expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
     });
 
+    // AC36: the orchestrator grant command is never typed into a pane; the
+    // slash allowlist already refuses it, and the refusal must stay.
+    it.each([
+        ["/orchestrator", "/orchestrator"],
+        ["/orchestrator on", "/orchestrator on"],
+    ])("send refuses %s before the typing call", async (_label, text) => {
+        const s = setup({ exec: (c) => (c.args[0] === "top" ? { stdout: TABLE } : undefined) });
+        await expect(s.run({ verb: "send", surface: "surface:7", text })).rejects.toThrow(/slash/i);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
     it("send refuses its own pane (prompt-injection loop)", async () => {
         const s = setup({
             exec: (c) => {

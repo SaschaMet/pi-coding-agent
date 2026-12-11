@@ -12,6 +12,7 @@ import type { ModelRoles, RoleOption } from "../.pi/extensions/lib/model-roles.t
 import * as modelRoles from "../.pi/extensions/lib/model-roles.ts";
 import * as mandate from "../.pi/extensions/lib/mandate.ts";
 import type { Mandate } from "../.pi/extensions/lib/mandate-file.ts";
+import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
 // The orchestrator proof, pinned as a pure decision over facts the caller
 // supplies: nothing here touches the process env, the real role files or the
@@ -141,8 +142,10 @@ describe("orchestratorProof", () => {
 });
 
 describe("MandateSession pause", () => {
-	it("starts unpaused", () => {
-		expect(new mandate.MandateSession().state()).toEqual({ paused: false });
+	it("starts unpaused and ungranted", () => {
+		// The state shape the GREEN step ships: paused plus granted.
+		expect((new mandate.MandateSession().state() as { paused: boolean; granted: boolean }).granted).toBe(false);
+		expect(new mandate.MandateSession().state().paused).toBe(false);
 	});
 
 	it("off pauses; on unpauses", () => {
@@ -151,6 +154,131 @@ describe("MandateSession pause", () => {
 		expect(latch.state().paused).toBe(true);
 		latch.on();
 		expect(latch.state().paused).toBe(false);
+	});
+});
+
+describe("MandateSession grant", () => {
+	it("granted defaults to false; grant sets it and revoke clears it", () => {
+		const session = new mandate.MandateSession();
+		expect(session.state().granted).toBe(false);
+		session.grant();
+		expect(session.state().granted).toBe(true);
+		session.revoke();
+		expect(session.state().granted).toBe(false);
+	});
+
+	it("pause and grant are independent latches", () => {
+		const session = new mandate.MandateSession();
+		session.off();
+		session.grant();
+		expect(session.state()).toEqual({ paused: true, granted: true });
+		session.on();
+		expect(session.state()).toEqual({ paused: false, granted: true });
+		session.revoke();
+		expect(session.state()).toEqual({ paused: false, granted: false });
+	});
+});
+
+describe("wireMandate: the in-session grant", () => {
+	// The wiring over a fake pi: the proof reads the live process env, so the
+	// markers that would fail it are cleared per test and restored after. The
+	// fake session carries every lead fact: TUI, the pi-subagents Agent tool,
+	// a readable untagged prompt.
+
+	const MARKERS = ["NONO_CAP_FILE", "CMUX_PI_LEAD", "WB_WORKER", "ORCA_TERMINAL_HANDLE", "CMUX_PI_HOOKS_DISABLED"];
+	const savedEnv: Record<string, string | undefined> = {};
+
+	beforeEach(() => {
+		for (const name of MARKERS) savedEnv[name] = process.env[name];
+		for (const name of MARKERS) delete process.env[name];
+	});
+
+	afterEach(() => {
+		for (const [name, value] of Object.entries(savedEnv)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	});
+
+	const wire = (flags: Record<string, boolean | string> = {}) => {
+		const pi = createFakePi({ flags });
+		// The fake pi's default tool list is empty; the proof needs the
+		// pi-subagents Agent tool to judge the session a lead.
+		(pi as any).getAllTools = () => [agentTool];
+		const wired = mandate.wireMandate(asExtensionAPI(pi));
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			getSystemPrompt: () => "You are the orchestrator session prompt.",
+		} as never;
+		return { pi, wired, ctx };
+	};
+
+	it("without the flag proofFor fails; after grant it passes; after revoke it fails with the same missing", () => {
+		const { wired, ctx } = wire();
+		const before = wired.proofFor(ctx);
+		expect(before.ok).toBe(false);
+		wired.session.grant();
+		expect(wired.proofFor(ctx)).toEqual({ ok: true });
+		wired.session.revoke();
+		const after = wired.proofFor(ctx);
+		expect(after).toEqual(before);
+	});
+
+	it("proofFor(ctx, { granted: true }) passes without the flag and leaves the session state untouched", () => {
+		const { wired, ctx } = wire();
+		expect(wired.proofFor(ctx, { granted: true })).toEqual({ ok: true });
+		expect(wired.session.state().granted).toBe(false);
+	});
+
+	it.each([
+		["a cmux worker env", { CMUX_PI_HOOKS_DISABLED: "1" }],
+		["a cmux lead", { CMUX_PI_LEAD: "1" }],
+		["the sandbox", { NONO_CAP_FILE: "/tmp/cap.json" }],
+	] as [string, Record<string, string>][])("with the grant, %s still fails the proof with orchestratorProof's own missing (AC34)", (_label, marker) => {
+		const { wired, ctx } = wire();
+		wired.session.grant();
+		for (const [name, value] of Object.entries(marker)) process.env[name] = value;
+		try {
+			const result = wired.proofFor(ctx);
+			expect(result.ok).toBe(false);
+			// The missing text is derived from orchestratorProof over the same
+			// facts, never typed: the grant may lift the flag, nothing else.
+			const expected = mandate.orchestratorProof({ flag: true, lead: { ...leadOk, env: process.env }, env: process.env, paused: false });
+			expect(expected.ok).toBe(false);
+			if (expected.ok) throw new Error("the fixture must miss");
+			if (result.ok) throw new Error("expected a miss");
+			expect(result.missing).toBe(expected.missing);
+		} finally {
+			for (const name of Object.keys(marker)) delete process.env[name];
+		}
+	});
+
+	it("with the grant, a paused mandate still fails the proof (AC34)", () => {
+		const { wired, ctx } = wire();
+		wired.session.grant();
+		wired.session.off();
+		const result = wired.proofFor(ctx);
+		expect(result.ok).toBe(false);
+		const expected = mandate.orchestratorProof({ flag: true, lead: leadOk, env: {}, paused: true });
+		expect(expected.ok).toBe(false);
+		if (expected.ok) throw new Error("the fixture must miss");
+		if (result.ok) throw new Error("expected a miss");
+		expect(result.missing).toBe(expected.missing);
+	});
+
+	it("flagSource names the launch flag, the grant, or both routes, and the three differ", () => {
+		const flagged = wire({ orchestrator: true });
+		const granted = wire();
+		granted.wired.session.grant();
+		const none = wire();
+		const flagText = flagged.wired.flagSource();
+		const grantText = granted.wired.flagSource();
+		const noneText = none.wired.flagSource();
+		expect(flagText).toContain("--orchestrator");
+		expect(noneText).toContain("pi -o");
+		expect(noneText).toContain("/orchestrator");
+		expect(new Set([flagText, grantText, noneText]).size).toBe(3);
 	});
 });
 
