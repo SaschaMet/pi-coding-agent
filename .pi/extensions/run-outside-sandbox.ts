@@ -31,7 +31,7 @@ import { snapshotFolder } from "./lib/mandate-file.ts";
 import { mandateDecision, rateExceeded, wireMandate, type MandateDecisionResult, type MandatePrView } from "./lib/mandate.ts";
 import { classify } from "./lib/command-effects.ts";
 import { isCmuxWorker, prepareFence } from "./lib/sandbox-bash.ts";
-import { within } from "./lib/protected-config.ts";
+import { PROTECTED_CONFIG_ENTRIES, within } from "./lib/protected-config.ts";
 import { matchActiveSkillGrant } from "./lib/skill-permissions.ts";
 
 // One sanctioned unsandboxed route. The human decides per call (dialog) or up front
@@ -47,8 +47,107 @@ const STREAM_TAIL_BYTES = 64 * 1024;
 // The kernel's own refusal text, as macOS tools print it: the one signal a
 // fenced git run leaves when it exits 0 with a half-applied tree.
 const FENCE_DENIED_TEXT = "Operation not permitted";
-const FENCE_DENIAL_NOTE =
-	"mandate: the write fence denied a write (Operation not permitted); a git checkout may be partly applied — check git status and rerun with useMandate: false";
+
+// The note a fence denial leaves on the result: the write fence denied a
+// write, the checkout may be partly applied, and what happens next. The
+// outcome names the real one: the offer opened, the human declined it, the
+// caller's skip route, or a session with no UI to offer through.
+export type FenceDenialOutcome = "offered" | "declined" | "skip-route" | "no-ui";
+
+export function fenceDenialNote(outcome: FenceDenialOutcome): string {
+	const base =
+		"mandate: the write fence denied a write (Operation not permitted); a git checkout may be partly applied — check git status; ";
+	if (outcome === "offered") return base + "the tool offered the same command outside the fence";
+	if (outcome === "declined") return base + "the human declined to run the command outside the fence";
+	if (outcome === "no-ui") return base + "a human must run the command outside the fence (this session has no UI)";
+	return base + "rerun with skipMandate: true (the dialog asks the human)";
+}
+
+// The git denial forms a fenced run leaves when the fence refuses a write:
+// the path named next to the kernel's refusal text is what the fence denied.
+const DENIED_PATH_PATTERNS = [
+	/unable to unlink old '([^']+)'/g,
+	/unable to create file (.+?): Operation not permitted/g,
+	/error: open\("([^"]+)"\)/g,
+	/cannot open '([^']+)'/g,
+];
+
+// These lists mirror the fence's own rules (auditSeatbeltRules and
+// gitWriteDenyRules in lib/sandbox-bash.ts); a parity test builds the real rules
+// and fails when the two disagree about a path.
+const FENCED_PI_ENTRIES = [
+	...PROTECTED_CONFIG_ENTRIES,
+	"skills",
+	"skill-library",
+	"skill-audit",
+	"subagent-schedules",
+].map((e) => e.toLowerCase());
+const FENCED_AGENTS_FOLDER = "agents";
+const FENCED_AGENTS_SKILLS_ENTRY = "skills";
+const GIT_INTERNALS = ["config", "hooks", "commondir", "config.worktree", "modules", "worktrees"];
+
+const segmentsOf = (base: string, resolved: string): string[] =>
+	path.relative(base, resolved).split(path.sep).filter((s) => s !== "").map((s) => s.toLowerCase());
+
+// A path below `.pi` or `.agents` in the checkout that the fence protects.
+function isFencedConfigPath(rel: string[]): boolean {
+	for (let i = 0; i + 1 < rel.length; i++) {
+		if (rel[i] === ".pi" && FENCED_PI_ENTRIES.includes(rel[i + 1])) return true;
+		if (rel[i] === `.${FENCED_AGENTS_FOLDER}` && rel[i + 1] === FENCED_AGENTS_SKILLS_ENTRY) return true;
+	}
+	return false;
+}
+
+// A path the fence denies below `.git`: the checkout's own git internals, and
+// any nested `.git` at any depth (a planted repo's config could run commands).
+function isFencedGitPath(rel: string[]): boolean {
+	const at = rel.indexOf(".git");
+	if (at < 0) return false;
+	if (at > 0) return true;
+	return rel.length === 1 || GIT_INTERNALS.includes(rel[1]);
+}
+
+// A resolved path the fence would deny: a protected `.pi` or `.agents` entry
+// or a git internal of the checkout, or a git internal under the common dir (a
+// linked worktree's common dir lies outside its checkout).
+function isFenceDeniedTarget(resolved: string, top: string, commonDir?: string): boolean {
+	if (commonDir !== undefined && within(resolved, commonDir)) {
+		const rel = segmentsOf(commonDir, resolved);
+		if (rel.length > 0 && GIT_INTERNALS.includes(rel[0])) return true;
+	}
+	if (!within(resolved, top)) return false;
+	const rel = segmentsOf(top, resolved);
+	return isFencedConfigPath(rel) || isFencedGitPath(rel);
+}
+
+// One path named in a denial line, resolved against the cwd and the checkout
+// top, kept only when the fence would have denied it inside this checkout.
+function resolveDeniedPath(raw: string, cwd: string, top: string, commonDir?: string): string | undefined {
+	const candidates = path.isAbsolute(raw) ? [raw] : [path.resolve(cwd, raw), path.resolve(top, raw)];
+	for (const candidate of candidates) {
+		const resolved = path.normalize(candidate);
+		if (isFenceDeniedTarget(resolved, top, commonDir)) return resolved;
+	}
+	return undefined;
+}
+
+// The paths a fenced run's stderr shows the fence denied, resolved inside the
+// call's checkout. Pure: synthetic stderr in, resolved paths out. The stderr is
+// command-controlled, so a forged denial line can at most open a dialog the
+// human answers.
+export function fenceDeniedPaths(stderr: string, cwd: string, top: string, commonDir?: string): string[] {
+	const found = new Set<string>();
+	for (const line of stderr.split("\n")) {
+		if (!line.includes(FENCE_DENIED_TEXT)) continue;
+		for (const pattern of DENIED_PATH_PATTERNS) {
+			for (const match of line.matchAll(pattern)) {
+				const resolved = resolveDeniedPath(match[1], cwd, top, commonDir);
+				if (resolved !== undefined) found.add(resolved);
+			}
+		}
+	}
+	return [...found];
+}
 
 // A `*` matches any run of characters; matching is case-insensitive so the OS's own
 // spelling of a variable name cannot smuggle a secret through. The strings equal the
@@ -56,7 +155,7 @@ const FENCE_DENIAL_NOTE =
 // bash hides.
 export const SECRET_ENV_PATTERNS = ["*TOKEN*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*API_KEY*", "*_KEY", "*CREDENTIAL*", "*AUTH*"];
 
-type RunParams = { command: string; reason: string; cwd?: string; timeout?: number; dryRun?: boolean; useMandate?: boolean };
+type RunParams = { command: string; reason: string; cwd?: string; timeout?: number; dryRun?: boolean; skipMandate?: boolean };
 
 type Decision =
 	| { kind: "dialog"; mandateMiss?: string }
@@ -110,11 +209,34 @@ type AuditLine = {
 	timedOut?: boolean;
 	/** A mandate run whose fence refused a write; the tree may be half-applied. */
 	fenceDenied?: boolean;
+	/** The offer run after a fence denial: the same command outside the fence. */
+	afterFenceDenied?: boolean;
 };
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
+
+// The offer's dialog shows command-controlled text: control characters and
+// ESC would let it redraw the terminal around the question. Newlines stay.
+function stripControl(text: string): string {
+	// eslint-disable-next-line no-control-regex
+	return text.replace(/\t/g, " ").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "");
+}
+
+// Everything the offer needs once a mandated run was fence-denied.
+type FenceOffer = {
+	params: RunParams;
+	resolvedCwd: string;
+	ctx: ExtensionContext;
+	first: RunResult;
+	/** The first run's result text without the note: the base of the declined result. */
+	firstText: string;
+	deniedPaths: string[];
+	timeoutSeconds: number;
+	signal: AbortSignal | undefined;
+	details: Record<string, unknown>;
+};
 
 function cut(text: string, max: number): string {
 	return text.length <= max ? text : text.slice(0, max);
@@ -231,6 +353,19 @@ function tailOf(chunks: readonly Buffer[], totalBytes: number, stream: "stdout" 
 		text: `[run_outside_sandbox: ${earlier} earlier bytes of ${stream} truncated]\n${tail.toString("utf8")}`,
 		cut: true,
 	};
+}
+
+// The model-facing text of one run: its first line, then its output.
+function runText(run: RunResult, timeoutSeconds: number): string {
+	const firstLine =
+		run.error !== undefined
+			? `error: ${run.error}\n`
+			: run.timedOut
+				? `timed out after ${timeoutSeconds}s (process group killed)\n`
+				: `exit ${run.exitCode}\n`;
+	// A stdout without a trailing newline must not merge into the first stderr line.
+	const separator = run.stdout !== "" && !run.stdout.endsWith("\n") && run.stderr !== "" ? "\n" : "";
+	return firstLine + run.stdout + separator + run.stderr;
 }
 
 // The child leads its own process group, so a timeout or abort kills the whole tree
@@ -388,6 +523,11 @@ function vetoTargets(toolName: string, input: unknown): string[] {
 			.filter((target): target is string => target !== undefined && target.trim() !== "");
 	}
 	return [];
+}
+
+// A session that can show a dialog: a UI, not a subagent, not a cmux worker.
+function sessionCanDialog(ctx: ExtensionContext): boolean {
+	return ctx.hasUI && !isSubagentContext(ctx) && !isCmuxWorker();
 }
 
 export default function runOutsideSandboxExtension(
@@ -616,10 +756,13 @@ export default function runOutsideSandboxExtension(
 		const worker = isCmuxWorker();
 		const subagent = isSubagentContext(ctx);
 		// The interactive lead session: a UI, not a subagent, not a cmux worker.
-		const interactive = ctx.hasUI && !subagent && !worker;
+		const interactive = sessionCanDialog(ctx);
+		// The caller asked for the human: the standing grants — the skill route,
+		// the mandate and the policy-command route — all step aside.
+		const skipGrants = interactive && params.skipMandate === true;
 		// A loaded skill's approved permissions cover its listed commands, in an
 		// interactive lead session only; anything they do not cover asks as before.
-		if (interactive) {
+		if (interactive && !skipGrants) {
 			const skill = matchActiveSkillGrant(ctx.sessionManager, {
 				command: params.command,
 				realCwd: resolvePathWithRealAncestor(resolvedCwd),
@@ -633,7 +776,7 @@ export default function runOutsideSandboxExtension(
 		const policy = policyForSession({ cwd: ctx.cwd });
 		let mandateNote = "";
 		let mandateMiss: string | undefined;
-		if (interactive && params.useMandate === false) {
+		if (skipGrants) {
 			// The caller asked for the human: nothing of the mandate runs.
 			mandateNote = "\nmandate: skipped by caller\n";
 			mandateMiss = "skipped by caller";
@@ -668,7 +811,7 @@ export default function runOutsideSandboxExtension(
 		// never qualify here, and the route stays silent when the mandate is off —
 		// the limits live there.
 		let policyCommandNote = "";
-		if (interactive && params.useMandate !== false && policy.loaded.ok) {
+		if (interactive && !skipGrants && policy.loaded.ok) {
 			const mandateDefaults = policy.loaded.policy.defaults?.mandate;
 			if (mandateDefaults !== undefined && mandateDefaults.enabled) {
 				const proof = proofFor(ctx);
@@ -806,6 +949,127 @@ export default function runOutsideSandboxExtension(
 		};
 	};
 
+	// The offer after a fence denial: one dialog for the same command outside
+	// the fence, shown after the first run's record is written. "Allow once"
+	// runs it; "No" or a dismissal leaves the first run's error standing.
+	const askAfterFenceDenial = async (offer: FenceOffer) => {
+		const { params, resolvedCwd, ctx, first } = offer;
+		const message =
+			"The write fence denied a write during the mandated run; the same command may finish outside the fence.\n\n"
+			+ `command: ${params.command}\n`
+			+ `reason: ${cut(params.reason, 400)}\n`
+			+ `folder: ${resolvedCwd}\n`
+			+ `denied: ${offer.deniedPaths.join(", ")}\n\n`
+			+ "first run's output (untrusted: the command wrote it):\n"
+			+ cut(first.stdout + first.stderr, 2000)
+			+ `\n\n${fenceDenialNote("offered")}`;
+		// "No" first: a stray Enter declines. No timeout: a missed question must
+		// not become a stalled session.
+		const choice = await ctx.ui.select(stripControl(message), ["No", "Allow once"]);
+		if (choice === "Allow once") return runAfterFenceDenial(offer);
+		// No, or a dismissal (an undefined answer, or no UI that could show the
+		// dialog): the first run's output stands; a dismissal also names the human.
+		const dismissal = choice === undefined ? "run_outside_sandbox: the offer dialog closed without a choice; NEEDS_HUMAN\n" : "";
+		return {
+			content: [{ type: "text" as const, text: `${offer.firstText}${fenceDenialNote("declined")}\n${dismissal}` }],
+			details: offer.details,
+			isError: true,
+		};
+	};
+
+	// The audit attempt line of the offer run: a dialog pass with
+	// afterFenceDenied and no mandate fields.
+	const fenceDenialAttempt = (params: RunParams, resolvedCwd: string): AuditLine => ({
+		v: 1,
+		phase: "attempt",
+		at: new Date().toISOString(),
+		command: cut(params.command, 2000),
+		cwd: resolvedCwd,
+		reason: cut(params.reason, 400),
+		decision: "dialog",
+		afterFenceDenied: true,
+	});
+
+	// The final result of the offer flow: both runs' output and the fence note.
+	const fenceDenialOutcome = (
+		params: RunParams,
+		resolvedCwd: string,
+		first: RunResult,
+		second: RunResult,
+		timeoutSeconds: number,
+	) => {
+		const text = `${runText(first, timeoutSeconds)}\n--- outside the fence ---\n${runText(second, timeoutSeconds)}\n${fenceDenialNote("offered")}\n`;
+		// The error flag follows the second run: a successful second run is not
+		// an error, even though the first run was fence-denied.
+		const secondFailed = second.error !== undefined || second.timedOut || second.exitCode !== 0;
+		return {
+			content: [{ type: "text" as const, text }],
+			details: {
+				decision: "dialog",
+				afterFenceDenied: true,
+				command: params.command,
+				cwd: resolvedCwd,
+				reason: params.reason,
+				exitCode: second.exitCode,
+				timedOut: second.timedOut,
+				truncated: second.truncated,
+			},
+			isError: secondFailed,
+		};
+	};
+
+	// The second run after "Allow once": the same command outside the fence,
+	// audited as a dialog pass. The rate counters do not move: the fenced pass
+	// already counted.
+	const runAfterFenceDenial = async (offer: FenceOffer) => {
+		const { params, resolvedCwd, first, timeoutSeconds, signal } = offer;
+		const attempt = fenceDenialAttempt(params, resolvedCwd);
+		// The audit line must land before the command runs: a call whose record
+		// cannot be written never executes.
+		try {
+			appendAudit(attempt);
+		} catch (error) {
+			throw new Error(`run_outside_sandbox: the audit line could not be written (${errorMessage(error)}); NEEDS_HUMAN`);
+		}
+		const second = await runOutside(params.command, resolvedCwd, timeoutSeconds, signal);
+		try {
+			appendAudit({ ...attempt, phase: "result", at: new Date().toISOString(), exitCode: second.exitCode, timedOut: second.timedOut });
+		} catch {
+			// Best effort: the run already happened and is already recorded below.
+		}
+		pi.appendEntry("run-outside-sandbox", {
+			decision: "dialog",
+			afterFenceDenied: true,
+			command: params.command,
+			cwd: resolvedCwd,
+			reason: params.reason,
+			exitCode: second.exitCode,
+			timedOut: second.timedOut,
+		});
+		return fenceDenialOutcome(params, resolvedCwd, first, second, timeoutSeconds);
+	};
+
+	// What a fence-denied mandated run leads to. The offer needs a session that
+	// can show a dialog, a call still live, and a denied path the fence owns. A
+	// snapshotted script or a pinned merge gets no offer: the outside run would
+	// execute the typed command, not the checked copy or the pinned head, so it
+	// could not reproduce the bytes the mandate checked.
+	const fenceDenialPlan = (
+		decision: Extract<Decision, { kind: "mandate" }>,
+		run: RunResult,
+		resolvedCwd: string,
+		ctx: ExtensionContext,
+		signal: AbortSignal | undefined,
+	): { outcome: FenceDenialOutcome; denied: string[] } => {
+		// Defensive: a session without a UI never takes the mandate route, so
+		// this branch is not reached today.
+		if (!sessionCanDialog(ctx)) return { outcome: "no-ui", denied: [] };
+		const unreproducible = decision.snapshot !== undefined || decision.runCommand !== undefined;
+		if (unreproducible || signal?.aborted === true) return { outcome: "skip-route", denied: [] };
+		const denied = fenceDeniedPaths(run.stderr, resolvedCwd, decision.top, checkoutOf(resolvedCwd)?.commonDir);
+		return { outcome: denied.length > 0 ? "offered" : "skip-route", denied };
+	};
+
 	pi.registerTool({
 		name: "run_outside_sandbox",
 		label: "run outside sandbox (audited)",
@@ -825,8 +1089,9 @@ export default function runOutsideSandboxExtension(
 				timeout: Type.Optional(Type.Number({ minimum: 1, maximum: 1800 })),
 				// true answers "which route would this command take?" and runs nothing.
 				dryRun: Type.Optional(Type.Boolean()),
-				// false asks for the human even when the mandate would pass.
-				useMandate: Type.Optional(Type.Boolean()),
+				// Leave unset: the standing grants run first. Set it for a command that is known
+				// to write protected .pi entries, where the fence would stop it half-way.
+				skipMandate: Type.Optional(Type.Boolean({ description: "Ask the human and skip the standing grants (skill permissions, mandate, exact commands)." })),
 			},
 			{ additionalProperties: false },
 		),
@@ -891,26 +1156,21 @@ export default function runOutsideSandboxExtension(
 				}
 			}
 		}
-			const firstLine =
-				run.error !== undefined
-					? `error: ${run.error}\n`
-					: run.timedOut
-						? `timed out after ${timeoutSeconds}s (process group killed)\n`
-						: `exit ${run.exitCode}\n`;
-			// A stdout without a trailing newline must not merge into the first stderr line.
-			const separator = run.stdout !== "" && !run.stdout.endsWith("\n") && run.stderr !== "" ? "\n" : "";
 			// git can exit 0 after the fence refused its write, with HEAD moved and
 			// files missing: the refusal itself marks the failure, so the note lands
 			// on its own line and the result is an error even at exit 0.
 			const fenceDenied = decision.kind === "mandate" && run.stderr.includes(FENCE_DENIED_TEXT);
 			const denialLine =
 				fenceDenied && run.stderr !== "" && !run.stderr.endsWith("\n") ? "\n" : "";
-			const text =
-				firstLine +
-				run.stdout +
-				separator +
-				run.stderr +
-				(fenceDenied ? `${denialLine}${FENCE_DENIAL_NOTE}\n` : "");
+			// The note names the real outcome: the offer opened, or the route
+			// the caller must take. The offer applies only when the fence
+			// denied a protected path in a session that can show a dialog.
+			const plan = fenceDenied
+				? fenceDenialPlan(decision, run, resolvedCwd, ctx, signal)
+				: { outcome: "skip-route" as const, denied: [] as string[] };
+			const note = fenceDenied ? fenceDenialNote(plan.outcome) : "";
+			const firstText = runText(run, timeoutSeconds) + (fenceDenied ? denialLine : "");
+			const text = firstText + (fenceDenied ? `${note}\n` : "");
 			const details = {
 				decision: decision.kind,
 				...(decision.kind === "delegation" || decision.kind === "policy-command" ? { delegationId: decision.id } : {}),
@@ -957,7 +1217,23 @@ export default function runOutsideSandboxExtension(
 				// A policy-command pass is shown like a mandate pass: the human sees it ran.
 				ctx.ui.notify(`policy-command ran: ${cut(params.command, 120)} (${resolvedCwd})`, "warning");
 			}
-			return { content: [{ type: "text", text }], details, ...(fenceDenied ? { isError: true } : {}) };
+			const result = { content: [{ type: "text" as const, text }], details, ...(fenceDenied ? { isError: true } : {}) };
+			// After the record: the offer, when it applies, shows one dialog
+			// for the same command outside the fence.
+			if (plan.outcome === "offered") {
+				return askAfterFenceDenial({
+					params,
+					resolvedCwd,
+					ctx,
+					first: run,
+					firstText,
+					deniedPaths: plan.denied,
+					timeoutSeconds,
+					signal,
+					details,
+				});
+			}
+			return result;
 		},
 	});
 

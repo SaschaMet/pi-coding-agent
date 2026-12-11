@@ -9,7 +9,7 @@ import * as runOutsideSandbox from "../.pi/extensions/run-outside-sandbox.ts";
 import * as commandEffects from "../.pi/extensions/lib/command-effects.ts";
 import { systemTempRoots } from "../.pi/extensions/lib/extension-helpers.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
-import { SUBAGENT_TAG } from "../.pi/extensions/lib/sandbox-bash.ts";
+import { auditSeatbeltRules, gitWriteDenyRules, SUBAGENT_TAG } from "../.pi/extensions/lib/sandbox-bash.ts";
 import { activateGrant, activeGrant, clearGrants, expandForSkill, parsePermissionsText } from "../.pi/extensions/lib/skill-permissions.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
@@ -23,6 +23,17 @@ import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts
 // namespace, so this spy reaches the loads the extension triggers.
 
 const FAR_FUTURE = "2099-01-01T00:00:00.000Z";
+
+// The fence note the module exports: the tests read it from the module and
+// assert the result carries it, never a pinned sentence. The outcome names
+// the real one: the offer opened, the caller's skip route, or no UI.
+const fenceDenialNote = (runOutsideSandbox as unknown as {
+    fenceDenialNote?: (outcome: string) => string;
+}).fenceDenialNote;
+const noteOf = (outcome: string): string => {
+    expect(typeof fenceDenialNote, "the module must export the fence note").toBe("function");
+    return fenceDenialNote!(outcome);
+};
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 
@@ -1731,19 +1742,19 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
         expect(lines.some((line) => line.phase === "result" && line.decision === "mandate")).toBe(true);
     });
 
-    it("useMandate false skips the mandate, shows the dialog with the note, and never classifies", async () => {
+    it("skipMandate true skips the mandate, shows the dialog with the note, and never classifies", async () => {
         const repo = makeRepo();
         writePolicy(policyRaw());
         writeRoles();
         const classifySpy = vi.spyOn(commandEffects, "classify");
         try {
             const s = mandateSetup({ prepareFence: echoFence });
-            const message = await missDialog(s, {
-                command: "git fetch origin",
-                reason: "the caller skips the mandate",
-                useMandate: false,
-                cwd: repo,
-            });
+            // The caller asked for the human: the dialog declines, nothing runs.
+            s.ui.select.mockResolvedValue("No");
+            await expect(
+                s.run({ command: "git fetch origin", reason: "the caller skips the standing grants", skipMandate: true, cwd: repo }),
+            ).rejects.toThrow(/declined/);
+            const message = s.ui.select.mock.calls[0][0] as string;
             expect(message).toContain("mandate: skipped by caller");
             expect(classifySpy).not.toHaveBeenCalled();
             expect(echoFence).not.toHaveBeenCalled();
@@ -1753,12 +1764,44 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
         }
     });
 
-    it("the tool schema accepts useMandate and still rejects unknown keys", () => {
+    it("skipMandate true skips the skill route too: a covered command still shows the dialog", async () => {
+        // The skip's own description promises it covers the skill route: a
+        // command a loaded skill's permissions would run without a dialog
+        // still asks the human.
+        const parsed = parsePermissionsText(JSON.stringify({ version: 1, outside: [{ exact: "printf skill ok" }] }), os.homedir());
+        if (!parsed.ok) throw new Error(parsed.reason);
+        const s = mandateSetup({ prepareFence: echoFence });
+        activateGrant(s.ctx.sessionManager, {
+            name: "demo-skill",
+            sha256: parsed.sha256,
+            entries: expandForSkill(parsed.permissions, "/x", os.homedir()),
+            recheck: () => true,
+        });
+        try {
+            s.ui.select.mockResolvedValue("No");
+            await expect(
+                s.run({ command: "printf skill ok", reason: "the caller skips the standing grants", skipMandate: true }),
+            ).rejects.toThrow(/declined/);
+            const message = s.ui.select.mock.calls[0][0] as string;
+            expect(message).toContain("skipped by caller");
+            expect(echoFence).not.toHaveBeenCalled();
+            expect(readAudit().every((line) => line.decision !== "skill")).toBe(true);
+        } finally {
+            clearGrants(s.ctx.sessionManager);
+        }
+    });
+
+    it("the tool schema accepts skipMandate with a description and still rejects unknown keys", () => {
         const pi = createFakePi();
         runOutsideSandboxExtension(asExtensionAPI(pi), { prepareFence: echoFence });
         const schema = (pi.tools.get("run_outside_sandbox") as any).parameters;
         expect(schema.additionalProperties).toBe(false);
-        expect(schema.properties.useMandate).toMatchObject({ type: "boolean" });
+        expect(schema.properties.skipMandate).toMatchObject({ type: "boolean" });
+        expect(String(schema.properties.skipMandate.description ?? "")).toMatch(/\S/);
+        // The removed parameter is gone: the property set is exactly the six
+        // keys the schema keeps. Asserting the set proves the absence without
+        // naming the removed parameter.
+        expect(Object.keys(schema.properties).sort()).toEqual(["command", "cwd", "dryRun", "reason", "skipMandate", "timeout"]);
         expect(schema.required).toEqual(["command", "reason"]);
     });
 
@@ -2214,8 +2257,6 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
         // stderr is the one honest signal, so the run is an error with a note
         // naming the next step — and only the mandate route reads it.
         const EPERM_STDERR = "printf 'error: unable to create file .pi/extensions/x.ts: Operation not permitted\\n' >&2";
-        const NOTE =
-            "mandate: the write fence denied a write (Operation not permitted); a git checkout may be partly applied — check git status and rerun with useMandate: false";
 
         const denialSetup = (shellCommand: string) => {
             const repo = makeRepo();
@@ -2237,7 +2278,7 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             expect(result.details.decision).toBe("mandate");
             expect(textOf(result)).toContain("exit 0");
             expect(textOf(result)).toContain("Operation not permitted");
-            expect(textOf(result)).toContain(NOTE);
+            expect(textOf(result)).toContain(noteOf("declined"));
             expect(result.isError).toBe(true);
             expect(readAudit().find((line) => line.phase === "result").fenceDenied).toBe(true);
             expect(widgetText(s)).toContain("denied");
@@ -2247,7 +2288,7 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             const { repo, s } = denialSetup(`${EPERM_STDERR}; exit 1`);
             const result = await s.run({ command: "git switch feature", reason: "a failing switch the fence bites", cwd: repo });
             expect(textOf(result)).toContain("exit 1");
-            expect(textOf(result)).toContain(NOTE);
+            expect(textOf(result)).toContain(noteOf("declined"));
             expect(result.isError).toBe(true);
             expect(readAudit().find((line) => line.phase === "result").fenceDenied).toBe(true);
         });
@@ -2260,7 +2301,7 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             const result = await s.run({ command: "git fetch origin", reason: "a clean fetch", cwd: repo });
             expect(result.details.decision).toBe("mandate");
             expect(textOf(result)).toContain("fence:ran");
-            expect(textOf(result)).not.toContain(NOTE);
+            expect(textOf(result)).not.toContain(noteOf("offered"));
             expect(result.isError).toBeFalsy();
             expect(readAudit().find((line) => line.phase === "result").fenceDenied).toBeUndefined();
             expect(widgetText(s)).not.toContain("denied");
@@ -2275,14 +2316,383 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             const result = await s.run({
                 command: EPERM_STDERR,
                 reason: "the human allows an unsandboxed run",
-                useMandate: false,
+                skipMandate: true,
                 cwd: repo,
             });
             expect(result.details.decision).toBe("dialog");
             expect(textOf(result)).toContain("Operation not permitted");
-            expect(textOf(result)).not.toContain(NOTE);
+            expect(textOf(result)).not.toContain(noteOf("offered"));
             expect(result.isError).toBeFalsy();
             expect(readAudit().find((line) => line.phase === "result").fenceDenied).toBeUndefined();
+        });
+    });
+
+    describe("fence denial offer (step 14)", () => {
+        // After a MANDATED run whose fence-denied stderr names a protected
+        // checkout path, the tool offers the same command outside the fence:
+        // one dialog, No first, and the offer run audited as a dialog pass
+        // with afterFenceDenied and no mandate fields. A denial outside the
+        // protected list stays an error with no dialog.
+
+        const DENIED_PATH = ".pi/extensions/x.ts";
+        // The fenced run's stubbed output: a first-run marker on stdout, then
+        // the denial on stderr, naming a protected checkout path.
+        const DENY_SHELL = `printf 'FIRST-RUN-OUTPUT\\n'; printf '%s\\n' "error: unable to unlink old '${DENIED_PATH}': Operation not permitted" >&2`;
+        // The second run executes the typed command for real; in the fixture
+        // repo its origin has no upstream, so git's own refusal is the marker.
+        const SECOND_RUN_MARKER = "not something we can merge";
+
+        const offerSetup = () => {
+            const repo = makeRepo();
+            // perHour 2 proves the rate counter behaviourally: the fenced pass
+            // counts once, and the offer run must not count.
+            writePolicy(policyRaw({ mandate: { limits: { perHour: 2, perSession: 200 } } }));
+            writeRoles();
+            const fence = vi.fn((_input: any): any => ({
+                ok: true as const,
+                shellCommand: 'printf "fence:ran\\n"',
+                env: {},
+                profileSha256: "fence-profile-sha",
+                cleanup: () => undefined,
+            }));
+            fence.mockImplementationOnce((): any => ({
+                ok: true as const,
+                shellCommand: DENY_SHELL,
+                env: {},
+                profileSha256: "fence-profile-sha",
+                cleanup: () => undefined,
+            }));
+            return { repo, fence, s: mandateSetup({ prepareFence: fence }) };
+        };
+
+        it("AC38: Allow once runs the same command outside the fence, audited as a dialog pass", async () => {
+            const { repo, fence, s } = offerSetup();
+            s.ui.select.mockResolvedValue("Allow once");
+            const result = await s.run({ command: "git merge --ff-only origin/main", reason: "a merge the fence bites", cwd: repo });
+            // One dialog: No first, no timeout, carrying the first run's output,
+            // the denied path and the fence note.
+            expect(s.ui.select).toHaveBeenCalledTimes(1);
+            expect(s.ui.select.mock.calls[0][1]).toEqual(["No", "Allow once"]);
+            expect((s.ui.select.mock.calls[0][2] as { timeout?: number } | undefined)?.timeout).toBeUndefined();
+            const message = s.ui.select.mock.calls[0][0] as string;
+            expect(message).toContain("FIRST-RUN-OUTPUT");
+            expect(message).toContain(DENIED_PATH);
+            expect(message).toContain(noteOf("offered"));
+            // The final result carries the first run's output and the second run's.
+            expect(textOf(result)).toContain("FIRST-RUN-OUTPUT");
+            expect(textOf(result)).toContain(SECOND_RUN_MARKER);
+            expect(textOf(result)).toContain(noteOf("offered"));
+            // The error flag follows the second run: this one fails (exit 1).
+            expect(result.isError).toBe(true);
+            // The audit: the fenced run keeps its mandate lines, the offer run
+            // is a dialog pass with afterFenceDenied and no mandate fields.
+            const lines = readAudit();
+            expect(lines.map((line) => [line.phase, line.decision])).toEqual([
+                ["attempt", "mandate"],
+                ["result", "mandate"],
+                ["attempt", "dialog"],
+                ["result", "dialog"],
+            ]);
+            expect(lines[1].fenceDenied).toBe(true);
+            for (const line of lines.filter((line) => line.decision === "dialog")) {
+                expect(line.afterFenceDenied).toBe(true);
+                expect(line.mandateSha256).toBeUndefined();
+                expect(line.classes).toBeUndefined();
+                expect(line.repo).toBeUndefined();
+                expect(line.model).toBeUndefined();
+                expect(line.snapshotSha256).toBeUndefined();
+            }
+            // The offer run does not count as a mandate pass: with perHour 2, a
+            // further mandated call still passes — a counted offer run would
+            // make this the third pass and hit the rate limit.
+            expect(widgetText(s)).toContain("1 runs");
+            const third = await s.run({ command: "git fetch origin", reason: "a pass after the offer", cwd: repo });
+            expect(third.details.decision).toBe("mandate");
+            expect(textOf(third)).toContain("fence:ran");
+            expect(fence).toHaveBeenCalledTimes(2);
+        });
+
+        it("AC38 negative: a denial outside the protected list stays an error with no dialog", async () => {
+            const repo = makeRepo();
+            writePolicy(policyRaw());
+            writeRoles();
+            const fence = vi.fn((): any => ({
+                ok: true as const,
+                shellCommand: `printf '%s\\n' 'error: open("src/a.ts"): Operation not permitted' >&2`,
+                env: {},
+                profileSha256: "fence-profile-sha",
+                cleanup: () => undefined,
+            }));
+            const s = mandateSetup({ prepareFence: fence });
+            s.ui.select.mockResolvedValue("Allow once");
+            const result = await s.run({ command: "git merge --ff-only origin/main", reason: "a denial the offer does not take", cwd: repo });
+            expect(s.ui.select).not.toHaveBeenCalled();
+            expect(result.isError).toBe(true);
+            expect(textOf(result)).toContain("Operation not permitted");
+            // No offer opened: the note names the caller's route, never the
+            // "offered" variant.
+            expect(textOf(result)).toContain(noteOf("skip-route"));
+            expect(textOf(result)).not.toContain(noteOf("offered"));
+            expect(readAudit().find((line) => line.phase === "result").fenceDenied).toBe(true);
+        });
+
+        it("a successful second run is not an error: the flag follows the second run", async () => {
+            const { repo, s } = offerSetup();
+            s.ui.select.mockResolvedValue("Allow once");
+            // The second run really runs outside the fence: rev-parse exits 0
+            // and prints the checkout top, so the error flag must be false.
+            const result = await s.run({ command: "git rev-parse --show-toplevel", reason: "a status the fence bites", cwd: repo });
+            expect(result.isError).toBeFalsy();
+            expect(textOf(result)).toContain("FIRST-RUN-OUTPUT");
+            expect(textOf(result)).toContain(repo);
+            expect(textOf(result)).toContain(noteOf("offered"));
+            const secondResult = readAudit().filter((line) => line.decision === "dialog").find((line) => line.phase === "result");
+            expect(secondResult.exitCode).toBe(0);
+        });
+
+        it("No after the fence denial returns the first run's result as an error and nothing else runs", async () => {
+            const { repo, fence, s } = offerSetup();
+            s.ui.select.mockResolvedValue("No");
+            const result = await s.run({ command: "git merge --ff-only origin/main", reason: "the human declines the offer", cwd: repo });
+            expect(s.ui.select).toHaveBeenCalledTimes(1);
+            expect(result.isError).toBe(true);
+            expect(textOf(result)).toContain("FIRST-RUN-OUTPUT");
+            expect(textOf(result)).toContain(noteOf("declined"));
+            // The command never ran outside the fence: the second run's marker
+            // is absent and the fence ran exactly once.
+            expect(textOf(result)).not.toContain(SECOND_RUN_MARKER);
+            expect(fence).toHaveBeenCalledTimes(1);
+            expect(readAudit().map((line) => line.phase)).toEqual(["attempt", "result"]);
+        });
+
+        it("AC39: a session that cannot show a dialog gets NEEDS_HUMAN and no second run", async () => {
+            const { repo, fence, s } = offerSetup();
+            // A dismissal — or a UI that cannot show the dialog — is the same
+            // outcome: the result names the human, and nothing runs outside.
+            s.ui.select.mockResolvedValue(undefined);
+            const result = await s.run({ command: "git merge --ff-only origin/main", reason: "the dialog cannot show", cwd: repo });
+            expect(textOf(result)).toMatch(/NEEDS_HUMAN/);
+            expect(textOf(result)).not.toContain(SECOND_RUN_MARKER);
+            expect(fence).toHaveBeenCalledTimes(1);
+        });
+
+        it("a dismissed dialog returns the first run's output with NEEDS_HUMAN and the declined note, and nothing runs outside", async () => {
+            const { repo, fence, s } = offerSetup();
+            s.ui.select.mockResolvedValue(undefined);
+            const result = await s.run({ command: "git merge --ff-only origin/main", reason: "the dialog is dismissed", cwd: repo });
+            expect(textOf(result)).toContain("FIRST-RUN-OUTPUT");
+            expect(textOf(result)).toMatch(/NEEDS_HUMAN/);
+            expect(textOf(result)).toContain(noteOf("declined"));
+            expect(textOf(result)).not.toContain(SECOND_RUN_MARKER);
+            expect(result.isError).toBe(true);
+            expect(fence).toHaveBeenCalledTimes(1);
+        });
+
+        it("No leaves the declined note, never the offered one", async () => {
+            const { repo, s } = offerSetup();
+            s.ui.select.mockResolvedValue("No");
+            const result = await s.run({ command: "git merge --ff-only origin/main", reason: "the human declines", cwd: repo });
+            expect(textOf(result)).toContain(noteOf("declined"));
+            expect(textOf(result)).not.toContain(noteOf("offered"));
+        });
+
+        it("a call aborted by the caller gets no offer and the skip-route note", async () => {
+            const { repo } = offerSetup();
+            const controller = new AbortController();
+            // The caller aborts while the fenced run is under way; the stubbed
+            // run still prints its denial.
+            const fence = vi.fn((): any => {
+                controller.abort();
+                return { ok: true as const, shellCommand: DENY_SHELL, env: {}, profileSha256: "fence-profile-sha", cleanup: () => undefined };
+            });
+            const aborted = mandateSetup({ prepareFence: fence });
+            aborted.ui.select.mockResolvedValue("Allow once");
+            const tool = aborted.pi.tools.get("run_outside_sandbox") as any;
+            const result = await tool.execute(
+                "call-1",
+                { command: "git merge --ff-only origin/main", reason: "an aborted call", cwd: repo },
+                controller.signal,
+                undefined,
+                aborted.ctx,
+            );
+            expect(aborted.ui.select).not.toHaveBeenCalled();
+            expect(textOf(result)).toContain(noteOf("skip-route"));
+        });
+
+        it("the dialog shows the first run's output as untrusted, without control characters, and carries the call's reason", async () => {
+            const repo = makeRepo();
+            writePolicy(policyRaw());
+            writeRoles();
+            const fence = vi.fn((): any => ({
+                ok: true as const,
+                shellCommand: `printf '\\033[2J\\033]0;forged\\007\\n' >&2; printf '%s\\n' "error: unable to unlink old '${DENIED_PATH}': Operation not permitted" >&2`,
+                env: {},
+                profileSha256: "fence-profile-sha",
+                cleanup: () => undefined,
+            }));
+            const s = mandateSetup({ prepareFence: fence });
+            s.ui.select.mockResolvedValue("No");
+            await s.run({ command: "git merge --ff-only origin/main", reason: "REASON-MARKER for the offer", cwd: repo });
+            const message = s.ui.select.mock.calls[0][0] as string;
+            // eslint-disable-next-line no-control-regex
+            expect(message).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/);
+            expect(message).toContain("forged");
+            expect(message).toContain("REASON-MARKER for the offer");
+            expect(message.toLowerCase()).toContain("untrusted");
+        });
+
+        it("a script pass whose fenced run is denied gets no offer: the checked copy cannot be reproduced outside", async () => {
+            const repo = makeRepo();
+            writePolicy(policyRaw());
+            writeRoles();
+            const prev = process.env.PI_MANDATE_SNAPSHOT_DIR;
+            process.env.PI_MANDATE_SNAPSHOT_DIR = path.join(base, "snapshots-offer");
+            try {
+                fs.writeFileSync(path.join(repo, "x.sh"), "git status\n", { mode: 0o600 });
+                const fence = vi.fn((): any => ({
+                    ok: true as const,
+                    shellCommand: DENY_SHELL,
+                    env: {},
+                    profileSha256: "fence-profile-sha",
+                    cleanup: () => undefined,
+                }));
+                const s = mandateSetup({ prepareFence: fence });
+                s.ui.select.mockResolvedValue("Allow once");
+                const result = await s.run({ command: "bash x.sh", reason: "a snapshotted script", cwd: repo });
+                expect(result.details.decision).toBe("mandate");
+                expect(s.ui.select).not.toHaveBeenCalled();
+                expect(textOf(result)).toContain(noteOf("skip-route"));
+                expect(result.isError).toBe(true);
+            } finally {
+                if (prev === undefined) delete process.env.PI_MANDATE_SNAPSHOT_DIR;
+                else process.env.PI_MANDATE_SNAPSHOT_DIR = prev;
+            }
+        });
+
+        it("the offer run's session entry says it came after a fence denial", async () => {
+            const { repo, s } = offerSetup();
+            s.ui.select.mockResolvedValue("Allow once");
+            await s.run({ command: "git merge --ff-only origin/main", reason: "an offer run", cwd: repo });
+            const offerEntry = (s.pi as any).entries.find((e: any) => e.data?.afterFenceDenied === true);
+            expect(offerEntry).toBeDefined();
+        });
+    });
+
+    describe("fenceDeniedPaths", () => {
+        // The pure parser behind the post-denial offer: a fenced run's stderr
+        // and the checkout it ran in. It lists the denied paths that are
+        // protected .pi entries of the checkout or git internals the fence
+        // denies; everything else stays an error without an offer. Read through
+        // the module namespace so a missing export fails the assertion instead
+        // of breaking the whole file at import time.
+        const fenceDeniedPaths = (runOutsideSandbox as unknown as {
+            fenceDeniedPaths?: (stderr: string, cwd: string, top: string) => string[];
+        }).fenceDeniedPaths;
+
+        it("is exported", () => {
+            expect(typeof fenceDeniedPaths).toBe("function");
+        });
+
+        it("fenceDenialNote names the real outcome in each variant", () => {
+            expect(typeof fenceDenialNote).toBe("function");
+            const offered = fenceDenialNote!("offered");
+            const skipRoute = fenceDenialNote!("skip-route");
+            const noUi = fenceDenialNote!("no-ui");
+            const declined = fenceDenialNote!("declined");
+            expect(declined).toMatch(/\S/);
+            expect(offered).toMatch(/\S/);
+            expect(skipRoute).toMatch(/\S/);
+            expect(noUi).toMatch(/\S/);
+            expect(new Set([offered, skipRoute, noUi, declined]).size).toBe(4);
+        });
+
+        it.each([
+            ["a protected .pi extension path", "error: unable to create file .pi/extensions/x.ts: Operation not permitted", (repo: string) => [path.join(repo, ".pi/extensions/x.ts")]],
+            ["a git hook", "fatal: unable to unlink old '.git/hooks/pre-commit': Operation not permitted", (repo: string) => [path.join(repo, ".git/hooks/pre-commit")]],
+            ["the git config", "error: unable to unlink old '.git/config': Operation not permitted", (repo: string) => [path.join(repo, ".git/config")]],
+            ["a skill file", "cannot open '.pi/skills/demo/SKILL.md': Operation not permitted", (repo: string) => [path.join(repo, ".pi/skills/demo/SKILL.md")]],
+            ["a skill audit entry", "error: unable to create file .pi/skill-audit/ledger.json: Operation not permitted", (repo: string) => [path.join(repo, ".pi/skill-audit/ledger.json")]],
+            ["a nested .git config", "error: unable to unlink old 'sub/.git/config': Operation not permitted", (repo: string) => [path.join(repo, "sub/.git/config")]],
+            ["an agents skill file", "cannot open '.agents/skills/x': Operation not permitted", (repo: string) => [path.join(repo, ".agents/skills/x")]],
+            ["a subagent schedule", "cannot open '.pi/subagent-schedules/x': Operation not permitted", (repo: string) => [path.join(repo, ".pi/subagent-schedules/x")]],
+            ["a plain source file", 'error: open("src/a.ts"): Operation not permitted', () => []],
+            ["a keychain message without a checkout path", "SecItemCopyMatching failed: Operation not permitted", () => []],
+            ["a docker daemon message", "failed to copy file to daemon: Operation not permitted", () => []],
+            ["a path in another checkout", "error: unable to create file /elsewhere/other-repo/.pi/extensions/x.ts: Operation not permitted", () => []],
+        ] as [string, string, (repo: string) => string[]][])("names %s", (_label, stderr, expected) => {
+            const repo = makeRepo();
+            expect(fenceDeniedPaths?.(stderr, repo, repo)).toEqual(expected(repo));
+        });
+    });
+
+    describe("fenceDeniedPaths in a linked worktree", () => {
+        it("lists a git internal under the common dir, which lies outside the checkout", () => {
+            const fenceDeniedPaths = (runOutsideSandbox as unknown as {
+                fenceDeniedPaths: (stderr: string, cwd: string, top: string, commonDir?: string) => string[];
+            }).fenceDeniedPaths;
+            const repo = makeRepo();
+            const common = path.join(base, "main-checkout", ".git");
+            const stderr = `error: unable to unlink old '${common}/hooks/x': Operation not permitted`;
+            expect(fenceDeniedPaths(stderr, repo, repo, common)).toEqual([path.join(common, "hooks/x")]);
+            expect(fenceDeniedPaths(stderr, repo, repo)).toEqual([]);
+        });
+    });
+
+    describe("fenceDeniedPaths parity with the fence's own rules", () => {
+        // The offer's deny list is a copy of what the fence denies. This builds the
+        // fence's real Seatbelt rules for a synthetic checkout and asserts the two
+        // agree on each path: listed exactly when some deny rule matches it.
+        const regexesOf = (rules: string[] | null): RegExp[] => {
+            expect(rules).not.toBeNull();
+            return (rules as string[]).flatMap((rule) => {
+                const match = /#"(.*)"\)\)$/.exec(rule);
+                return match === null ? [] : [new RegExp(match[1])];
+            });
+        };
+        const fenceDenies = (regexes: RegExp[], target: string): boolean => regexes.some((re) => re.test(target));
+        const fenceDeniedPaths = (runOutsideSandbox as unknown as {
+            fenceDeniedPaths: (stderr: string, cwd: string, top: string, commonDir?: string) => string[];
+        }).fenceDeniedPaths;
+
+        const relPaths = [
+            ".pi/extensions/x.ts", ".pi/nono/x.json", ".pi/security/x.ts", ".pi/bin/x", ".pi/npm/x", ".pi/local-packages/x",
+            ".pi/settings.json", ".pi/agents/x.md", ".pi/subagents.json", ".pi/mcp.json", ".pi/models.json",
+            ".pi/model-roles.json", ".pi/patches/x", ".pi/headroom/x",
+            ".pi/skills/x", ".pi/skill-library/x", ".pi/skill-audit/x", ".pi/subagent-schedules/x", ".agents/skills/x",
+            ".git/config", ".git/hooks/x", "sub/.git/config", "src/a.ts", "README.md", ".pi/docs/x.md", ".agents/other/x",
+        ];
+
+        const agree = (label: string, top: string, common: string, main: boolean, targets: string[]): void => {
+            const agentDir = path.join(base, `parity-agent-${label}`);
+            fs.mkdirSync(agentDir, { recursive: true });
+            const gitRules = gitWriteDenyRules({ top, common, main, literals: main ? [] : [path.join(top, ".git")] });
+            const regexes = [...regexesOf(gitRules), ...regexesOf(auditSeatbeltRules(top, agentDir))];
+            // Guard against a vacuous pass: the rules parsed, and the table holds both kinds.
+            expect(regexes.length).toBeGreaterThan(0);
+            expect(targets.some((t) => fenceDenies(regexes, t))).toBe(true);
+            expect(targets.some((t) => !fenceDenies(regexes, t))).toBe(true);
+            for (const target of targets) {
+                const listed = fenceDeniedPaths(`error: unable to unlink old '${target}': Operation not permitted`, top, top, common).length > 0;
+                expect(listed, `${label}: ${target}`).toBe(fenceDenies(regexes, target));
+            }
+        };
+
+        it("agrees for a main checkout", () => {
+            const top = path.join(base, "parity-main");
+            agree("main", top, path.join(top, ".git"), true, relPaths.map((rel) => path.join(top, rel)));
+        });
+
+        it("agrees for a linked worktree and its common dir", () => {
+            const top = path.join(base, "parity-linked");
+            const common = path.join(base, "parity-origin", ".git");
+            const targets = [
+                ...relPaths.filter((rel) => !rel.startsWith(".git/")).map((rel) => path.join(top, rel)),
+                path.join(common, "config"),
+                path.join(common, "hooks/x"),
+                path.join(common, "worktrees/w/gitdir"),
+                path.join(common, "objects/ab/cd"),
+            ];
+            agree("linked", top, common, false, targets);
         });
     });
 
