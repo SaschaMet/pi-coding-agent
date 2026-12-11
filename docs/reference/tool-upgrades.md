@@ -1,6 +1,6 @@
 # Upgrading graphify, the Headroom proxy, and Presidio
 
-Runbook for bumping the three external tools this repo depends on. Write a plan per bump (`$create-plan`); this page holds the steps and the traps that stay the same each time.
+Runbook for bumping the three external tools this repo depends on. Write a spec per bump (`$create-spec`); this page holds the steps and the traps that stay the same each time.
 
 ## Which step runs where
 

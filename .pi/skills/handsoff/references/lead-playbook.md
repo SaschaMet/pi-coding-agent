@@ -23,7 +23,7 @@ Done when: the summary exists and lists every question with its answer and the r
 
 ### plan
 
-One to three files, one behavior: `$create-plan`. Otherwise `$create-spec` (it runs `$research-codebase` first). Write into `docs/plans/<name>/` or `docs/specs/<name>/` in your worktree with `<name>` = `handsoff-<task>-<package>`. Set its Grill Status row to the `overridden` line above. Every acceptance criterion maps to a test the verifier counts.
+Any size: `$create-spec` (it runs `$research-codebase` first for bigger changes). Write into `docs/specs/<name>/` in your worktree with `<name>` = `handsoff-<task>-<package>`. Set its Grill Status row to the `overridden` line above. Every acceptance criterion maps to a test the verifier counts.
 
 Done when: the document exists, its Grill Status is `overridden`, and every acceptance criterion names its test.
 

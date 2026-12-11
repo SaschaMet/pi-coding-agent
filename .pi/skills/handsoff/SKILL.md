@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 One approval, then no questions. The operator defines once and applies once; everything between is the agent's job. The verifier and the run folder are the only witnesses, so every decision is recorded there.
 
-Companion skills: `$explore` and `$hill-climb` for the define phase, `$cmux-orchestration` for the `cmux_orchestrate` tool and every pane verb, `$grill-me`, `$create-plan`, `$create-spec`, `$tdd`, `$code-review`, `$preflight-checklist` inside the lead loop.
+Companion skills: `$explore` and `$hill-climb` for the define phase, `$cmux-orchestration` for the `cmux_orchestrate` tool and every pane verb, `$grill-me`, `$create-spec`, `$tdd`, `$code-review`, `$preflight-checklist` inside the lead loop.
 
 ## Roles
 

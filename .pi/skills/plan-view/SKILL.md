@@ -1,6 +1,6 @@
 ---
 name: plan-view
-description: Renders a plan or spec in `docs/plans/` or `docs/specs/` to one offline HTML page next to it. Use when the user wants to read it as a web page — "show the plan", "render the spec", "open the plan view" — and after each implementation step, so the page shows current status markers and AI-Notes. Do not use for research docs or other markdown, to write or change a plan (create-plan, create-spec), or to show a code diff (visual-diff).
+description: Renders a spec in `docs/specs/` to one offline HTML page next to it. Use when the user wants to read it as a web page — "show the spec", "render the spec", "open the plan view" — and after each implementation step, so the page shows current status markers and AI-Notes. Do not use for research docs or other markdown, to write or change a spec (create-spec), or to show a code diff (visual-diff).
 ---
 
 # Plan View

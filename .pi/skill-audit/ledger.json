@@ -771,13 +771,13 @@
       "key": "project-skills:create-spec",
       "name": "create-spec",
       "locationKind": "project-skills",
-      "treeSha256": "c18264a81d8cfeb095e672f4c5d278ced00c5fea03226e1542c1ce880cc3bcbb",
+      "treeSha256": "36b2727179ffed71131a43bb0f1496e58c7737db02d1e062500f9d420cfd1251",
       "verdict": "PASS",
-      "auditedAt": "2026-12-09T06:15:58.270Z",
+      "auditedAt": "2026-12-11T19:53:10.129Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog",
-      "riskTier": "L2"
+      "riskTier": "L1"
     },
     {
       "key": "project-skills:deslop",
@@ -849,12 +849,13 @@
       "key": "project-skills:handsoff",
       "name": "handsoff",
       "locationKind": "project-skills",
-      "treeSha256": "d2a9edec7b427ea90001da277c12b3f4a87e2b5bf05a3fc97b102e6420f65da1",
+      "treeSha256": "f96d19272468392c0f1d3da48cc52ae92b8897b474213d584d63a0a2a57b0bff",
       "verdict": "REVIEW",
-      "auditedAt": "2026-12-05T11:05:04.559Z",
+      "auditedAt": "2026-12-11T19:54:07.214Z",
       "source": "local",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "project-skills:hill-climb",
