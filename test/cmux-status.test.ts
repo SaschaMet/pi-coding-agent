@@ -3,11 +3,19 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import cmuxStatusExtension from "../.pi/extensions/cmux-status.ts";
+import * as cmuxStatusModule from "../.pi/extensions/cmux-status.ts";
 import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
 const SURFACE_ID = "TEST-SURFACE-1";
 const OK_EXEC = { stdout: "", stderr: "", code: 0, killed: false };
-const ENV_KEYS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID", "CMUX_PI_ROLE"] as const;
+const ENV_KEYS = [
+    "CMUX_SURFACE_ID",
+    "CMUX_SOCKET_PATH",
+    "CMUX_WORKSPACE_ID",
+    "CMUX_PI_ROLE",
+    "CMUX_PI_HOOKS_DISABLED",
+    "CMUX_PI_LEAD",
+] as const;
 const saved: Record<string, string | undefined> = {};
 let tmpDir = "";
 
@@ -623,6 +631,137 @@ describe("cmux-status extension", () => {
             await fireEvent(pi, "session_start", "print");
             await vi.advanceTimersByTimeAsync(3 * REASSERT_MS);
             expect(execSpy).not.toHaveBeenCalled();
+        });
+    });
+
+    describe("reminder while a question waits", () => {
+        // The cadence and the cap are the module's own exports; the tests read
+        // them instead of pinning values. The cast types them as numbers; the
+        // beforeEach check fails the suite while the exports are missing.
+        const INTERVAL = (cmuxStatusModule as { REMINDER_INTERVAL_MS?: number }).REMINDER_INTERVAL_MS as number;
+        const LIMIT = (cmuxStatusModule as { REMINDER_LIMIT?: number }).REMINDER_LIMIT as number;
+
+        beforeEach(() => {
+            expect(INTERVAL).toBeTypeOf("number");
+            expect(LIMIT).toBeTypeOf("number");
+            vi.useFakeTimers();
+        });
+
+        afterEach(() => {
+            vi.useRealTimers();
+        });
+
+        /** Fires one handler, then drains the exec queue without real timers. */
+        const fireEvent = async (
+            pi: Fake,
+            event: string,
+            mode: string,
+            payload: Record<string, unknown> = {},
+        ): Promise<void> => {
+            const handlers = pi.handlers.get(event) ?? [];
+            expect(handlers.length).toBe(1);
+            await handlers[0]({ type: event, ...payload }, { mode, hasUI: false });
+            await vi.advanceTimersByTimeAsync(0);
+        };
+
+        /** Counts the notify calls by their first argument. */
+        const notifyCount = (execSpy: { mock: { calls: readonly unknown[][] } }): number =>
+            execSpy.mock.calls.filter(([, args]) => (args as string[])[0] === "notify").length;
+
+        it("notifies once at once, then repeats on the module's interval", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "agent_start", "tui");
+            await fireEvent(pi, "ui_prompt_start", "tui");
+            expect(notifyCount(execSpy)).toBe(1);
+            await vi.advanceTimersByTimeAsync(INTERVAL - 1);
+            expect(notifyCount(execSpy)).toBe(1);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(notifyCount(execSpy)).toBe(2);
+            await vi.advanceTimersByTimeAsync(INTERVAL);
+            expect(notifyCount(execSpy)).toBe(3);
+        });
+
+        it("stops after the immediate notify plus the module's limit of repeats", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "agent_start", "tui");
+            await fireEvent(pi, "ui_prompt_start", "tui");
+            await vi.advanceTimersByTimeAsync(INTERVAL * (LIMIT + 3));
+            expect(notifyCount(execSpy)).toBe(1 + LIMIT);
+        });
+
+        it("stops on ui_prompt_end", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "agent_start", "tui");
+            await fireEvent(pi, "ui_prompt_start", "tui");
+            await fireEvent(pi, "ui_prompt_end", "tui");
+            await vi.advanceTimersByTimeAsync(3 * INTERVAL);
+            expect(notifyCount(execSpy)).toBe(1);
+        });
+
+        it("stops on ui_prompt_end even when agent_end came first", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "agent_start", "tui");
+            await fireEvent(pi, "ui_prompt_start", "tui");
+            await fireEvent(pi, "agent_end", "tui");
+            await fireEvent(pi, "ui_prompt_end", "tui");
+            await vi.advanceTimersByTimeAsync(3 * INTERVAL);
+            expect(notifyCount(execSpy)).toBe(1);
+        });
+
+        it("stops on session_shutdown", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "session_start", "tui");
+            await fireEvent(pi, "agent_start", "tui");
+            await fireEvent(pi, "ui_prompt_start", "tui");
+            await fireEvent(pi, "session_shutdown", "tui");
+            await vi.advanceTimersByTimeAsync(3 * INTERVAL);
+            expect(notifyCount(execSpy)).toBe(1);
+        });
+
+        it("stays silent for a worker pane", async () => {
+            // A worker pane is driven by an agent: its prompts stay off the desktop.
+            process.env.CMUX_PI_HOOKS_DISABLED = "1";
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "agent_start", "tui");
+            await fireEvent(pi, "ui_prompt_start", "tui");
+            await vi.advanceTimersByTimeAsync(3 * INTERVAL);
+            expect(notifyCount(execSpy)).toBe(0);
+        });
+
+        it("reminds a handsoff lead pane", async () => {
+            // CMUX_PI_LEAD=1 marks the human-driven pane: it gets the reminders.
+            process.env.CMUX_PI_HOOKS_DISABLED = "1";
+            process.env.CMUX_PI_LEAD = "1";
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "agent_start", "tui");
+            await fireEvent(pi, "ui_prompt_start", "tui");
+            expect(notifyCount(execSpy)).toBe(1);
+            await vi.advanceTimersByTimeAsync(INTERVAL);
+            expect(notifyCount(execSpy)).toBe(2);
+        });
+
+        it("stays silent in print mode", async () => {
+            enterCmux();
+            const pi = register();
+            const execSpy = vi.spyOn(pi, "exec").mockResolvedValue(OK_EXEC);
+            await fireEvent(pi, "agent_start", "print");
+            await fireEvent(pi, "ui_prompt_start", "print");
+            await vi.advanceTimersByTimeAsync(3 * INTERVAL);
+            expect(notifyCount(execSpy)).toBe(0);
         });
     });
 

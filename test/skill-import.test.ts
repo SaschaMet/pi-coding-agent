@@ -1705,6 +1705,9 @@ describe("skill-import: skill permissions", () => {
 		expect(env.confirm.mock.calls[0][1]).toContain("Permissions: 1 outside command(s)");
 		expect(env.select).toHaveBeenCalledTimes(1);
 		const [message, options] = env.select.mock.calls[0];
+		// The permissions dialog waits without a positive timeout.
+		const dialogOpts = (env.select.mock.calls[0] as unknown as [string, string[], { timeout?: number }])[2];
+		expect(dialogOpts?.timeout).toBeUndefined();
 		expect(message).toContain("exact:  jq --version");
 		expect(options).toEqual(["Approve permissions", "Skip permissions"]);
 		const parsed = parsePermissionsFile(dir, os.homedir());

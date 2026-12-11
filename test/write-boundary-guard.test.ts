@@ -547,8 +547,11 @@ describe("write boundary guard extension", () => {
 
         expect(result?.block).toBe(true);
         expect(result?.reason?.endsWith(` ${NO_ANSWER}`)).toBe(true);
-        // AC15b: Pi's native dialog timeout closes an unanswered prompt as "No".
-        expect((ui.select as unknown as { mock: { calls: unknown[][] } }).mock.calls[0][2]).toEqual({ timeout: 120_000 });
+        // AC15b: the dialog carries no timeout; an unanswered prompt still closes as "No".
+        const dialogOpts = (ui.select as unknown as { mock: { calls: unknown[][] } }).mock.calls[0][2] as
+            | { timeout?: number }
+            | undefined;
+        expect(dialogOpts?.timeout).toBeUndefined();
         expect(result?.reason).not.toContain("Blocked by user");
         expect(result?.reason?.slice(0, -(NO_ANSWER.length + 1)).trim()).not.toBe("");
     });
@@ -691,7 +694,7 @@ describe("writes to the armed spec", () => {
         const result = await toolCall(pi, "edit", { path: SPEC, edits }, makeCtx({ hasUI: true, ui }));
         expect(result).toBeUndefined();
         const prompt = String(ui.select.mock.calls[0][0]);
-        expect(ui.select.mock.calls[0][2]).toEqual({ timeout: 120_000 });
+        expect((ui.select.mock.calls[0][2] as { timeout?: number } | undefined)?.timeout).toBeUndefined();
         expect(prompt).toMatch(/widens/);
         expect(prompt).toContain("src/**, package.json");
         expect(prompt).toContain("src/**, package.json, scripts/**");

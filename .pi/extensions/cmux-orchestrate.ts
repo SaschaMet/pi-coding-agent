@@ -48,18 +48,17 @@ const PROBE_TIMEOUT_MS = 3_000;
 const ROLE_TIMEOUT_MS = 5_000;
 // One wait-for slice waits up to 15 s; the exec timeout gives the CLI time to report.
 const WAIT_FOR_TIMEOUT_MS = 20_000;
-const PANE_DIALOG_TIMEOUT_MS = 120_000;
 const PROBE_ARGS = ["top", "--all", "--processes", "--format", "tsv"];
 // The send verify loop pauses before every screen read: the pane's TUI needs a moment to
 // move the pasted text out of the input box, and reading too soon reads the text back.
 const VERIFY_PAUSE_MS = 700;
 const VERIFY_READS = 3;
-// One wait slice is short enough that a dialog is seen well inside its ~120 s life, and
+// One wait slice is short enough that a waiting dialog is seen within seconds, and
 // three idle reads are enough to call a worker idle inside a 30 s budget.
 const WAIT_SLICE_SECONDS = 5;
 const WAIT_IDLE_READS = 3;
-// The longest single wait, in code as well as in the schema: a caller that loops on wait must
-// not outrun a worker's ~120 s dialog life, so the reaction time stays under one dialog.
+// The longest single wait, in code as well as in the schema: a caller that loops on wait sees
+// a waiting worker dialog within one wait, so the reaction time stays short.
 const WAIT_MAX_SECONDS = 90;
 
 type CliToolResult = { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> };
@@ -723,10 +722,10 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         if (textProblem) throw new Error(`cmux_orchestrate refused: ${textProblem}`);
         const message =
             `Run this in a new cmux pane, outside the sandbox?\n\n${params.command as string}\n\nReason: ${params.reason as string}`;
-        const choice = await ctx.ui.select(message, ["No", "Allow once"], { timeout: PANE_DIALOG_TIMEOUT_MS });
+        const choice = await ctx.ui.select(message, ["No", "Allow once"]);
         if (choice === undefined) {
             throw new Error(
-                `cmux_orchestrate refused: no answer to the pane dialog (timeout or no human watching); NEEDS_HUMAN: ask the human to approve ${params.command as string}`,
+                `cmux_orchestrate refused: no answer to the pane dialog (dismissed, or no human watching); NEEDS_HUMAN: ask the human to approve ${params.command as string}`,
             );
         }
         if (choice !== "Allow once") {

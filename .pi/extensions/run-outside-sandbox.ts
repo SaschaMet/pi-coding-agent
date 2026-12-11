@@ -44,10 +44,6 @@ const DEFAULT_TIMEOUT_SECONDS = 600;
 const STREAM_CAP_BYTES = 16 * 1024 * 1024;
 const STREAM_TAIL_BYTES = 64 * 1024;
 
-// The dialog's own timeout and the clock check that tells a timeout apart from
-// an early close: one constant feeds both, so the two cannot drift.
-const DIALOG_TIMEOUT_MS = 120_000;
-
 // The kernel's own refusal text, as macOS tools print it: the one signal a
 // fenced git run leaves when it exits 0 with a half-applied tree.
 const FENCE_DENIED_TEXT = "Operation not permitted";
@@ -706,19 +702,15 @@ export default function runOutsideSandboxExtension(
 				+ mandateNote
 				+ policyCommandNote;
 			// "No" first: a stray Enter, from a human or another agent's key press, declines.
-			const dialogStartedAt = Date.now();
-			const choice = await ctx.ui.select(message, ["No", "Allow once"], { timeout: DIALOG_TIMEOUT_MS });
+			// No timeout: a missed question must not become a stalled session.
+			const choice = await ctx.ui.select(message, ["No", "Allow once"]);
 			if (choice === "Allow once") return { kind: "dialog", mandateMiss };
 			if (choice === undefined) {
-				// An undefined answer is a timeout, a dismiss, or no UI that could
-				// show it: the elapsed clock tells the timeout apart.
-				const outcome =
-					Date.now() - dialogStartedAt >= DIALOG_TIMEOUT_MS - 1_000
-						? `no answer within ${DIALOG_TIMEOUT_MS / 1000} s (the dialog timed out)`
-						: "the dialog closed without a choice (dismissed, or the UI could not show it)";
+				// An undefined answer is a dismissal, or no UI that could show the
+				// dialog: either way the call refuses and names the human.
 				return {
 					kind: "refusal",
-					reason: `run_outside_sandbox: ${outcome} for ${params.command}; NEEDS_HUMAN`,
+					reason: `run_outside_sandbox: the dialog closed without a choice (dismissed, or the UI could not show it) for ${params.command}; NEEDS_HUMAN`,
 				};
 			}
 			return {
