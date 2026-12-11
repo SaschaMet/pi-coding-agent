@@ -62,6 +62,7 @@ Roles: each step names the role from **Model roles** that does its delegated wor
 
 # Delegated brief mode
 
+- The steps a lead runs for a "fix everything" brief, with the commands that need a dialog: `.pi/docs/lead-runbook.md`.
 - A delegated brief is a task message that delegates the workflow's human turns: a brief the human wrote, or one an agent wrote carrying the human's explicit override. It names goal, constraints, and done signal. Required sections: `.pi/docs/delegated-brief-template.md` (synced copy `~/.pi/agent/docs/delegated-brief-template.md`).
 - The brief counts as the approved plan: the Write the file and Approve steps are satisfied by the brief — no separate plan or spec unless the brief asks for one, no further approval wait.
 - Record the grill as `overridden <date>: delegated brief` — in the target document's Grill Status table when one exists (a worker reports the row, the owner session appends it), otherwise in the final report.

@@ -17,7 +17,7 @@ The project-local PI config tree — the source of truth for the global PI runti
 - `.pi/local-packages/` — local extensions loaded as `packages` entries in `settings.json`, for ones that must run before npm packages (`pii-redaction.ts`, before noheadroom).
 - `.pi/headroom/settings.json` — noheadroom extension config (`autoStart: false`, so the extension never spawns a native proxy over the Docker one). Synced to `~/.pi/agent/headroom/`; a global-only copy is deleted by the push.
 - `.pi/mcp.json` — config for Pi's built-in MCP (merge-synced to `~/.pi/agent/mcp.json`, never overwritten; manage with `pi mcp add/list` and `/mcp`). `.pi/models.json` — model config (never synced; holds API keys).
-- `.pi/docs/` — agent docs: the debug-extension guide and the delegated-brief template that `.pi/SYSTEM.md` "Delegated brief mode" points to.
+- `.pi/docs/` — agent docs: the debug-extension guide, and the delegated-brief template and the lead runbook that `.pi/SYSTEM.md` "Delegated brief mode" points to.
 
 ## Local Contracts
 

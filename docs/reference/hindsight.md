@@ -37,7 +37,7 @@ Write the config before the install; without it, the installer may pick the vend
 5. **Skill copy.** Run `cp -R ~/.pi/agent/skills/hindsight-coding-agent .pi/skills/` before any `npm run pi:sync-global`. A push without the copy deletes the global skill.
 6. **Personal profile.** Create the mental model once (see "Personal bank").
 
-Docker, the installer and the sync are human steps. Sandboxed bash runs Docker only through `docker-guard` (project compose lifecycle, `ps`, `logs`) and has no secret variables, so the server commands below need your terminal.
+The installer and the sync are human steps. Sandboxed bash runs Docker only through `docker-guard` and has no secret variables: reads (`ps`, `logs`, `inspect` with a safe `--format`) run through the guard; start and stop go through `run_outside_sandbox` with `npm run hindsight:up` / `npm run hindsight:down` (a dialog, or a delegation), never a bare `docker compose`.
 
 ## Opting a repository in or out
 
@@ -59,7 +59,7 @@ Docker, the installer and the sync are human steps. Sandboxed bash runs Docker o
 | A project you refused to trust | No per-turn memory and no tools. The runtime's start-up call still runs: it may seed commit messages into the bank and shows its banner | No |
 | `--private` sessions (PII redaction) | Yes; the official package stores the transcript unredacted | No |
 
-The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS` and `HINDSIGHT_BANK_ID`. When they are unset it also sets `HINDSIGHT_API_URL` and `HINDSIGHT_SERVER_MODE`. It also sets `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` when unset (`10`; a human-set value wins). Programs pi starts, such as the bash tool, inherit these variables.
+The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS` and `HINDSIGHT_BANK_ID`. When they are unset it also sets `HINDSIGHT_API_URL` and `HINDSIGHT_SERVER_MODE`. It also sets `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` when unset (`10`), `HINDSIGHT_PAGE_SEARCH_LIMIT` (`3`) and `HINDSIGHT_REFLECT_BUDGET` (`mid`); a human-set value, or a value in `~/.hindsight/coding-agent.json`, wins. Programs pi starts, such as the bash tool, inherit these variables.
 
 ## Personal bank
 

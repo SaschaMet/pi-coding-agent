@@ -223,7 +223,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 - **Synced**: n/a (repo-level file, not part of `.pi/`).
 - **Who writes it**: you, per repository.
 - **Keys**: `useMemory`. **Only the exact boolean `true` opts in.** Off is: `"true"` as a string, any other value, invalid JSON, a missing file, a symlink, a file over 4 KB, a comma in the worktree or the main checkout path, or a folder inside no git repository whose start folder holds no file of its own.
-- **Purpose**: switches this repo's Hindsight memory bank on. The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS`, `HINDSIGHT_BANK_ID`, and (when unset) `HINDSIGHT_API_URL` (`http://127.0.0.1:8888`), `HINDSIGHT_SERVER_MODE` (`self-hosted`) and `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` (`10`; a human-set value wins). Bank id: `coding-agent::<main-checkout-folder>-<first 8 hex of the SHA-256 of its absolute path>`; linked worktrees share the main checkout's bank.
+- **Purpose**: switches this repo's Hindsight memory bank on. The wrapper sets `HINDSIGHT_OPT_IN_ONLY`, `HINDSIGHT_OPT_IN_PATHS`, `HINDSIGHT_BANK_ID`, and (when unset) `HINDSIGHT_API_URL` (`http://127.0.0.1:8888`), `HINDSIGHT_SERVER_MODE` (`self-hosted`), `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` (`10`), `HINDSIGHT_PAGE_SEARCH_LIMIT` (`3`) and `HINDSIGHT_REFLECT_BUDGET` (`mid`); a human-set value wins. Bank id: `coding-agent::<main-checkout-folder>-<first 8 hex of the SHA-256 of its absolute path>`; linked worktrees share the main checkout's bank.
 - **Clone warning**: a cloned repo can carry this file and switch memory on for itself — its text then goes to its own bank on your machine. Check `piSettings.json` in repos you clone. Full behavior: [hindsight.md](hindsight.md).
 
 ### `~/.hindsight/coding-agent.json` — Hindsight server config
@@ -464,6 +464,8 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `HINDSIGHT_API_URL` | set by `hindsight-repo.ts` | Memory server URL | `http://127.0.0.1:8888` |
 | `HINDSIGHT_SERVER_MODE` | set by `hindsight-repo.ts` | Server mode | `self-hosted` |
 | `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` | set by `hindsight-repo.ts` | Turns between page roster refreshes; a human-set value wins | `10` |
+| `HINDSIGHT_PAGE_SEARCH_LIMIT` | set by `hindsight-repo.ts` | Page-search hit limit; a human-set value or `~/.hindsight/coding-agent.json` wins | `3` |
+| `HINDSIGHT_REFLECT_BUDGET` | set by `hindsight-repo.ts` | Reflect (deep search) budget; a human-set value or `~/.hindsight/coding-agent.json` wins | `mid` |
 | `PI_GUARD_STDIO_MOVED` | set by `bin/guard` (all four tools); read by the security CLIs | Tells the checker its stdio moved to fd 3-5 | unset |
 | `PI_GUARD_CWD` | set by `bin/guard` for gh; read by `gh-guard-cli.ts` | Hands the caller's cwd to the checker (it starts in `/`) | unset |
 | `SMOKE_EXPECT_DRIFT` | read by `scripts/smoke.ts` (`npm run smoke -- --expect-drift`) | `1` downgrades extension-copy drift to a warning; see [gates-and-guards.md](gates-and-guards.md) | unset |

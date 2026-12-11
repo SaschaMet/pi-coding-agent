@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHindsightRepo } from "../.pi/extensions/hindsight-repo.ts";
+import * as hindsightRepoModule from "../.pi/extensions/hindsight-repo.ts";
 import { asExtensionAPI, createFakePi, type FakePi } from "./helpers/fake-pi.ts";
 
 type Recorder = { loads: unknown[]; calls: string[] };
@@ -33,7 +34,7 @@ export default function (pi) {
 }
 `;
 
-const ENV_KEYS = ["HINDSIGHT_OPT_IN_ONLY", "HINDSIGHT_OPT_IN_PATHS", "HINDSIGHT_BANK_ID", "HINDSIGHT_API_URL", "HINDSIGHT_SERVER_MODE", "HINDSIGHT_PAGE_REFRESH_EVERY_TURNS"];
+const ENV_KEYS = ["HINDSIGHT_OPT_IN_ONLY", "HINDSIGHT_OPT_IN_PATHS", "HINDSIGHT_BANK_ID", "HINDSIGHT_API_URL", "HINDSIGHT_SERVER_MODE", "HINDSIGHT_PAGE_REFRESH_EVERY_TURNS", "HINDSIGHT_PAGE_SEARCH_LIMIT", "HINDSIGHT_REFLECT_BUDGET"];
 
 const hindsightEnv = () => Object.keys(process.env).filter((key) => key.startsWith("HINDSIGHT_"));
 const expectedBank = (mainRoot: string) =>
@@ -362,6 +363,30 @@ describe("hindsight repo wrapper", () => {
         process.env.HINDSIGHT_PAGE_REFRESH_EVERY_TURNS = "3";
         await load(repo("proj2", ON));
         expect(process.env.HINDSIGHT_PAGE_REFRESH_EVERY_TURNS).toBe("3");
+    });
+
+    // AC49: the wrapper sets the page-search limit and the reflect budget to the
+    // module's own exported defaults, only when the environment does not set them.
+    it("sets the page-search limit and reflect budget to the module defaults only when unset (AC49)", async () => {
+        await load(repo("proj", ON));
+        const mod = hindsightRepoModule as unknown as { PAGE_SEARCH_LIMIT_DEFAULT?: string; REFLECT_BUDGET_DEFAULT?: string };
+        expect(mod.PAGE_SEARCH_LIMIT_DEFAULT).toBeDefined();
+        expect(mod.REFLECT_BUDGET_DEFAULT).toBeDefined();
+        expect(process.env.HINDSIGHT_PAGE_SEARCH_LIMIT).toBe(mod.PAGE_SEARCH_LIMIT_DEFAULT);
+        expect(process.env.HINDSIGHT_REFLECT_BUDGET).toBe(mod.REFLECT_BUDGET_DEFAULT);
+
+        // A value already in the environment wins: the wrapper leaves it unchanged.
+        process.env.HINDSIGHT_PAGE_SEARCH_LIMIT = "7";
+        process.env.HINDSIGHT_REFLECT_BUDGET = "low";
+        await load(repo("proj2", ON));
+        expect(process.env.HINDSIGHT_PAGE_SEARCH_LIMIT).toBe("7");
+        expect(process.env.HINDSIGHT_REFLECT_BUDGET).toBe("low");
+    });
+
+    it("sets neither search-limit default in a repo that is not opted in", async () => {
+        await load(repo("proj"));
+        expect(process.env.HINDSIGHT_PAGE_SEARCH_LIMIT).toBeUndefined();
+        expect(process.env.HINDSIGHT_REFLECT_BUDGET).toBeUndefined();
     });
 
     it("loads nothing when piSettings.json is a symlink, not a regular file, or larger than 4 KB", async () => {
