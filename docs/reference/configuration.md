@@ -377,7 +377,7 @@ An **overlay** is a private pi package — a repo holding the skills, agents and
   "version": 1,
   "roles": {
     "notes-writer": {
-      "model": "zai/glm-5.3",
+      "model": "iqRouter/grunt",
       "thinking": "high",
       "description": "Long-form notes in the user's own voice",
       "alternatives": [{ "model": "claude-bridge/claude-sonnet-5-5", "thinking": "high" }]

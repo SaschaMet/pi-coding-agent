@@ -14,14 +14,6 @@
             ],
             "alternatives": [
                 {
-                    "model": "zai/glm-5.4",
-                    "thinking": "high"
-                },
-                {
-                    "model": "zai/glm-5.3",
-                    "thinking": "high"
-                },
-                {
                     "model": "iqRouter/grunt",
                     "thinking": [
                         "high"
@@ -36,14 +28,6 @@
                 "medium"
             ],
             "alternatives": [
-                {
-                    "model": "zai/glm-5.3",
-                    "thinking": "high"
-                },
-                {
-                    "model": "zai/glm-5.4",
-                    "thinking": "high"
-                },
                 {
                     "model": "iqRouter/grunt",
                     "thinking": [
@@ -61,10 +45,6 @@
             ],
             "alternatives": [
                 {
-                    "model": "zai/glm-5.3",
-                    "thinking": "high"
-                },
-                {
                     "model": "claude-bridge/claude-sonnet-5-5",
                     "thinking": [
                         "medium"
@@ -81,9 +61,6 @@
             "alternatives": [
                 {
                     "model": "claude-bridge/claude-haiku-5-5"
-                },
-                {
-                    "model": "zai/glm-5.3-flash"
                 }
             ]
         },
@@ -95,10 +72,6 @@
                 "medium"
             ],
             "alternatives": [
-                {
-                    "model": "zai/glm-5.3",
-                    "thinking": "high"
-                },
                 {
                     "model": "claude-bridge/claude-sonnet-5-5"
                 }
