@@ -534,28 +534,104 @@ function collectAssignment(words: string[], subshell: boolean, state: AssignedVa
 }
 
 /**
- * Resolves one path operand against the cwd. Globs and unexpandable variables
- * count as inside: the shell would expand them in the cwd, so the guard fails closed.
+ * What one command line is judged against. `dir` is where the shell currently is
+ * (undefined once a `cd` target cannot be known).
  */
-function resolvesInsideCwd(operand: string, cwd: string): boolean {
-    if (operand === "" || GLOB.test(operand)) return true;
-    let expanded = operand;
-    if (expanded.startsWith("~")) {
-        if (expanded === "~" || expanded.startsWith("~/")) {
-            expanded = path.join(os.homedir(), expanded.slice(1));
-        } else {
-            return true;
+interface Scope {
+    root: string;
+    realRoot: string;
+    dir: string | undefined;
+    dirNote: string;
+    /** CDPATH is set (in the environment or on the command line): a bare relative `cd` target may resolve elsewhere. */
+    cdpath: boolean;
+    /** An earlier command of the line runs `ln`, `cp`, or `mv`, so a path that does not exist yet may become a link into the repo. */
+    linkMaker: boolean;
+}
+
+/** A verdict: whether the command searches the repo, plus the input the guard could not see when that is the reason. */
+interface Found {
+    search: boolean;
+    unseen?: string;
+}
+
+const NO: Found = { search: false };
+const YES: Found = { search: true };
+const unseenFound = (unseen: string): Found => ({ search: true, unseen });
+
+/** The first operand that counts as a search; the order keeps the first unseen label. */
+function firstSearch(operands: string[], scope: Scope): Found {
+    for (const operand of operands) {
+        const found = resolvesInsideRepo(operand, scope);
+        if (found.search) return found;
+    }
+    return NO;
+}
+
+const CD_TARGET_NOTE = "the cd target";
+const XARGS_NOTE = "the file list xargs reads from stdin";
+const CREATED_LINK_NOTE = "a link this command line creates";
+const VARIABLE_WORD = /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/;
+
+/** The link-free form of the cwd; the cwd itself when it cannot be resolved. */
+function makeScope(cwd: string): Scope {
+    let realRoot = cwd;
+    try {
+        realRoot = fs.realpathSync(cwd);
+    } catch {
+        // An unresolvable cwd is compared as written.
+    }
+    return { root: cwd, realRoot, dir: cwd, dirNote: CD_TARGET_NOTE, cdpath: !!process.env.CDPATH, linkMaker: false };
+}
+
+/** Only a plain variable name is safe to echo; any other word becomes a fixed label. */
+function unseenLabel(word: string): string {
+    return VARIABLE_WORD.test(word) ? word : "a computed path";
+}
+
+/** `~` and `~/x` expand; `~user` cannot be resolved here. */
+function expandHome(word: string): string | undefined {
+    if (!word.startsWith("~")) return word;
+    if (word === "~" || word.startsWith("~/")) return path.join(os.homedir(), word.slice(1));
+    return undefined;
+}
+
+/**
+ * The real path of a target that may not exist yet: links resolve through the
+ * deepest existing ancestor, and the missing tail is appended as written.
+ */
+function realish(target: string): string {
+    let existing = target;
+    let tail = "";
+    while (existing !== path.dirname(existing)) {
+        try {
+            return path.join(fs.realpathSync(existing), tail);
+        } catch {
+            tail = path.join(path.basename(existing), tail);
+            existing = path.dirname(existing);
         }
     }
-    expanded = expanded
-        .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, name: string) => expandVar(name))
-        .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_m, name: string) => expandVar(name));
-    if (expanded.includes("$")) return true;
-    const resolved = path.resolve(cwd, expanded);
-    if (resolved === cwd || resolved.startsWith(cwd + path.sep)) return true;
-    // An ancestor of the cwd contains the working directory, so searching it reaches the repo.
-    if (resolved === "/" || cwd.startsWith(resolved + path.sep)) return true;
-    return false;
+    return target;
+}
+
+/** True when every link on the path resolves; a missing tail means a command could still create it. */
+function resolvable(target: string): boolean {
+    try {
+        fs.realpathSync(target);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Inside one form of the root: the root, below it, or an ancestor (which contains
+ * the working directory, so searching it reaches the repo). A literal operand
+ * below a node_modules segment is installed package code, not repository source.
+ */
+function insideBy(root: string, target: string, literal: boolean): boolean {
+    const inside = target === root || target.startsWith(root + path.sep) || target === "/" || root.startsWith(target + path.sep);
+    if (!inside) return false;
+    return !literal || !path.relative(root, target).split(path.sep).includes("node_modules");
 }
 
 /**
@@ -568,11 +644,25 @@ function resolvesInsideCwd(operand: string, cwd: string): boolean {
  * a repo search and fails closed. The check reads the path relative to the cwd, so
  * a checkout that lives under some node_modules folder is still guarded.
  */
-function resolvesInsideRepo(operand: string, cwd: string): boolean {
-    if (!resolvesInsideCwd(operand, cwd)) return false;
-    if (operand.includes("$") || GLOB.test(operand)) return true;
-    const relative = path.relative(cwd, path.resolve(cwd, operand));
-    return !relative.split(path.sep).includes("node_modules");
+function resolvesInsideRepo(operand: string, scope: Scope): Found {
+    // Globs and unexpandable variables expand inside the cwd in the shell, so they fail closed.
+    if (operand === "" || GLOB.test(operand)) return YES;
+    const home = expandHome(operand);
+    if (home === undefined) return YES;
+    const expanded = home.replace(VAR_REF, (_m, braced: string | undefined, bare: string | undefined) => expandVar((braced ?? bare)!));
+    if (expanded.includes("$")) return unseenFound(unseenLabel(operand));
+    if (scope.dir === undefined && !path.isAbsolute(expanded)) return unseenFound(scope.dirNote);
+    const resolved = path.resolve(scope.dir ?? scope.root, expanded);
+    const literal = !operand.includes("$");
+    if (insideBy(scope.root, resolved, literal) || insideBy(scope.realRoot, realish(resolved), literal)) return YES;
+    // A missing path is a plain poll target unless this same line can create a link there.
+    return scope.linkMaker && !resolvable(resolved) ? unseenFound(CREATED_LINK_NOTE) : NO;
+}
+
+/** A search with no path operand reads the directory the shell is in. */
+function currentDirInside(scope: Scope): Found {
+    if (scope.dir === undefined) return unseenFound(scope.dirNote);
+    return insideBy(scope.root, scope.dir, false) || insideBy(scope.realRoot, realish(scope.dir), false) ? YES : NO;
 }
 
 /**
@@ -580,7 +670,7 @@ function resolvesInsideRepo(operand: string, cwd: string): boolean {
  * `-e PATTERN` and `-f FILE` bind the next word; `--` ends the flags. Once a
  * flag has bound the pattern, every positional word is a path.
  */
-function isGrepLikeSearch(args: string[], mayFilter: boolean, cwd: string): boolean {
+function grepPathOperands(args: string[]): string[] {
     const positional: string[] = [];
     let flags = true;
     let patternBound = false;
@@ -589,51 +679,43 @@ function isGrepLikeSearch(args: string[], mayFilter: boolean, cwd: string): bool
         const arg = args[i];
         if (flags && arg === "--") {
             flags = false;
-            i++;
-            continue;
-        }
-        if (flags && arg.startsWith("--")) {
-            if (arg === "--regexp" || arg === "--file") {
-                patternBound = true;
-                i += 2;
-                continue;
-            }
-            if (arg.startsWith("--regexp=") || arg.startsWith("--file=")) {
-                patternBound = true;
-                i++;
-                continue;
-            }
-            i++;
-            continue;
-        }
-        if (flags && arg.startsWith("-") && arg.length > 1) {
+        } else if (flags && arg.startsWith("--")) {
+            const binds = arg === "--regexp" || arg === "--file";
+            if (binds || arg.startsWith("--regexp=") || arg.startsWith("--file=")) patternBound = true;
+            if (binds) i++;
+        } else if (flags && arg.startsWith("-") && arg.length > 1) {
             const cluster = arg.slice(1);
             const bind = cluster.search(/[ef]/);
             if (bind === cluster.length - 1) i++;
             if (bind !== -1) patternBound = true;
-            i++;
-            continue;
+        } else {
+            positional.push(arg);
         }
-        positional.push(arg);
         i++;
     }
-    const paths = patternBound ? positional : positional.slice(1);
+    return patternBound ? positional : positional.slice(1);
+}
+
+/** Judges a grep-family search; `fromXargs` marks stdin that became file arguments the guard cannot see. */
+function isGrepLikeSearch(args: string[], mayFilter: boolean, scope: Scope, fromXargs = false): Found {
+    const paths = grepPathOperands(args);
     if (paths.length === 0) {
+        if (fromXargs) return unseenFound(XARGS_NOTE);
         // No path operand: a permitted filter reads piped output; anything else searches the cwd.
-        return !mayFilter;
+        return mayFilter ? NO : currentDirInside(scope);
     }
-    return paths.some(p => resolvesInsideRepo(p, cwd));
+    return firstSearch(paths, scope);
 }
 
 /** `find` takes its paths before the expression, so the first `-` word ends them. */
-function isFindSearch(args: string[], cwd: string): boolean {
+function isFindSearch(args: string[], scope: Scope): Found {
     const paths: string[] = [];
     for (const arg of args) {
         if (arg === "--" || arg.startsWith("-")) break;
         paths.push(arg);
     }
-    if (paths.length === 0) return true;
-    return paths.some(p => resolvesInsideRepo(p, cwd));
+    if (paths.length === 0) return currentDirInside(scope);
+    return firstSearch(paths, scope);
 }
 
 /** The program word of a command plus its arguments, with wrappers stripped off. */
@@ -668,7 +750,8 @@ function resolveProgram(args: string[]): ResolvedProgram {
             while (i < args.length && (ASSIGNMENT.test(args[i]) || args[i].startsWith("-"))) i++;
             continue;
         }
-        if (arg === "xargs" || arg === "nice" || arg === "command" || arg === "sudo") {
+        // `command` and `builtin` both run the word behind them in the current shell.
+        if (arg === "xargs" || arg === "nice" || arg === "command" || arg === "builtin" || arg === "sudo") {
             if (arg === "xargs") viaXargs = true;
             i++;
             while (i < args.length && args[i].startsWith("-")) i++;
@@ -689,39 +772,182 @@ function resolveProgram(args: string[]): ResolvedProgram {
  * tool with no path operand behind a pipe) and searches whose every path
  * resolves outside the cwd are plumbing, not repo searches.
  */
-function isSearchSegment(words: string[], afterPipe: boolean, cwd: string): boolean {
+function isSearchSegment(words: string[], afterPipe: boolean, scope: Scope, depth: number): Found {
     const args = dropRedirections(words);
     const { program, rest, viaXargs } = resolveProgram(args);
 
-    // Shell code in a -c string or eval word: scan it with the raw matcher, fail closed.
-    if (SHELL_PROGRAMS.has(program)) return rest.some(arg => TEXT_SEARCH.test(arg));
+    if (SHELL_PROGRAMS.has(program)) return isShellSearch(program, rest, scope, depth);
 
     // fd and git grep never read stdin, so the pipe-filter exemption never applies;
     // behind xargs the stdin became file arguments, so it does not apply either.
-    if (GREP_FAMILY.has(program)) return isGrepLikeSearch(rest, afterPipe && !viaXargs, cwd);
-    if (program === "fd") return isGrepLikeSearch(rest, false, cwd);
-    if (program === "find") return isFindSearch(rest, cwd);
+    if (GREP_FAMILY.has(program)) return isGrepLikeSearch(rest, afterPipe && !viaXargs, scope, viaXargs);
+    if (program === "fd") return isGrepLikeSearch(rest, false, scope);
+    if (program === "find") return isFindSearch(rest, scope);
     if (program === "git") {
-        let a = 0;
-        while (a < rest.length && rest[a].startsWith("-")) a++;
-        if (rest[a] === "grep") return isGrepLikeSearch(rest.slice(a + 1), false, cwd);
+        const found = isGitGrep(args, rest, scope);
+        if (found !== undefined) return found;
     }
     // Fail closed: an unrecognized command that still names a search tool.
-    return args.some(arg => SEARCH_PROGRAMS.has(path.basename(arg)));
+    return { search: args.some(arg => SEARCH_PROGRAMS.has(path.basename(arg))) };
+}
+
+/** Git options and variables that point `git grep` at a work tree other than the shell's folder. */
+const GIT_OWN_TREE_OPTION = /^(?:-C|--work-tree|--git-dir)/;
+const GIT_OWN_TREE_ENV = /^GIT_(?:DIR|WORK_TREE)=/;
+
+/** `git grep` searches the tracked files of the shell's folder; undefined when the command is not `git grep`. */
+function isGitGrep(args: string[], rest: string[], scope: Scope): Found | undefined {
+    let a = 0;
+    while (a < rest.length && rest[a].startsWith("-")) a++;
+    if (rest[a] !== "grep") return undefined;
+    // Its own work tree may be the repo while the shell sits elsewhere, so it fails closed.
+    if (rest.slice(0, a).some(opt => GIT_OWN_TREE_OPTION.test(opt)) || args.some(arg => GIT_OWN_TREE_ENV.test(arg))) return YES;
+    return isGrepLikeSearch(rest.slice(a + 1), false, scope);
+}
+
+/** How many `bash -c` layers are read before the guard gives up and counts the command as a search. */
+export const MAX_SHELL_DEPTH = 3;
+
+const SHELL_C_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
+
+/** Shell options that take the next word as their value. */
+const SHELL_OPTION_WITH_VALUE = new Set(["-o", "+o", "-O", "+O"]);
+
+const OPTION_WORD = /^[-+]/;
+
+/**
+ * The word bash runs for `-c`: the first non-option word after the flag. Undefined when
+ * none remains or a script operand stands before the flag, so the caller falls back to
+ * the raw match instead of judging the wrong word.
+ */
+function shellCommandBody(rest: string[]): string | undefined {
+    let flag = -1;
+    for (let i = 0; i < rest.length && flag === -1; i++) {
+        if (SHELL_C_FLAG.test(rest[i])) flag = i;
+        else if (!OPTION_WORD.test(rest[i])) return undefined;
+        else if (SHELL_OPTION_WITH_VALUE.has(rest[i])) i++;
+    }
+    if (flag === -1) return undefined;
+    // A cluster such as `-co` also takes a value word.
+    let j = flag + 1 + (/[oO]/.test(rest[flag]) ? 1 : 0);
+    while (j < rest.length && OPTION_WORD.test(rest[j])) {
+        if (rest[j] === "--") {
+            j++;
+            break;
+        }
+        j += SHELL_OPTION_WITH_VALUE.has(rest[j]) ? 2 : 1;
+    }
+    return rest[j];
+}
+
+/**
+ * A shell program: with `-c BODY` the body is judged like a command line of its own,
+ * starting where the shell is now (a `cd` inside it never leaks out). `eval` and a
+ * shell without `-c` keep the raw match, fail closed.
+ */
+function isShellSearch(program: string, rest: string[], scope: Scope, depth: number): Found {
+    const body = program === "eval" ? undefined : shellCommandBody(rest);
+    if (body === undefined) return { search: rest.some(arg => TEXT_SEARCH.test(arg)) };
+    if (depth >= MAX_SHELL_DEPTH) return YES;
+    return verdictIn(body, { ...scope }, depth + 1);
+}
+
+const CD_FLAGS = new Set(["-P", "-L", "-e", "-@"]);
+
+/** Where `cd ARGS` leads, link-free; undefined when the target is not known to the guard. */
+function cdTarget(args: string[], scope: Scope): string | undefined {
+    let i = 0;
+    while (i < args.length && CD_FLAGS.has(args[i])) i++;
+    if (args[i] === "--") i++;
+    const operand = args[i];
+    scope.dirNote = CD_TARGET_NOTE;
+    if (operand === undefined) return realish(os.homedir());
+    if (operand === "-") return undefined;
+    if (operand.includes("$") || operand.includes("`") || GLOB.test(operand)) {
+        if (VARIABLE_WORD.test(operand)) scope.dirNote = `${CD_TARGET_NOTE} ${operand}`;
+        return undefined;
+    }
+    const home = expandHome(operand);
+    if (home === undefined || (scope.dir === undefined && !path.isAbsolute(home))) return undefined;
+    // Bash searches CDPATH before the current folder for a bare relative target.
+    if (scope.cdpath && !/^(?:\/|\.{1,2}(?:\/|$))/.test(home)) return undefined;
+    try {
+        return fs.realpathSync(path.resolve(scope.dir ?? scope.root, home));
+    } catch {
+        return undefined;
+    }
+}
+
+/** Words that open a branch or loop: a `cd` behind one may never run. */
+const CONTROL_KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until"]);
+
+const FUNCTION_HEADER = /^[A-Za-z_][\w.-]*\(\)$/;
+
+/**
+ * Drops the opener of a brace group or function definition (`{`, `f() {`, `function f {`).
+ * The parser keeps these bodies as ordinary segments, so the caller must know the
+ * command sits inside one: a `cd` there may or may not move the outer shell.
+ */
+function stripGroupOpener(words: string[]): { words: string[]; grouped: boolean } {
+    let i = 0;
+    if (words[0] === "function") i = 2;
+    else if (FUNCTION_HEADER.test(words[0] ?? "") || words[1] === "{") i = 1;
+    while (words[i] === "{") i++;
+    return { words: words.slice(i), grouped: i > 0 };
+}
+
+/**
+ * `cd` moves the shell only where it surely runs in the current shell. Inside a
+ * subshell, pipe stage, brace group, function, or a branch or loop it may or may not
+ * move it, so the folder becomes unknown (fail closed). `pushd`/`popd` are not followed.
+ */
+function trackDir(words: string[], uncertain: boolean, scope: Scope): void {
+    const { program, rest } = resolveProgram(dropRedirections(words));
+    const moves = program === "cd" || program === "pushd" || program === "popd";
+    if (!moves) return;
+    if (program === "cd" && !uncertain) {
+        scope.dir = cdTarget(rest, scope);
+        return;
+    }
+    // cdTarget also words the note for the unknown folder.
+    if (program === "cd") cdTarget(rest, scope);
+    scope.dir = undefined;
+}
+
+/** `ln`, `cp`, and `mv` can create the link a later command in the same line follows. */
+const LINK_MAKERS = new Set(["ln", "cp", "mv"]);
+
+/** The search verdict for one command line against a scope that follows its `cd` commands. */
+function verdictIn(command: string, scope: Scope, depth: number): Found {
+    const parsed = parseSegments(command);
+    if (!parsed.ok) return { search: TEXT_SEARCH.test(command) };
+    if (parsed.shellHeredocSearch) return YES;
+    const state: AssignedVars = { vars: new Map(), seen: new Set(), distrustAll: false };
+    for (const segment of parsed.segments) {
+        const words = segment.words.map(word => substituteAssigned(word, state.vars));
+        if (words.some(word => /^CDPATH=/.test(word))) scope.cdpath = true;
+        const found = isSearchSegment(words, segment.afterPipe, scope, depth);
+        if (found.search) return found;
+        collectAssignment(dropRedirections(words), segment.subshell === true, state);
+        const group = stripGroupOpener(words);
+        const uncertain = segment.subshell === true || group.grouped || CONTROL_KEYWORDS.has(words[0]);
+        trackDir(group.words, uncertain, scope);
+        if (LINK_MAKERS.has(resolveProgram(dropRedirections(words)).program)) scope.linkMaker = true;
+    }
+    return NO;
+}
+
+/**
+ * Whether the command runs a text or file search of the working directory, plus,
+ * when the only reason is input the guard cannot see, a short label for it.
+ */
+export function textSearchVerdict(command: string, cwd: string): { search: boolean; unseen?: string } {
+    return verdictIn(command, makeScope(cwd), 0);
 }
 
 /** True when the command runs a text or file search of the working directory. */
 export function isTextSearchCommand(command: string, cwd: string): boolean {
-    const parsed = parseSegments(command);
-    if (!parsed.ok) return TEXT_SEARCH.test(command);
-    if (parsed.shellHeredocSearch) return true;
-    const state: AssignedVars = { vars: new Map(), seen: new Set(), distrustAll: false };
-    for (const segment of parsed.segments) {
-        const words = segment.words.map(word => substituteAssigned(word, state.vars));
-        if (isSearchSegment(words, segment.afterPipe, cwd)) return true;
-        collectAssignment(dropRedirections(words), segment.subshell === true, state);
-    }
-    return false;
+    return textSearchVerdict(command, cwd).search;
 }
 
 /**
@@ -733,7 +959,7 @@ export function isRepoToolSearch(input: unknown, cwd: string): boolean {
     const raw = (input as { path?: unknown } | null | undefined)?.path;
     if (typeof raw !== "string" || raw === "") return true;
     if (raw.includes("$") || raw.startsWith("~") || raw.startsWith("@")) return true;
-    return resolvesInsideRepo(raw, cwd);
+    return resolvesInsideRepo(raw, makeScope(cwd)).search;
 }
 
 /** True for real graphify usage; false for version/help probes and `which graphify`. */
