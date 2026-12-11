@@ -64,6 +64,8 @@ These register only from the **global** copy in `~/.pi/agent/extensions/` — ru
 | `/c` | `vscode.ts` | Shorthand for `/code` — same handler | none |
 | `/plan` | `plan-review.ts` | Open Plannotator on the current code changes or the latest plan/spec: dispatches the session agent with a fixed prompt, then notifies | none |
 | `/p` | `plan-review.ts` | Shorthand for `/plan` — same handler | none |
+| `/mandate` | `run-outside-sandbox.ts` | Orchestrator mandate state: prints the `flag:` line, the policy file state and the proof; pauses or resumes the mandate | `on` \| `off` \| `status`; none reports status |
+| `/orchestrator` | `run-outside-sandbox.ts` | Grant this session what `pi -o` grants, after the checks that need no flag (human-driven lead session, not a cmux lead, not sandboxed, mandate not paused); in memory, ends with the session | none or `on` grants; `off` revokes; `status` reports |
 
 Debug workflow detail: [.pi/docs/debug-extension-guide.md](../../.pi/docs/debug-extension-guide.md).
 

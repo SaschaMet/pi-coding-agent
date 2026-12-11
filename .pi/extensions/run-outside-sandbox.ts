@@ -432,11 +432,11 @@ export default function runOutsideSandboxExtension(
 		throw new Error(reason);
 	};
 
-	// The mandate's session wiring (flag, pause, proof) plus the decision's
+	// The mandate's session wiring (flag, pause, grant, proof) plus the decision's
 	// session state. The file and the proof are re-read on every call: nothing
-	// is cached beyond the pause and the pass counters, which live in memory
-	// only — nothing reads the audit back, and a new session starts at zero.
-	const { session: mandateSession, proofFor } = wireMandate(pi);
+	// is cached beyond the pause, the grant and the pass counters, which live in
+	// memory only — nothing reads the audit back, and a new session starts at zero.
+	const { session: mandateSession, proofFor, flagSource } = wireMandate(pi);
 	const fenceRunner = options.prepareFence ?? prepareFence;
 	const mandateRate = { passesAt: [] as number[] };
 	let mandateRuns = 0;
@@ -1007,6 +1007,43 @@ export default function runOutsideSandboxExtension(
 		}
 	});
 
+	// The status text both /mandate status and /orchestrator status print: the
+	// flag source, the file line and the proof line, with the ok flag the level
+	// rule reads. Everything is re-read per call, so a file or proof the human
+	// changes takes effect on the next look.
+	const mandateStatus = (ctx: ExtensionContext): { text: string; ok: boolean } => {
+		const policy = policyForSession({ cwd: ctx.cwd });
+		const loaded = policy.loaded;
+		let fileLine: string;
+		let mandateOk = false;
+		if (loaded.ok) {
+			const mandateView = policyMandate(loaded);
+			if (mandateView.ok) {
+				fileLine = `mandate: file ok (${loaded.sha256.slice(0, 12)})`;
+				mandateOk = true;
+			} else {
+				// The file loaded but the mandate is off: the status must not call it
+				// fine. An absent defaults.mandate is the silent off state.
+				fileLine =
+					mandateView.reason === "no mandate"
+						? "mandate: off (no defaults.mandate in the policy)"
+						: `mandate: off (${mandateView.reason})`;
+			}
+		} else if (loaded.reason === "no file") {
+			// The legacy file is never read, but this is the one place the human
+			// looks: when the old loader's location still holds a file, an
+			// existsSync tells them it is no longer read.
+			fileLine = fs.existsSync(legacyMandateFile())
+				? "mandate: off (no file; ~/.config/pi/orchestrator-mandate.json is no longer read — install ~/.config/pi/agent-policy.json)"
+				: "mandate: off (no file)";
+		} else {
+			fileLine = `mandate: off (${loaded.reason})`;
+		}
+		const proof = proofFor(ctx);
+		const proofLine = proof.ok ? "proof ok" : `proof: ${proof.missing}`;
+		return { text: `flag: ${flagSource()}\n${fileLine}\n${proofLine}`, ok: mandateOk && proof.ok };
+	};
+
 	// The mandate command reports and answers on/off; the pass decision runs
 	// inside decide(). Everything is re-read per call, so a file or proof the
 	// human changes takes effect on the next look.
@@ -1028,36 +1065,50 @@ export default function runOutsideSandboxExtension(
 				ctx.ui.notify(`mandate: unknown subcommand "${args.trim()}" (status, on, off)`, "warning");
 				return;
 			}
-			const policy = policyForSession({ cwd: ctx.cwd });
-			const loaded = policy.loaded;
-			let fileLine: string;
-			let mandateOk = false;
-			if (loaded.ok) {
-				const mandateView = policyMandate(loaded);
-				if (mandateView.ok) {
-					fileLine = `mandate: file ok (${loaded.sha256.slice(0, 12)})`;
-					mandateOk = true;
+			const status = mandateStatus(ctx);
+			ctx.ui.notify(status.text, status.ok ? "info" : "warning");
+		},
+	});
+
+	// The flag, granted inside the session: the human types it, so it is as
+	// deliberate as starting with `pi -o`. The four checks that need no flag run
+	// first, so a session the proof rejects is never granted.
+	pi.registerCommand("orchestrator", {
+		description: "Grant this session what pi -o grants (status | on | off)",
+		handler: async (args: string, ctx: ExtensionContext) => {
+			const requested = args.trim().toLowerCase();
+			if (requested === "off") {
+				mandateSession.revoke();
+				// The launch flag is not the grant's to clear: a session started
+				// with --orchestrator keeps passing the proof after off, so the
+				// notice must not claim a revoke — /mandate off is the pause.
+				if (pi.getFlag("orchestrator") === true) {
+					ctx.ui.notify(
+						`orchestrator: the launch flag --orchestrator stays for this session; /mandate off pauses the mandate\nflag: ${flagSource()}`,
+						"warning",
+					);
 				} else {
-					// The file loaded but the mandate is off: the status must not call
-					// it fine. An absent defaults.mandate is the silent off state.
-					fileLine =
-						mandateView.reason === "no mandate"
-							? "mandate: off (no defaults.mandate in the policy)"
-							: `mandate: off (${mandateView.reason})`;
+					ctx.ui.notify(`orchestrator: revoked for this session\nflag: ${flagSource()}`, "warning");
 				}
-			} else if (loaded.reason === "no file") {
-				// The legacy file is never read, but this is the one place the human
-				// looks: when the old loader's location still holds a file, an
-				// existsSync tells them it is no longer read.
-				fileLine = fs.existsSync(legacyMandateFile())
-					? "mandate: off (no file; ~/.config/pi/orchestrator-mandate.json is no longer read — install ~/.config/pi/agent-policy.json)"
-					: "mandate: off (no file)";
-			} else {
-				fileLine = `mandate: off (${loaded.reason})`;
+				return;
 			}
-			const proof = proofFor(ctx);
-			const proofLine = proof.ok ? "proof ok" : `proof: ${proof.missing}`;
-			ctx.ui.notify(`${fileLine}\n${proofLine}`, mandateOk && proof.ok ? "info" : "warning");
+			if (requested === "status") {
+				// Status never grants: it only reports.
+				const status = mandateStatus(ctx);
+				ctx.ui.notify(status.text, status.ok ? "info" : "warning");
+				return;
+			}
+			if (requested !== "" && requested !== "on") {
+				ctx.ui.notify(`orchestrator: unknown subcommand "${args.trim()}" (status, on, off)`, "warning");
+				return;
+			}
+			const proof = proofFor(ctx, { granted: true });
+			if (!proof.ok) {
+				ctx.ui.notify(`orchestrator: not granted — ${proof.missing}`, "warning");
+				return;
+			}
+			mandateSession.grant();
+			ctx.ui.notify(`orchestrator: granted for this session\n${mandateStatus(ctx).text}`, "info");
 		},
 	});
 }
