@@ -19,6 +19,7 @@ A lead running a "fix everything" brief also reads `.pi/docs/lead-runbook.md`: t
 ## Constraints
 
 - <must / never / always rules: scope boundaries, forbidden paths, output folder, language, budget>
+- End-of-session cleanup: <included — default: after a pull request the agent opened merges, it removes that pull request's branch (local and remote, when the tip is the head that merged), its worktree (when clean, never `--force`, never `rm -rf`) and the files it created under `$TMPDIR` outside `$TMPDIR/pi-reports/`, without asking (`.pi/SYSTEM.md`, standing approval (e)) | excluded: the agent lists them for the human>. Every other destructive action still asks.
 
 ## Expected blockers and sanctioned workarounds
 
