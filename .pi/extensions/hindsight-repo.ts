@@ -14,6 +14,11 @@ const MAX_FILE_BYTES = 4096;
 const GATED = new Set(["before_agent_start", "agent_end"]);
 const NOT_AVAILABLE = "Hindsight memory is not available in this session: it needs an interactive session in a trusted project.";
 
+// Wrapper defaults for the runtime's search knobs, same layering as the refresh
+// default below: a value in ~/.hindsight/coding-agent.json still wins.
+export const PAGE_SEARCH_LIMIT_DEFAULT = "3";
+export const REFLECT_BUDGET_DEFAULT = "mid";
+
 type Repo = { root: string; mainRoot: string };
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 type Gate = Partial<Pick<ExtensionContext, "mode" | "hasUI" | "isProjectTrusted">> | undefined;
@@ -175,6 +180,10 @@ export function createHindsightRepo(runtimePath = RUNTIME, cwd = () => process.c
         // (pageRefreshEveryTurns = 1); 10 keeps the roster fresh without per-turn tokens.
         // A value in ~/.hindsight/coding-agent.json still wins: env is the fallback layer.
         process.env.HINDSIGHT_PAGE_REFRESH_EVERY_TURNS ??= "10";
+        // Every hit repeats its page's mission text; three keep the ranking signal.
+        process.env.HINDSIGHT_PAGE_SEARCH_LIMIT ??= PAGE_SEARCH_LIMIT_DEFAULT;
+        // The default deep search ran into the server's 300 s limit on this bank.
+        process.env.HINDSIGHT_REFLECT_BUDGET ??= REFLECT_BUDGET_DEFAULT;
         try {
             const runtime = (await import(pathToFileURL(runtimePath).href)) as { default: (api: ExtensionAPI) => unknown };
             await runtime.default(gatedApi(pi));

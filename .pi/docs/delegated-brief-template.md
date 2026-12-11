@@ -2,6 +2,8 @@
 
 A delegated brief is a task message that hands an agent the workflow's human turns. Under `.pi/SYSTEM.md`'s "Delegated brief mode", the brief counts as the approved plan, the grill is recorded `overridden <date>: delegated brief`, preflight and review still run, and every skipped step is reported with date and reason. The human writes the brief, or an agent writes it carrying the human's explicit override. Fill every section; write "none" where a section is empty. Quote error text verbatim — exact text in a code block, never a paraphrase.
 
+A lead running a "fix everything" brief also reads `.pi/docs/lead-runbook.md`: the steps in order and the commands that need a dialog.
+
 ## Goal
 
 <one sentence: the result the human wants>

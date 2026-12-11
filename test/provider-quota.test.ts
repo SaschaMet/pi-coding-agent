@@ -3,12 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import providerQuotaExtension from "../.pi/extensions/provider-quota.ts";
+import * as providerQuotaModule from "../.pi/extensions/lib/provider-quota.ts";
 import {
     QUOTA_SUGGEST_ABOVE,
     STALE_AFTER_MS,
     claudeSuggestions,
     formatUtc,
     quotaSection,
+    quotaStamp,
     readQuotaReadings,
     toReadings,
 } from "../.pi/extensions/lib/provider-quota.ts";
@@ -139,11 +141,59 @@ describe("provider quota readings", () => {
         expect(section).toContain("[PROVIDER QUOTA]");
         expect(section).toContain(CLAUDE_LINE);
         expect(section).toContain(ZAI_LINE);
-        // The section carries no timestamp of its own: a later clock over the same
-        // snapshot renders the same bytes, or every turn would re-send it.
+        // The section carries one hour-precise stamp of the readings, read from
+        // the module's own stamp function: a later clock inside the same hour
+        // renders the same bytes, or every turn would re-send it.
+        expect(section).toContain(quotaStamp(NOW));
         expect(quotaSection(readings, undefined, NOW + 60 * 1000)).toBe(section);
-        expect(section).not.toMatch(/\bas of\b/i);
         expect(section).not.toContain(new Date(NOW).toISOString());
+    });
+
+    // AC26: the section carries a stamp of the readings, but only to hour
+    // precision: a minute-precise stamp would rewrite the prompt every call and
+    // re-bill the cached prefix.
+    it("stamps the readings with the UTC hour of now, not the minute (AC26)", () => {
+        const atFive = Date.parse("2026-12-07T12:05:00.000Z");
+        const atFiftyFive = Date.parse("2026-12-07T12:55:00.000Z");
+        const nextHour = Date.parse("2026-12-07T13:05:00.000Z");
+        // The readings are fresh at atFive and exactly STALE_AFTER_MS old at
+        // nextHour, which is not stale, so the only difference between the
+        // renders below is the stamp.
+        const readings = toReadings(
+            claudeSnapshot({ updatedAt: atFive }),
+            zaiSnapshot({ updatedAt: atFive }),
+            atFive,
+        );
+
+        const early = quotaSection(readings, undefined, atFive);
+        const late = quotaSection(readings, undefined, atFiftyFive);
+        const later = quotaSection(readings, undefined, nextHour);
+
+        // Same UTC hour: identical text, so the cached prefix survives.
+        expect(early).toBe(late);
+        // One hour later: the stamp moves, so the text differs.
+        expect(early).not.toBe(later);
+
+        // The stamp names the UTC hour of `now`, derived from the clock, not pinned.
+        const hourToken = new Date(atFive).toISOString().slice(11, 13);
+        expect(early).toContain(hourToken);
+
+        // The stamp itself carries no minute precision: no hh:mm with mm != 00.
+        const mod = providerQuotaModule as unknown as { quotaStamp?: (now: number) => string };
+        const stamp = mod.quotaStamp!(atFive);
+        expect(early).toContain(stamp);
+        expect(stamp).not.toMatch(/\d{2}:(?!00)\d{2}/);
+    });
+
+    // AC30: the stamp must not grow the section by more than 40 bytes.
+    it("keeps the stamp's growth within 40 bytes (AC30)", () => {
+        const readings = toReadings(claudeSnapshot(), zaiSnapshot(), NOW);
+        const section = quotaSection(readings, undefined, NOW)!;
+        const mod = providerQuotaModule as unknown as { quotaStamp?: (now: number) => string };
+        const stamp = mod.quotaStamp!(NOW);
+        const withoutStamp = section.replace(`${stamp}\n`, "").replace(stamp, "");
+        const growth = Buffer.byteLength(section, "utf8") - Buffer.byteLength(withoutStamp, "utf8");
+        expect(growth).toBeLessThanOrEqual(40);
     });
 
     it("returns no section when neither snapshot exists", () => {

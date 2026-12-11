@@ -180,6 +180,21 @@ export function formatUtc(ms: number): string {
 }
 
 /**
+ * The stamp line for the readings section, hour precision only. A
+ * minute-precise stamp would rewrite the prompt every call and re-bill the
+ * cached prefix, so the stamp names only the UTC hour of `now`. Total:
+ * never throws; an unusable clock renders an empty stamp.
+ */
+export function quotaStamp(now: number): string {
+    if (!Number.isFinite(now) || now < 0) return "";
+    try {
+        return `Readings as of ${new Date(now).toISOString().slice(0, 13)}:00 UTC`;
+    } catch {
+        return "";
+    }
+}
+
+/**
  * One line per Claude-default role, in role-file order: the first alternative
  * whose provider is neither Claude nor exhausted, or the explicit reason the
  * role stays on its default. Roles whose default is not Claude get no line,
@@ -243,10 +258,11 @@ const providerBlock = (
 
 /**
  * The agent-facing section, or undefined when neither provider has a reading.
- * It carries no timestamp of its own: a changed section is re-sent in full and
- * breaks the provider cache, so it renders only what changes when a reading
- * changes — and prints each percent floored to a bucket, so a move inside one
- * re-sends nothing.
+ * It carries one hour-precise stamp of the readings (quotaStamp): a changed
+ * section is re-sent in full and breaks the provider cache, so it renders only
+ * what changes when a reading changes — and prints each percent floored to a
+ * bucket, so a move inside one re-sends nothing. The stamp moves only when the
+ * UTC hour moves, so a minute-level clock change re-sends nothing.
  */
 export function quotaSection(
     readings: QuotaReadings,
@@ -259,6 +275,7 @@ export function quotaSection(
     if (providerLines.length === 0) return undefined;
     const lines = [
         "[PROVIDER QUOTA]",
+        quotaStamp(now),
         "- Cached readings, not a live check. Before dispatching long work, prefer a provider with quota left.",
         ...providerLines,
     ];

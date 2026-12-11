@@ -7,19 +7,19 @@ description: Sets up, uses, checks, switches off, and debugs pi's Hindsight memo
 
 Hindsight stores facts from pi sessions on a local server and returns them in later sessions. Detail, commands, and rationale live in `docs/reference/hindsight.md`; read the matching section before acting.
 
-- **Repo bank:** one per opted-in repository, filled by the official runtime through `.pi/extensions/hindsight-repo.ts`.
+- **Repo bank:** one per opted-in repository, filled by the official runtime through `.pi/extensions/hindsight-repo.ts`. The wrapper also sets `HINDSIGHT_PAGE_SEARCH_LIMIT` (`3`) and `HINDSIGHT_REFLECT_BUDGET` (`mid`) when unset, beside `HINDSIGHT_PAGE_REFRESH_EVERY_TURNS` (`10`); a value in `~/.hindsight/coding-agent.json` wins.
 - **Personal bank:** bank `personal`, written only by `personal_remember` after the user confirms. Its profile reaches every interactive, trusted, non-private session as the prompt section `user_profile`.
 
 On bank routing (bank names, which repos get memory), this skill wins over the vendor skill `hindsight-coding-agent`: the wrapper owns the bank id and the opt-in.
 
-Sandboxed bash runs Docker only through `docker-guard` (compose in the project, `ps`, `logs`) and has no secret variables, so the Hindsight server commands need the human. Every `docker`, `curl`, `npx … install`, and sync command below is a human step: hand it over with the `wizard` skill, name the expected output, and record what the user pastes. Never print, ask for, or write the API token or the iqRouter key; commands read them from their files.
+Sandboxed bash runs Docker only through `docker-guard` and has no secret variables. Reads — `docker ps`, `docker logs`, `docker inspect` with a safe `--format` — run through the guard. Start and stop go through `run_outside_sandbox` with `npm run hindsight:up` / `npm run hindsight:down` (a dialog, or a delegation); never a bare `docker compose -f hindsight-compose.yml …`, which fails without the secret variables. Installs (`npx … install`) and the sync stay human steps: hand them over with the `wizard` skill, name the expected output, and record what the user pastes. Never print, ask for, or write the API token or the iqRouter key; commands read them from their files.
 
 ## Setup order
 
 | # | Step | Who |
 | --- | --- | --- |
 | 1 | Write `~/.hindsight/coding-agent.json` from `docs/reference/hindsight/coding-agent.json`, with a token from `openssl rand -hex 32`, mode 600 | Human |
-| 2 | `npm run hindsight:up`, then the health and token checks | Human |
+| 2 | `npm run hindsight:up`, then the health and token checks | Agent via `run_outside_sandbox` (dialog or delegation); health check by the agent |
 | 3 | `npx @vectorize-io/hindsight-coding-agents@0.8.8 install pi --server self-hosted --api-url http://127.0.0.1:8888`, then remove its settings entry with the `jq` command from the reference doc | Human |
 | 4 | `cp -R ~/.pi/agent/skills/hindsight-coding-agent .pi/skills/`, before any sync | Human |
 | 5 | Create the `user-profile` mental model with `curl` | Human |
@@ -48,14 +48,14 @@ Repo memory and the personal bank reach interactive, trusted sessions only, cmux
 ## Check status
 
 1. In pi: `hindsight_diagnose` gives the bank, config location and API endpoint. `hindsight_sync_status` shows whether the bank is seeded.
-2. Human: `curl -fsS -m 5 http://127.0.0.1:8888/health` exits 0. Logs: `docker logs -f hindsight`. Start and stop only with `npm run hindsight:up` / `hindsight:down`; a bare `docker compose -f hindsight-compose.yml …` fails without the secret variables.
+2. Agent: `curl -fsS -m 5 http://127.0.0.1:8888/health` exits 0 (network is open in the sandbox). Logs: `docker logs hindsight` through the guard. Start and stop only with `npm run hindsight:up` / `npm run hindsight:down` through `run_outside_sandbox` (a dialog, or a delegation); a bare `docker compose -f hindsight-compose.yml …` fails without the secret variables.
 3. Human: the web UI at `http://127.0.0.1:9999` lists banks and memories.
 
 ## Switch off
 
 - All repo memory: `"disabled": true` in `~/.hindsight/coding-agent.json`, then restart pi.
 - One repo: `"useMemory": false`.
-- Server: `npm run hindsight:down`. pi keeps working without memory.
+- Server: `npm run hindsight:down` through `run_outside_sandbox` (a dialog, or a delegation). pi keeps working without memory.
 
 ## Delete memory
 
