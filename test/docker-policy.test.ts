@@ -12,6 +12,7 @@ import {
 	PRIVATE_REGISTRY_REASON,
 	privateRegistryHint,
 	credentialHelpersIn,
+	runNamedVolumes,
 	sandboxDockerConfig,
 	sandboxPath,
 } from "../.pi/security/docker-policy.ts";
@@ -371,6 +372,50 @@ describe("composeConfigArgs", () => {
 		expect(composeConfigArgs(["compose", "ps"])).toBeNull();
 		expect(composeConfigArgs(["compose", "down"])).toBeNull();
 		expect(composeConfigArgs(["ps"])).toBeNull();
+	});
+});
+
+describe("runNamedVolumes (AC15): named volumes mounted by run/create", () => {
+	it("collects a named -v source", () => {
+		expect(runNamedVolumes(["run", "-v", "hindsight-data:/x:ro", "alpine", "true"])).toContain("hindsight-data");
+	});
+
+	it("collects a --mount type=volume src", () => {
+		expect(runNamedVolumes(["create", "--mount", "type=volume,src=hindsight-data,dst=/x", "alpine"])).toContain("hindsight-data");
+	});
+
+	it("collects the --volume=name and --mount type=volume,source=name forms", () => {
+		expect(runNamedVolumes(["run", "--volume=data:/d", "alpine"])).toContain("data");
+		expect(runNamedVolumes(["run", "--mount", "type=volume,source=data,target=/d", "alpine"])).toContain("data");
+	});
+
+	it("ignores anonymous volumes and bind sources", () => {
+		expect(runNamedVolumes(["run", "-v", "/x", "alpine"])).toEqual([]);
+		expect(runNamedVolumes(["run", "-v", "/work/proj/data:/d", "alpine"])).toEqual([]);
+		expect(runNamedVolumes(["run", "--mount", "type=bind,src=data,dst=/d", "alpine"])).toEqual([]);
+	});
+
+	it("ignores compose verbs and every other subcommand", () => {
+		expect(runNamedVolumes(["compose", "up", "-d"])).toEqual([]);
+		expect(runNamedVolumes(["exec", "-v", "data:/d", "c", "true"])).toEqual([]);
+		expect(runNamedVolumes(["ps"])).toEqual([]);
+	});
+
+	it("returns [] when flag parsing would refuse", () => {
+		expect(runNamedVolumes(["run", "--privileged", "-v", "data:/d", "alpine"])).toEqual([]);
+	});
+
+	it("reads the names from the normalized argv, after global flags", () => {
+		expect(runNamedVolumes(["-D", "run", "-v", "data:/d", "alpine"])).toContain("data");
+	});
+
+	it("follows the container alias to run/create", () => {
+		expect(runNamedVolumes(["container", "run", "-v", "data:/d", "alpine"])).toContain("data");
+		expect(runNamedVolumes(["container", "create", "--mount", "type=volume,src=data,dst=/d", "alpine"])).toContain("data");
+	});
+
+	it("collects a bare -v NAME as a named volume (fail closed; docker rejects a bare name)", () => {
+		expect(runNamedVolumes(["run", "-v", "data", "alpine"])).toContain("data");
 	});
 });
 

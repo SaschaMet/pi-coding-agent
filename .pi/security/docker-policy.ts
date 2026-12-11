@@ -151,6 +151,52 @@ function checkVolume(spec: string, ctx: Ctx): DockerDecision {
 	return mountCheck(src, ctx, "bind source");
 }
 
+/** The `key=value` fields of a `--mount` spec, in order; a field without `=` has an empty value. */
+function parseMountFields(spec: string): [string, string][] {
+	return spec.split(",").map((field) => {
+		const eq = field.indexOf("=");
+		return eq === -1 ? ([field, ""] as [string, string]) : ([field.slice(0, eq), field.slice(eq + 1)] as [string, string]);
+	});
+}
+
+/** The `src`/`source` of a `--mount type=volume,…` spec when it is a named volume, else undefined. */
+function namedMountSource(spec: string): string | undefined {
+	let type = "volume";
+	let source = "";
+	for (const [key, val] of parseMountFields(spec)) {
+		if (key === "type") type = val;
+		if (key === "src" || key === "source") source = val;
+	}
+	return type === "volume" && NAMED_VOLUME.test(source) ? source : undefined;
+}
+
+/**
+ * The named-volume sources a `docker run`/`create` would mount: mounting a missing one makes the
+ * daemon create it, even read-only. Pure: the CLI lists the volumes and refuses what is missing.
+ * Anonymous volumes, bind sources, compose verbs and any other subcommand yield no names.
+ */
+export function runNamedVolumes(argv: string[]): string[] {
+	const g = parseFlags(argv, GLOBAL, "docker");
+	if (isDecision(g) || !g.positionals.length) return [];
+	const [sub, args] = normalize(g.positionals[0], g.rest);
+	if (sub !== "run" && sub !== "create") return [];
+	const p = parseFlags(args, RUN, sub);
+	if (isDecision(p)) return [];
+	const names: string[] = [];
+	for (const [name, value = ""] of p.flags) {
+		if (name === "-v" || name === "--volume") {
+			// A bare `-v NAME` (no colon) is collected here as a named volume even though checkVolume
+			// lets it through as anonymous: docker rejects a bare name, and checking it fails closed.
+			const src = value.split(":")[0];
+			if (NAMED_VOLUME.test(src)) names.push(src);
+		} else if (name === "--mount") {
+			const source = namedMountSource(value);
+			if (source) names.push(source);
+		}
+	}
+	return names;
+}
+
 // The daemon passes a volume device to mount(2) as is and resolves a relative one against its own
 // cwd (/), so only an absolute device inside the workdir is safe.
 function checkDevice(device: string, ctx: Ctx, what: string): DockerDecision {
@@ -168,10 +214,7 @@ function checkMount(spec: string, ctx: Ctx): DockerDecision {
 	let type = "volume";
 	let source = "";
 	const devices: string[] = [];
-	for (const field of spec.split(",")) {
-		const eq = field.indexOf("=");
-		const key = eq === -1 ? field : field.slice(0, eq);
-		const value = eq === -1 ? "" : field.slice(eq + 1);
+	for (const [key, value] of parseMountFields(spec)) {
 		if (!MOUNT_KEYS.has(key)) return refuse(`unknown --mount key ${key}; ${EXTEND}`);
 		if (key === "type") type = value;
 		if (key === "src" || key === "source") source = value;
