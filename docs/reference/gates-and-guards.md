@@ -276,7 +276,21 @@ The `sandbox_grant {path, access, reason}` tool (registered only in `sandbox-bas
 
 ### Docker (`docker-guard`)
 
-Every `docker` call runs a checker (`.pi/security/docker-policy.ts`, launched by `.pi/bin/guard`) before the daemon sees it. It refuses with `docker refused: <reason>` and exit 126.
+Every `docker` call runs a checker (`.pi/security/docker-policy.ts`, launched by `.pi/bin/guard`) before the daemon sees it. It refuses with `docker refused: <reason>` and exit 126. `guard docker --check -- <argv>` walks the same path as a real call — the policy, then the checks before its first spawn (rendered config, docker binary, credential helper) — and prints the decision without running anything: `allowed` (exit 0), `docker refused: <reason>` (exit 126), or `undecided without the daemon: <reason>` (exit 125) when the real call would first ask the daemon (the resolved compose config, or a named-volume list).
+
+Policy at a glance — Mac:
+
+| | Forms |
+| --- | --- |
+| Allowed | Any arguments: `ps`, `images`, `logs`, `inspect`, `version`, `info`, `top`, `port`, `stats`, `history`, `diff`, `events`, `start`, `stop`, `restart`, `rm`, `kill`, `pause`, `unpause`, `wait`, `rename`, `rmi`, `pull`, `tag`, `push`, `system df`, `system info`. Project-scoped: `run`, `create`, `exec`, `build`, `cp`, `volume`, `network`, `compose` (lifecycle and read-only verbs), with binds, env files, Dockerfiles and contexts inside the project, no host-takeover flag, named volumes existing, and a compose service's `security_opt` passing only when every entry is `no-new-privileges:true`. |
+| Refused | Host takeover (`--privileged`, `--cap-add`, `--device`, `--security-opt`, `--volumes-from`, host namespaces, `--network host`), binds or devices outside the project, mounts of `.git`/`.pi`/`.claude`, `plugin`, `context`, `-H`/`--context`/`--config`/TLS flags, `login`/`logout` (NEEDS_HUMAN), unknown flags and subcommands, and every other `system` verb. |
+
+Policy at a glance — server:
+
+| | Forms |
+| --- | --- |
+| Allowed | `ps`, `logs`, `version`, `pull`, and the compose lifecycle in the project (`up`, `down`, `ps`, `logs`, `pull`, `restart`, `build`). |
+| Refused | Everything else ends with `NEEDS_HUMAN: … human-only on the server` (`exec`, `run`, `cp`, `--env-file`, `system`, …); the path and host-takeover rules above still apply to the compose lifecycle. |
 
 - Both hosts: refused are host binds outside the project, volume options with a device outside the project, `--volumes-from`, `plugin`, `--privileged`, `--cap-add`, `--device`, `--security-opt`, host namespaces, `-H`/`--context`, compose files with the same patterns, and any unknown flag. Direct connections to the Docker socket are refused too.
 - Both hosts: a bind mount whose resolved source is at or below `<project>/.git`, `.pi` or `.claude` is refused (`-v`, `--volume`, `--mount type=bind`, compose volumes, volume `device` options; compared case-insensitively). `docker cp` follows the same rule for its host side, in both directions. The sandbox denies writes there because planted code runs later outside it, and the daemon runs outside the sandbox. Known limit: mounting the whole project (`-v "$PWD:/app"`) still exposes those folders; refusing it would break normal Docker use.

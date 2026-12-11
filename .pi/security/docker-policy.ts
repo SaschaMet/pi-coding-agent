@@ -116,7 +116,7 @@ function hostPathInside(p: string, ctx: Ctx): boolean {
 }
 
 function pathCheck(p: string, ctx: Ctx, what: string): DockerDecision {
-	return hostPathInside(p, ctx) ? ALLOW : refuse(`${what} ${p} is outside the project folder`);
+	return hostPathInside(p, ctx) ? ALLOW : refuse(`${what} ${p} is outside the project folder; the guard reads only the project folder and a sandbox_grant does not reach it`);
 }
 
 // The sandbox denies writes to these folders because code planted there runs later outside it. The
@@ -469,7 +469,11 @@ function nonEmpty(x: unknown): boolean {
 
 const HOST_NAMESPACE_KEYS = ["pid", "ipc", "uts", "userns_mode", "cgroup"];
 // Each of these widens a container beyond its own sandbox; a non-empty value is refused.
-const REFUSED_SERVICE_KEYS = ["cap_add", "devices", "volumes_from", "security_opt", "device_cgroup_rules", "cgroup_parent", "gpus"];
+// `security_opt` is not here: it passes only when every entry is `no-new-privileges:true` (checkService).
+const REFUSED_SERVICE_KEYS = ["cap_add", "devices", "volumes_from", "device_cgroup_rules", "cgroup_parent", "gpus"];
+// `no-new-privileges:true` only narrows a container; every other value can switch confinement off.
+const onlyNoNewPrivileges = (value: unknown): boolean =>
+	Array.isArray(value) && value.length > 0 && value.every((entry) => entry === "no-new-privileges:true");
 // Lifecycle hooks run containers or exec with the service's rights; each is checked like a service.
 const HOOK_KEYS = ["pre_start", "post_start", "pre_stop"];
 
@@ -506,6 +510,7 @@ function checkServiceVolumes(volumes: unknown, where: string, ctx: Ctx): DockerD
 function checkService(svc: Record<string, unknown>, where: string, ctx: Ctx): DockerDecision {
 	if (svc.privileged) return refuse(`${where}: privileged gives the container the host`);
 	for (const key of REFUSED_SERVICE_KEYS) if (nonEmpty(svc[key])) return refuse(`${where}: ${key} is not allowed`);
+	if (nonEmpty(svc.security_opt) && !onlyNoNewPrivileges(svc.security_opt)) return refuse(`${where}: security_opt is not allowed`);
 	const reservations = isRecord(svc.deploy) && isRecord(svc.deploy.resources) && isRecord(svc.deploy.resources.reservations) ? svc.deploy.resources.reservations : {};
 	if (nonEmpty(reservations.devices)) return refuse(`${where}: deploy device reservations are not allowed`);
 	if (svc.network_mode === "host") return refuse(`${where}: network_mode host shares the host's network stack`);
@@ -620,6 +625,8 @@ export function checkDockerArgs(
 		return humanOnly(sub);
 	}
 	if (MAC_ANY_ARGS.has(sub)) return ALLOW;
+	// Read-only like `info`: no flag of `system df` or `system info` creates, removes or reaches anything.
+	if (sub === "system" && (args[0] === "df" || args[0] === "info")) return ALLOW;
 	switch (sub) {
 		case "run":
 		case "create":
