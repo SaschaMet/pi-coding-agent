@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import cmuxOrchestrateExtension from "../.pi/extensions/cmux-orchestrate.ts";
 import { createdSurfaces } from "../.pi/extensions/cmux-orchestrate.ts";
+import * as cmuxOrchestrateExt from "../.pi/extensions/cmux-orchestrate.ts";
 import { argvFor, bootInputProblem, buildBootLine, classifyScreen, insideCmux, paneTextProblem, screenShowsDialog, SURFACE_REF, textRisk, tokenProblem } from "../.pi/extensions/lib/cmux-orchestrate.ts";
 import * as cmuxOrchestrateLib from "../.pi/extensions/lib/cmux-orchestrate.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
@@ -732,7 +733,8 @@ describe("cmux_orchestrate rendezvous verbs", () => {
         const s = setup({ exec: waitExec({ waitCodes: [1, 1, 0], screen: "Working…" }) });
         await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
         const reads = s.calls.filter((c) => c.args[0] === "read-screen");
-        expect(reads).toHaveLength(2);
+        // Two reads between the slices, plus one for the signalled target's model line.
+        expect(reads).toHaveLength(3);
         for (const read of reads) {
             expect(read.args).toEqual(["read-screen", "--workspace", WORKSPACE, "--surface", "surface:6", "--lines", "40"]);
         }
@@ -1293,11 +1295,14 @@ describe("textRisk (prose rules for the send verb)", () => {
 // leak past the test that enabled them.
 const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
 const CREATED_SURFACES = Symbol.for("pi.extensions.cmux-orchestrate.created-surfaces");
+const SURFACE_CLOCKS = Symbol.for("pi.extensions.cmux-orchestrate.surface-clocks");
 const registryOf = globalThis as unknown as Record<symbol, unknown>;
 
 afterEach(() => {
     delete registryOf[OPEN_WORKERS];
     delete registryOf[CREATED_SURFACES];
+    // A leaked clock would tag a later test's send text and break its box fixtures.
+    delete registryOf[SURFACE_CLOCKS];
     vi.useRealTimers();
 });
 
@@ -1511,6 +1516,9 @@ describe("cmux_orchestrate a lead's send goes only to a surface this session own
         await runWithTimers(s.run({ verb: "split", direction: "right" }));
         await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
         expect(openWorkers()?.get("surface:7")).toMatchObject({ agent: "pi" });
+        // The time tag is incidental to this test's subject (the lead's send reach): the
+        // clock is dropped so the send text stays the fixture text. AC24 covers the tag.
+        surfaceClocksOf().delete("surface:7");
         const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
         expect(outcome.result?.details.status).toBe("submitted");
         expect(s.calls.filter((c) => c.args[1] === "--paste")).toEqual([
@@ -1531,8 +1539,9 @@ describe("cmux_orchestrate surfaces this session split or opened count as owned"
         });
         await s.run({ verb: "split", direction: "right" });
         await s.run({ verb: "close", surface: "surface:5" });
+        // AC25: close forces by default on a surface this session owns, split included.
         expect(s.calls.filter((c) => c.args[0] === "close-surface")).toEqual([
-            { command: "cmux", args: ["close-surface", "--workspace", WORKSPACE, "--surface", "surface:5"] },
+            { command: "cmux", args: ["close-surface", "--workspace", WORKSPACE, "--surface", "surface:5", "--force"] },
         ]);
         // the first close removed the surface from the created set, so a second close is refused
         await expect(s.run({ verb: "close", surface: "surface:5" })).rejects.toThrow(/a surface this session booted/);
@@ -1644,6 +1653,9 @@ describe("cmux_orchestrate send to an ambiguous pane", () => {
         });
         await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
         expect(openWorkers()?.get("surface:7")).toMatchObject({ agent: "pi" });
+        // The time tag is incidental to this test's subject (the ambiguous-pane rule): the
+        // clock is dropped so the send text stays the fixture text. AC24 covers the tag.
+        surfaceClocksOf().delete("surface:7");
         const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
         expect(outcome.result?.details.status).toBe("submitted");
         expect(s.calls.filter((c) => c.args[1] === "--paste")).toEqual([
@@ -1756,6 +1768,9 @@ describe("cmux_orchestrate send to an ambiguous pane: box state and post-paste r
             },
         });
         await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        // The time tag is incidental to this test's subject (the box-state rule): the clock
+        // is dropped so the send text stays the fixture text. AC24 covers the tag.
+        surfaceClocksOf().delete("surface:7");
         const callsBeforeSend = s.calls.length;
         const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "build the feature now" }));
         expect(outcome.message ?? "").toMatch(/already holds text/);
@@ -1782,6 +1797,9 @@ describe("cmux_orchestrate send to an ambiguous pane: box state and post-paste r
             },
         });
         await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        // The time tag is incidental to this test's subject (the post-paste retry rule): the
+        // clock is dropped so the send text stays the fixture text. AC24 covers the tag.
+        surfaceClocksOf().delete("surface:7");
         const pending = s.run({ verb: "send", surface: "surface:7", text: "build the feature now" });
         // The post-paste read waits out the same pause the verify loop uses: an unpause
         // read races pi's redraw, reports the box empty, and the text is never submitted.
@@ -2480,5 +2498,288 @@ describe("cmux_orchestrate refuses in-process subagents", () => {
         const p = setup({ systemPromptFn: () => 42 });
         await p.run({ verb: "ping" });
         expect(p.calls).toEqual([{ command: "cmux", args: ["ping"] }]);
+    });
+});
+
+// ── Step 10 RED tests (AC24, AC25, AC48) ──────────────────────────────────────
+// New exports are reached through namespace imports: a static named import of a
+// missing export would stop this whole file from loading, as inputBoxStateOf above.
+
+/** A lib export the RED phase has not implemented yet reads as a clear failure, not a load error. */
+const libFn = <T>(name: string): T => {
+    const fn = (cmuxOrchestrateLib as Record<string, unknown>)[name];
+    if (typeof fn !== "function") throw new Error(`lib/cmux-orchestrate.ts does not export ${name} yet`);
+    return fn as T;
+};
+
+/** The per-surface clock registry the extension keeps next to openWorkers(); the test reads it only through this accessor. */
+const surfaceClocksOf = (): Map<string, { startedAt: number; budgetSeconds?: number }> => {
+    const fn = (cmuxOrchestrateExt as Record<string, unknown>).surfaceClocks;
+    if (typeof fn !== "function") throw new Error("cmux-orchestrate.ts does not export surfaceClocks yet");
+    return fn() as Map<string, { startedAt: number; budgetSeconds?: number }>;
+};
+
+/** Scripts a wait whose wait-for answers per the codes, and whose screen reads serve the given screens. */
+function modelWaitExec(script: { waitCodes?: number[]; screens?: string[]; screen?: string }) {
+    let waitIndex = 0;
+    let screenIndex = 0;
+    return (call: ExecCall): ExecResult | undefined => {
+        if (call.args[0] === "wait-for") return { code: script.waitCodes?.[waitIndex++] ?? 1 };
+        if (call.args[0] === "read-screen") {
+            const screen = script.screens ? script.screens[screenIndex++] ?? script.screens.at(-1)! : script.screen ?? "";
+            return { stdout: screen };
+        }
+        return { stdout: "" };
+    };
+}
+
+describe("timeTag and withTimeTag (AC24, pure)", () => {
+    it("timeTag builds the tag from the elapsed and budget numbers alone", () => {
+        const timeTag = libFn<(elapsed: number, budget?: number) => string>("timeTag");
+        expect(timeTag(0, 900)).toBe("[time: 0s elapsed of 900s budget]");
+        expect(timeTag(45, 900)).toBe("[time: 45s elapsed of 900s budget]");
+        expect(timeTag(45)).toBe("[time: 45s elapsed]");
+    });
+
+    it("withTimeTag leaves the text alone without a clock or with an existing tag", () => {
+        const withTimeTag = libFn<(text: string, clock: { startedAt: number; budgetSeconds?: number } | undefined, nowMs: number) => string>("withTimeTag");
+        expect(withTimeTag("hello", undefined, 5_000)).toBe("hello");
+        expect(withTimeTag("resend [time: 3s elapsed]", { startedAt: 0 }, 999_000)).toBe("resend [time: 3s elapsed]");
+    });
+
+    it("withTimeTag appends the tag built from the clock", () => {
+        const timeTag = libFn<(elapsed: number, budget?: number) => string>("timeTag");
+        const withTimeTag = libFn<(text: string, clock: { startedAt: number; budgetSeconds?: number } | undefined, nowMs: number) => string>("withTimeTag");
+        expect(withTimeTag("hi", { startedAt: 1_000 }, 46_000)).toBe(`hi ${timeTag(45)}`);
+        expect(withTimeTag("hi", { startedAt: 0, budgetSeconds: 900 }, 900_000)).toBe(`hi ${timeTag(900, 900)}`);
+    });
+});
+
+describe("cmux_orchestrate send keeps the clock (AC24)", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+        // The clock registry is global like the worker registries: one test's clock must
+        // not feed the next test's tag. Before the accessor exists the registry does not
+        // exist either, so the clear is skipped and the tests fail on the real behaviour.
+        try {
+            surfaceClocksOf().clear();
+        } catch {
+            // RED: cmux-orchestrate.ts does not export surfaceClocks yet.
+        }
+    });
+
+    it("boot starts the clock; a send with budgetSeconds restarts it and tags the text; later sends use the stored budget", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ tables: [BOOT_SHELL_TABLE, KINDS_TABLE] }) });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        // The boot line is a send call too: the task sends start at index 1.
+        const pasted = (index: number): string | undefined => s.calls.filter((c) => c.args[0] === "send")[index + 1]?.args.at(-1);
+        const timeTag = libFn<(elapsed: number, budget?: number) => string>("timeTag");
+        // The send restarts the clock, so its own tag reads zero elapsed.
+        const first = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "task one", budgetSeconds: 900 }), 3_000);
+        expect(first.result?.details.status).toBe("submitted");
+        expect(pasted(0)).toBe(`task one ${timeTag(0, 900)}`);
+        // 45 s after the restart, a send without budgetSeconds keeps the stored budget.
+        await vi.advanceTimersByTimeAsync(42_000);
+        const second = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "task two" }), 3_000);
+        expect(second.result?.details.status).toBe("submitted");
+        expect(pasted(1)).toBe(`task two ${timeTag(45, 900)}`);
+        // A send with a new budgetSeconds restarts at zero with the new budget.
+        const third = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "task three", budgetSeconds: 300 }), 3_000);
+        expect(third.result?.details.status).toBe("submitted");
+        expect(pasted(2)).toBe(`task three ${timeTag(0, 300)}`);
+    });
+
+    it("send to a surface this session did not boot leaves the text unchanged", async () => {
+        const s = setup({ exec: sendExec({ tables: [KINDS_TABLE] }) });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "plain prose", budgetSeconds: 900 }), 3_000);
+        expect(outcome.result?.details.status).toBe("submitted");
+        expect(s.calls.find((c) => c.args[0] === "send")?.args.at(-1)).toBe("plain prose");
+    });
+
+    it("a text that already holds a time tag is pasted unchanged", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ tables: [BOOT_SHELL_TABLE, KINDS_TABLE] }) });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "task one", budgetSeconds: 900 }), 3_000);
+        const timeTag = libFn<(elapsed: number, budget?: number) => string>("timeTag");
+        const tagged = `resend ${timeTag(3, 900)}`;
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: tagged }), 3_000);
+        expect(outcome.result?.details.status).toBe("submitted");
+        expect(s.calls.filter((c) => c.args[0] === "send").at(-1)?.args.at(-1)).toBe(tagged);
+    });
+
+    it("close removes the surface's clock", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ tables: [BOOT_SHELL_TABLE] }) });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        expect(surfaceClocksOf().has("surface:7")).toBe(true);
+        await runWithTimers(s.run({ verb: "close", surface: "surface:7" }));
+        expect(surfaceClocksOf().has("surface:7")).toBe(false);
+    });
+});
+
+describe("cmux_orchestrate send budgetSeconds schema", () => {
+    it("the flat schema carries budgetSeconds bounded to 1..86400", () => {
+        const pi = createFakePi();
+        cmuxOrchestrateExtension(asExtensionAPI(pi));
+        const schema = (pi.tools.get("cmux_orchestrate") as any).parameters;
+        expect(schema.properties.budgetSeconds).toMatchObject({ type: "integer", minimum: 1, maximum: 86400 });
+    });
+
+    it("the per-verb union gives send budgetSeconds and no other verb one", () => {
+        const union = (cmuxOrchestrateLib as any).VERB_PARAMETERS;
+        const sendMember = union.anyOf.find((member: any) => member.properties?.verb?.const === "send");
+        expect(sendMember?.properties?.budgetSeconds).toMatchObject({ type: "integer", minimum: 1, maximum: 86400 });
+    });
+
+    it("send refuses a budgetSeconds outside 1..86400 before any exec", async () => {
+        for (const budgetSeconds of [0, 86401, 12.5, "900"]) {
+            const s = setup({ exec: (c) => (c.args[0] === "top" ? { stdout: KINDS_TABLE } : undefined) });
+            await expect(s.run({ verb: "send", surface: "surface:7", text: "hi", budgetSeconds }), String(budgetSeconds)).rejects.toThrow(/refused/i);
+            expect(s.calls).toEqual([]);
+        }
+    });
+
+    it("send still refuses an unknown field beside budgetSeconds", async () => {
+        const s = setup();
+        await expect(s.run({ verb: "send", surface: "surface:7", text: "hi", budgetSeconds: 900, nope: 1 })).rejects.toThrow(/closed verb contract/);
+        expect(s.calls).toEqual([]);
+    });
+});
+
+describe("cmux_orchestrate close forces by default (AC25)", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    it("close on a booted surface passes --force when no force field is sent", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ tables: [BOOT_SHELL_TABLE] }) });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        await runWithTimers(s.run({ verb: "close", surface: "surface:7" }));
+        expect(s.calls.filter((c) => c.args[0] === "close-surface")).toEqual([
+            { command: "cmux", args: ["close-surface", "--workspace", WORKSPACE, "--surface", "surface:7", "--force"] },
+        ]);
+    });
+
+    it("close with force: false passes no --force", async () => {
+        writeRoles();
+        const s = setup({ exec: sendExec({ tables: [BOOT_SHELL_TABLE] }) });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        await runWithTimers(s.run({ verb: "close", surface: "surface:7", force: false }));
+        expect(s.calls.filter((c) => c.args[0] === "close-surface")).toEqual([
+            { command: "cmux", args: ["close-surface", "--workspace", WORKSPACE, "--surface", "surface:7"] },
+        ]);
+    });
+
+    it("close on a surface this session created also passes --force by default", async () => {
+        const s = setup({
+            exec: (c) => (c.args[0] === "new-split" ? { stdout: '{"surface_ref":"surface:5"}' } : { stdout: "" }),
+        });
+        await s.run({ verb: "split", direction: "right" });
+        await s.run({ verb: "close", surface: "surface:5" });
+        expect(s.calls.filter((c) => c.args[0] === "close-surface")).toEqual([
+            { command: "cmux", args: ["close-surface", "--workspace", WORKSPACE, "--surface", "surface:5", "--force"] },
+        ]);
+    });
+});
+
+describe("shortReadNote (AC48a)", () => {
+    it("notes a short read with both numbers and stays silent otherwise", () => {
+        const shortReadNote = libFn<(shown: number, requested: number) => string | undefined>("shortReadNote");
+        expect(typeof shortReadNote(8, 60)).toBe("string");
+        expect(shortReadNote(8, 60)).toContain("8");
+        expect(shortReadNote(8, 60)).toContain("60");
+        expect(shortReadNote(60, 60)).toBeUndefined();
+        expect(shortReadNote(61, 60)).toBeUndefined();
+    });
+
+    it("read-screen with lines 60 that returns 8 lines carries the note and details.shortRead", async () => {
+        const shortReadNote = libFn<(shown: number, requested: number) => string | undefined>("shortReadNote");
+        const eightLines = Array.from({ length: 8 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+        const s = setup({ exec: (c) => (c.args[0] === "read-screen" ? { stdout: eightLines } : undefined) });
+        const result = await s.run({ verb: "read-screen", surface: "surface:3", lines: 60 });
+        expect(textOf(result)).toContain(shortReadNote(8, 60));
+        expect(result.details.shortRead).toEqual({ shown: 8, requested: 60 });
+    });
+
+    it("read-screen that returns every requested line carries no note", async () => {
+        const sixtyLines = Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+        const s = setup({ exec: (c) => (c.args[0] === "read-screen" ? { stdout: sixtyLines } : undefined) });
+        const result = await s.run({ verb: "read-screen", surface: "surface:3", lines: 60 });
+        expect(result.details.shortRead).toBeUndefined();
+    });
+
+    it("read-screen without a lines field carries no note", async () => {
+        const s = setup({ exec: (c) => (c.args[0] === "read-screen" ? { stdout: "one line" } : undefined) });
+        const result = await s.run({ verb: "read-screen", surface: "surface:3" });
+        expect(result.details.shortRead).toBeUndefined();
+    });
+});
+
+describe("modelLineOf and the wait model line (AC48b)", () => {
+    it("modelLineOf reads the last provider/model:level token on the screen", () => {
+        const modelLineOf = libFn<(screen: string) => string | undefined>("modelLineOf");
+        expect(modelLineOf("──── iqRouter/grunt:high ─")).toBe("iqRouter/grunt:high");
+        expect(modelLineOf("noise\n──── claude-bridge/claude-opus-5-5:medium ─\nmore noise")).toBe("claude-bridge/claude-opus-5-5:medium");
+        expect(modelLineOf("no model line here")).toBeUndefined();
+        expect(modelLineOf("──── iqRouter/grunt:bogus ─")).toBeUndefined();
+    });
+
+    it("a signalled wait carries the answering target's model line", async () => {
+        vi.useFakeTimers();
+        const s = setup({ exec: modelWaitExec({ waitCodes: [0], screen: "──── iqRouter/grunt:high ─" }) });
+        const result = await s.run({ verb: "wait", surface: "surface:6", token: "tok" });
+        expect(result.details.status).toBe("signalled");
+        expect(result.details.modelLine).toBe("iqRouter/grunt:high");
+        expect(textOf(result)).toContain("iqRouter/grunt:high");
+    });
+
+    it("a multi-target signalled wait carries each answer's model line", async () => {
+        vi.useFakeTimers();
+        const s = setup({
+            exec: modelWaitExec({ waitCodes: [0, 0], screens: ["──── iqRouter/grunt:high ─", "──── zai/glm-5.3:low ─"] }),
+        });
+        const result = await s.run({
+            verb: "wait",
+            targets: [
+                { surface: "surface:6", token: "a" },
+                { surface: "surface:7", token: "b" },
+            ],
+        });
+        expect(result.details.status).toBe("signalled");
+        expect(result.details.signalled).toMatchObject([
+            { surface: "surface:6", token: "a", modelLine: "iqRouter/grunt:high" },
+            { surface: "surface:7", token: "b", modelLine: "zai/glm-5.3:low" },
+        ]);
+        const text = textOf(result);
+        expect(text).toContain("iqRouter/grunt:high");
+        expect(text).toContain("zai/glm-5.3:low");
+    });
+
+    it("a screen with no model line carries no modelLine field", async () => {
+        vi.useFakeTimers();
+        const s = setup({ exec: modelWaitExec({ waitCodes: [0], screen: "irrelevant" }) });
+        const result = await s.run({ verb: "wait", surface: "surface:6", token: "tok" });
+        expect(result.details.status).toBe("signalled");
+        expect(result.details.modelLine).toBeUndefined();
+    });
+
+    it("an idle answer carries the model line of the screen it already read", async () => {
+        vi.useFakeTimers();
+        const s = setup({ exec: modelWaitExec({ screen: "> ready\n──── iqRouter/grunt:high ─" }) });
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
+        expect(outcome.result?.details.status).toBe("idle");
+        expect(outcome.result?.details.modelLine).toBe("iqRouter/grunt:high");
+    });
+
+    it("a prompt answer carries the model line too", async () => {
+        vi.useFakeTimers();
+        const screen = `${approvalDialog("Allow write outside current directory?")}\n──── iqRouter/grunt:high ─`;
+        const s = setup({ exec: modelWaitExec({ screen }) });
+        const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
+        expect(outcome.result?.details.status).toBe("prompt");
+        expect(outcome.result?.details.modelLine).toBe("iqRouter/grunt:high");
     });
 });

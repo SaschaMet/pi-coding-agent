@@ -9,7 +9,9 @@ import {
     bootInputProblem,
     resolveBootCwd,
     isThinkingLevel,
+    modelLineOf,
     paneTextProblem,
+    shortReadNote,
     buildBootLine,
     classifyScreen,
     insideCmux,
@@ -23,6 +25,7 @@ import {
     surfaceRefFromOutput,
     textRisk,
     tokenProblem,
+    withTimeTag,
     TOOL_PARAMETERS,
     VERB_NAMES,
     VERB_PARAMETERS,
@@ -70,6 +73,7 @@ function errorMessage(error: unknown): string {
 
 const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
 const CREATED_SURFACES = Symbol.for("pi.extensions.cmux-orchestrate.created-surfaces");
+const SURFACE_CLOCKS = Symbol.for("pi.extensions.cmux-orchestrate.surface-clocks");
 
 /**
  * Surfaces this session booted and has not closed, as `Map<surfaceRef, {agent}>`. It lives on
@@ -113,6 +117,23 @@ const ownedSurfaces = {
     has: (ref: string) => openWorkers().has(ref) || createdSurfaces().has(ref),
 };
 
+/**
+ * The per-surface clock of the surfaces this session booted, as `Map<surfaceRef, clock>`:
+ * `boot` starts it, a `send` with `budgetSeconds` restarts it, `close` and the probe pruning
+ * drop it. The send verb reads it to append the time tag; only this file writes it.
+ */
+export function surfaceClocks(): Map<string, { startedAt: number; budgetSeconds?: number }> {
+    // SAFETY: the map holds only what this file put there — a clock shape keyed by surface
+    // ref — so the double cast reads back our own shape; anything else is replaced below.
+    const holder = globalThis as unknown as Record<symbol, unknown>;
+    let clocks = holder[SURFACE_CLOCKS];
+    if (!(clocks instanceof Map)) {
+        clocks = new Map<string, { startedAt: number; budgetSeconds?: number }>();
+        holder[SURFACE_CLOCKS] = clocks;
+    }
+    return clocks as Map<string, { startedAt: number; budgetSeconds?: number }>;
+}
+
 // An ambiguous pane's refusal and the way out: two panes share one tty, so neither the
 // probe nor the registry alone proves which pane runs the agent this session booted.
 const AMBIGUOUS_PANE_REFUSAL =
@@ -136,6 +157,51 @@ function paramsProblem(params: unknown): string | undefined {
         );
     }
     return undefined;
+}
+
+/** One answering target of a wait: the surface and token, plus the model line when the screen shows one. */
+type WaitAnswer = { surface: string; token: string; modelLine?: string };
+
+/**
+ * The wait result: one line per answering target (a signalled target names its model line),
+ * one line per other target so the caller knows what is still unwatched, and the details.
+ */
+function waitResult(
+    targets: Array<{ surface: string; token: string }>,
+    status: string,
+    answers: WaitAnswer | WaitAnswer[] | undefined,
+    slices: number,
+    tail: string | undefined,
+): CliToolResult {
+    const answerList = answers === undefined ? [] : Array.isArray(answers) ? answers : [answers];
+    const lines = [
+        `status: ${status}`,
+        // One line per answering target: a token signalled while wait ran is consumed,
+        // so a signalled target listed like a still-waiting one would lose its done
+        // signal for good.
+        ...answerList.map(
+            (answer) =>
+                `target: ${answer.surface} ${answer.token}${status === "signalled" ? " signalled" : ""}${answer.modelLine !== undefined ? ` (${answer.modelLine})` : ""}`,
+        ),
+        // One line per other target, so the caller knows what is still unwatched.
+        // The answers are copies (they carry the model line), so identity does not match.
+        ...targets
+            .filter((other) => !answerList.some((answer) => answer.surface === other.surface && answer.token === other.token))
+            .map((other) => `target: ${other.surface} ${other.token}`),
+    ];
+    return {
+        content: [{ type: "text", text: lines.join("\n") + (tail ? `\n\n${tail}` : "") }],
+        details: {
+            verb: "wait",
+            status,
+            slices,
+            ...(answerList.length === 1
+                ? { surface: answerList[0].surface, token: answerList[0].token, ...(answerList[0].modelLine !== undefined ? { modelLine: answerList[0].modelLine } : {}) }
+                : {}),
+            ...(answerList.length > 1 ? { signalled: answerList } : {}),
+            ...(tail !== undefined ? { screenTail: tail } : {}),
+        },
+    };
 }
 
 export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
@@ -197,7 +263,12 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         const kinds = parseProcessTable(probe.stdout);
         // A registry entry whose surface left the table is stale: the pane is gone. A failed
         // probe keeps every entry — pruning on a failed read could hide live workers.
-        for (const ref of [...openWorkers().keys()]) if (!kinds.has(ref)) openWorkers().delete(ref);
+        for (const ref of [...openWorkers().keys()]) {
+            if (!kinds.has(ref)) {
+                openWorkers().delete(ref);
+                surfaceClocks().delete(ref);
+            }
+        }
         return { kinds, problem: undefined };
     }
 
@@ -302,6 +373,36 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         return { model: parsed.model, thinking: parsed.thinking };
     }
 
+    /** The lines cmux printed: a trailing newline ends the last line, it does not start an empty one. */
+    function countScreenLines(stdout: string): number {
+        if (stdout === "") return 0;
+        const lines = stdout.split("\n");
+        if (lines[lines.length - 1] === "") lines.pop();
+        return lines.length;
+    }
+
+    /** read-screen with its own handler: a pane that holds fewer lines than asked must say so. */
+    async function readScreenVerb(params: VerbParams): Promise<CliToolResult> {
+        const built = argvFor("read-screen", params, process.env);
+        if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
+        let result: ExecResult;
+        try {
+            result = await exec("cmux", built.argv, EXEC_TIMEOUT_MS);
+        } catch (error) {
+            throw new Error(`cmux_orchestrate: the cmux CLI could not run (${errorMessage(error)}); call ping to check the socket`);
+        }
+        const base = cliResult("read-screen", built.argv, result);
+        const requested = params.lines;
+        if (typeof requested !== "number") return base;
+        const shown = countScreenLines(result.stdout);
+        const note = shortReadNote(shown, requested);
+        if (note === undefined) return base;
+        return {
+            content: [{ type: "text", text: `${base.content[0]?.text ?? ""}\n${note}` }],
+            details: { ...base.details, shortRead: { shown, requested } },
+        };
+    }
+
     /** close tears a pane down; the registry entries go when the pane is gone for good. */
     async function closeVerb(params: VerbParams): Promise<CliToolResult> {
         // A lead shares the orchestrator's workspace, so closing a pane this session did not
@@ -310,7 +411,9 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         if (surface) throw new Error(`cmux_orchestrate refused: ${surface}`);
         const booted = bootedProblem("close", params.surface as string, ownedSurfaces);
         if (booted) throw new Error(`cmux_orchestrate refused: ${booted}`);
-        const built = argvFor("close", params, process.env);
+        // A pane this session owns is torn down without asking again: force is the default,
+        // and only an explicit force: false leaves the pane's own dialog standing.
+        const built = argvFor("close", { ...params, force: params.force !== false }, process.env);
         if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
         const result = await runCli("close", built.argv);
         const gone = result.details.exitCode === 0 || /not exist|not found|no such|unknown surface/i.test(result.content[0]?.text ?? "");
@@ -318,6 +421,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         if (gone) {
             openWorkers().delete(params.surface as string);
             createdSurfaces().delete(params.surface as string);
+            surfaceClocks().delete(params.surface as string);
         }
         return result;
     }
@@ -447,8 +551,10 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             };
         }
         // The worker is up from this session's point of view: the sleep rule and the
-        // ambiguous-pane rule now count this pane as this session's own.
+        // ambiguous-pane rule now count this pane as this session's own, and the clock
+        // the send verb tags its texts with starts here.
         openWorkers().set(params.surface as string, { agent: params.agent as string });
+        surfaceClocks().set(params.surface as string, { startedAt: Date.now() });
         return {
             content: [
                 {
@@ -458,6 +564,19 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             ],
             details: { verb: "boot", line, sendArgv, enterArgv, exitCode: enterResult.details.exitCode },
         };
+    }
+
+    /**
+     * The text to paste: a budgetSeconds send restarts the surface's clock, and the time tag
+     * is appended unless the text already holds one or the surface has no recorded clock.
+     */
+    function clockedText(surface: string, params: VerbParams): string {
+        const clock = surfaceClocks().get(surface);
+        if (typeof params.budgetSeconds === "number" && clock !== undefined) {
+            clock.startedAt = Date.now();
+            clock.budgetSeconds = params.budgetSeconds;
+        }
+        return withTimeTag(params.text as string, clock, Date.now());
     }
 
     /** The send flow: paste, one Enter, then read the input box until it empties — the text is never typed twice. */
@@ -472,7 +591,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             const owned = bootedProblem("send", params.surface as string, ownedSurfaces);
             if (owned) throw new Error(`cmux_orchestrate refused: ${owned}`);
         }
-        const text = params.text as string;
+        const text = clockedText(params.surface as string, params);
         const probe = await probeSurfaceKinds();
         if (probe.problem) {
             throw new Error(`cmux_orchestrate refused: ${probe.problem}; every pane counts as unsafe until the probe works`);
@@ -505,7 +624,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         if (params.surface === own.ref) {
             throw new Error("cmux_orchestrate refused: the target is this session's own pane (an agent typing to itself is a prompt-injection loop)");
         }
-        const built = argvFor("send", { ...params, paste: true }, process.env);
+        const built = argvFor("send", { ...params, paste: true, text }, process.env);
         if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
         const paste = await runCli("send", built.argv);
         const notDelivered = (message: string): CliToolResult => ({
@@ -625,39 +744,13 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
 
     /** The wait loop: 5-second slices, every target's wait-for concurrent, one screen read per target after each slice. */
     async function waitVerb(params: VerbParams, signal: AbortSignal | undefined): Promise<CliToolResult> {
-        // The cap holds in code as well as in the schema, so a caller that reaches waitVerb
-        // without the schema still cannot set a budget longer than one worker dialog life.
+        // The cap holds in code as well as in the schema: 90 s is the longest, so a caller
+        // looping on wait notices a waiting worker dialog within one wait.
         const requested = typeof params.timeoutSeconds === "number" ? params.timeoutSeconds : 60;
         const timeoutSeconds = Math.min(Math.max(requested, WAIT_SLICE_SECONDS), WAIT_MAX_SECONDS);
         const targets = waitTargets(params);
-        const statusOf = (
-            status: string,
-            answers: { surface: string; token: string } | { surface: string; token: string }[] | undefined,
-            slices: number,
-            tail?: string,
-        ): CliToolResult => {
-            const answerList = answers === undefined ? [] : Array.isArray(answers) ? answers : [answers];
-            const lines = [
-                `status: ${status}`,
-                // One line per answering target: a token signalled while wait ran is consumed,
-                // so a signalled target listed like a still-waiting one would lose its done
-                // signal for good.
-                ...answerList.map((answer) => `target: ${answer.surface} ${answer.token}${status === "signalled" ? " signalled" : ""}`),
-                // One line per other target, so the caller knows what is still unwatched.
-                ...targets.filter((other) => !answerList.includes(other)).map((other) => `target: ${other.surface} ${other.token}`),
-            ];
-            return {
-                content: [{ type: "text", text: lines.join("\n") + (tail ? `\n\n${tail}` : "") }],
-                details: {
-                    verb: "wait",
-                    status,
-                    slices,
-                    ...(answerList.length === 1 ? { surface: answerList[0].surface, token: answerList[0].token } : {}),
-                    ...(answerList.length > 1 ? { signalled: answerList } : {}),
-                    ...(tail !== undefined ? { screenTail: tail } : {}),
-                },
-            };
-        };
+        const statusOf = (status: string, answers: WaitAnswer | WaitAnswer[] | undefined, slices: number, tail?: string): CliToolResult =>
+            waitResult(targets, status, answers, slices, tail);
         let waited = 0;
         let slices = 0;
         const idleReads = new Map<string, number>();
@@ -687,15 +780,22 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             // A signal returns at once; anything else spends the whole slice, so a wait-for
             // that fails at once (exec error, instant non-zero) cannot bunch the reads into
             // a hot loop and starve the 5-s idle-read spacing.
-            if (signalled.length > 0) return statusOf("signalled", signalled, slices);
+            if (signalled.length > 0) {
+                // One screen read per answering target fills the model line the lead compares
+                // with the model it booted.
+                const answers = await Promise.all(
+                    signalled.map(async (target) => ({ ...target, modelLine: modelLineOf(await readScreen(target.surface)) })),
+                );
+                return statusOf("signalled", answers, slices);
+            }
             const spent = Date.now() - sliceStart;
             if (spent < slice * 1000) await pause(slice * 1000 - spent);
             waited += slice;
             for (const target of targets) {
                 const screen = await readScreen(target.surface);
                 const status = classifyScreen(screen);
-                if (status === "prompt") return statusOf("prompt", target, slices, screenTail(screen));
-                if (status === "sandbox-stop") return statusOf("sandbox-stop", target, slices, screenTail(screen));
+                if (status === "prompt") return statusOf("prompt", { ...target, modelLine: modelLineOf(screen) }, slices, screenTail(screen));
+                if (status === "sandbox-stop") return statusOf("sandbox-stop", { ...target, modelLine: modelLineOf(screen) }, slices, screenTail(screen));
                 // Two busy signals, because one is not enough: a narrow pane cuts the busy line
                 // off the screen while the worker runs, and its token counters still move.
                 const previous = lastScreens.get(target.token);
@@ -704,7 +804,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
                 // Three consecutive non-working reads make an idle worker, even inside a 30 s budget.
                 const idle = busy ? 0 : (idleReads.get(target.token) ?? 0) + 1;
                 idleReads.set(target.token, idle);
-                if (idle >= WAIT_IDLE_READS) return statusOf("idle", target, slices, screenTail(screen));
+                if (idle >= WAIT_IDLE_READS) return statusOf("idle", { ...target, modelLine: modelLineOf(screen) }, slices, screenTail(screen));
             }
         }
         return statusOf("timeout", undefined, slices);
@@ -750,6 +850,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             "Drive the cmux terminal app: split panes, boot agent workers, send tasks, read screens, wait for results, tear down. "
             + "Runs in the pi process, outside the bash sandbox, with a closed verb set. Sandboxed bash cannot reach the cmux socket. "
             + "send pastes the text and presses Enter itself, then verifies the pane's input box emptied (status submitted, unsent or unverified). "
+            + "send appends the [time: …] tag itself from the clock boot starts and budgetSeconds resets, and close forces by default on a pane this session owns. "
             + "wait takes 10, 30, 60 or 90 s (default 60, capped at 90), can watch up to 8 surfaces at once, and returns the first answer.",
         parameters: TOOL_PARAMETERS,
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -776,6 +877,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             if (verb === "split") return await splitVerb(params as VerbParams);
             if (verb === "wait") return await waitVerb(params as VerbParams, signal);
             if (verb === "close") return await closeVerb(params as VerbParams);
+            if (verb === "read-screen") return await readScreenVerb(params as VerbParams);
             if (verb === "pane") return await paneVerb(params as VerbParams, ctx);
             if (verb === "send-key") {
                 // A lead shares the orchestrator's workspace, so an Enter on a pane this session
