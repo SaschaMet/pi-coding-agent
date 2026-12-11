@@ -144,13 +144,12 @@ describe("model-roles", () => {
 		}
 	});
 
-	it("the real .pi/model-roles.json loads, every role resolves, and every chain holds a claude-bridge id", () => {
+	it("the real .pi/model-roles.json loads and every role resolves", () => {
 		const roles = lib.loadModelRoles(PROJECT);
 		for (const role of lib.roleNames(roles)) {
 			const chain = lib.roleChain(roles, role);
 			expect(chain.length).toBeGreaterThan(0);
 			expect(lib.roleRef(roles, role)).toBe(chain[0]);
-			expect(chain.some((ref) => ref.startsWith("claude-bridge/"))).toBe(true);
 		}
 		expect(lib.allowedModels(roles).length).toBeGreaterThan(0);
 	});

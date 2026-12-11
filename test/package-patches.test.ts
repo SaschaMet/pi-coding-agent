@@ -298,7 +298,8 @@ createRequire(import.meta.url)("./cli-runtime.js");
     });
 
     it("carries a Reviewed-Version so a pi update raises the review", () => {
-        expect(checkPatch(agentDir, installedPatch()).reviewed).toBe("1.9.0");
+        // A version, not a specific one: a review bump is config and touches no test.
+        expect(checkPatch(agentDir, installedPatch()).reviewed).toMatch(/^\d+\.\d+\.\d+$/);
     });
 });
 
