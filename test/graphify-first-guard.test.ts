@@ -3,12 +3,17 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import graphifyFirstGuard, { GRAPHIFY_USED_TYPE } from "../.pi/extensions/graphify-first-guard.ts";
+// Namespace import: the unseen-input constant is exported by the GREEN implementation,
+// so the RED run sees `undefined` instead of failing the whole file at load time.
+import * as guardModule from "../.pi/extensions/graphify-first-guard.ts";
 import {
     graphExists,
     hasBypassMarker,
     isGraphifyUse,
     isRepoToolSearch,
     isTextSearchCommand,
+    MAX_SHELL_DEPTH,
+    textSearchVerdict,
 } from "../.pi/extensions/lib/graphify-first.ts";
 import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
 
@@ -511,6 +516,191 @@ describe("lib/graphify-first: temp-file polls inside compound commands", () => {
 
     it("still trusts an assignment joined by && in the current shell", () => {
         expect(isTextSearchCommand('F=$TMPDIR/run.log && grep -q DONE "$F"', tmpDir)).toBe(false);
+    });
+});
+
+describe("lib/graphify-first: the guard follows the folder (AC45/AC46)", () => {
+    // `otherDir` stands for another repo; `tempRoot` holds the outside file and the
+    // symlink that points back into the session repo (tmpDir).
+    let otherDir: string;
+    let tempRoot: string;
+    let outsideFile: string;
+    let linkDir: string;
+
+    beforeEach(() => {
+        otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-graphify-other-"));
+        fs.mkdirSync(path.join(otherDir, "docs"));
+        tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-graphify-temp-"));
+        outsideFile = path.join(tempRoot, "outside.txt");
+        fs.writeFileSync(outsideFile, "x");
+        linkDir = path.join(tempRoot, "into-repo");
+        fs.symlinkSync(tmpDir, linkDir);
+    });
+
+    afterEach(() => {
+        for (const dir of [otherDir, tempRoot]) fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    // The tables are built inside the test: the fixture folders only exist once the
+    // outer beforeEach has run, which is after vitest collects the cases.
+    it("allows a search aimed at another folder", () => {
+        const allowed: Array<[string, boolean]> = [
+            [`cd ${otherDir} && grep -rn "x" docs`, false],
+            [`cd ${otherDir} && grep -rn "x" .`, false],
+            [`cd ${otherDir}; find . -name x`, false],
+            [`bash -c 'grep -n x ${outsideFile}'`, false],
+            [`sh -c "cd ${otherDir} && grep -rn x ."`, false],
+            [`bash -lc 'grep -n x ${outsideFile}'`, false],
+        ];
+        for (const [command, expected] of allowed) {
+            expect(isTextSearchCommand(command, tmpDir), command).toBe(expected);
+        }
+    });
+
+    it("still blocks a repo search or an unresolvable dir", () => {
+        const blocked: Array<[string, boolean]> = [
+            // A `$` in the cd target cannot be resolved, so the dir stays unknown and fails closed.
+            [`cd $TMPDIR && ln -s ${tmpDir} r && grep -rn "x" r`, true],
+            [`cd ${otherDir} && cd - && grep -rn x .`, true],
+            [`cd ${tempRoot}/no-such-dir && grep -rn x .`, true],
+            // The cd target is a symlink into the repo: resolved through links, it is the repo.
+            [`cd ${linkDir} && grep -rn x .`, true],
+            // An operand that is a link into the repo.
+            [`grep -rn x ${linkDir}`, true],
+            // A cd in a subshell or a pipe stage does not move later commands.
+            [`(cd ${otherDir}) ; grep -rn x .`, true],
+            [`cd ${otherDir} | grep -rn x .`, true],
+            // CDPATH can send a bare relative cd target somewhere the guard cannot see.
+            [`cd ${otherDir}; CDPATH=${tmpDir} cd docs; grep -rn x .`, true],
+            [`CDPATH=${tmpDir} cd docs && grep -rn x .`, true],
+            [`cd ${otherDir} && cd ./docs && grep -rn x .`, false],
+            // An absolute path back into the repo.
+            [`cd ${otherDir} && grep -rn x ${tmpDir}/src`, true],
+            [`xargs -0 grep -l x < ${outsideFile}`, true],
+            [`bash -c 'grep -rn x .'`, true],
+            [`grep -rn x .`, true],
+        ];
+        for (const [command, expected] of blocked) {
+            expect(isTextSearchCommand(command, tmpDir), command).toBe(expected);
+        }
+    });
+
+    it("reads shell -c nesting up to the depth bound and fails closed one level past it", () => {
+        // A non-repo search, so only the bound can turn the verdict to true.
+        const nest = (levels: number): string => {
+            let command = `grep -n x ${outsideFile}`;
+            for (let i = 0; i < levels; i++) {
+                // Re-quoting each layer keeps the quotes balanced, so the body really nests.
+                command = `bash -c '${command.replace(/'/g, "'\\''")}'`;
+            }
+            return command;
+        };
+        expect(isTextSearchCommand(nest(MAX_SHELL_DEPTH), tmpDir)).toBe(false);
+        expect(isTextSearchCommand(nest(MAX_SHELL_DEPTH + 1), tmpDir)).toBe(true);
+    });
+
+    it("judges the body of bash -c when options follow the flag", () => {
+        const rows: Array<[string, boolean]> = [
+            ["bash -c -e 'grep -rn x .'", true],
+            ["bash -c -- 'grep -rn x .'", true],
+            ["bash -c -x 'grep -rn x .'", true],
+            ["bash -o pipefail -c 'grep -rn x .'", true],
+            [`bash -c -e 'grep -n x ${outsideFile}'`, false],
+        ];
+        for (const [command, expected] of rows) {
+            expect(isTextSearchCommand(command, tmpDir), command).toBe(expected);
+        }
+    });
+
+    it("follows a cd inside a subshell, brace group, substitution, or function as an unknown folder", () => {
+        const rows = [
+            `cd ${otherDir} && (cd ${tmpDir} && grep -rn x .)`,
+            `cd ${otherDir} && { cd ${tmpDir}; } && grep -rn x .`,
+            `cd ${otherDir} && $(cd ${tmpDir}; grep -rn x .)`,
+            `cd ${otherDir} && f() { cd ${tmpDir}; }; f; grep -rn x .`,
+        ];
+        for (const command of rows) expect(isTextSearchCommand(command, tmpDir), command).toBe(true);
+    });
+
+    it("counts a link the same command line creates", () => {
+        const rows: Array<[string, boolean]> = [
+            [`cd ${tempRoot} && ln -s ${tmpDir} r9 && grep -rn x r9`, true],
+            [`ln -s ${tmpDir} ${tempRoot}/r8 && grep -rn x ${tempRoot}/r8`, true],
+            [`grep -n x ${tempRoot}/missing.log`, false],
+            [`cd ${tempRoot} && grep -n x missing.log`, false],
+        ];
+        for (const [command, expected] of rows) {
+            expect(isTextSearchCommand(command, tmpDir), command).toBe(expected);
+        }
+    });
+
+    it("honours a git grep that names its own work tree", () => {
+        const rows: Array<[string, boolean]> = [
+            [`cd ${otherDir} && git --work-tree=${tmpDir} --git-dir=${tmpDir}/.git grep x`, true],
+            [`cd ${otherDir} && GIT_DIR=${tmpDir}/.git GIT_WORK_TREE=${tmpDir} git grep x`, true],
+            [`cd ${otherDir} && git -C ${tmpDir} grep x`, true],
+            [`cd ${otherDir} && git grep x`, false],
+        ];
+        for (const [command, expected] of rows) {
+            expect(isTextSearchCommand(command, tmpDir), command).toBe(expected);
+        }
+    });
+
+    it("treats a conditional cd as an unknown folder", () => {
+        const rows = [
+            `if false; then cd ${otherDir}; fi; grep -rn x .`,
+            `while cd ${otherDir}; do grep -rn x .; done`,
+        ];
+        for (const command of rows) expect(isTextSearchCommand(command, tmpDir), command).toBe(true);
+    });
+
+    it("follows builtin cd like cd", () => {
+        expect(isTextSearchCommand(`builtin cd ${otherDir} && grep -rn x .`, tmpDir)).toBe(false);
+    });
+
+    it("follows the first operand of cd and fails closed on an unknown user", () => {
+        expect(isTextSearchCommand(`cd ${otherDir} ${tmpDir} && grep -rn x .`, tmpDir)).toBe(false);
+        expect(isTextSearchCommand("cd ~nosuchuser && grep -rn x .", tmpDir)).toBe(true);
+    });
+
+    it("reads CDPATH from the environment", () => {
+        const saved = process.env.CDPATH;
+        process.env.CDPATH = tmpDir;
+        try {
+            expect(isTextSearchCommand(`cd ${otherDir} && cd docs && grep -rn x .`, tmpDir)).toBe(true);
+        } finally {
+            if (saved === undefined) delete process.env.CDPATH;
+            else process.env.CDPATH = saved;
+        }
+    });
+
+    it("names the unseen variable in the block reason", async () => {
+        withGraph();
+        const { bash } = setup();
+        const verdict = await bash("grep -rn x $UNSEEN_DIR");
+        expect(verdict?.block).toBe(true);
+        expect(verdict?.reason).toContain("$UNSEEN_DIR");
+    });
+
+    it("names xargs in the block reason", async () => {
+        withGraph();
+        const { bash } = setup();
+        const verdict = await bash(`xargs -0 grep -l x < ${outsideFile}`);
+        expect(verdict?.block).toBe(true);
+        const unseen = textSearchVerdict(`xargs -0 grep -l x < ${outsideFile}`, tmpDir).unseen;
+        expect(typeof unseen).toBe("string");
+        expect(verdict?.reason).toContain(unseen as string);
+    });
+
+    it("keeps the block reason shape for a visible input", async () => {
+        withGraph();
+        const { bash } = setup();
+        const verdict = await bash("grep -rn x .");
+        expect(verdict?.block).toBe(true);
+        // The constant is exported by the GREEN implementation; RED reads it as undefined.
+        const prefix = (guardModule as { UNSEEN_INPUT_PREFIX?: string }).UNSEEN_INPUT_PREFIX;
+        expect(typeof prefix).toBe("string");
+        expect(verdict?.reason).not.toContain(prefix as string);
     });
 });
 
