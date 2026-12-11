@@ -1187,8 +1187,6 @@ interface DumpScan {
 	lastNonFlag: number;
 	/** `env` arguments from here hold only options and `NAME=value` words. */
 	envOnly: boolean[];
-	/** The `docker inspect` format given in the run of options from here. */
-	format: (string | undefined)[];
 	/** A safe `docker compose config` flag sits in the run of options from here. */
 	safeCompose: boolean[];
 	/** The first word after docker or compose options from here. */
@@ -1207,22 +1205,16 @@ function scanForDumps(words: string[]): DumpScan {
 	let lastNonFlag = n - 1;
 	while (lastNonFlag >= 0 && isOption(lastNonFlag)) lastNonFlag--;
 	const envOnly = new Array<boolean>(n + 2).fill(true);
-	const format = new Array<string | undefined>(n + 1).fill(undefined);
 	const safeCompose = new Array<boolean>(n + 1).fill(false);
 	for (let j = n - 1; j >= 0; j--) {
 		const word = words[j];
 		envOnly[j] = ENV_OPTIONS_WITH_VALUE.has(word) ? envOnly[j + 2] : (word.startsWith("-") || isAssignment(word)) && envOnly[j + 1];
 		if (!word.startsWith("-")) continue;
-		if (word === "-f" || word === "--format") format[j] = words[j + 1] ?? "";
-		else if (word.startsWith("--format=")) format[j] = word.slice("--format=".length);
-		else if (/^-f./.test(word)) format[j] = word.slice(2);
-		else format[j] = format[j + 1];
 		safeCompose[j] = COMPOSE_CONFIG_SAFE_FLAGS.has(word.split("=")[0]) || safeCompose[j + 1];
 	}
 	return {
 		lastNonFlag,
 		envOnly,
-		format,
 		safeCompose,
 		dockerSkip: skipOptions(DOCKER_OPTIONS_WITH_VALUE),
 		composeSkip: skipOptions(COMPOSE_OPTIONS_WITH_VALUE),
@@ -1236,14 +1228,79 @@ function composeDump(words: string[], from: number, scan: DumpScan): string | un
 	return scan.safeCompose[i + 1] ? undefined : `docker compose ${subcommand}`;
 }
 
+/** The management words before `inspect` whose objects carry env, driver options or config payloads. */
+const INSPECT_OBJECT_WORDS = new Set(["container", "image", "volume", "service", "config", "plugin"]);
+
 function dockerDump(words: string[], from: number, scan: DumpScan): string | undefined {
 	const i = scan.dockerSkip[from];
 	if (words[i] === "compose") return composeDump(words, i + 1, scan);
-	const inspect = words[i] === "container" ? i + 1 : i;
+	const inspect = INSPECT_OBJECT_WORDS.has(words[i]) ? i + 1 : i;
 	if (words[inspect] !== "inspect") return undefined;
-	const format = scan.format[inspect + 1];
-	const showsEnv = format === undefined || /config|env/i.test(format) || !SAFE_INSPECT_FORMAT_RE.test(format);
-	return showsEnv ? "docker inspect" : undefined;
+	// Every format flag is judged, wherever it stands; none at all prints the whole object.
+	const formats = inspectFormats(words, inspect);
+	if (formats === undefined || formats.length === 0) return "docker inspect";
+	for (const format of formats) {
+		if (!SAFE_INSPECT_FORMAT_RE.test(format)) return "docker inspect";
+		const risk = inspectFormatRisk(format);
+		if (risk !== undefined) return risk === "" ? "docker inspect" : `docker inspect ${risk}`;
+	}
+	return undefined;
+}
+
+/** Every -f/--format value among the words after the inspect word; undefined when a short cluster hides one. */
+function inspectFormats(words: string[], inspect: number): string[] | undefined {
+	const formats: string[] = [];
+	for (let j = inspect + 1; j < words.length; j++) {
+		const word = words[j];
+		// `--` ends docker's options: every word after it is an object name, not a flag.
+		if (word === "--") break;
+		if (word === "-f" || word === "--format") {
+			formats.push(words[j + 1] ?? "");
+			j++;
+			continue;
+		}
+		if (word.startsWith("--format=")) {
+			formats.push(word.slice("--format=".length));
+			continue;
+		}
+		// pflag reads -sf X and -sfX as -s plus -f X, so the cluster's tail (or the next word) is the format.
+		if (/^-s*f/.test(word)) {
+			const rest = word.replace(/^-s*f/, "");
+			formats.push(rest || (words[j + 1] ?? ""));
+			if (!rest) j++;
+			continue;
+		}
+		// Any other short cluster holding an f makes the format unreadable: fail closed.
+		if (/^-[^-]/.test(word) && word.includes("f")) return undefined;
+		if (/^-f./.test(word)) formats.push(word.slice(2));
+	}
+	return formats;
+}
+
+const INSPECT_TOP_LEVEL_SAFE = new Set(["Id", "Name", "Image", "Created", "Path", "RestartCount", "Driver", "Platform", "Mountpoint"]);
+const INSPECT_CONFIG_SAFE = new Set(["Image", "Hostname", "User", "WorkingDir"]);
+
+/** The leaking field of one dotted inspect path, or undefined when the path is safe. */
+function inspectPathRisk(path: string[]): string | undefined {
+	const field = `.${path.join(".")}`;
+	// Env and LogConfig hold the environment and log tokens; Spec, Options, LogDriver and Log hold
+	// service/config/secret specs, volume and network driver options (CIFS passwords) and health-check output.
+	for (const segment of path) if (/^(env|logconfig|spec|options|logdriver|log)$/i.test(segment)) return field;
+	// Config and ContainerConfig hold the environment; only these four fields stay safe.
+	if (/^(config|containerconfig)$/i.test(path[0]) && !INSPECT_CONFIG_SAFE.has(path[1] ?? "")) return field;
+	if (path.length === 1 && !INSPECT_TOP_LEVEL_SAFE.has(path[0])) return field;
+	return undefined;
+}
+
+/** The first leaking field of a format, "" when it names no field at all, undefined when safe. */
+function inspectFormatRisk(format: string): string | undefined {
+	const paths = [...format.matchAll(/\{\{\s*(?:json\s+)?\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\}\}/g)].map((m) => m[1].split("."));
+	if (paths.length === 0) return "";
+	for (const path of paths) {
+		const risk = inspectPathRisk(path);
+		if (risk !== undefined) return risk;
+	}
+	return undefined;
 }
 
 function dumpAt(words: string[], start: number, scan: DumpScan): string | undefined {
@@ -1272,6 +1329,96 @@ function dumpsEnvironment(words: string[], tool: string): string | undefined {
 	return undefined;
 }
 
+export const NOTHING_RAN = "No part of the command ran.";
+export const SEGMENT_TEXT_LIMIT = 120;
+export const WRITE_TOOL_HINT = "To store text, use the write tool.";
+const INSPECT_FORMAT_HINT = "Use --format with named fields such as {{.State.Status}} or {{.HostConfig.RestartPolicy.Name}}.";
+
+/** True when a quoted heredoc started by cat or tee, with no pipe into another program, holds a docker inspect dump. */
+function heredocStoresDump(command: string): boolean {
+	const lines = command.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (line.includes("|")) continue;
+		const head = baseName(line.trim().split(/\s+/)[0] ?? "");
+		if (head !== "cat" && head !== "tee") continue;
+		const tag = /<<-?\s*(["'])([A-Za-z_]\w*)\1/.exec(line)?.[2];
+		if (tag === undefined) continue;
+		// One pass per body: an unclosed heredoc ends the scan, a closed one resumes after its tag.
+		let j = i + 1;
+		while (j < lines.length && lines[j].trim() !== tag) j++;
+		if (j >= lines.length) return false;
+		if (/docker\s+inspect/.test(lines.slice(i + 1, j).join(" "))) return true;
+		i = j;
+	}
+	return false;
+}
+
+function dumpReason(dump: string, command: string): string {
+	let reason: string;
+	if (dump === "docker inspect")
+		reason = `'docker inspect' without a --format that names fields prints the whole object, environment included. ${INSPECT_FORMAT_HINT}`;
+	else if (dump.startsWith("docker inspect "))
+		reason = `'docker inspect' field ${dump.slice("docker inspect ".length)} can print the environment or other secrets. ${INSPECT_FORMAT_HINT}`;
+	else reason = `'${dump}' prints all environment variables, which can hold secrets. Read only the variable you need by name.`;
+	// A heredoc that only stores text should have used the write tool, not a dump command.
+	if (dump.startsWith("docker inspect") && heredocStoresDump(command)) reason += ` ${WRITE_TOOL_HINT}`;
+	return reason;
+}
+
+/** Names the refused segment by position and count; a secret-shaped segment is named by its number only. */
+function segmentReason(reason: string, index: number, count: number, words: string[], policy: Policy): string {
+	const text = words.join(" ");
+	const scan = scanText(text, policy);
+	const hides = scan.blocked.length > 0 || scan.warned.length > 0;
+	const shown = hides ? "" : text.length > SEGMENT_TEXT_LIMIT ? `${text.slice(0, SEGMENT_TEXT_LIMIT)}…` : text;
+	const head = `${reason} Refused segment ${index + 1} of ${count}`;
+	return shown ? `${head}: ${shown}. ${NOTHING_RAN}` : `${head}. ${NOTHING_RAN}`;
+}
+
+/** Whole-command checks that run before any segment is judged. */
+function commandPrelude(commands: string[][], depth: number): Decision | undefined {
+	if (commands.some((words) => words.some((word) => /^GIT_CONFIG_GLOBAL\+?=/.test(word))))
+		return deny("Hiding the global git config skips the security git hook. To search for it, drop the '='.");
+	const programEnv = commands.flat().find((word) => GIT_PROGRAM_ENV_RE.test(word));
+	if (programEnv !== undefined)
+		return deny(
+			`${programEnv.slice(0, programEnv.indexOf("=")).replace(/\+$/, "")} makes git run a program or read config the guard cannot check. Drop it, or ask the user to run the command. GIT_EDITOR, GIT_SEQUENCE_EDITOR and GIT_PAGER stay allowed (GIT_EDITOR=true git rebase --continue). To search for the name, drop the '='. ${GIT_RULE_HOME}`,
+		);
+	const bareProgramEnv = bareProgramEnvReason(commands);
+	if (bareProgramEnv !== undefined) return deny(bareProgramEnv);
+	if (hidesHome(commands) && invokesGit(commands, depth)) return deny("Hiding HOME hides ~/.gitconfig and skips the security git hook.");
+	return undefined;
+}
+
+function evaluateSegment(segmentWords: ShellWord[], command: string, call: ToolCall, policy: Policy, tool: string, depth: number): Decision {
+	const words = segmentWords.map((w) => w.text);
+	// A bare git word in PowerShell may take its arguments from a grouping expression
+	// (`git ('-c','core.sshCommand=x') fetch origin`): the splitter ends the command at `(`.
+	if (tool === "powershell" && words.length === 1 && baseName(words[0]) === "git")
+		return deny(
+			`A bare git word in PowerShell may take its options and subcommand from a grouping expression like ('-c','core.sshCommand=x'). Write the options and the subcommand plainly. ${SPLITTER_RULE_HOME}`,
+		);
+	for (const word of segmentWords) {
+		const decision = envWordDecision(word, policy, tool);
+		if (decision) return decision;
+	}
+	if (findHitsEnvFile(words) || nameFilterHitsEnvFile(words, policy)) return deny(envReason());
+	const dump = dumpsEnvironment(words, tool);
+	if (dump) return deny(dumpReason(dump, command));
+	const inner = shellDashC(words);
+	if (inner !== undefined) {
+		const decision = evaluateShellCommand(inner, call, policy, depth + 1);
+		if (decision.decision === "deny") return decision;
+	}
+	// The git rules read the quote mask too, so a quoted `<` is not mistaken for a redirect.
+	const git = gitDecision(segmentWords, call, policy);
+	if (git.decision === "deny") return git;
+	const rm = rmDecision(words, call, policy);
+	if (rm.decision === "deny") return rm;
+	return ALLOW;
+}
+
 function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, depth = 0): Decision {
 	if (depth > MAX_SHELL_DEPTH) return deny("Nested shell -c is too deep to check.");
 	if (command.length > policy.maxScanChars) return deny("Command is too large to check.");
@@ -1297,42 +1444,14 @@ function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, d
 		);
 	const parsed = split.commands;
 	const commands = parsed.map((words) => words.map((word) => word.text));
-	if (commands.some((words) => words.some((word) => /^GIT_CONFIG_GLOBAL\+?=/.test(word))))
-		return deny("Hiding the global git config skips the security git hook. To search for it, drop the '='.");
-	const programEnv = commands.flat().find((word) => GIT_PROGRAM_ENV_RE.test(word));
-	if (programEnv !== undefined)
-		return deny(
-			`${programEnv.slice(0, programEnv.indexOf("=")).replace(/\+$/, "")} makes git run a program or read config the guard cannot check. Drop it, or ask the user to run the command. GIT_EDITOR, GIT_SEQUENCE_EDITOR and GIT_PAGER stay allowed (GIT_EDITOR=true git rebase --continue). To search for the name, drop the '='. ${GIT_RULE_HOME}`,
-		);
-	const bareProgramEnv = bareProgramEnvReason(commands);
-	if (bareProgramEnv !== undefined) return deny(bareProgramEnv);
-	if (hidesHome(commands) && invokesGit(commands, depth))
-		return deny("Hiding HOME hides ~/.gitconfig and skips the security git hook.");
+	const prelude = commandPrelude(commands, depth);
+	if (prelude) return prelude;
 	for (const [index, words] of commands.entries()) {
-		// A bare git word in PowerShell may take its arguments from a grouping expression
-		// (`git ('-c','core.sshCommand=x') fetch origin`): the splitter ends the command at `(`.
-		if (tool === "powershell" && words.length === 1 && baseName(words[0]) === "git")
-			return deny(
-				`A bare git word in PowerShell may take its options and subcommand from a grouping expression like ('-c','core.sshCommand=x'). Write the options and the subcommand plainly. ${SPLITTER_RULE_HOME}`,
-			);
-		for (const word of parsed[index]) {
-			const decision = envWordDecision(word, policy, tool);
-			if (decision) return decision;
-		}
-		if (findHitsEnvFile(words) || nameFilterHitsEnvFile(words, policy)) return deny(envReason());
-		const dump = dumpsEnvironment(words, tool);
-		if (dump)
-			return deny(`'${dump}' prints all environment variables, which can hold secrets. Read only the variable you need by name.`);
-		const inner = shellDashC(words);
-		if (inner !== undefined) {
-			const decision = evaluateShellCommand(inner, call, policy, depth + 1);
-			if (decision.decision === "deny") return decision;
-		}
-		// The git rules read the quote mask too, so a quoted `<` is not mistaken for a redirect.
-		const git = gitDecision(parsed[index], call, policy);
-		if (git.decision === "deny") return git;
-		const rm = rmDecision(words, call, policy);
-		if (rm.decision === "deny") return rm;
+		const decision = evaluateSegment(parsed[index], command, call, policy, tool, depth);
+		if (decision.decision !== "deny") continue;
+		// Only the outer command names a refused segment; a nested bash -c deny passes up.
+		if (depth > 0 || commands.length < 2) return decision;
+		return deny(segmentReason(decision.reason, index, commands.length, words, policy));
 	}
 	return ALLOW;
 }

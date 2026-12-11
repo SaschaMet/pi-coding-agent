@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import securityGuardExtension from "../.pi/extensions/security-guard.ts";
 import { canonicalToolName, checkPolicy, evaluateToolCall } from "../.pi/security/guard-core.ts";
+import * as guardCore from "../.pi/security/guard-core.ts";
 import { policy } from "../.pi/security/policy.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 import { fakeSecrets, promptCases, scanCostCases, toolCases, type ToolCase } from "./fixtures/security/cases.ts";
@@ -623,5 +624,83 @@ describe("shell splitter shapes", () => {
 		for (const command of ["# it's\ngit push --force origin main", "git push \\\n--force origin feature/x", "sudo -u git git push --force origin main", "(true)#'\ngit push --force origin main #'", "true\r#;git push --force origin main", "echo $(true)\\\n#'\n' ; git push --force origin main #'"]) {
 			expect(decide(command).decision, command).toBe("deny");
 		}
+	});
+});
+
+describe("refusal reasons name the cause", () => {
+	const decide = (command: string, tool = "bash") =>
+		evaluateToolCall({ tool, input: { command }, cwd: repos.feature, home: os.homedir() }, policy);
+	const reasonOf = (command: string, tool = "bash"): string => {
+		const verdict = decide(command, tool);
+		return verdict.decision === "deny" ? verdict.reason : "";
+	};
+
+	// AC12: the dump reason names the field that leaks.
+	it("names the offending field of a docker inspect format", () => {
+		const cases: Array<[string, string]> = [
+			["docker inspect --format '{{.Config.Env}}' x", ".Config.Env"],
+			["docker inspect --format '{{json .Config.Env}}' x", ".Config.Env"],
+			["docker inspect --format '{{.Config.Labels}}' x", ".Config.Labels"],
+			["docker inspect --format '{{json .HostConfig}}' x", ".HostConfig"],
+		];
+		for (const [command, field] of cases) {
+			expect(decide(command).decision, command).toBe("deny");
+			expect(reasonOf(command), command).toContain(field);
+		}
+	});
+
+	// AC13: a refused segment is named by position and count, with its text.
+	it("names the refused segment by position and count", () => {
+		const command = "echo one; docker inspect web; echo three";
+		expect(decide(command).decision).toBe("deny");
+		const reason = reasonOf(command);
+		expect(reason).toMatch(/\b2\b.*\b3\b/);
+		expect(reason).toContain("docker inspect web");
+		expect(reason).toContain(guardCore.NOTHING_RAN);
+	});
+
+	it("a first-segment refusal names 1", () => {
+		const command = "docker inspect web; echo two";
+		expect(decide(command).decision).toBe("deny");
+		expect(reasonOf(command)).toMatch(/\b1\b.*\b2\b/);
+	});
+
+	// A secret-shaped segment is never echoed: the reason names the number only.
+	it("does not echo a secret-shaped segment", () => {
+		const reason = reasonOf(`echo ${fakeSecrets.aws}; printenv`);
+		expect(reason).toMatch(/\b2\b/);
+		expect(reason).not.toContain(fakeSecrets.aws);
+		const held = `echo one; env TOKEN=${fakeSecrets.aws}; echo three`;
+		expect(decide(held).decision).toBe("deny");
+		const heldReason = reasonOf(held);
+		expect(heldReason).toMatch(/\b2\b.*\b3\b/);
+		expect(heldReason).not.toContain(fakeSecrets.aws);
+	});
+
+	it("cuts a refused segment longer than the limit", () => {
+		expect(typeof guardCore.SEGMENT_TEXT_LIMIT).toBe("number");
+		const long = "docker inspect " + "x".repeat(200);
+		const reason = reasonOf(`${long}; echo two`);
+		expect(reason).toContain(long.slice(0, guardCore.SEGMENT_TEXT_LIMIT));
+		expect(reason).not.toContain(long);
+	});
+
+	// AC47: a heredoc that only stores text points at the write tool; one that feeds a program does not.
+	it("points a storing heredoc at the write tool", () => {
+		expect(typeof guardCore.WRITE_TOOL_HINT).toBe("string");
+		for (const command of ["cat > notes.md <<'EOF'\ndocker inspect web\nEOF", "tee notes.md <<'EOF'\ndocker inspect web\nEOF"]) {
+			expect(decide(command).decision, command).toBe("deny");
+			expect(reasonOf(command), command).toContain(guardCore.WRITE_TOOL_HINT);
+		}
+		const piped = "cat <<'EOF' | bash\ndocker inspect web\nEOF";
+		expect(decide(piped).decision).toBe("deny");
+		expect(reasonOf(piped)).not.toContain(guardCore.WRITE_TOOL_HINT);
+	});
+
+	// AC47: every format flag is judged, wherever it stands.
+	it("judges format flags wherever they stand", () => {
+		expect(decide("docker inspect web --format '{{.Name}}'").decision).toBe("allow");
+		expect(decide("docker inspect --type container --format '{{.Name}}' web").decision).toBe("allow");
+		expect(decide("docker inspect web").decision).toBe("deny");
 	});
 });
