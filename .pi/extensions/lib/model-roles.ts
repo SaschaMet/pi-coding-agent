@@ -63,8 +63,16 @@ export interface RoleDescription {
 	alternatives: RoleOption[];
 }
 
+/** Per-model reference details: the underlying model name and its Artificial Analysis Intelligence Index (peak effort). */
+export interface ModelDetail {
+	intelligenceIndex: number;
+	baseModel?: string;
+}
+
 export interface ModelRoles {
 	roles: Record<RequiredRoleName, RoleEntry> & { [role: string]: RoleEntry };
+	/** Optional per-model reference data, keyed by provider/id; not part of role resolution. */
+	models?: Record<string, ModelDetail>;
 }
 
 // provider/id where every part is id-safe: `openrouter/z-ai/glm-5.3` has a provider plus a
@@ -328,7 +336,10 @@ export function checkRoleEntry(raw: unknown, where: string): RoleEntry {
  * exactly the allowlisted fields.
  */
 export function validateModelRoles(raw: unknown, file: string): ModelRoles {
-	return checkSharedRoles(checkRolesShape(raw, file), file);
+	const { roles, models } = checkRolesShape(raw, file);
+	const result = checkSharedRoles(roles, file);
+	if (models !== undefined) result.models = models;
+	return result;
 }
 
 /** Every shared role must run in Claude Code, the required ones must exist, and each must describe itself. */
@@ -350,11 +361,48 @@ function checkSharedRoles(rawRoles: Record<string, unknown>, file: string): Mode
 	return { roles };
 }
 
-/** The top-level shape both files share: only "roles", an object of well-formed names. */
-function checkRolesShape(raw: unknown, file: string): Record<string, unknown> {
+/** The keys a model-detail object may carry. */
+const MODEL_DETAIL_KEYS = ["baseModel", "intelligenceIndex"] as const;
+
+function checkModelDetail(raw: unknown, where: string): ModelDetail {
+	if (!isPlainObject(raw)) throw new Error(`${where} must be an object`);
+	for (const key of Object.keys(raw)) {
+		if (!(MODEL_DETAIL_KEYS as readonly string[]).includes(key)) {
+			throw new Error(`${where}: "${key}" is not allowed; only ${MODEL_DETAIL_KEYS.join(", ")}`);
+		}
+	}
+	if (raw.intelligenceIndex === undefined) throw new Error(`${where}: "intelligenceIndex" is required`);
+	if (typeof raw.intelligenceIndex !== "number" || !Number.isFinite(raw.intelligenceIndex)) {
+		throw new Error(`${where}: "intelligenceIndex" must be a finite number`);
+	}
+	let baseModel: string | undefined;
+	if (raw.baseModel !== undefined) {
+		if (typeof raw.baseModel !== "string" || raw.baseModel.trim() === "") {
+			throw new Error(`${where}: "baseModel" must be a non-empty string`);
+		}
+		baseModel = raw.baseModel;
+	}
+	return { intelligenceIndex: raw.intelligenceIndex, ...(baseModel !== undefined ? { baseModel } : {}) };
+}
+
+function checkModels(raw: unknown, file: string): Record<string, ModelDetail> {
+	if (!isPlainObject(raw)) throw new Error(`${file}: "models" must be an object`);
+	const models: Record<string, ModelDetail> = {};
+	for (const [id, detail] of Object.entries(raw)) {
+		if (!MODEL_ID.test(id)) throw new Error(`${file}: models "${id}" is not a valid "provider/id"`);
+		models[id] = checkModelDetail(detail, `${file}: models.${id}`);
+	}
+	return models;
+}
+
+/** The parsed top-level shape both files share: "roles" plus an optional "models" reference block. */
+type ParsedRolesFile = { roles: Record<string, unknown>; models: Record<string, ModelDetail> | undefined };
+
+/** The top-level shape both files share: "roles" (required) and an optional "models" reference block. */
+function checkRolesShape(raw: unknown, file: string): ParsedRolesFile {
 	if (!isPlainObject(raw)) throw new Error(`${file}: must be a JSON object`);
 	for (const key of Object.keys(raw)) {
-		if (key !== "roles") throw new Error(`${file}: "${key}" is not allowed; only "roles"`);
+		if (key !== "roles" && key !== "models") throw new Error(`${file}: "${key}" is not allowed; only "roles" and "models"`);
 	}
 	const rawRoles = raw.roles;
 	if (!isPlainObject(rawRoles)) throw new Error(`${file}: "roles" must be an object`);
@@ -363,11 +411,12 @@ function checkRolesShape(raw: unknown, file: string): Record<string, unknown> {
 			throw new Error(`${file}: invalid role name "${key}"; a role name matches ${ROLE_NAME_PATTERN.source}`);
 		}
 	}
-	return rawRoles;
+	const models = raw.models === undefined ? undefined : checkModels(raw.models, file);
+	return { roles: rawRoles, models };
 }
 
 /** The file's raw role entries after the top-level shape check; any read or parse problem throws. */
-function readRolesFile(file: string): Record<string, unknown> {
+function readRolesFile(file: string): ParsedRolesFile {
 	let text: string;
 	try {
 		text = fs.readFileSync(file, "utf8");
@@ -377,7 +426,7 @@ function readRolesFile(file: string): Record<string, unknown> {
 	return parseRolesText(text, file);
 }
 
-function parseRolesText(text: string, file: string): Record<string, unknown> {
+function parseRolesText(text: string, file: string): ParsedRolesFile {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(text);
@@ -437,7 +486,7 @@ export function readOwnedTextFile(file: string, opts: { maxBytes?: number; nlink
  * The local file's raw roles, or undefined when it does not exist. The ownership and
  * mode checks live in readOwnedTextFile.
  */
-function readLocalRoles(file: string): Record<string, unknown> | undefined {
+function readLocalRoles(file: string): ParsedRolesFile | undefined {
 	const text = readOwnedTextFile(file);
 	return text === undefined ? undefined : parseRolesText(text, file);
 }
@@ -462,8 +511,12 @@ function layerResults(layers: readonly string[] | undefined) {
  * see exactly what they saw before layers existed — while `result.problems`
  * still reports what was dropped.
  */
-function resultWithProblems(roles: ModelRoles["roles"], problems: string[]): ModelRoles & { problems: string[] } {
-	const result = { roles } as ModelRoles & { problems: string[] };
+function resultWithProblems(
+	roles: ModelRoles["roles"],
+	models: Record<string, ModelDetail> | undefined,
+	problems: string[],
+): ModelRoles & { problems: string[] } {
+	const result = { roles, ...(models !== undefined ? { models } : {}) } as ModelRoles & { problems: string[] };
 	Object.defineProperty(result, "problems", { value: problems, enumerable: false });
 	return result;
 }
@@ -483,7 +536,9 @@ export function loadModelRoles(
 	layers?: readonly string[],
 ): ModelRoles & { problems: string[] } {
 	const problems: string[] = [];
-	const shared = checkSharedRoles(readRolesFile(file), file);
+	const { roles: rawRoles, models } = readRolesFile(file);
+	const shared = checkSharedRoles(rawRoles, file);
+	if (models !== undefined) shared.models = models;
 	const roles = { ...shared.roles };
 	for (const layer of layerResults(layers)) {
 		problems.push(...layer.problems);
@@ -497,13 +552,13 @@ export function loadModelRoles(
 	if (localFile !== null) {
 		const local = readLocalRoles(localFile);
 		if (local !== undefined) {
-			for (const [role, entry] of Object.entries(local)) {
+			for (const [role, entry] of Object.entries(local.roles)) {
 				// A local replacement must still run in Claude Code wherever the shared role did.
 				roles[role] = checkEntry(entry, `${localFile}: roles.${role}`, shared.roles[role] !== undefined, true);
 			}
 		}
 	}
-	return resultWithProblems(roles, problems);
+	return resultWithProblems(roles, shared.models, problems);
 }
 
 /** The defined role names: core roles in canonical order, then extra roles sorted. */

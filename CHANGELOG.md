@@ -2,6 +2,9 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-13
+- #136 — model roles: add a models intelligence reference and re-offer zAI. A top-level models key maps each provider/id to its base model and Artificial Analysis Intelligence Index (peak effort); the fail-closed validator accepts it; the engineering roles re-offer the zAI alternatives #123 removed; ocr stays.
+
 ## 2026-12-11
 - #135 — danger mode: `--danger` flag and `/danger` command turn off the sandbox and every guard for the top-level session and restrict the tool set to bash + Agent + codemode; subagents stay fully guarded via `shouldStandDown` (`isDangerMode() && !isSubagentContext(ctx)`) because pi-subagents runs children in-process; state is per-process and never persisted, so stop + resume returns to guarded. Seven guards stand down at their blocking hooks; `sandbox-bash` bypasses nono for the top-level session only.
 - merge planning skills: `create-plan` merged into `create-spec`. The two skills were ~70% the same. The new skill produces one document type with a human-readable top section (for approval) and an AI-readable bottom section (for implementation). The agent assesses the change size and decides depth. Research is optional for small changes, mandatory for larger ones. No HTML render step.
