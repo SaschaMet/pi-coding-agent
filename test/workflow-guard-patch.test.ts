@@ -6,11 +6,11 @@ import { Worker } from "node:worker_threads";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { checkPatch } from "../.pi/extensions/lib/package-patches.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
+import { createPatchedSubagentsCopy, SUBAGENTS_PKG, type PatchedSubagentsCopy } from "./helpers/patched-subagents.ts";
 
 // The gate and role seams live in local patches on the installed pi-subagents
-// copy. The tests import the installed, patched sources directly.
-const PKG = path.resolve(import.meta.dirname, "../.pi/npm/node_modules/@tintinweb/pi-subagents");
-const installed = fs.existsSync(path.join(PKG, "src/workflow/host.ts"));
+// copy. The tests import from a temp copy patched with this worktree's patches.
+const installed = fs.existsSync(path.join(SUBAGENTS_PKG, "src/workflow/host.ts"));
 // A skip is not a pass: the reason is printed so a skipped run is visible in the gate output.
 if (!installed) process.stderr.write("\nSKIPPED: workflow gate guard (pi-subagents not installed under .pi/npm)\n");
 
@@ -104,48 +104,19 @@ function installGatePolicy(fn: (req: { command: string; cwd: string; ctx: unknow
 }
 
 describe.skipIf(!installed)("workflow gate guard package patches", () => {
-	// The sandbox denies writes to the installed package (it sits behind the .pi/npm
-	// symlink into the main checkout), so the tests build a patched copy: the
-	// pristine src with every patch applied, node_modules linked so the package's
-	// bare imports resolve. A copy that already carries a patch skips it.
-	let patchedSrc = "";
-	let patchedRoot = "";
+	let patched: PatchedSubagentsCopy | undefined;
 
 	beforeAll(async () => {
-		patchedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wf-guard-pkg-"));
-		fs.cpSync(path.join(PKG, "src"), path.join(patchedRoot, "src"), { recursive: true });
-		fs.cpSync(path.join(PKG, "package.json"), path.join(patchedRoot, "package.json"));
-		// The package's bare imports resolve from two trees: the repo's node_modules
-		// (pi-coding-agent and friends) and .pi/npm/node_modules (the package's own
-		// deps like ajv). Link the union so the copy resolves like the real package.
-		const nodeModules = path.join(patchedRoot, "node_modules");
-		fs.mkdirSync(nodeModules);
-		for (const source of [path.resolve(import.meta.dirname, "../node_modules"), path.join(PKG, "../..")]) {
-			for (const entry of fs.readdirSync(source)) {
-				const target = path.join(nodeModules, entry);
-				if (!fs.existsSync(target)) fs.symlinkSync(path.join(source, entry), target);
-			}
-		}
-		const patchDir = path.resolve(import.meta.dirname, "../.pi/patches/@tintinweb/pi-subagents");
-		for (const name of ["prompt-forwarding", "spawn-role-model", "workflow-gate-guard"]) {
-			const file = path.join(patchDir, `${name}.patch`);
-			try {
-				execFileSync("git", ["apply", file], { cwd: patchedRoot, encoding: "utf8" });
-			} catch {
-				// Already applied in the installed tree the copy came from.
-				execFileSync("git", ["apply", "-R", "--check", file], { cwd: patchedRoot, encoding: "utf8" });
-			}
-		}
-		patchedSrc = path.join(patchedRoot, "src");
-		({ createWorkflowHost } = (await import(path.join(patchedSrc, "workflow/host.ts"))) as never);
-		({ applyRoleModel } = (await import(path.join(patchedSrc, "local-role-hook.ts"))) as never);
-		({ WORKER_SOURCE: workerSource } = (await import(path.join(patchedSrc, "workflow/worker-source.ts"))) as never);
-		({ default: subagentsExtension } = (await import(path.join(patchedSrc, "index.ts"))) as never);
-		({ AgentManager } = (await import(path.join(patchedSrc, "agent-manager.ts"))) as never);
+		patched = createPatchedSubagentsCopy();
+		({ createWorkflowHost } = (await import(path.join(patched.src, "workflow/host.ts"))) as never);
+		({ applyRoleModel } = (await import(path.join(patched.src, "local-role-hook.ts"))) as never);
+		({ WORKER_SOURCE: workerSource } = (await import(path.join(patched.src, "workflow/worker-source.ts"))) as never);
+		({ default: subagentsExtension } = (await import(path.join(patched.src, "index.ts"))) as never);
+		({ AgentManager } = (await import(path.join(patched.src, "agent-manager.ts"))) as never);
 	}, 60_000);
 
 	afterAll(() => {
-		if (patchedRoot) fs.rmSync(patchedRoot, { recursive: true, force: true });
+		patched?.cleanup();
 	});
 
 	it("fails closed without a policy", async () => {
@@ -303,7 +274,9 @@ describe.skipIf(!installed)("workflow gate guard package patches", () => {
 			const file = path.join(agentDir, "patches/@tintinweb/pi-subagents", `${name}.patch`);
 			const text = fs.readFileSync(file, "utf8");
 			expect(text, name).toMatch(/^Purpose: .+$/m);
-			expect(text, name).toMatch(/^Reviewed-Version: 0\.26\.3$/m);
+			// A version, not a specific one: a review bump is config and touches no test;
+			// reviewDue below proves it matches the installed copy.
+			expect(text, name).toMatch(/^Reviewed-Version: \d+\.\d+\.\d+$/m);
 			const status = checkPatch(agentDir, file, repoRoot);
 			// "needed" means the apply step has not run in this environment yet;
 			// "conflict" or "absent" is a real failure.
@@ -319,7 +292,7 @@ describe.skipIf(!installed)("workflow gate guard package patches", () => {
 		try {
 			// Pristine = the installed tree with every applied patch reversed,
 			// newest first (the reverse of the sorted apply order).
-			fs.cpSync(path.join(PKG, "src"), path.join(tmp, "src"), { recursive: true });
+			fs.cpSync(path.join(SUBAGENTS_PKG, "src"), path.join(tmp, "src"), { recursive: true });
 			for (const name of ["workflow-gate-guard", "spawn-role-model", "prompt-forwarding"]) {
 				const file = path.join(patchDir, `${name}.patch`);
 				try {
@@ -385,6 +358,7 @@ describe.skipIf(!installed)("workflow gate guard package patches", () => {
 				hasUI: false,
 				mode: "print",
 				modelRegistry: fakeRegistry([RESEARCH_MODEL, GLM_53]),
+				sessionManager: { getBranch: () => [] },
 				ui: { notify: vi.fn() },
 				getSystemPrompt: () => "lead prompt",
 			};

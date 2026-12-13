@@ -3,12 +3,58 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { copySystemMdToClaudeMd, syncManagedPiDirectory } from "../scripts/sync-pi-config.ts";
+import { copySystemMdToClaudeMd, main, syncManagedPiDirectory } from "../scripts/sync-pi-config.ts";
 import { cleanupTmpRoots, listFiles, runSyncScript, setupRoots, tmpRoots, writeJson } from "./helpers/sync-pi-config.ts";
 
+// Runs the sync CLI in-process instead of spawning tsx. main() is already imported, so the
+// ~2 s tsx boot per case disappears. It mirrors the real CLI's contract: argv, cwd,
+// PI_CODING_AGENT_DIR and homedir are set per call and restored after, console output is
+// captured, and a thrown error becomes exit code 1 with the message on stderr (the real
+// script's top-level catch does the same). Tests run serially within this isolated file, so
+// the process-global swaps do not race.
+async function runCli(
+	cwd: string,
+	home: string,
+	agentDir: string,
+	args: string[],
+): Promise<{ status: number; stdout: string; stderr: string }> {
+	const originalArgv = process.argv;
+	const originalCwd = process.cwd();
+	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const originalHomeDir = os.homedir;
+	const stdout: string[] = [];
+	const stderr: string[] = [];
+	const logSpy = vi.spyOn(console, "log").mockImplementation((...parts: unknown[]) => {
+		stdout.push(parts.map(String).join(" "));
+	});
+	const errorSpy = vi.spyOn(console, "error").mockImplementation((...parts: unknown[]) => {
+		stderr.push(parts.map(String).join(" "));
+	});
+	process.argv = ["node", "sync-pi-config.ts", ...args];
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	os.homedir = () => home;
+	process.chdir(cwd);
+	let status = 0;
+	try {
+		await main();
+	} catch (error) {
+		status = 1;
+		stderr.push(error instanceof Error ? error.message : String(error));
+	} finally {
+		process.argv = originalArgv;
+		process.chdir(originalCwd);
+		if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+		os.homedir = originalHomeDir;
+		logSpy.mockRestore();
+		errorSpy.mockRestore();
+	}
+	return { status, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+}
+
 describe("sync-pi-config", () => {
-	// Each case spawns the sync script through tsx several times (~2 s each when idle); under
-	// 8 test workers plus other agents one case took 8.5 s and hit vitest's 5 s default.
+	// The dry-run cases below call the exported functions and main() in-process; only the
+	// single CLI-wiring case spawns the script through tsx to prove it runs as a program.
 	describe("dry run", () => {
 		function treeSnapshot(root: string): string[] {
 			if (!fs.existsSync(root)) return [];
@@ -201,15 +247,16 @@ describe("sync-pi-config", () => {
 		});
 
 		// Cases that test main() (banner, exit codes, usage, --allow-delete gating,
-		// protected heading) stay spawn tests. Each is a real tsx spawn that builds its
-		// own setupCliFixture root; they run serially because runSyncScript is
-		// synchronous. Each carries an explicit 120 s timeout because a tsx start can
-		// exceed the 5 s default under machine load. Cleanup is in afterAll.
+		// protected heading) call main() in-process through runCli. One case below stays a
+		// real tsx spawn to prove the script runs as a program end to end. Each in-process
+		// case builds its own setupCliFixture root and cleans up in afterAll.
 		describe("cli", () => {
 			afterAll(() => {
 				cleanupTmpRoots();
 			});
 
+			// The single spawn test: proves tsx boots the script, parses real argv, runs
+			// main(), and exits 0 with the banner while writing nothing.
 			it("push --dry-run exits 0, prints the banner and lists, and writes nothing", { timeout: 120_000 }, () => {
 				const { cwd, home, agentDir } = setupCliFixture("pi-sync-dry-cli-");
 				const beforeAgent = treeSnapshot(agentDir);
@@ -228,7 +275,7 @@ describe("sync-pi-config", () => {
 				expect(fs.existsSync(path.join(home, ".claude"))).toBe(false);
 			});
 
-			it.skipIf(process.getuid?.() === 0)("push --dry-run exits 0 with an unreadable CLAUDE.md and still prints the lists", { timeout: 120_000 }, () => {
+			it.skipIf(process.getuid?.() === 0)("push --dry-run exits 0 with an unreadable CLAUDE.md and still prints the lists", async () => {
 				const { cwd, home, agentDir } = setupCliFixture("pi-sync-dry-unreadable-cli-");
 				fs.mkdirSync(path.join(home, ".claude"));
 				const target = path.join(home, ".claude", "CLAUDE.md");
@@ -237,7 +284,7 @@ describe("sync-pi-config", () => {
 
 				let result;
 				try {
-					result = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+					result = await runCli(cwd, home, agentDir, ["push", "--dry-run"]);
 				} finally {
 					fs.chmodSync(target, 0o644);
 				}
@@ -247,7 +294,7 @@ describe("sync-pi-config", () => {
 				expect(result.stdout).toContain("Would delete files");
 			});
 
-			it("push --dry-run lists protected config changes before the summary", { timeout: 120_000 }, () => {
+			it("push --dry-run lists protected config changes before the summary", async () => {
 				const { cwd, home, agentDir } = setupCliFixture("pi-sync-protected-cli-");
 				fs.mkdirSync(path.join(cwd, ".pi", "extensions"), { recursive: true });
 				fs.writeFileSync(path.join(cwd, ".pi", "extensions", "sample-guard.ts"), "// local\n");
@@ -256,7 +303,7 @@ describe("sync-pi-config", () => {
 				const beforeAgent = treeSnapshot(agentDir);
 				const beforeHome = treeSnapshot(home);
 
-				const result = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+				const result = await runCli(cwd, home, agentDir, ["push", "--dry-run"]);
 
 				expect(result.status).toBe(0);
 				expect(result.stdout).toContain(
@@ -272,22 +319,22 @@ describe("sync-pi-config", () => {
 				expect(treeSnapshot(home)).toEqual(beforeHome);
 			});
 
-			it("push --dry-run prints no protected heading when nothing protected changes", { timeout: 120_000 }, () => {
+			it("push --dry-run prints no protected heading when nothing protected changes", async () => {
 				const { cwd, home, agentDir } = setupCliFixture("pi-sync-protected-none-");
 
-				const result = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+				const result = await runCli(cwd, home, agentDir, ["push", "--dry-run"]);
 
 				expect(result.status).toBe(0);
 				expect(result.stdout).toContain("Would update files");
 				expect(result.stdout).not.toContain("Protected config changes");
 			});
 
-			it("push with pending global deletes exits 1 and writes nothing until --allow-delete", { timeout: 120_000 }, () => {
+			it("push with pending global deletes exits 1 and writes nothing until --allow-delete", async () => {
 				const { cwd, home, agentDir } = setupCliFixture("pi-sync-dry-delete-");
 				const beforeAgent = treeSnapshot(agentDir);
 				const beforeHome = treeSnapshot(home);
 
-				const blocked = runSyncScript(cwd, home, agentDir, ["push"]);
+				const blocked = await runCli(cwd, home, agentDir, ["push"]);
 
 				expect(blocked.status).toBe(1);
 				expect(blocked.stdout).toContain("skills/only-global/SKILL.md");
@@ -296,12 +343,12 @@ describe("sync-pi-config", () => {
 				expect(treeSnapshot(agentDir)).toEqual(beforeAgent);
 				expect(treeSnapshot(home)).toEqual(beforeHome);
 
-				const allowed = runSyncScript(cwd, home, agentDir, ["push", "--allow-delete"]);
+				const allowed = await runCli(cwd, home, agentDir, ["push", "--allow-delete"]);
 				expect(allowed.status).toBe(0);
 				expect(fs.existsSync(path.join(agentDir, "skills", "only-global", "SKILL.md"))).toBe(false);
 				expect(fs.readFileSync(path.join(agentDir, "SYSTEM.md"), "utf-8")).toBe("local\n");
 
-				const usage = runSyncScript(cwd, home, agentDir, ["pull", "--allow-delete"]);
+				const usage = await runCli(cwd, home, agentDir, ["pull", "--allow-delete"]);
 				expect(usage.status).toBe(1);
 				expect(usage.stderr).toContain("Usage:");
 			});
@@ -317,11 +364,11 @@ describe("sync-pi-config", () => {
 				return fx;
 			}
 
-			it("push --dry-run lists a folder to prune under Would delete and removes nothing", { timeout: 120_000 }, () => {
+			it("push --dry-run lists a folder to prune under Would delete and removes nothing", async () => {
 				const { cwd, home, agentDir } = setupPruneOnlyCliFixture("pi-sync-prune-dry-");
 				const folder = path.join(cwd, ".pi", "extensions", "old-ext");
 
-				const result = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+				const result = await runCli(cwd, home, agentDir, ["push", "--dry-run"]);
 
 				expect(result.status).toBe(0);
 				expect(result.stdout).toMatch(/Would delete[^\n]*\n\s+- extensions\/old-ext/);
@@ -329,12 +376,12 @@ describe("sync-pi-config", () => {
 				expect(fs.existsSync(folder)).toBe(true);
 			});
 
-			it("push without --allow-delete stops before pruning a folder; --allow-delete prunes it", { timeout: 120_000 }, () => {
+			it("push without --allow-delete stops before pruning a folder; --allow-delete prunes it", async () => {
 				const { cwd, home, agentDir } = setupPruneOnlyCliFixture("pi-sync-prune-gate-");
 				const folder = path.join(cwd, ".pi", "extensions", "old-ext");
 				const beforeAgent = treeSnapshot(agentDir);
 
-				const blocked = runSyncScript(cwd, home, agentDir, ["push"]);
+				const blocked = await runCli(cwd, home, agentDir, ["push"]);
 
 				expect(blocked.status).toBe(1);
 				expect(blocked.stdout).toContain("extensions/old-ext");
@@ -342,33 +389,33 @@ describe("sync-pi-config", () => {
 				expect(fs.existsSync(path.join(folder, "index.ts"))).toBe(true);
 				expect(treeSnapshot(agentDir)).toEqual(beforeAgent);
 
-				const allowed = runSyncScript(cwd, home, agentDir, ["push", "--allow-delete"]);
+				const allowed = await runCli(cwd, home, agentDir, ["push", "--allow-delete"]);
 				expect(allowed.status).toBe(0);
 				expect(fs.existsSync(folder)).toBe(false);
 			});
 
-			it("treats a global-only orca-*.ts extension like any other global-only file", { timeout: 120_000 }, () => {
+			it("treats a global-only orca-*.ts extension like any other global-only file", async () => {
 				const { cwd, home, agentDir } = setupCliFixture("pi-sync-orca-gone-");
 				const orcaFile = path.join(agentDir, "extensions", "orca-agent-status.ts");
 				fs.mkdirSync(path.dirname(orcaFile), { recursive: true });
 				fs.writeFileSync(orcaFile, "// left over\n");
 
-				const dry = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+				const dry = await runCli(cwd, home, agentDir, ["push", "--dry-run"]);
 				expect(dry.status).toBe(0);
 				expect(dry.stdout).toMatch(/Would delete[^\n]*\n(?:\s+- [^\n]*\n)*\s+- extensions\/orca-agent-status\.ts/);
 				expect(fs.existsSync(orcaFile)).toBe(true);
 
-				const blocked = runSyncScript(cwd, home, agentDir, ["push"]);
+				const blocked = await runCli(cwd, home, agentDir, ["push"]);
 				expect(blocked.status).toBe(1);
 				expect(blocked.stderr).toContain("--allow-delete");
 				expect(fs.existsSync(orcaFile)).toBe(true);
 
-				const allowed = runSyncScript(cwd, home, agentDir, ["push", "--allow-delete"]);
+				const allowed = await runCli(cwd, home, agentDir, ["push", "--allow-delete"]);
 				expect(allowed.status).toBe(0);
 				expect(fs.existsSync(orcaFile)).toBe(false);
 			});
 
-			it("push --dry-run names no path inside a local package that only the global settings name", { timeout: 120_000 }, () => {
+			it("push --dry-run names no path inside a local package that only the global settings name", async () => {
 				const { cwd, home, agentDir } = setupCliFixture("pi-sync-local-package-dry-");
 				const overlay = path.join(path.dirname(cwd), "overlay-pkg");
 				fs.mkdirSync(path.join(overlay, ".pi", "skills", "private-skill"), { recursive: true });
@@ -378,7 +425,7 @@ describe("sync-pi-config", () => {
 				writeJson(path.join(agentDir, "settings.json"), { packages: [overlay] });
 				const beforeAgent = treeSnapshot(agentDir);
 
-				const result = runSyncScript(cwd, home, agentDir, ["push", "--dry-run"]);
+				const result = await runCli(cwd, home, agentDir, ["push", "--dry-run"]);
 
 				expect(result.status).toBe(0);
 				expect(result.stdout).not.toContain("overlay-pkg");
@@ -386,10 +433,10 @@ describe("sync-pi-config", () => {
 				expect(treeSnapshot(agentDir)).toEqual(beforeAgent);
 			});
 
-			it("rejects unknown flags and --allow-delete on pull with the usage text", { timeout: 120_000 }, () => {
+			it("rejects unknown flags and --allow-delete on pull with the usage text", async () => {
 				const { cwd, home, agentDir } = setupCliFixture("pi-sync-dry-usage-");
 
-				const result = runSyncScript(cwd, home, agentDir, ["push", "--force"]);
+				const result = await runCli(cwd, home, agentDir, ["push", "--force"]);
 
 				expect(result.status).toBe(1);
 				expect(result.stderr).toContain("Usage: tsx scripts/sync-pi-config.ts <pull|push> [--dry-run] [--allow-delete]");

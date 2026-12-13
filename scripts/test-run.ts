@@ -17,7 +17,7 @@ export interface ChildLike extends EventEmitter {
 }
 
 export interface RunDeps {
-    spawn(command: string, args: string[], options: { stdio: "inherit" }): ChildLike;
+    spawn(command: string, args: string[], options: { stdio: "inherit"; env?: NodeJS.ProcessEnv }): ChildLike;
     env: Record<string, string | undefined>;
     lockOptions: LockOptions;
     log(line: string): void;
@@ -33,6 +33,22 @@ const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 function signalExitCode(signal: string): number {
     const number = (os.constants.signals as Record<string, number | undefined>)[signal];
     return 128 + (number ?? 0);
+}
+
+// The spawn options for vitest. A plain full-suite run gates the sandbox-only tests by setting
+// PI_TEST_SANDBOX_GATE=1, which vitest.config.ts reads; the caller opts a run in with
+// PI_TEST_SANDBOX=1. Coverage runs and targeted runs never gate, so they always see every test.
+function vitestSpawnOptions(
+    args: string[],
+    fullSuite: boolean,
+    env: Record<string, string | undefined>,
+): { stdio: "inherit"; env?: NodeJS.ProcessEnv } {
+    const options: { stdio: "inherit"; env?: NodeJS.ProcessEnv } = { stdio: "inherit" };
+    const wantsCoverage = args.some((a) => a === "--coverage" || a.startsWith("--coverage."));
+    if (fullSuite && !wantsCoverage && env.PI_TEST_SANDBOX !== "1") {
+        options.env = { ...env, PI_TEST_SANDBOX_GATE: "1" };
+    }
+    return options;
 }
 
 export async function runTests(args: string[], deps: RunDeps): Promise<number> {
@@ -86,7 +102,7 @@ export async function runTests(args: string[], deps: RunDeps): Promise<number> {
         }
 
         return await new Promise<number>((resolve) => {
-            const started = deps.spawn(VITEST, ["run", "--configLoader", "runner", ...args], { stdio: "inherit" });
+            const started = deps.spawn(VITEST, ["run", "--configLoader", "runner", ...args], vitestSpawnOptions(args, fullSuite, deps.env));
             child = started;
             let settled = false;
             const finish = (code: number): void => {

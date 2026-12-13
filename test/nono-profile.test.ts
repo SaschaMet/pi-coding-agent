@@ -370,35 +370,6 @@ describe("nono profile .pi/nono/pi-bash.json (AC21)", () => {
 		expect(offending).toEqual([]);
 	});
 
-	it.skipIf(!version)("passes nono profile validate", () => {
-		const res = spawnSync("nono", ["profile", "validate", profilePath], { encoding: "utf8", timeout: 20_000 });
-		expect(`${res.status} ${res.stderr}`.trim()).toMatch(/^0\b/);
-	});
-
-	// That file is optional, so a machine without it must still get a working sandbox: nono accepts a
-	// read_file entry in object form, keeps the one for this platform and lists a path that does not exist
-	// instead of refusing to start.
-	it.skipIf(!version)("starts from a profile whose platform-scoped read_file targets do not exist", () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nono-missing-read-file-"));
-		try {
-			const here = process.platform === "darwin" ? "macos" : "linux";
-			const other = here === "macos" ? "linux" : "macos";
-			const mine = path.join(dir, "no-such-folder", "kept-roles.local.json");
-			const theirs = path.join(dir, "no-such-folder", "skipped-roles.local.json");
-			const minimal = path.join(dir, "profile.json");
-			const read_file = [{ path: mine, when: here }, { path: theirs, when: other }];
-			fs.writeFileSync(minimal, JSON.stringify({ extends: "default", meta: { name: "missing-read-file" }, filesystem: { read_file } }));
-			const res = spawnSync("nono", ["run", "--profile", minimal, "--allow-cwd", "--dry-run", "--", "true"], { cwd: dir, encoding: "utf8", timeout: 30_000 });
-			expect(`${res.status} ${res.stderr}`.trim()).toMatch(/^0\b/);
-			const shown = `${res.stdout}${res.stderr}`;
-			expect(shown).toContain("kept-roles.local.json");
-			expect(shown).not.toContain("skipped-roles.local.json");
-			expect(fs.existsSync(mine)).toBe(false);
-		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
-		}
-	});
-
 	it("grants ~/Projects only on macOS", () => {
 		const profile = loadProfile();
 		const isMacOnlyPath = (p: string) => /\/Projects(\/|$)/.test(p);

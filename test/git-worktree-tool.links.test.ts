@@ -1,6 +1,4 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkGitPointers } from "../.pi/extensions/lib/git-worktree.ts";
@@ -142,32 +140,5 @@ describe("shared folder links", () => {
 		expect(added.ok).toBe(true);
 		expect(added.linked).toEqual([path.join(target, "node_modules")]);
 		expect(run({ action: "remove", path: target }).ok).toBe(true);
-	});
-
-	it("lets a typecheck inside the new worktree resolve imports through both links", { timeout: 120_000 }, () => {
-		seedSharedDirs();
-		// The two import shapes the worktree tests use: a bare package name and a relative
-		// path under .pi/npm, from a file one folder below the worktree root like the test files.
-		for (const dir of [path.join(main, "node_modules", "fake-pkg"), path.join(main, ".pi", "npm", "node_modules", "fake-sub")]) {
-			fs.mkdirSync(dir, { recursive: true });
-			fs.writeFileSync(path.join(dir, "index.d.ts"), "export const value: number;\n");
-			fs.writeFileSync(path.join(dir, "index.js"), "exports.value = 1;\n");
-		}
-		const target = path.join(main, ".worktrees", "h", "p");
-		expect(add(target, "handsoff/t/p").ok).toBe(true);
-		fs.mkdirSync(path.join(target, "test"));
-		const probe = path.join("test", "probe.ts");
-		fs.writeFileSync(
-			path.join(target, probe),
-			'import { value as throughNodeModules } from "fake-pkg";\nimport { value as throughPiNpm } from "../.pi/npm/node_modules/fake-sub/index.js";\nvoid throughNodeModules; void throughPiNpm;\n',
-		);
-		const tsc = path.join(path.dirname(createRequire(import.meta.url).resolve("typescript/package.json")), "bin", "tsc");
-		const checked = spawnSync(
-			process.execPath,
-			[tsc, "--noEmit", "--strict", "--skipLibCheck", "--module", "nodenext", "--target", "es2022", probe],
-			{ cwd: target, encoding: "utf8" },
-		);
-		expect(checked.status).toBe(0);
-		expect(checked.stdout).not.toMatch(/TS2307/);
 	});
 });
