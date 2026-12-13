@@ -14,6 +14,14 @@
             ],
             "alternatives": [
                 {
+                    "model": "zai/glm-5.4",
+                    "thinking": "high"
+                },
+                {
+                    "model": "zai/glm-5.3",
+                    "thinking": "high"
+                },
+                {
                     "model": "iqRouter/grunt",
                     "thinking": [
                         "high"
@@ -28,6 +36,14 @@
                 "medium"
             ],
             "alternatives": [
+                {
+                    "model": "zai/glm-5.3",
+                    "thinking": "high"
+                },
+                {
+                    "model": "zai/glm-5.4",
+                    "thinking": "high"
+                },
                 {
                     "model": "iqRouter/grunt",
                     "thinking": [
@@ -45,6 +61,10 @@
             ],
             "alternatives": [
                 {
+                    "model": "zai/glm-5.3",
+                    "thinking": "high"
+                },
+                {
                     "model": "claude-bridge/claude-sonnet-5-5",
                     "thinking": [
                         "medium"
@@ -60,6 +80,9 @@
             ],
             "alternatives": [
                 {
+                    "model": "zai/glm-5.3-flash"
+                },
+                {
                     "model": "claude-bridge/claude-haiku-5-5"
                 }
             ]
@@ -73,9 +96,34 @@
             ],
             "alternatives": [
                 {
+                    "model": "zai/glm-5.3",
+                    "thinking": "high"
+                },
+                {
                     "model": "claude-bridge/claude-sonnet-5-5"
                 }
             ]
+        },
+        "ocr": {
+            "description": "Reads images and scanned documents with the OCR model and returns transcribed text. It never edits files.",
+            "model": "iqRouter/llm-ocr",
+            "thinking": "low",
+            "alternatives": [
+                {
+                    "model": "claude-bridge/claude-haiku-5-5",
+                    "thinking": "low"
+                }
+            ]
         }
+    },
+    "models": {
+        "claude-bridge/claude-fable-5-2": { "baseModel": "Claude Fable 5.2", "intelligenceIndex": 65 },
+        "claude-bridge/claude-opus-5-5": { "baseModel": "Claude Opus 5.5", "intelligenceIndex": 59 },
+        "claude-bridge/claude-sonnet-5-5": { "baseModel": "Claude Sonnet 5.5", "intelligenceIndex": 55 },
+        "zai/glm-5.4": { "baseModel": "GLM-5.4", "intelligenceIndex": 42 },
+        "claude-bridge/claude-haiku-5-5": { "baseModel": "Claude Haiku 5.5", "intelligenceIndex": 37 },
+        "zai/glm-5.3": { "baseModel": "GLM-5.3", "intelligenceIndex": 32 },
+        "zai/glm-5.3-flash": { "baseModel": "GLM-5.3-Flash", "intelligenceIndex": 28 },
+        "iqRouter/grunt": { "baseModel": "Qwen4-35B-A3B", "intelligenceIndex": 25 }
     }
 }

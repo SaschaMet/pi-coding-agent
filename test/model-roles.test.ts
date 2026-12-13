@@ -135,9 +135,9 @@ function arrayFile(): { roles: Record<string, any> } {
 }
 
 describe("model-roles", () => {
-	it("the committed file defines the six shared roles, each with a description, and nothing personal", () => {
+	it("the committed file defines the seven shared roles, each with a description, and nothing personal", () => {
 		const roles = lib.loadModelRoles(PROJECT);
-		expect(lib.roleNames(roles)).toEqual(["orchestrator", "lead", "review", "implementation", "research", "adversarial"]);
+		expect(lib.roleNames(roles)).toEqual(["orchestrator", "lead", "review", "implementation", "research", "adversarial", "ocr"]);
 		expect(roles.roles.writer).toBeUndefined();
 		for (const role of lib.roleNames(roles)) {
 			expect(roles.roles[role].description, role).toBeTruthy();
@@ -152,6 +152,41 @@ describe("model-roles", () => {
 			expect(lib.roleRef(roles, role)).toBe(chain[0]);
 		}
 		expect(lib.allowedModels(roles).length).toBeGreaterThan(0);
+	});
+
+	it("the committed file carries a models reference with an intelligence index per model", () => {
+		const roles = lib.loadModelRoles(PROJECT);
+		const models = roles.models;
+		expect(models).toBeDefined();
+		for (const [id, detail] of Object.entries(models!)) {
+			expect(Number.isFinite(detail.intelligenceIndex), id).toBe(true);
+			expect(detail.baseModel, id).toBeTruthy();
+		}
+		expect(models!["iqRouter/grunt"]).toEqual({ baseModel: "Qwen4-35B-A3B", intelligenceIndex: 25 });
+	});
+
+	it("validateModelRoles accepts a models block and rejects malformed ones", () => {
+		const withModels = baseFile() as { roles: Record<string, any>; models?: unknown };
+		withModels.models = { "iqRouter/grunt": { baseModel: "Qwen4-35B-A3B", intelligenceIndex: 25 } };
+		expect(lib.validateModelRoles(withModels, "f.json").models).toEqual({
+			"iqRouter/grunt": { intelligenceIndex: 25, baseModel: "Qwen4-35B-A3B" },
+		});
+
+		const unknownKey = baseFile() as { roles: Record<string, any>; models?: unknown };
+		unknownKey.models = { "iqRouter/grunt": { intelligenceIndex: 25, provider: "x" } };
+		expect(() => lib.validateModelRoles(unknownKey, "f.json")).toThrow(/provider/);
+
+		const badIndex = baseFile() as { roles: Record<string, any>; models?: unknown };
+		badIndex.models = { "iqRouter/grunt": { intelligenceIndex: "25" } };
+		expect(() => lib.validateModelRoles(badIndex, "f.json")).toThrow(/intelligenceIndex/);
+
+		const badId = baseFile() as { roles: Record<string, any>; models?: unknown };
+		badId.models = { grunt: { intelligenceIndex: 25 } };
+		expect(() => lib.validateModelRoles(badId, "f.json")).toThrow(/provider\/id/);
+
+		const unknownTop = baseFile() as { roles: Record<string, any>; other?: unknown };
+		unknownTop.other = {};
+		expect(() => lib.validateModelRoles(unknownTop, "f.json")).toThrow(/not allowed/);
 	});
 
 	it("a fixed role carries one level and no alternatives; a level list makes the first the default", () => {
