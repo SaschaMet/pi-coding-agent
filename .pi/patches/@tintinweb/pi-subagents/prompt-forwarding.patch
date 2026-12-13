@@ -1,22 +1,22 @@
 Purpose: subagents forward the read guard's "Allow <tool> outside current directory?" question (Yes/No or its session-grant options) to the parent's pane while the parent is busy (named, 10-minute timeout, closes on idle or abort); every other dialog stays refused and every other UI call stays silent.
-Reviewed-Version: 0.26.3
+Reviewed-Version: 0.27.0
+diff --git a/src/agent-runner.ts b/src/agent-runner.ts
+index cf56971..fb23016 100644
 --- a/src/agent-runner.ts
 +++ b/src/agent-runner.ts
-@@ -6,7 +6,7 @@
+@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
  import { homedir } from "node:os";
  import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
- import type { Model } from "@earendil-works/pi-ai";
+ import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 -import type { ExtensionContext, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 +import type { ExtensionContext, ExtensionUIContext, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
  import {
    type AgentSession,
    type AgentSessionEvent,
-@@ -497,6 +497,99 @@
- export interface ToolActivity {
-   type: "start" | "end";
+@@ -513,6 +513,99 @@ export interface ToolActivity {
    toolName: string;
-+}
-+
+ }
+ 
 +// Local patch: only the read guard's question may reach the parent, at any nesting depth.
 +// The whole title, the session-name prefixes and the guard's options must match, because a
 +// model-written question (ask_user_question's select fallback) can copy any single line.
@@ -108,10 +108,12 @@ Reviewed-Version: 0.26.3
 +    getToolsExpanded: () => false,
 +    setToolsExpanded: () => {},
 +  };
- }
- 
++}
++
  export interface RunOptions {
-@@ -1316,15 +1409,16 @@
+   /** ExtensionAPI instance — used for pi.exec() instead of execSync. */
+   pi: ExtensionAPI;
+@@ -1409,15 +1502,16 @@ export async function runAgent(
    installCacheRetention(session, agentConfig?.cacheRetention ?? getCacheRetention());
  
    const baseSessionName = agentConfig?.name ?? type;

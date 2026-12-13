@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -103,6 +103,46 @@ describe("applyPatch", () => {
     it("does not write when the package is absent", () => {
         expect(applyPatch(agentDir, patchFile)).toBe("absent");
     });
+
+    it("reports git apply errors when the package directory is not writable", () => {
+        writePkg("one\ntwo\nthree\n");
+        const pkgDir = path.dirname(target);
+        const errors: Array<{ dir: string; detail: string }> = [];
+        fs.chmodSync(pkgDir, 0o555);
+        try {
+            const state = applyPatch(agentDir, patchFile, undefined, (dir, detail) => {
+                errors.push({ dir, detail });
+            });
+            expect(state).toBe("needed");
+            expect(errors).toHaveLength(1);
+            expect(errors[0].dir).toBe(pkgDir);
+            expect(errors[0].detail).toMatch(/permission denied|operation not permitted|unable to/i);
+        } finally {
+            fs.chmodSync(pkgDir, 0o755);
+        }
+    });
+
+    it("CLI prints write failures and a sandbox hint when SANDBOX_RUNTIME=1", () => {
+        writePkg("one\ntwo\nthree\n");
+        const pkgDir = path.dirname(target);
+        const tsx = path.resolve(import.meta.dirname, "../node_modules/.bin/tsx");
+        const script = path.resolve(import.meta.dirname, "../scripts/pi-package-patches.ts");
+        fs.chmodSync(pkgDir, 0o555);
+        try {
+            const res = spawnSync(tsx, [script, "apply"], {
+                cwd: agentDir,
+                encoding: "utf8",
+                env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, SANDBOX_RUNTIME: "1" },
+                timeout: 30_000,
+            });
+            expect(res.status).toBe(1);
+            expect(res.stdout).toContain("pkg/fix: needed");
+            expect(res.stderr).toContain(pkgDir);
+            expect(res.stderr).toMatch(/sandbox/i);
+        } finally {
+            fs.chmodSync(pkgDir, 0o755);
+        }
+    }, 30_000);
 });
 
 describe("repo config around the package", () => {

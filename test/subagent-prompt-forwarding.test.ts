@@ -1,13 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createPatchedSubagentsCopy, SUBAGENTS_PKG, type PatchedSubagentsCopy } from "./helpers/patched-subagents.ts";
 
-// The forwarding filter lives in a local patch on the installed pi-subagents copy.
-const runnerPath = path.resolve(
-	import.meta.dirname,
-	"../.pi/npm/node_modules/@tintinweb/pi-subagents/src/agent-runner.ts",
-);
-const installed = fs.existsSync(runnerPath);
+// The forwarding filter lives in a local patch on @tintinweb/pi-subagents.
+const installed = fs.existsSync(path.join(SUBAGENTS_PKG, "src/agent-runner.ts"));
 // A skip is not a pass: the reason is printed so a skipped run is visible in the gate output.
 if (!installed) process.stderr.write("\nSKIPPED: subagent prompt forwarding (pi-subagents not installed under .pi/npm)\n");
 
@@ -44,12 +41,18 @@ function fakeParent(answer?: string) {
 
 describe.skipIf(!installed)("subagent prompt forwarding", () => {
 	let promptOnlyUI: PromptOnlyUI;
+	let patched: PatchedSubagentsCopy | undefined;
 
 	// The first import transforms the whole pi-subagents source tree; under a loaded full run it can
 	// exceed the 10 s default hook timeout although the module itself is fine.
 	beforeAll(async () => {
-		promptOnlyUI = (await import(runnerPath)).promptOnlyUI;
+		patched = createPatchedSubagentsCopy(["prompt-forwarding"]);
+		promptOnlyUI = (await import(path.join(patched.src, "agent-runner.ts"))).promptOnlyUI;
 	}, 60_000);
+
+	afterAll(() => {
+		patched?.cleanup();
+	});
 
 	it("is exported by the patched package", () => {
 		expect(typeof promptOnlyUI).toBe("function");

@@ -123,11 +123,22 @@ export function checkPatch(agentDir: string, file: string, projectDir?: string):
     return { ...base, state, installed, reviewed, reviewDue };
 }
 
-export function applyPatch(agentDir: string, file: string, projectDir?: string): PatchState {
+export function applyPatch(
+    agentDir: string,
+    file: string,
+    projectDir?: string,
+    onError?: (dir: string, detail: string) => void,
+): PatchState {
     // A conflicting copy blocks the whole patch so copies never drift apart.
     if (checkPatch(agentDir, file, projectDir).state === "needed") {
         for (const dir of packageDirs(agentDir, file, projectDir)) {
-            if (stateIn(dir, file) === "needed") git(dir, [file]);
+            if (stateIn(dir, file) !== "needed") continue;
+            const result = git(dir, [file]);
+            // Report a real write failure, never a lost race where another session applied first.
+            if ((result.error || result.status !== 0) && stateIn(dir, file) !== "applied") {
+                const detail = (result.stderr || result.error?.message || `git apply exited ${result.status}`).trim();
+                onError?.(dir, detail);
+            }
         }
     }
     // Re-check: a session that started at the same time may have applied it first.

@@ -33,11 +33,11 @@ export function makeMainRepo(): void {
 	main = path.join(scratch, "main");
 	fs.mkdirSync(main);
 	git(main, "init", "-q", "-b", "main");
-	git(main, "config", "user.email", "t@example.com");
-	git(main, "config", "user.name", "t");
 	fs.writeFileSync(path.join(main, "f.txt"), "x\n");
 	git(main, "add", "f.txt");
-	git(main, "commit", "-q", "-m", "init");
+	// Identity is inlined into the commit instead of two `git config` spawns; nothing else in
+	// these tests commits, and seedSharedDirs inlines it for its own commit.
+	git(main, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init");
 }
 
 export function removeScratch(): void {
@@ -50,7 +50,7 @@ export function seedSharedDirs(which: string[] = ["node_modules", path.join(".pi
 	fs.writeFileSync(path.join(main, ".pi", ".keep"), "");
 	if (git(main, "ls-files", ".pi/.keep") === "") {
 		git(main, "add", "-f", ".pi/.keep");
-		git(main, "commit", "-q", "-m", "keep");
+		git(main, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "keep");
 	}
 	for (const name of which) {
 		fs.mkdirSync(path.join(main, name), { recursive: true });

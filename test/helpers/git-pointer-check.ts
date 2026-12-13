@@ -19,11 +19,10 @@ export function setupGitPointerRepo(): void {
 	main = path.join(scratch, "main");
 	fs.mkdirSync(main);
 	git(main, "init", "-q", "-b", "main");
-	git(main, "config", "user.email", "t@example.com");
-	git(main, "config", "user.name", "t");
 	fs.writeFileSync(path.join(main, "f.txt"), "x\n");
 	git(main, "add", "f.txt");
-	git(main, "commit", "-q", "-m", "init");
+	// Identity inlined into the commit instead of two `git config` spawns; nothing commits after setup.
+	git(main, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init");
 	git(main, "worktree", "add", "-q", "-b", "handsoff/t/a", path.join(main, ".worktrees", "a"), "HEAD");
 	git(main, "worktree", "add", "-q", "-b", "handsoff/t/b", path.join(main, ".worktrees", "b"), "HEAD");
 	common = path.join(main, ".git");

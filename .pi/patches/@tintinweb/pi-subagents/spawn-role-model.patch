@@ -1,7 +1,7 @@
 Purpose: workflow and programmatic spawns (RPC, @handle mentions, manager registry) run the role's model and thinking from ~/.pi/agent/model-roles.json, with the same rules the Agent tool guard applies; a model outside the role and a model that fuzzy resolution would turn into a different model are refused.
-Reviewed-Version: 0.26.3
+Reviewed-Version: 0.27.0
 diff --git a/src/index.ts b/src/index.ts
-index 50b7e3b..b1679bf 100644
+index 0f64903..7616531 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -32,6 +32,7 @@ import { isolationParam, resolveAgentInvocationConfig, resolveJoinMode } from ".
@@ -12,7 +12,7 @@ index 50b7e3b..b1679bf 100644
  import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
  import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
  import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
-@@ -645,6 +646,9 @@ export default function (pi: ExtensionAPI) {
+@@ -674,6 +675,9 @@ export default function (pi: ExtensionAPI) {
      reloadCustomAgents();
      const dispatch = resolveSpawnType(type);
      if (!dispatch.ok) throw new Error(dispatch.message);
@@ -24,7 +24,7 @@ index 50b7e3b..b1679bf 100644
      // none came through the Agent tool, which is where the UI activity tracker is
 diff --git a/src/local-role-hook.ts b/src/local-role-hook.ts
 new file mode 100644
-index 0000000..2718e51
+index 0000000..bf08db2
 --- /dev/null
 +++ b/src/local-role-hook.ts
 @@ -0,0 +1,90 @@
@@ -35,7 +35,7 @@ index 0000000..2718e51
 +
 +const SPAWN_MODEL = Symbol.for("pi.extensions.model-roles-guard.spawn-model");
 +const holder = globalThis as unknown as Record<symbol, unknown>;
-+holder[Symbol.for("pi.extensions.spawn-role-model.patched")] = "spawn-role-model@0.26.3";
++holder[Symbol.for("pi.extensions.spawn-role-model.patched")] = "spawn-role-model@0.27.0";
 +
 +export type SpawnModelVerdict =
 +  | { kind: "pass" }

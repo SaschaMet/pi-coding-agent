@@ -3,16 +3,16 @@ import os from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_AGENTS } from "../.pi/npm/node_modules/@tintinweb/pi-subagents/src/default-agents.ts";
 import { buildAgentPrompt } from "../.pi/npm/node_modules/@tintinweb/pi-subagents/src/prompts.ts";
 import { SUBAGENT_TAG } from "../.pi/extensions/lib/sandbox-bash.ts";
 import { createFakeUi } from "./helpers/fake-pi.ts";
+import { createPatchedSubagentsCopy, type PatchedSubagentsCopy } from "./helpers/patched-subagents.ts";
 
 // AC12: the lead check must tell a real pi-subagents child session from its lead. Both run in one
 // process with the real package and the real sandbox-bash extension; only the model is scripted.
 const repoRoot = path.resolve(import.meta.dirname, "..");
-const subagentsEntry = path.join(repoRoot, ".pi/npm/node_modules/@tintinweb/pi-subagents/src/index.ts");
 
 describe("pi-subagents prompt contract (AC12)", () => {
 	it("puts the subagent tag in the system prompt of every default agent, in both prompt modes", () => {
@@ -32,9 +32,20 @@ const SAVED_ENV = ["PATH", "PI_CODING_AGENT_DIR", "TMPDIR", "PI_NONO_PROFILE", "
 describe("sandbox_grant in a real pi-subagents child session (AC12)", () => {
 	const saved: Record<string, string | undefined> = {};
 	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+	let patched: PatchedSubagentsCopy | undefined;
+	let subagentsEntry: string;
 	let dir: string;
 	let log: { tool: string; text: string }[];
 	let agentTools: { who: string; info: unknown }[];
+
+	beforeAll(() => {
+		patched = createPatchedSubagentsCopy(["prompt-forwarding"]);
+		subagentsEntry = path.join(patched.src, "index.ts");
+	});
+
+	afterAll(() => {
+		patched?.cleanup();
+	});
 
 	beforeEach(() => {
 		for (const name of SAVED_ENV) saved[name] = process.env[name];

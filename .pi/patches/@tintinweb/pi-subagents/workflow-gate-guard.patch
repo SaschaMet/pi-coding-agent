@@ -1,8 +1,8 @@
 Purpose: workflow gates run through this repo's gate policy: a human-owned delegation entry covers a gate on the host with secret-named variables scrubbed and every other gate is refused; and every injected workflow global is wrapped in a realm-compiled function that rethrows a realm Error, returns a realm Promise, and rebuilds agent()/workflow() resolved values inside the realm (parallel()/pipeline() results pass through untouched), while host-side validation copies a script-provided list before calling a method on it, so a workflow script cannot compile or run host code through .constructor, a returned host Promise, a thrown host Error, a resolved host object, or a script-controlled array method.
-Reviewed-Version: 0.26.3
+Reviewed-Version: 0.27.0
 diff --git a/src/local-gate-hook.ts b/src/local-gate-hook.ts
 new file mode 100644
-index 0000000..c537949
+index 0000000..34098ff
 --- /dev/null
 +++ b/src/local-gate-hook.ts
 @@ -0,0 +1,79 @@
@@ -10,7 +10,7 @@ index 0000000..c537949
 +// Fail closed: no hook, a throw, a timeout, an abort or a malformed verdict refuses.
 +const GATE_POLICY = Symbol.for("pi.extensions.workflow-guard.gate-policy");
 +const holder = globalThis as unknown as Record<symbol, unknown>;
-+holder[Symbol.for("pi.extensions.workflow-gate-guard.patched")] = "workflow-gate-guard@0.26.3";
++holder[Symbol.for("pi.extensions.workflow-gate-guard.patched")] = "workflow-gate-guard@0.27.0";
 +
 +export interface GatePolicyRequest {
 +  command: string;
