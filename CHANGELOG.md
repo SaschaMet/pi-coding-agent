@@ -2,6 +2,9 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-14
+- #138 — grill modes: delegate or answer, without the wall of text. Step 5 of the coding workflow replaces the grill wall of text: a fresh review worker prepares a dossier, the human picks one of four answering modes (cards, browser, guarded delegation, full delegation), and one sign-off ends the grill and serves as the approval step; the grill-me, create-spec and cmux-orchestration skills, SYSTEM.md, SUBAGENT.md and the plannotator reference carry the new rules, and the three changed skills are re-audited in the branch ledger
+
 ## 2026-12-13
 - #137 — chore: refresh pi-subagents 0.27.0 patches, surface apply errors, speed up test suite. Regenerated the three @tintinweb/pi-subagents patches for 0.27.0; applyPatch and pi:package-patches now print git apply write failures (with a sandbox hint under SANDBOX_RUNTIME=1) instead of failing silently; subagent patch tests share test/helpers/patched-subagents.ts so they test the worktree's patches without writing to .pi/npm, and workflow-guard-patch drops its hardcoded version pin; plain full npm test skips sandbox-only tests unless PI_TEST_SANDBOX=1 is set and trims redundant test spawns
 - #136 — model roles: add a models intelligence reference and re-offer zAI. A top-level models key maps each provider/id to its base model and Artificial Analysis Intelligence Index (peak effort); the fail-closed validator accepts it; the engineering roles re-offer the zAI alternatives #123 removed; ocr stays.

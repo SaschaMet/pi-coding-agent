@@ -185,7 +185,7 @@ Check the order afterwards in the worker's transcript: its first `Edit`/`Write` 
 
 Standing user approval, only for a worker running `$grill-me`: approve its start prompt at once (trust-folder or first-run `Allow …?`) with `send-key` `enter` on its surface, no human step. Any later prompt, and any prompt on another worker, still goes to the user. When the grill report is read, close that worker's pane automatically per **Fail-Safe Teardown**.
 
-Scrollback truncates long output, so tell a grill worker in its task to write each round (header and every question, verbatim) to `$TMPDIR/pi-reports/<task>.r<N>.md` before it waits for answers. Read the question file, never the screen.
+A grill worker (the `review` role) has no question dialog and no browser tool, so it never waits for answers. Its task names the mode it works for: `prepare` — it returns the dossier with every decision un-answered; `guarded` or `full` — the dossier plus its answers and the decisions it escalated. It writes the result to `$TMPDIR/pi-reports/<task>.md` and signals. You run the human turns in this session: the picker, the cards or the browser review, the sign-off. Read the dossier file, never the screen. Keep the pane open only while a delegate-mode follow-up may still go to it.
 
 ## Fail-Safe Teardown
 

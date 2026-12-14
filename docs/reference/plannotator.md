@@ -62,3 +62,5 @@ Upstream ships no Dockerfile. The supported container pattern is remote mode: ru
 ## For agents
 
 Prefer Plannotator for plan review, code review, and annotating plans, diffs, and messages: use plan mode and the `/plannotator-*` commands instead of asking for approval in plain chat. The bundled `plannotator` skill (CLI reference) stays unloaded until audited, and the CLI itself is not installed — use the extension's commands and tools only.
+
+- **Grill brief (browser mode of `$grill-me`):** `annotate` with `target` set to `[grill-summary-<row>.md, spec-<name>.md]` in that order and `gate: true`. A bare Approve accepts every recommended answer, every default change and simplification, and is the sign-off. Comments are overrides: apply them, show each override's diff, re-open once for the final Approve. Never edit the dossier while its review is open.

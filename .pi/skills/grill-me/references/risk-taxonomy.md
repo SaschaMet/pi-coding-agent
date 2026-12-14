@@ -14,8 +14,9 @@ It is not a generic checklist. Prefer silent defaults over interrogation.
 For each relevant category:
 
 1. Check whether the risk is `Critical`, `High`, or lower.
-2. Apply the default change if best practice is obvious.
-3. Ask a question only if the user must make a decision or the repo contradicts the default.
+2. Tag the door: `one-way door` (a security boundary, stored data or its schema, a public contract, a deletion, a dependency that is hard to swap) or `reversible`.
+3. Apply the default change if best practice is obvious.
+4. Ask a question only if the user must make a decision or the repo contradicts the default.
 
 If a category does not expose a real `Critical` or `High` decision, skip it.
 

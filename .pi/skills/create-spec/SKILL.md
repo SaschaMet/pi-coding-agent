@@ -150,7 +150,7 @@ Each spec owns one folder: `docs/specs/<name>/`. `<name>` is kebab-case and is t
 | --- | --- |
 | Main spec | `spec-<name>.md` |
 | Research for this document | `research-<topic>.md` |
-| Grill summary | `grill-summary-<row>.md` (`<row>` = Grill Status row number) |
+| Grill dossier and summary | `grill-summary-<row>.md` — written before the first question, completed after the sign-off (`<row>` = Grill Status row number) |
 | Code review | `code-review-<YYYY-MM-DD>.md` (second run on the same day: `-2`, …) |
 | Adversarial report | `adversarial-<YYYY-MM-DD>.md` (second run on the same day: `-2`, …) |
 | Sub-plan | `sub-plan-<topic>.md` |

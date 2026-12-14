@@ -27,7 +27,7 @@ of lists — changes what the guard allows, with no compile error. Change the pa
 
 ## Grill Status
 
-> The grill-me session writes `done <date>` only after the user confirms. A grill-step override is recorded here as `overridden <date>: <reason>`; a file-skip override (no document exists) is recorded in the session summary.
+> Written only after the sign-off: `done <date>` when the human answered (cards or browser) or no decision was open; `overridden <date>: answers delegated to agent` when a `review` worker answered (a guarded row adds `(guarded; escalated Q<n>, …)`); any other grill-step override as `overridden <date>: <reason>`; a file-skip override (no document exists) in the session summary. The mode and every decision are recorded in the grill summary.
 
 | # | Status |
 |---|--------|
