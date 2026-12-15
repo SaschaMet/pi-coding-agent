@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import delegationPolicyExtension from "../.pi/extensions/subagent-delegation-policy.ts";
+import { QUOTA_UNAVAILABLE } from "../.pi/extensions/lib/provider-quota.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
 // The quota read is the one part of the turn a test must be able to break on its
@@ -408,5 +409,59 @@ describe("subagent delegation policy extension", () => {
         const sections = await sectionsFor();
         expect(sections.provider_quota).toBeUndefined();
         expect(Object.keys(sections).sort()).toEqual(["delegation_policy", "other"]);
+    });
+
+    // The freeze is per extension instance: one pi, several renders. These build
+    // their own pi so the renders share one instance (sectionsFor builds a fresh
+    // pi per call, which is what isolates the existing tests).
+    const renderOnSamePi = () => {
+        const pi = createFakePi();
+        delegationPolicyExtension(pi as any);
+        const handlers = pi.handlers.get("before_agent_start") ?? [];
+        return async (): Promise<Record<string, string>> => {
+            const event = newEvent();
+            await handlers[0](event, { hasUI: false });
+            return event.systemPromptOptions.sections as Record<string, string>;
+        };
+    };
+
+    it("freezes the section for the session when readings move", async () => {
+        writeClaudeSnapshot();
+        const render = renderOnSamePi();
+        const first = (await render()).provider_quota;
+        // Guard against two empty renders passing the equality below.
+        expect(first).toContain("Claude (anthropic, claude-bridge)");
+
+        // A poller rewrites the snapshot between turns: the percent moves.
+        writeClaudeSnapshot({ fiveHour: 60, sevenDay: 10 });
+        const second = (await render()).provider_quota;
+
+        expect(second).toBe(first);
+    });
+
+    it("keeps the frozen section when a later render throws", async () => {
+        writeClaudeSnapshot();
+        const render = renderOnSamePi();
+        const withoutFault = await render();
+        quotaFault.throwReads = true;
+
+        const sections = await render();
+
+        expect(sections.provider_quota).toBe(withoutFault.provider_quota);
+        // A quota failure must never touch the policy assigned before it.
+        expect(sections.delegation_policy).toBe(withoutFault.delegation_policy);
+    });
+
+    it("takes a fresh reading after a failed first render", async () => {
+        writeClaudeSnapshot();
+        const render = renderOnSamePi();
+
+        quotaFault.throwReads = true;
+        const failed = await render();
+        expect(failed.provider_quota).toBe(QUOTA_UNAVAILABLE);
+
+        quotaFault.throwReads = false;
+        const recovered = await render();
+        expect(recovered.provider_quota).toContain("Claude (anthropic, claude-bridge)");
     });
 });
