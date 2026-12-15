@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-15
+- #141 — chore(patches): mark pi-lens declaration-walk-ignore reviewed for 4.6.2. Re-reviewed against pristine 4.6.2: patch still needed and correct, only the Reviewed-Version header moves.
 - #140 — Freeze the provider_quota prompt section per session. The quota section is the cached prefix of every request; it was re-rendered from live readings every turn, so each reading change re-billed the whole conversation. Render it once per session at its first successful render and reuse the frozen text.
 
 ## 2026-12-13
