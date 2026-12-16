@@ -824,9 +824,9 @@
       "key": "project-skills:cmux-orchestration",
       "name": "cmux-orchestration",
       "locationKind": "project-skills",
-      "treeSha256": "3ffb4541e6c4921fe94d3a8d72aa1a47e817197c39976854a185211ee272605a",
+      "treeSha256": "8fd15b9c5134cb9af1a071c51aed348b951f68bd7946df11319e04b847f1c3d7",
       "verdict": "REVIEW",
-      "auditedAt": "2026-12-11T15:10:55.770Z",
+      "auditedAt": "2026-12-14T15:15:27.983Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog",
@@ -872,13 +872,13 @@
       "key": "project-skills:create-spec",
       "name": "create-spec",
       "locationKind": "project-skills",
-      "treeSha256": "78bc715177ffff586fa8e221cec6299a26dcdeb2388af3a1c16a018fd3cec72b",
+      "treeSha256": "768e4f221b81e4c71d490eee89678c2cd4393fa2b976fe4b5be5a202b21eca78",
       "verdict": "PASS",
-      "auditedAt": "2026-12-11T21:31:06.189Z",
+      "auditedAt": "2026-12-14T15:14:23.989Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog",
-      "riskTier": "L1"
+      "riskTier": "L2"
     },
     {
       "key": "project-skills:deslop",
@@ -939,12 +939,13 @@
       "key": "project-skills:grill-me",
       "name": "grill-me",
       "locationKind": "project-skills",
-      "treeSha256": "fe085c4963186fd62b210f43bf96b52f2f3c1c1b2d9c75be1c2d34ab9e0e4d54",
+      "treeSha256": "fda99962b5f45fd70a47b0c9e25215d0e90f37a02a3a0094a9554e114b511eb0",
       "verdict": "PASS",
-      "auditedAt": "2026-12-01T22:09:04.762Z",
+      "auditedAt": "2026-12-14T15:12:59.781Z",
       "source": "local",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "project-skills:handsoff",

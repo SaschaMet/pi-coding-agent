@@ -6,6 +6,7 @@ Use this gate before finalizing a spec.
 
 - [ ] A Grill Status table exists between the document header and the first numbered section.
 - [ ] The latest row is `done <date>` or `overridden <date>: <reason>`; otherwise the document is not ready for implementation and the handoff must mark it blocked.
+- [ ] A `done` row has a grill summary that records the human's answers, or that no decision was open. A row written from a worker's answers reads `overridden`, never `done`.
 
 ## Living-Document Sections
 

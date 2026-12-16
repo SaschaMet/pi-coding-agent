@@ -85,7 +85,9 @@ Choosing it is **not an answer**. The protocol is fixed:
 ## Question format
 
 The block template and the model example live in `SKILL.md` Step 5, _The question block_. Every
-question uses that block, in chat. Never use a structured question tool.
+question uses that block, in the dossier. The surface that brings it to the human — cards, the
+browser brief, or the compact chat block — is [surfaces.md](surfaces.md). A card's preview carries
+the four parts in compact form and the option's diff; it never replaces the block.
 
 ## Questioning techniques
 

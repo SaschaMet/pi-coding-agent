@@ -1,15 +1,15 @@
 ---
 name: grill-me
-description: Pressure-tests a documented plan, design, architecture, proposal, or technical decision by asking the user adversarial questions in rounds, surfacing contradictions, unstated assumptions, missing edge cases, and high-impact risks. Use when the user asks to grill, pressure-test, or challenge such a document. Not for code review or implementation.
+description: Pressure-tests a documented plan, design, architecture, proposal, or technical decision by surfacing contradictions, unstated assumptions, missing edge cases, and high-impact risks, then putting only the human's decisions to the human — by cards, in a browser brief, or delegated. Use when the user asks to grill, pressure-test, or challenge such a document, or to choose how a grill runs. Not for code review or implementation.
 ---
 
-Interview the user relentlessly about this plan until you reach a shared understanding. You are the last gate before this goes to production.
+Pressure-test this plan until the human's decisions are settled and signed off. You are the last gate before this goes to production.
 
-**Who answers.** The human answers every question, unless they explicitly delegate the answers to you. You ask; otherwise you never answer your own questions — not even provisionally, not even when the answer seems obvious. Delegated answers: list every decision with the chosen answer and the rejected option, wait for the human's explicit go, and record `overridden <date>: answers delegated to agent`, never `done`. A session where you filled in answers is not a grill session, no matter how thorough the questions were: it can only be recorded as `overridden <date>: agent self-answered` in the target document's Grill Status table, never as `done`. If no human is present (worker or fleet pane), the session stops at the questions and waits — the user watches the panes and answers there.
+**Who answers.** The human picks the mode after the dossier exists and before any question: **I answer — cards** or **I answer — browser** (the human answers; below: cards, browser), **Delegate — guarded** or **Delegate — full** (the human delegates the answers to a `review` worker; below: guarded, full). Only the human delegates — by picking a delegate mode, naming one in the task, or approving a delegated brief (there the session answers its own decisions in the question block format and records `overridden`, as `handsoff` does). You ask; otherwise you never answer your own questions — not even provisionally, not even when the answer seems obvious. Delegated answers: list every decision with the chosen answer and the rejected option, and record `overridden <date>: answers delegated to agent`, never `done`. A session where you filled in answers without that delegation is not a grill session, no matter how thorough the questions were: it can only be recorded as `overridden <date>: agent self-answered` in the target document's Grill Status table, never as `done`. A worker has no question dialog and no review tool: it returns the dossier — and, in a delegate mode, its answers — and never waits. The owner session, the one that talks to the human, runs every human turn.
 
 Model the plan as a **design tree**: every decision branches into the decisions that hang off it. Work the tree in **rounds**. The **frontier** is every decision whose prerequisites are already settled — the questions you can ask _now_ without guessing at answers you have not heard yet. Ask the whole frontier in one round, then wait. Each round of answers pushes the frontier outward.
 
-Spend the session on high-impact uncertainty. Every question must earn its place; the question budget is in Step 2.
+Spend the session on high-impact uncertainty. Every question must earn its place: the triage in Step 2 decides what becomes a question.
 
 ## Step 1 — Silent Research
 
@@ -32,17 +32,23 @@ Categorize risks silently using [references/risk-taxonomy.md](references/risk-ta
 
 - **Critical** — data loss, security breach, or system outage. Resolve before the session closes.
 - **High** — significant rework, performance degradation, or user-facing bugs. Resolve or explicitly accept.
-- **Medium** — design smell, maintainability concern, unclear edge case. Default Change by preference; becomes a question only once every Critical and High node is settled, budget remains, and the choice is genuinely the user's. Never ahead of a Critical or High node.
+- **Medium** — design smell, maintainability concern, unclear edge case. Default Change by preference; becomes a question only once every Critical and High node is settled, the triage leaves it a decision, and the choice is genuinely the user's. Never ahead of a Critical or High node.
 
 **Over-engineering is a risk in this taxonomy, not a style note.** A plan fails by being too much as readily as by being too little, and an abstraction, endpoint, service, layer, or config knob that should not exist is **High** whenever it will be expensive to remove later — scored on the same footing as a missing retry. Tier it, route it, and spend questions on it. Grilling pushes naturally in one direction only, so you correct for that deliberately rather than hoping it balances.
 
-**Budget: about 20 questions across four to six rounds.** The working allowance, not a stretch goal — a thorough grilling of a real plan lands between twelve and twenty questions, and a wide plan legitimately produces a wide first round. Spend it in tier order: every Critical, then every High, then Mediums that are real decisions.
+**The question count follows from a triage, not from a quota.** Hunt as hard as ever: every category in the taxonomy, the ladder in Step 3 against every element the plan introduces, and one pass for the nodes you never drew. Then give every finding three things:
 
-Under-spending is not a virtue. A three-question session ending in "looks safe enough" is the most common way this skill fails — it feels efficient and ships an unexamined plan. Being near the end of the budget with nodes still open is a healthy session, not an overrun. Running out of Critical and High nodes at question eight is a signal to re-examine Step 1 — re-read the affected area, pressure the parts you skimmed, check what the plan does _not_ say. Silence in a plan is where the unasked questions live. At round six with the frontier _still growing_, the finding is _the scope is too big_: say so, propose splitting the plan, grill the pieces separately.
+- **A tier** — `Critical`, `High` or `Medium`, as above.
+- **A door tag** — `one-way door` when it is expensive to undo after the change ships (a security boundary, stored data or its schema, a public contract, a deletion, a dependency that is hard to swap); `reversible` otherwise.
+- **A route** — `Q<n>`, a decision, when the choice is the user's alone or two sound answers remain and their preference is unknown; `D<n>`, a default change (Step 3); `S<n>`, a simplification (Step 3); or `closed`, when the spec or the Attack report already settled it (cite the line).
+
+The triage table in the dossier lists every finding with all three. Spend questions in tier order: every Critical, then every High, then Mediums that are real decisions.
+
+That table, not the question count, shows the work. A spec that carries a recommended answer per open question and went through the Attack step often leaves two to six decisions, so few questions in front of a full table is a finished session. An empty or thin table is unfinished, however many questions it produced: that is the most common way this skill fails — it feels efficient and ships an unexamined plan. Before you call the hunt done, re-read the affected area, pressure the parts you skimmed, check what the plan does _not_ say. Silence in a plan is where the unasked questions live. More than eight open decisions is a finding, not a round plan: the scope is too big or the research is missing — say so, propose splitting the plan, and grill the pieces separately. At least one finding per session pressures scope subtractively, as a decision or a simplification.
 
 Skip low-risk nitpicks. A long session is twenty questions that each move a decision, never one padded to reach a number.
 
-**Done when**: every risk carries a tier and is routed to a decision node (Step 4) or a default change.
+**Done when**: every risk carries a tier, a door tag and a route — a decision node (Step 4), a default change, a simplification, or closed with the line that closed it.
 
 ## Step 3 — Apply Common Sense Before Asking
 
@@ -83,7 +89,7 @@ The same rule covers acronyms the plan introduced and terms you coined during re
 Turn the surviving decision-forcing risks into a graph before asking anything.
 
 - **Nodes** are decisions only the user can make. One decision per node.
-- **Edges** are dependencies: draw `A → B` when B's answer would change depending on how A is answered. Derive them from the plan's structure, graphify dependency paths, and ownership boundaries.
+- **Edges** are dependencies: draw `A → B` when B's answer would change depending on how A is answered. Derive them from the plan's structure, graphify dependency paths, and ownership boundaries. Each node names the nodes it depends on, so the session that asks can hold a node back until they are settled.
 - **Frontier** = every node whose prerequisites are all settled. That is the next round, in full. A node with an open prerequisite belongs to a _later_ round — never both in one round.
 
 The frontier is your judgement, not a computed graph. When an answer turns out to have changed another node you already asked, reopen that branch in the next round and say which node you are reopening. Never silently keep the stale answer.
@@ -92,13 +98,13 @@ The frontier is your judgement, not a computed graph. When an answer turns out t
 
 ## Step 5 — Questioning in Rounds
 
-Ask the whole frontier. Wait for the answers. Recompute the frontier. Repeat.
+Ask the whole frontier. Wait for the answers. Recompute the frontier. Repeat. In a delegate mode the worker runs these rounds itself and answers as the human would under their written rules.
 
-**Read [references/question-format.md](references/question-format.md) before the first round.** It owns the rules for each of the four parts, the option and recommendation specs, the ask-back protocol, and the questioning techniques. The block template and the model example live below, in _The question block_.
+**Read [references/question-format.md](references/question-format.md) before the first round.** It owns the rules for each of the four parts, the option and recommendation specs, the ask-back protocol, and the questioning techniques. The block template and the model example live below, in _The question block_. [references/surfaces.md](references/surfaces.md) owns how a round and the sign-off reach the human: the picker, cards, the browser brief, the compact chat block, the delegate modes.
 
 ### The opening brief
 
-**Send this before the first question. Never bundle it with round 1.** You have just spent four silent steps building a model of the plan; the user has not seen any of it. Questions that arrive before this brief land on someone who does not yet know which plan you read or what you think is at stake.
+**It opens the dossier, and the owner session sends it in chat on its own — right before the picker, or before the first decision dialog when the mode was named. Never bundle it with a round.** You have just spent four silent steps building a model of the plan; the user has not seen any of it. Questions that arrive before this brief land on someone who does not yet know which plan you read or what you think is at stake.
 
 Plain words: the [eli5 Style rules](../eli5/SKILL.md), no hedges.
 
@@ -110,22 +116,22 @@ Plain words: the [eli5 Style rules](../eli5/SKILL.md), no hedges.
 - What breaks if it is wrong: <one sentence, the blast radius in user terms>
 - What I checked: <files or systems, one line>
 
-Expect about <N> questions over <N> rounds. Answer as far as you can; "I don't know" is a real answer.
+Expect <N> decisions over <N> rounds; <D> default changes and <S> simplifications are applied without a question. Answer as far as you can; "I don't know" is a real answer.
 ```
 
 Four lines, one sentence each. If the plan cannot be stated in four lines, that is a finding — say the scope is too big before asking anything else.
 
 ### The round header
 
-**Every round opens with three lines, including round 1.** Without them the user cannot tell how far in they are or what their last answers changed.
+**Every round opens with three lines, including round 1** — in the dossier, and in chat right before the dialog that asks it. Without them the user cannot tell how far in they are or what their last answers changed.
 
 ```
-**Round <n> of about <total>** — <count> questions, <used>/~<budget> asked so far.
+**Round <n> of about <total>** — <count> questions, <used> of <decisions> asked so far.
 Settled last round: <one line, or "nothing yet — this is the first round">.
 This round decides: <one line, the theme of the questions below>.
 ```
 
-`<budget>` is the question count promised in the opening brief. `<used>` counts questions asked before this round.
+`<decisions>` is the decision count the opening brief announced. `<used>` counts questions asked before this round.
 
 Reopening a branch is named here, not buried in the question: "Reopening _<node title>_ — your answer on X changed it."
 
@@ -183,7 +189,7 @@ This round decides: the reload steps that decide whether the new policy and rout
 
 - **One round at a time, the full frontier in it.** Never drip-feed a frontier across rounds. Ask a node only once its prerequisites are settled.
 - Number the questions within a round. Order by tier: `[Critical]` first, highest impact within the tier first, then `[High]`, then `[Medium]` — Medium only once no Critical or High node is open.
-- **Every question is one full block in chat**, in the shape of _The question block_ above. **Do not use a structured question tool, even when the harness offers one** — its dialog hides the explanation and caps the options. The user answers in chat, for example `1A 2B 3D: <note>`.
+- **Every question is one full block in the dossier**, in the shape of _The question block_ above. The surface that brings it to the human is [references/surfaces.md](references/surfaces.md): cards (the harness's question dialog, one round per dialog, the facts beside each option), the browser brief, or the compact chat block when the harness offers neither. Never paste the dossier into chat.
 - **Style**: the [eli5 Style rules](../eli5/SKILL.md), no metaphors, no hedges. Use the plan's and the user's own terms; define any other term once, in a short clause. No line cap and no word cap — bold part labels and lettered options are the layout. An explanation still fails if its nouns are unexplained.
 - **The explanation is about the decision, never about you.** Do not narrate your process, justify why you are asking, or account for what you did or did not notice earlier. Strip every sentence whose subject is you or the grilling.
 - **Every option earns its own description**: what it does, what it costs, what it rules out. If two options read the same, you have not finished writing them.
@@ -209,10 +215,11 @@ Every question in it has:
 4. explicit named options, each with its own description of what it does, costs, and rules out,
 5. an ask-back option, last,
 6. a recommendation naming the winning option, the runner-up it beats, how it serves the plan's stated goal, and when it would be wrong.
+7. in cards, one preview per answering option with lines 3–6 for that option and its diff; the recommended option first; the ask-back option last.
 
 Line 6 has no exceptions. A question you cannot recommend an answer to is a question you have not researched — go back to Step 1 for that node rather than handing the user an unweighted menu. "It depends on your priorities" is not a recommendation; name the priority you assumed and recommend under it.
 
-If you catch yourself trimming any of these to keep the round short, you are optimising the wrong thing — rounds are budgeted, words are not.
+If you catch yourself trimming any of these to keep the round short, you are optimising the wrong thing — questions are few, words are not.
 
 ### Escalation Protocol
 
@@ -232,35 +239,44 @@ Escalation happens _between_ rounds. Process the whole batch of answers, then de
 
 `CONTEXT.md` is the project's shared glossary. Every entry defines what a term IS, in one or two sentences — implementation detail, specs, and design decisions stay out. Propose each resolved term as an entry in the summary; edit the file inline only when the user explicitly approves glossary edits. If it does not exist, create it from [references/CONTEXT-FORMAT.md](references/CONTEXT-FORMAT.md) on that approval.
 
-## Step 6 — Confirmation Gate
+## Step 6 — Sign-off
 
-An empty frontier ends the _questioning_, not the session. Say that no open decisions are left — in those words, not as "the frontier is empty" — say how many questions you asked against the ~20 budget, and ask the user to confirm you have reached a shared understanding. If they reopen anything, that branch becomes the next round — go back to Step 4.
+An empty set of decisions ends the _questioning_, not the session. Say that no open decisions are left — in those words, not as "the set is empty" — and give the count against the triage: how many findings, how many became decisions, how many were closed as default changes or simplifications. A dossier with few questions must show a full triage table; one with a thin table is not finished, however long the questioning ran.
 
-Closing well under budget needs a one-line reason. "Eight questions; the plan is small and localized" is fine; "it seemed sufficient" is not. That line is the user's cue to push back if the session was shallower than the plan deserved.
+**Report the net effect on plan size**: what this session added, and what it removed. If it only added, say so plainly — that is the signal the plan was pressured in one direction only, and the ladder in Step 3 needs another pass before the sign-off.
 
-**Report the net effect on plan size**: what this session added, and what it removed. If it only added, say so plainly — that is the signal the plan was pressured in one direction only, and the ladder in Step 3 needs another pass before the user confirms.
+Then the owner session completes the dossier — every answer, one **amendment preview** per change to the document (a `diff` block against its current text), the net effect — and sends **one sign-off**: one message and one question, in the shape [references/surfaces.md](references/surfaces.md) gives. The sign-off is the workflow's approval step, so it carries the five parts Safety asks for:
 
-Do not act on the plan until they confirm. Writing code or a spec at this point is a failed session, regardless of how complete the understanding looks to you.
+| Safety asks for | The sign-off shows |
+| --- | --- |
+| Understanding | What the answers changed, one line each, and the net effect on plan size |
+| The plan | The document's path; for a plan without a document, the plan text |
+| To-Do list | The document's Execution Steps |
+| The diffs you will apply | The amendment previews and the key hunks of the document's Changes at a Glance — at most 40 lines per file, the rest listed one line each |
+| Definition of Done | The document's Definition of Done |
 
-**Record the confirmation in the document.** When the target is a spec or plan file that carries a Grill Status table, set its latest row to `done <date>` — only after the user's explicit confirmation. Never mark `done` before it, and the implementing agent never writes `done` either. If the user explicitly overrides the grill requirement instead of confirming, record `overridden <date>: <reason>` in the document's Grill Status table; if the override skips the document itself, record date + reason in the session summary.
+The question offers three options: **Approve — apply the amendments and start the next step**, **Override a decision**, **Open the amended document in Plannotator**. An override reopens that decision: answer it, then send the sign-off again with what the override changed. A bare Approve in the browser mode is the sign-off.
 
-## Step 7 — Summary
+Do not act on the plan until the sign-off. No amendment, no code and no other file change before it, however complete the understanding looks to you.
 
-Read [references/summary-template.md](references/summary-template.md) and write the summary in that structure: questions asked, answers given, default changes, risks accepted, open issues, next steps.
+**Record the sign-off in the document.** When the target is a spec or plan file that carries a Grill Status table, set its latest row only after the approval, to the value the document's Grill Status note names: `done <date>` when the human answered or no decision was open; `overridden <date>: answers delegated to agent` when a worker answered (a guarded row adds `(guarded; escalated Q<n>, …)`). Never mark `done` before the approval or for delegated answers, and the implementing agent never writes `done` either. If the human overrides the grill requirement instead of signing off, record `overridden <date>: <reason>` in the document's Grill Status table; if the override skips the document itself, record date + reason in the session summary. Then apply the amendments: the document's text, and one Amendments entry per change.
 
-Show the summary in chat. When the target is a spec or plan, also write it to the document's folder as `docs/specs/<name>/grill-summary-<row>.md` or `docs/plans/<name>/grill-summary-<row>.md`, where `<row>` is the Grill Status row this session fills (see **Artifact folder** in [../create-spec/SKILL.md](../create-spec/SKILL.md)).
+## Step 7 — The dossier is the summary
 
-**Present the plan before the next steps.** Before the summary's Recommended Next Steps, present the target document's Execution Steps and Definition of Done so the user can approve or revise on the spot — without re-reading the document or looking anything up.
+The dossier, written before the first question, is the summary: read [references/summary-template.md](references/summary-template.md) for its structure — opening brief, triage, questions, default changes, simplifications, answers, amendments to apply, risks accepted, open issues. Complete it as the answers arrive; never paste it into chat.
 
-**Done when**: every question has its answer and round recorded, every unresolved risk appears under Risks Accepted or Open Issues, and every next step is a concrete action.
+When the target is a spec or plan, the owner session writes it to the document's folder as `docs/specs/<name>/grill-summary-<row>.md` or `docs/plans/<name>/grill-summary-<row>.md`, where `<row>` is the Grill Status row this session fills (see **Artifact folder** in [../create-spec/SKILL.md](../create-spec/SKILL.md)). A worker returns it in its final report and never writes it there.
+
+**Done when**: every question has its answer and round recorded, every triage row has its route, every unresolved risk appears under Risks Accepted or Open Issues, and every amendment has its diff.
 
 ## Gotchas
 
 - This is a grilling, not planning. Produce code or a plan only if the user asks after the summary.
-- Answering your own decision questions breaks the skill. Look up facts; wait for decisions.
+- Answering your own decision questions breaks the skill, unless the human delegated them — by picking or naming a delegate mode, or in a brief. Look up facts; wait for decisions.
 - Alternative architectures stay out of scope — a **simpler version of the same design** never is; cutting scope is not proposing a redesign. Every risk wants a mechanism attached, and a grilling that hands back a bigger, more complex plan has failed however many risks it closed. That bias is what you correct for, not what you follow.
 - Deliver critical feedback straight. Softened findings get ignored.
 - The explanation makes stakes legible; it does not justify the question. If it reads as an account of what you missed or why you are asking now, rewrite it around what breaks.
 - A user picking the ask-back has not stalled the session — they found the question that was not clear enough. Never treat it as a non-answer to escalate past.
 - Nodes resolving to an obvious default belong in `Default Changes`. That filters _what_ you ask, never whether to continue.
-- "Safe enough" is the failure mode, not the finish line: a short session launders an unexamined plan as a reviewed one. Budget both — ~20 questions across four to six rounds.
+- "Safe enough" is the failure mode, not the finish line: a thin triage table launders an unexamined plan as a reviewed one. Hunt everywhere; ask only what the human alone can decide.
+- A dialog is not an answer. A cancelled or partly submitted dialog, or a review closed without a decision, settles nothing: re-ask those items once, alone, and never pick a default for them.
