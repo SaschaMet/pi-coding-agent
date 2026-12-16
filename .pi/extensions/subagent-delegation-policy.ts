@@ -87,6 +87,10 @@ export default function subagentDelegationPolicy(pi: ExtensionAPI): void {
     if (guardPi[DELEGATION_POLICY_REGISTERED]) return;
     guardPi[DELEGATION_POLICY_REGISTERED] = true;
 
+    // Per instance, never module scope: subagent sessions load this extension
+    // again inside the same process.
+    let frozenQuota: string | undefined;
+
     pi.on("input", async (event, ctx) => {
         const raw = event.text.trim();
         if (raw.length === 0) return { action: "continue" };
@@ -126,12 +130,18 @@ export default function subagentDelegationPolicy(pi: ExtensionAPI): void {
         // nothing to say is the whole removal mechanism — Pi re-copies the
         // sections every turn and emits the removal of a vanished one itself.
         const now = Date.now();
-        let quota: string | undefined;
-        try {
-            quota = quotaSection(readQuotaReadings(now), described, now);
-        } catch {
-            // A silent failure would read as "no problem"; one stable line says it.
-            quota = QUOTA_UNAVAILABLE;
+        // Frozen at the first successful render: the section sits in the cached
+        // prefix, so a moved digit re-bills the whole conversation. A failed or
+        // empty render freezes nothing; the next turn reads again.
+        let quota = frozenQuota;
+        if (quota === undefined) {
+            try {
+                quota = quotaSection(readQuotaReadings(now), described, now);
+                frozenQuota = quota;
+            } catch {
+                // A silent failure would read as "no problem"; one stable line says it.
+                quota = QUOTA_UNAVAILABLE;
+            }
         }
         if (quota) event.systemPromptOptions.sections.provider_quota = quota;
     });

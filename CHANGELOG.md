@@ -2,6 +2,11 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-15
+- #142 — ledger: record pi-lens 4.6.2 skill audits (PASS). pi-lens 4.6.1 -> 4.6.2; the four shipped skills are byte-identical to the audited 4.6.1 versions, so PASS entries were recorded for 4.6.2.
+- #141 — chore(patches): mark pi-lens declaration-walk-ignore reviewed for 4.6.2. Re-reviewed against pristine 4.6.2: patch still needed and correct, only the Reviewed-Version header moves.
+- #140 — Freeze the provider_quota prompt section per session. The quota section is the cached prefix of every request; it was re-rendered from live readings every turn, so each reading change re-billed the whole conversation. Render it once per session at its first successful render and reuse the frozen text.
+
 ## 2026-12-14
 - #138 — grill modes: delegate or answer, without the wall of text. Step 5 of the coding workflow replaces the grill wall of text: a fresh review worker prepares a dossier, the human picks one of four answering modes (cards, browser, guarded delegation, full delegation), and one sign-off ends the grill and serves as the approval step; the grill-me, create-spec and cmux-orchestration skills, SYSTEM.md, SUBAGENT.md and the plannotator reference carry the new rules, and the three changed skills are re-audited in the branch ledger
 

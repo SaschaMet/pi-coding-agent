@@ -1,6 +1,6 @@
 Purpose: the declaration-file walk skips folders that .gitignore or the pi-lens ignore setting exclude, so large ignored trees (theme builds) no longer push it past its 4,096-folder cap after every tool result.
 Requires: getProjectIgnoreMatcher(root) is in scope in walkDeclarations and returns a matcher with isIgnored(path, isDirectory).
-Reviewed-Version: 4.6.1
+Reviewed-Version: 4.6.2
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -153728,6 +153728,7 @@
