@@ -874,3 +874,128 @@ describe("write reach matches bash", () => {
 		expect(select).not.toHaveBeenCalled();
 	});
 });
+
+describe("read boundary guard: human session", () => {
+	beforeEach(() => {
+		vi.stubEnv("CMUX_PI_HOOKS_DISABLED", undefined as unknown as string);
+		vi.stubEnv("WB_WORKER", undefined as unknown as string);
+		vi.stubEnv("ORCA_TERMINAL_HANDLE", undefined as unknown as string);
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	const subagentsTool = {
+		name: "Agent",
+		sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" },
+	};
+
+	function humanGuard() {
+		const pi = createFakePi();
+		pi.getAllTools = () => [subagentsTool];
+		readBoundaryGuardExtension(pi as any);
+		return (pi.handlers.get("tool_call") ?? [])[0] as (
+			event: { toolName: string; input: Record<string, unknown> },
+			ctx: unknown,
+		) => Promise<{ block?: boolean; reason?: string } | undefined>;
+	}
+
+	type Handler = ReturnType<typeof humanGuard>;
+	const humanCtx = (cwd: string, select: ReturnType<typeof vi.fn>) => ({ hasUI: true, mode: "tui", cwd, ui: { select }, getSystemPrompt: () => "You are pi." });
+	const home = os.homedir();
+	const asked = async (handler: Handler, toolName: string, input: Record<string, unknown>, ctx: (select: ReturnType<typeof vi.fn>) => unknown) => {
+		const select = vi.fn(async () => undefined);
+		const result = await handler({ toolName, input }, ctx(select));
+		return { result, select };
+	};
+
+	it("a human read of a plain or non-hidden home folder passes without a question", async () => {
+		const cwd = fs.mkdtempSync(path.join(FIXTURES, "pi-rbg-human-read-"));
+		const handler = humanGuard();
+		for (const target of [path.join(home, "Projects", "x", "notes.txt"), path.join(home, "Documents", "a.txt")]) {
+			const { result, select } = await asked(handler, "read", { path: target }, (s) => humanCtx(cwd, s));
+			expect(result, target).toBeUndefined();
+			expect(select, target).not.toHaveBeenCalled();
+		}
+	});
+
+	it("a human read below a hidden home folder or Library still asks", async () => {
+		const cwd = fs.mkdtempSync(path.join(FIXTURES, "pi-rbg-human-hidden-"));
+		const handler = humanGuard();
+		for (const target of [path.join(home, ".config", "x"), path.join(home, "Library", "x")]) {
+			const { result, select } = await asked(handler, "read", { path: target }, (s) => humanCtx(cwd, s));
+			expect(result?.block, target).toBe(true);
+			expect(select, target).toHaveBeenCalled();
+		}
+	});
+
+	it("a human grep still asks, because it reads file contents", async () => {
+		const cwd = fs.mkdtempSync(path.join(FIXTURES, "pi-rbg-human-grep-"));
+		const handler = humanGuard();
+		const { result, select } = await asked(handler, "grep", { pattern: "x", path: path.join(home, "Documents") }, (s) => humanCtx(cwd, s));
+		expect(result?.block).toBe(true);
+		expect(select).toHaveBeenCalled();
+	});
+
+	it("a human ls and find of the home folder never raise the question, names only", async () => {
+		const cwd = fs.mkdtempSync(path.join(FIXTURES, "pi-rbg-human-ls-"));
+		const handler = humanGuard();
+		for (const toolName of ["ls", "find"]) {
+			// An ancestor of a live factory-owner folder is refused before the pass runs, so a machine
+			// that has that folder blocks without a question; the question must not appear either way.
+			const { select } = await asked(handler, toolName, { path: home, pattern: "*" }, (s) => humanCtx(cwd, s));
+			expect(select, toolName).not.toHaveBeenCalled();
+		}
+		for (const toolName of ["ls", "find"]) {
+			const { result, select } = await asked(handler, toolName, { path: path.join(home, "Documents"), pattern: "*" }, (s) => humanCtx(cwd, s));
+			expect(result, toolName).toBeUndefined();
+			expect(select, toolName).not.toHaveBeenCalled();
+		}
+	});
+
+	it("an agent session asks for every one of those paths", async () => {
+		const cwd = fs.mkdtempSync(path.join(FIXTURES, "pi-rbg-agent-home-"));
+		const pi = createFakePi();
+		readBoundaryGuardExtension(pi as any);
+		const handler = (pi.handlers.get("tool_call") ?? [])[0] as Handler;
+		const cases: [string, Record<string, unknown>][] = [
+			["read", { path: path.join(home, "Projects", "x", "notes.txt") }],
+			["read", { path: path.join(home, "Documents", "a.txt") }],
+			["read", { path: path.join(home, ".config", "x") }],
+			["grep", { pattern: "x", path: path.join(home, "Documents") }],
+			["ls", { path: home }],
+		];
+		for (const [toolName, input] of cases) {
+			const { result, select } = await asked(handler, toolName, input, (s) => ({ hasUI: true, cwd, ui: { select: s } }));
+			expect(result?.block, `${toolName} ${JSON.stringify(input)}`).toBe(true);
+			expect(select, `${toolName} ${JSON.stringify(input)}`).toHaveBeenCalled();
+		}
+	});
+
+	it("a human read of the factory-owner folder is blocked", async () => {
+		const cwd = fs.mkdtempSync(path.join(FIXTURES, "pi-rbg-human-owner-"));
+		const handler = humanGuard();
+		const select = vi.fn(async () => "No");
+		const target = path.join(os.homedir(), ".local", "state", "software-factory", "owner", "runs", "x");
+		const result = await handler(
+			{ toolName: "read", input: { path: target } },
+			{ hasUI: true, mode: "tui", cwd, ui: { select }, getSystemPrompt: () => "You are pi." },
+		);
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain("software-factory");
+	});
+
+	it("a human write outside the start folder still asks", async () => {
+		const cwd = fs.mkdtempSync(path.join(FIXTURES, "pi-rbg-human-write-"));
+		const handler = humanGuard();
+		const select = vi.fn(async () => undefined);
+		// A home path is outside temp and outside any write reach, so the question is the only way through.
+		const target = path.join(os.homedir(), "pi-rbg-human-outside.txt");
+		const result = await handler(
+			{ toolName: "write", input: { path: target, content: "x" } },
+			{ hasUI: true, mode: "tui", cwd, ui: { select }, getSystemPrompt: () => "You are pi." },
+		);
+		expect(result?.block).toBe(true);
+		expect(select).toHaveBeenCalled();
+	});
+});

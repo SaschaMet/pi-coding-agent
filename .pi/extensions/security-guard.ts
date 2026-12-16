@@ -14,6 +14,7 @@ import type * as GuardCore from "../security/guard-core.ts";
 import type * as PolicyModule from "../security/policy.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { shouldStandDown } from "./lib/danger.ts";
+import { isHumanSession, sessionFacts } from "./lib/session-kind.ts";
 
 const SECURITY_GUARD_REGISTERED = Symbol.for(
 	"pi.extensions.security-guard.registered",
@@ -141,6 +142,10 @@ export default function securityGuardExtension(pi: ExtensionAPI): void {
 			const guard = await loaded;
 			if (!guard.ok) return { block: true, reason: loadFailureReason(guard.error) };
 			try {
+				// A human session stands the kinds HUMAN_STAND_DOWN_KINDS names down for bash only: nono
+				// bounds bash, not run_outside_sandbox or powershell, which keep every check. Every other
+				// check (credential, env dump, dotenv, command rule) still runs for bash too.
+				const human = guard.core.canonicalToolName(event.toolName) === "bash" && isHumanSession(sessionFacts(pi, ctx));
 				const result = guard.core.evaluateToolCall(
 					{
 						tool: event.toolName,
@@ -150,6 +155,7 @@ export default function securityGuardExtension(pi: ExtensionAPI): void {
 						getCurrentBranch: () => currentBranch(ctx.cwd),
 					},
 					guard.policy,
+					human ? { skipKinds: guard.core.HUMAN_STAND_DOWN_KINDS } : undefined,
 				);
 				// Bridged calls reach the Claude Code hook as well; the record lets the
 				// hook skip its duplicate check of this exact call. It must not change the

@@ -954,9 +954,21 @@ export function gitWriteDenyRules(input: { top: string; common: string; main: bo
 
 // ---- the per-session profile ----
 
+/** The home folder's children a human session may read, listed once at session start. */
+export interface HumanReach {
+	/** The REAL path of the home folder. */
+	home: string;
+	/** Folders to grant read. */
+	read: string[];
+	/** Regular files to grant read. */
+	readFile: string[];
+}
+
 export interface SessionProfileInput {
 	access: WorkdirAccess;
 	platform: NodeJS.Platform;
+	/** Human read reach; absent means the agent render. Ignored off macOS. */
+	humanReach?: HumanReach;
 	/** Paths denied to session bash: the cmux control socket (cmuxSocketDeny). */
 	cmuxDeny: readonly string[];
 	/** Paths denied to session bash: the software-factory owner folder (factoryOwnerDeny). */
@@ -1171,6 +1183,40 @@ function allSeatbeltRules(profile: Json): string[] {
 	return [...top, ...mac].filter((r): r is string => typeof r === "string");
 }
 
+// Every policy credential path under a home, rendered whether or not it exists: a folder created
+// later must still be denied, and nono accepts a deny for a missing path.
+// The fence's extra entries join them, except the ones in nono's own state folder: human reach
+// never grants it, and a deny overlapping it must not risk the profile.
+function credentialDenyPaths(home: string): string[] {
+	const extras = FENCE_EXTRA_CREDENTIAL_DIRS.filter((entry) => entry !== ".local/state" && !entry.startsWith(".local/state/"));
+	const entries = [...policy.credentialHomeDirs, ...policy.credentialHomeFiles, ...extras];
+	return [...new Set(entries)].map((entry) => path.join(home, entry));
+}
+
+// One Seatbelt read-deny rule per credential dir name (that folder at any depth, and everything
+// in it). The credential extensions get no rule: the same extension also ends CA bundles and
+// presentation files under the home, and a tool call naming such a file is refused before bash
+// runs, so the rule would only block programs that open one without naming it.
+function humanReachSeatbeltRules(home: string): string[] {
+	const prefix = pathRegex(home);
+	const rules: string[] = [];
+	for (const name of policy.credentialDirNames) {
+		rules.push(`(deny file-read-data (regex #"^${prefix}/(.+/)?${anyCase(seatbeltRegexEscape(name))}(/.*)?$"))`);
+	}
+	return rules;
+}
+
+function addHumanReach(profile: Json, filesystem: Json, input: SessionProfileInput): void {
+	const reach = input.humanReach;
+	if (!reach || input.platform !== "darwin") return;
+	// A quote, line break or $ would end the Seatbelt string early or expand; no human reach beats a broken rule.
+	if (/["\r\n$]/.test(reach.home)) return;
+	appendList(filesystem, "read", reach.read);
+	appendList(filesystem, "read_file", reach.readFile);
+	appendList(filesystem, "deny", credentialDenyPaths(reach.home));
+	appendList(profile, "unsafe_macos_seatbelt_rules", humanReachSeatbeltRules(reach.home));
+}
+
 /** The profile one session runs with: pi-bash.json plus this session's grants. Returns a new object. */
 export function buildSessionProfile(base: Json, input: SessionProfileInput): Json {
 	const profile = structuredClone(base);
@@ -1194,6 +1240,7 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 	if (input.platform === "darwin" && input.ghConfigDirs?.length) addGhConfigDirs(profile, filesystem, input.ghConfigDirs);
 	if (input.platform === "darwin") addSeatbeltRules(profile, input);
 	addLeadGrants(profile, filesystem, input.leadGrants ?? [], input.platform);
+	addHumanReach(profile, filesystem, input);
 	// Backstop for every re-render (new worktree pointer, lead grant): a rule nono cannot load must not be written.
 	if (input.platform === "darwin") {
 		const tooLong = seatbeltRuleLimitProblem(allSeatbeltRules(profile));
@@ -1204,6 +1251,94 @@ export function buildSessionProfile(base: Json, input: SessionProfileInput): Jso
 		appendList(sandbox, "fs_read", [input.secretsEnvDir]);
 	}
 	return profile;
+}
+
+// ---- human read reach ----
+
+/** The filesystem surface listHumanReach needs; the default is node:fs sync, tests inject a fake tree. */
+export interface ReachIo {
+	readdir(p: string): string[];
+	lstat(p: string): { isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean };
+	realpath(p: string): string;
+	stat(p: string): { isDirectory(): boolean; isFile(): boolean };
+}
+
+const defaultReachIo: ReachIo = {
+	readdir: (p) => fs.readdirSync(p),
+	lstat: (p) => fs.lstatSync(p),
+	realpath: (p) => fs.realpathSync(p),
+	stat: (p) => fs.statSync(p),
+};
+
+// A name holding $, a quote, a backtick or a line break is skipped: nono expands $ and a quote
+// would break a rule.
+const unsafeNameChars = ["$", '"', "'", "`", "\n", "\r"];
+const hasUnsafeName = (name: string) => unsafeNameChars.some((c) => name.includes(c));
+
+// What a home child is for reach: its own type, or its link target's when that target is a safe
+// place inside home. undefined means skip (unreadable, dangling, outside home, nono state).
+function reachType(childPath: string, home: string, io: ReachIo): { isDirectory(): boolean; isFile(): boolean } | undefined {
+	try {
+		const stats = io.lstat(childPath);
+		if (!stats.isSymbolicLink()) return stats;
+		const target = io.realpath(childPath);
+		if (target === home || !isWithin(target, home) || isNonoStateReach(target, home)) return undefined;
+		return io.stat(target);
+	} catch {
+		return undefined;
+	}
+}
+
+// A link may not carry a grant onto nono's state folder: to it, into it, or to its parent.
+function isNonoStateReach(target: string, home: string): boolean {
+	const local = path.join(home, ".local");
+	return target === local || isWithin(target, path.join(local, "state"));
+}
+
+/**
+ * Lists the home folder's children once: every child of home except .local, plus every child of
+ * home/.local except state (nono refuses a grant overlapping its own state folder). Folders go to
+ * read, regular files to readFile; a symlink is kept under its own path only when its real target
+ * exists and lies strictly inside home. An unreadable home gives empty lists; an unreadable
+ * home/.local gives the home part only.
+ */
+export function listHumanReach(home: string, io: ReachIo = defaultReachIo): HumanReach {
+	const read: string[] = [];
+	const readFile: string[] = [];
+	const classify = (childPath: string): void => {
+		if (hasUnsafeName(path.basename(childPath))) return;
+		const type = reachType(childPath, home, io);
+		if (type?.isDirectory()) read.push(childPath);
+		else if (type?.isFile()) readFile.push(childPath);
+	};
+	let homeChildren: string[];
+	try {
+		homeChildren = io.readdir(home);
+	} catch {
+		return { home, read: [], readFile: [] };
+	}
+	for (const name of homeChildren) {
+		if (name === ".local") continue;
+		classify(path.join(home, name));
+	}
+	let localChildren: string[];
+	try {
+		localChildren = io.readdir(path.join(home, ".local"));
+	} catch {
+		localChildren = [];
+	}
+	for (const name of localChildren) {
+		if (name === "state") continue;
+		classify(path.join(home, ".local", name));
+	}
+	read.sort();
+	readFile.sort();
+	return { home, read, readFile };
+}
+
+/** Human reach only on macOS: Linux Landlock cannot deny inside an allowed folder. */
+export function profileReach(human: boolean, platform: NodeJS.Platform): "human" | "agent" {
+	return human && platform === "darwin" ? "human" : "agent";
 }
 
 /** Every folder the session's bash may write, for refusing a nono binary that sits inside one. */
@@ -1518,51 +1653,8 @@ export function staleLeadGrants(grants: readonly LeadGrant[], realpath: (p: stri
 	});
 }
 
-export interface LeadToolFact {
-	name: string;
-	sourceInfo?: { path?: string; source?: string; baseDir?: string };
-}
-
-export interface LeadFacts {
-	env: NodeJS.ProcessEnv;
-	hasUI: boolean;
-	mode?: string;
-	/** Every tool registered in this session (pi.getAllTools()). */
-	tools: readonly LeadToolFact[];
-	/** This session's system prompt; undefined when it cannot be read. */
-	systemPrompt?: string;
-}
-
-/**
- * True when this session's own `Agent` tool comes from a loaded pi-subagents extension. A subagent's
- * `Agent` (nested delegation) is injected by the runner as `<sdk:Agent>`, and the extension returns
- * early inside child sessions, so a child never owns one.
- */
-export function ownsSubagentsAgentTool(tools: readonly LeadToolFact[]): boolean {
-	const info = tools.filter((t) => t.name === "Agent").at(-1)?.sourceInfo;
-	if (!info) return false;
-	if ((info.path ?? "").startsWith("<")) return false;
-	return [info.path, info.source, info.baseDir].some((v) => typeof v === "string" && /pi-subagents/i.test(v));
-}
-
-/**
- * Positive proof that a human drives this session. Every item must be present: an unknown value or a
- * missing marker is a "no". Returns the first missing proof.
- */
-export function leadEvidence(f: LeadFacts): { ok: true } | { ok: false; missing: string } {
-	const no = (missing: string) => ({ ok: false as const, missing });
-	if (!f.hasUI) return no("no interactive UI in this session");
-	if (f.env.WB_WORKER === "1") return no("worker session (WB_WORKER=1)");
-	// Kept from the retired Orca setup: a leftover worker handle must still mean "worker", never lead.
-	const handle = f.env.ORCA_TERMINAL_HANDLE;
-	if (handle && !handle.startsWith("term_")) return no("worker terminal handle");
-	if (f.env.CMUX_PI_HOOKS_DISABLED === "1") return no("cmux worker (CMUX_PI_HOOKS_DISABLED=1)");
-	if (!ownsSubagentsAgentTool(f.tools)) return no("no Agent tool from the pi-subagents extension in this session");
-	if (f.systemPrompt === undefined) return no("the system prompt cannot be read");
-	if (f.systemPrompt.includes(SUBAGENT_TAG)) return no("subagent session (its system prompt carries the subagent tag)");
-	if (f.mode !== "tui") return no("neither a Pi TUI nor a human-driven lead session");
-	return { ok: true };
-}
+// The proof lives in a leaf module so the guards can load it without this module's heavy graph.
+export { leadEvidence, ownsSubagentsAgentTool, type LeadFacts, type LeadToolFact } from "./session-kind.ts";
 
 // ---- the write fence: one mandate command, writes only in its git checkout and temp folders ----
 
@@ -1598,7 +1690,7 @@ export type FenceResult =
 	| { ok: false; reason: string };
 
 // Credential and control-socket homes beyond the policy lists; the fence reads the human's real home.
-const FENCE_EXTRA_CREDENTIAL_DIRS = [
+export const FENCE_EXTRA_CREDENTIAL_DIRS = [
 	".netrc",
 	".docker",
 	".git-credentials",

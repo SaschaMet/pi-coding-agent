@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import sandboxBashExtension from "../.pi/extensions/sandbox-bash.ts";
+import sandboxBashExtension, { SESSION_KIND_STATUS_KEY } from "../.pi/extensions/sandbox-bash.ts";
 import {
 	anyCase,
 	checkCwd,
@@ -21,6 +21,8 @@ import {
 	parseNonoVersion,
 	plainEnvFiles,
 	profileWritableRoots,
+	listHumanReach,
+	profileReach,
 	cmuxSocketDeny,
 	factoryOwnerDeny,
 	startFolderAccess,
@@ -55,6 +57,7 @@ import {
 import * as lib from "../.pi/extensions/lib/sandbox-bash.ts";
 import { PROTECTED_CONFIG_ENTRIES } from "../.pi/extensions/lib/protected-config.ts";
 import { parseAllowlist } from "../.pi/security/git-write-allowlist.ts";
+import { policy } from "../.pi/security/policy.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
@@ -1670,6 +1673,12 @@ function setup(
 		bashSource?: string;
 		cwd?: string;
 		git?: { stdout: string; code: number; killed?: boolean };
+		/** Extra tools the fake session owns, next to the bash tool. */
+		extraTools?: readonly { name: string; sourceInfo?: { path?: string; source?: string; baseDir?: string } }[];
+		/** The session mode the context reports (undefined = the fake context has none). */
+		mode?: string;
+		/** The system prompt reader the context reports (absent = the fake context has none). */
+		getSystemPrompt?: () => unknown;
 	} = {},
 ) {
 	const cwd = options.cwd ?? projectDir;
@@ -1683,10 +1692,10 @@ function setup(
 				? { stdout: `nono ${options.version ?? "0.82.0"}\n`, stderr: "", code: 0, killed: false }
 				: { stdout: "", stderr: "probe output", code: options.probeCode ?? 0, killed: false },
 	);
-	fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: options.bashSource ?? extensionPath } }];
+	fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: options.bashSource ?? extensionPath } }, ...(options.extraTools ?? [])];
 	sandboxBashExtension(asExtensionAPI(fake));
 	const ui = createFakeUi();
-	const sessionCtx = { cwd, hasUI: true, ui };
+	const sessionCtx = { cwd, hasUI: true, ui, ...(options.mode !== undefined ? { mode: options.mode } : {}), ...(options.getSystemPrompt ? { getSystemPrompt: options.getSystemPrompt } : {}) };
 	const toolCtx = { cwd, hasUI: true, ui, sessionManager: { getSessionId: () => "test", getSessionFile: () => undefined } };
 	const start = () => Promise.all((fake.handlers.get("session_start") ?? []).map((h) => h({}, sessionCtx)));
 	const shutdown = () => Promise.all((fake.handlers.get("session_shutdown") ?? []).map((h) => h({}, sessionCtx)));
@@ -4040,4 +4049,412 @@ describe("Seatbelt string limit (macOS)", () => {
 		expect(() => buildSessionProfile(base, input)).toThrow(/Seatbelt rule is \d+ chars; macOS accepts at most 1023\./);
 		expect(() => buildSessionProfile(base, { ...input, platform: "linux" })).not.toThrow();
 	});
+});
+
+// ---- session profile goldens: the agent render must stay byte-identical when human reach lands ----
+
+describe("session profile goldens (agent reach byte-identity)", () => {
+	const goldens = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "fixtures/session-profile-goldens.json"), "utf8")) as Record<string, string>;
+	const base = {
+		extends: "default",
+		meta: { name: "pi-bash" },
+		workdir: { access: "readwrite" },
+		filesystem: { allow: ["$TMPDIR"], read: ["$HOME/x"] },
+		unsafe_macos_seatbelt_rules: ['(deny file-read-data (regex #"/\\.env$"))'],
+		command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["$WORKDIR"] } } } } } },
+		platform_overrides: { linux: { command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["/usr/lib/docker"] } } } } } } } },
+	};
+	const inputs: Record<string, Record<string, unknown>> = {
+		"darwin-readwrite": {
+			access: "readwrite",
+			platform: "darwin",
+			cmuxDeny: ["/tmp/cmux.sock"],
+			factoryOwnerDeny: ["/h/.local/state/software-factory/owner"],
+			extraAllow: ["/repo/.git/worktrees/w"],
+			gitRules: ['(deny file-write* (regex #"^/r/\\.git/config$"))'],
+			auditRules: ['(deny file-write* (regex #"^/c/\\.pi$"))'],
+			leadGrants: [{ path: "/usr/bin", reason: "golden fixture", access: "read" }],
+		},
+		"darwin-none": {
+			access: "none",
+			platform: "darwin",
+			cmuxDeny: [],
+			factoryOwnerDeny: [],
+			extraAllow: [],
+			gitRules: [],
+		},
+		"linux-readwrite": {
+			access: "readwrite",
+			platform: "linux",
+			cmuxDeny: ["/tmp/cmux.sock"],
+			factoryOwnerDeny: [],
+			extraAllow: [],
+			gitRules: [],
+			secretsEnvDir: "/home/u/.secrets/env/proj",
+		},
+	};
+
+	it("renders each captured agent profile byte-identically", () => {
+		for (const [name, input] of Object.entries(inputs)) {
+			expect(JSON.stringify(buildSessionProfile(base, input as any)), name).toBe(goldens[name]);
+		}
+	});
+
+	it("ignores humanReach on linux", () => {
+		const reach = { home: "/Users/me", read: ["/Users/me/Documents"], readFile: ["/Users/me/.zshrc"] };
+		const out = buildSessionProfile(base, { ...inputs["linux-readwrite"], humanReach: reach } as any);
+		expect(JSON.stringify(out)).toBe(goldens["linux-readwrite"]);
+	});
+});
+
+describe("human reach profile render", () => {
+	const base = {
+		extends: "default",
+		meta: { name: "pi-bash" },
+		workdir: { access: "readwrite" },
+		filesystem: { allow: ["$TMPDIR"], read: ["$HOME/x"] },
+		unsafe_macos_seatbelt_rules: ['(deny file-read-data (regex #"/\\.env$"))'],
+		command_policies: { commands: { docker: { from: { session: { sandbox: { fs_read: ["$WORKDIR"] } } } } } },
+	};
+	const input = { access: "readwrite" as const, platform: "darwin" as NodeJS.Platform, cmuxDeny: [], factoryOwnerDeny: [], extraAllow: [], gitRules: [] };
+	const home = "/Users/me";
+	const reach = { home, read: [`${home}/Documents`, `${home}/.local/share`], readFile: [`${home}/.zshrc`] };
+
+	// Compiles a rule's Seatbelt regex the way the nono-profile tests do.
+	const ruleRegex = (rule: string): RegExp => {
+		const m = rule.match(/\(regex #"(.*)"\)\)$/);
+		if (!m) throw new Error(`no regex in rule: ${rule}`);
+		return new RegExp(m[1]);
+	};
+
+	// The credential extensions get no Seatbelt rule in the human render: the same extension also
+	// ends CA bundles and presentation files under the home, and a tool call naming such a file is
+	// refused before bash runs. The dir names keep one rule each.
+	it("puts every policy credential path into the human render, with a rule per dir name and none per extension", () => {
+		const out = buildSessionProfile(base, { ...input, humanReach: reach } as any) as any;
+		const deny: string[] = out.filesystem.deny ?? [];
+		for (const entry of policy.credentialHomeDirs) {
+			expect(deny, `credentialHomeDirs entry ${entry}`).toContain(path.join(home, entry));
+		}
+		for (const entry of policy.credentialHomeFiles) {
+			expect(deny, `credentialHomeFiles entry ${entry}`).toContain(path.join(home, entry));
+		}
+		const matchers: string[] = out.unsafe_macos_seatbelt_rules ?? [];
+		const regexes = matchers.map(ruleRegex);
+		for (const ext of policy.credentialExtensions) {
+			const inside = `${home}/notes/fixture${ext}`;
+			const upper = `${home}/NOTES/FIXTURE${ext.toUpperCase()}`;
+			expect(regexes.some((r) => r.test(inside)), `credentialExtensions entry ${ext}`).toBe(false);
+			expect(regexes.some((r) => r.test(upper)), `credentialExtensions entry ${ext} upper case`).toBe(false);
+		}
+		for (const name of policy.credentialDirNames) {
+			const inside = `${home}/Projects/proj/${name}`;
+			const insideChild = `${inside}/fixture`;
+			const upper = `${home}/Projects/PROJ/${name.toUpperCase()}`;
+			const outside = `/elsewhere/${name}`;
+			expect(regexes.some((r) => r.test(inside)), `credentialDirNames entry ${name}`).toBe(true);
+			expect(regexes.some((r) => r.test(insideChild)), `credentialDirNames entry ${name} content`).toBe(true);
+			expect(regexes.some((r) => r.test(upper)), `credentialDirNames entry ${name} upper case`).toBe(true);
+			expect(regexes.some((r) => r.test(outside)), `credentialDirNames entry ${name} outside home`).toBe(false);
+		}
+	});
+
+	// The fence's extra credential entries are denied in the human render too, except the ones in
+	// nono's own state folder: a deny overlapping it must not risk the profile.
+	it("denies the fence's extra credential paths in the human render, but none inside the state folder", () => {
+		const extras: readonly string[] = lib.FENCE_EXTRA_CREDENTIAL_DIRS;
+		expect(extras.length).toBeGreaterThan(0);
+		const underState = (rel: string) => rel === ".local/state" || rel.startsWith(".local/state/");
+		const out = buildSessionProfile(base, { ...input, humanReach: reach } as any) as any;
+		const deny: string[] = out.filesystem.deny ?? [];
+		for (const rel of extras.filter((e) => !underState(e))) expect(deny, `extra entry ${rel}`).toContain(path.join(home, rel));
+		for (const rel of extras.filter(underState)) expect(deny, `state entry ${rel}`).not.toContain(path.join(home, rel));
+		expect(new Set(deny).size, "no duplicate deny entry").toBe(deny.length);
+	});
+
+	it("adds the reach lists and never grants the home folder or its state folder", () => {
+		const out = buildSessionProfile(base, { ...input, humanReach: reach } as any) as any;
+		expect(out.filesystem.read).toEqual(expect.arrayContaining(reach.read));
+		expect(out.filesystem.read_file).toEqual(expect.arrayContaining(reach.readFile));
+		const grants: string[] = [];
+		for (const field of ["allow", "read", "read_file", "write", "write_file", "allow_file"]) {
+			for (const entry of out.filesystem[field] ?? []) grants.push(typeof entry === "string" ? entry : (entry as { path?: string }).path ?? "");
+		}
+		for (const banned of [home, `${home}/.local`, `${home}/.local/state`]) {
+			expect(grants, `grants ${banned}`).not.toContain(banned);
+			expect(grants.filter((g) => g && banned.startsWith(g.replace(/\/$/, "") + "/")), `grants an ancestor of ${banned}`).toEqual([]);
+		}
+		const vars = { cwd: `${home}/Projects/proj`, home, tmpdir: "/tmp" };
+		const agentOut = buildSessionProfile(base, input) as any;
+		expect(profileWritableRoots(out, vars, "readwrite")).toEqual(profileWritableRoots(agentOut, vars, "readwrite"));
+	});
+
+	it("renders the agent profile for a home path a Seatbelt rule cannot carry", () => {
+		const agentOut = buildSessionProfile(base, input);
+		for (const bad of [`${home}/a"b`, `${home}/a\nb`, `${home}/a$b`]) {
+			const out = buildSessionProfile(base, { ...input, humanReach: { home: bad, read: [`${bad}/Documents`], readFile: [] } } as any);
+			expect(JSON.stringify(out)).toBe(JSON.stringify(agentOut));
+		}
+	});
+});
+
+describe("profileReach and listHumanReach", () => {
+	it("profileReach gives human reach only to a darwin human session", () => {
+		expect(profileReach(true, "darwin")).toBe("human");
+		expect(profileReach(true, "linux")).toBe("agent");
+		expect(profileReach(false, "darwin")).toBe("agent");
+	});
+
+	interface TreeEntry {
+		kind: "dir" | "file" | "link";
+		target?: string;
+	}
+	function fakeIo(tree: Map<string, TreeEntry>) {
+		return {
+			readdir: (p: string): string[] => {
+				const names: string[] = [];
+				for (const [key] of tree) {
+					if (key !== p && key.startsWith(`${p}/`) && !key.slice(p.length + 1).includes("/")) names.push(key.slice(p.length + 1));
+				}
+				return names;
+			},
+			lstat: (p: string) => {
+				const e = tree.get(p);
+				if (!e) throw new Error(`ENOENT: ${p}`);
+				return { isDirectory: () => e.kind === "dir", isFile: () => e.kind === "file", isSymbolicLink: () => e.kind === "link" };
+			},
+			realpath: (p: string): string => {
+				const e = tree.get(p);
+				if (!e) throw new Error(`ENOENT: ${p}`);
+				if (e.kind === "link") {
+					if (!tree.has(e.target ?? "")) throw new Error(`ENOENT: ${p}`);
+					return e.target ?? p;
+				}
+				return p;
+			},
+			stat: (p: string) => {
+				const e = tree.get(p);
+				if (!e) throw new Error(`ENOENT: ${p}`);
+				return { isDirectory: () => e.kind === "dir", isFile: () => e.kind === "file" };
+			},
+		};
+	}
+
+	it("lists a fake tree: excludes .local and its state folder, splits dirs and files, resolves links, skips unsafe names", () => {
+		const home = "/Users/me";
+		const tree = new Map<string, TreeEntry>([
+			[home, { kind: "dir" }],
+			[`${home}/Documents`, { kind: "dir" }],
+			[`${home}/.zshrc`, { kind: "file" }],
+			[`${home}/.local`, { kind: "dir" }],
+			[`${home}/.local/share`, { kind: "dir" }],
+			[`${home}/.local/state`, { kind: "dir" }],
+			[`${home}/link-in`, { kind: "link", target: `${home}/Documents` }],
+			[`${home}/link-out`, { kind: "link", target: "/tmp" }],
+			[`${home}/link-dangle`, { kind: "link", target: `${home}/nowhere` }],
+			[`${home}/bad$name`, { kind: "file" }],
+			[`${home}/bad"quote`, { kind: "file" }],
+		]);
+		const out = listHumanReach(home, fakeIo(tree));
+		expect(out.home).toBe(home);
+		expect(out.read).toEqual([`${home}/.local/share`, `${home}/Documents`, `${home}/link-in`]);
+		expect(out.readFile).toEqual([`${home}/.zshrc`]);
+	});
+
+	it("skips a link into nono's state folder, to it, or to its parent", () => {
+		const home = "/Users/me";
+		const tree = new Map<string, TreeEntry>([
+			[home, { kind: "dir" }],
+			[`${home}/.local`, { kind: "dir" }],
+			[`${home}/.local/share`, { kind: "dir" }],
+			[`${home}/.local/state`, { kind: "dir" }],
+			[`${home}/.local/state/nono`, { kind: "dir" }],
+			[`${home}/link-parent`, { kind: "link", target: `${home}/.local` }],
+			[`${home}/link-state`, { kind: "link", target: `${home}/.local/state` }],
+			[`${home}/link-inside`, { kind: "link", target: `${home}/.local/state/nono` }],
+			[`${home}/link-share`, { kind: "link", target: `${home}/.local/share` }],
+		]);
+		const out = listHumanReach(home, fakeIo(tree));
+		expect(out.read).toEqual([`${home}/.local/share`, `${home}/link-share`]);
+		expect(out.readFile).toEqual([]);
+	});
+
+	it("gives empty lists for an unreadable home and the home part when .local is unreadable", () => {
+		const home = "/Users/me";
+		const tree = new Map<string, TreeEntry>([
+			[home, { kind: "dir" }],
+			[`${home}/Documents`, { kind: "dir" }],
+			[`${home}/.zshrc`, { kind: "file" }],
+			[`${home}/.local`, { kind: "dir" }],
+			[`${home}/.local/share`, { kind: "dir" }],
+		]);
+		const io = fakeIo(tree);
+		const throwingHome = { ...io, readdir: (p: string) => (p === home ? (() => { throw new Error("EACCES"); })() : io.readdir(p)) };
+		expect(listHumanReach(home, throwingHome)).toEqual({ home, read: [], readFile: [] });
+		const throwingLocal = { ...io, readdir: (p: string) => (p === `${home}/.local` ? (() => { throw new Error("EACCES"); })() : io.readdir(p)) };
+		const out = listHumanReach(home, throwingLocal);
+		expect(out.read).toEqual([`${home}/Documents`]);
+		expect(out.readFile).toEqual([`${home}/.zshrc`]);
+	});
+
+	it("lists a real fake home under the temp folder", () => {
+		const fakeHome = path.join(scratch, "real-home");
+		fs.mkdirSync(path.join(fakeHome, "Documents"), { recursive: true });
+		fs.writeFileSync(path.join(fakeHome, "Documents", "a.txt"), "x");
+		fs.writeFileSync(path.join(fakeHome, ".zshrc"), "x");
+		fs.mkdirSync(path.join(fakeHome, ".local", "share"), { recursive: true });
+		fs.mkdirSync(path.join(fakeHome, ".local", "state"), { recursive: true });
+		fs.symlinkSync(path.join(fakeHome, "Documents"), path.join(fakeHome, "link-in"));
+		fs.symlinkSync("/tmp", path.join(fakeHome, "link-out"));
+		fs.symlinkSync(path.join(fakeHome, "nowhere"), path.join(fakeHome, "link-dangle"));
+		fs.writeFileSync(path.join(fakeHome, "bad$name"), "x");
+		const out = listHumanReach(fakeHome);
+		expect(out.home).toBe(fakeHome);
+		expect(out.read).toEqual([path.join(fakeHome, ".local", "share"), path.join(fakeHome, "Documents"), path.join(fakeHome, "link-in")]);
+		expect(out.readFile).toEqual([path.join(fakeHome, ".zshrc")]);
+	});
+
+	it("gives empty lists for a missing home", () => {
+		const out = listHumanReach(path.join(scratch, "no-such-home"));
+		expect(out).toEqual({ home: path.join(scratch, "no-such-home"), read: [], readFile: [] });
+	});
+});
+
+describe("human reach wiring in the extension", () => {
+	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
+	const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "WB_WORKER", "ORCA_TERMINAL_HANDLE", "HOME"] as const;
+	const saved: Record<string, string | undefined> = {};
+	let fakeHome: string;
+	let childFolder: string;
+	let childFile: string;
+
+	// os.homedir() reads $HOME, so the extension lists this fake home and never the real one.
+	beforeEach(() => {
+		for (const name of MARKER_ENV) saved[name] = process.env[name];
+		for (const name of MARKER_ENV) if (name !== "HOME") delete process.env[name];
+		fakeHome = fs.realpathSync(fs.mkdirSync(path.join(scratch, "wired-home"), { recursive: true }) ?? path.join(scratch, "wired-home"));
+		childFolder = path.join(fakeHome, "Documents");
+		childFile = path.join(fakeHome, "wired-note.txt");
+		fs.mkdirSync(childFolder, { recursive: true });
+		fs.writeFileSync(childFile, "x");
+		process.env.HOME = fakeHome;
+	});
+	afterEach(() => {
+		for (const name of MARKER_ENV) {
+			if (saved[name] === undefined) delete process.env[name];
+			else process.env[name] = saved[name];
+		}
+	});
+
+	const humanOptions = { extraTools: [subagentsTool], mode: "tui", getSystemPrompt: () => "You are pi." } as const;
+	const readList = (s: ReturnType<typeof setup>): string[] => s.profile().filesystem.read ?? [];
+	const credentialDeny = () => path.join(fakeHome, policy.credentialHomeDirs[0]);
+
+	it("renders the home children and the credential denies for a human session on darwin", async () => {
+		installFakeNono();
+		const s = setup(humanOptions);
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const profile = s.profile();
+			expect(profile.filesystem.read).toContain(childFolder);
+			expect(profile.filesystem.read_file).toContain(childFile);
+			expect(profile.filesystem.deny).toContain(credentialDeny());
+		});
+	}, 20_000);
+
+	it("renders none of it for a subagent session", async () => {
+		installFakeNono();
+		const s = setup({ ...humanOptions, getSystemPrompt: () => `${SUBAGENT_TAG}Explore"/>` });
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const profile = s.profile();
+			expect(readList(s)).not.toContain(childFolder);
+			expect(profile.filesystem.read_file ?? []).not.toContain(childFile);
+			expect(profile.filesystem.deny ?? []).not.toContain(credentialDeny());
+		});
+	}, 20_000);
+
+	it("falls back to the agent profile with a warning when the first probe fails", async () => {
+		installFakeNono();
+		const s = setup(humanOptions);
+		let probes = 0;
+		const exec = s.fake.exec as ReturnType<typeof vi.fn>;
+		const inner = exec.getMockImplementation()! as (command: string, args: string[]) => Promise<unknown>;
+		s.fake.exec = vi.fn(async (command: string, args: string[]) => {
+			if (command === "/bin/bash" && ++probes === 1) return { stdout: "", stderr: "probe output", code: 1, killed: false };
+			return inner(command, args) as Promise<{ stdout: string; stderr: string; code: number; killed: boolean }>;
+		});
+		await withPlatform("darwin", async () => {
+			await s.start();
+			expect(probes).toBe(2);
+			expect(s.lastStatus()).toMatch(/^sandbox: nono/);
+			const profile = s.profile();
+			expect(readList(s)).not.toContain(childFolder);
+			expect(profile.filesystem.deny ?? []).not.toContain(credentialDeny());
+			// The warning carries the first probe's stderr, which the fixture chose.
+			const warned = s.ui.notify.mock.calls.filter((call: unknown[]) => call[1] === "warning" && String(call[0]).includes("probe output"));
+			expect(warned.length).toBeGreaterThan(0);
+		});
+	}, 20_000);
+});
+
+describe("session kind status line", () => {
+	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
+	const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "WB_WORKER", "ORCA_TERMINAL_HANDLE"] as const;
+	const saved: Record<string, string | undefined> = {};
+
+	// The session kind is its own footer entry (SESSION_KIND_STATUS_KEY), so the sandbox status
+	// stays byte-identical; read the kind entry by filtering the setStatus calls on that key.
+	const kindStatus = (s: ReturnType<typeof setup>): string | undefined => {
+		const calls = s.ui.setStatus.mock.calls.filter((call: unknown[]) => call[0] === SESSION_KIND_STATUS_KEY);
+		return calls.at(-1)?.[1] as string | undefined;
+	};
+
+	beforeEach(() => {
+		for (const name of MARKER_ENV) saved[name] = process.env[name];
+		for (const name of MARKER_ENV) delete process.env[name];
+	});
+	afterEach(() => {
+		for (const name of MARKER_ENV) {
+			if (saved[name] === undefined) delete process.env[name];
+			else process.env[name] = saved[name];
+		}
+	});
+
+	it("names the missing proof for an agent session", async () => {
+		installFakeNono();
+		const s = setup();
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const facts = { env: process.env, hasUI: true, mode: undefined, tools: [{ name: "bash", sourceInfo: { path: extensionPath } }], systemPrompt: undefined };
+			const evidence = leadEvidence(facts);
+			expect(evidence.ok).toBe(false);
+			if (evidence.ok) throw new Error("the facts must fail the proof");
+			expect(kindStatus(s)).toContain(evidence.missing);
+		});
+	}, 20_000);
+
+	it("differs for a human session", async () => {
+		installFakeNono();
+		const agent = setup();
+		const human = setup({ extraTools: [subagentsTool], mode: "tui", getSystemPrompt: () => "You are pi." });
+		await withPlatform("darwin", async () => {
+			await agent.start();
+			await human.start();
+			expect(kindStatus(human)).not.toBe(kindStatus(agent));
+		});
+	}, 20_000);
+
+	it("gives agent reach to a subagent even when every other fact is human", async () => {
+		installFakeNono();
+		const s = setup({ extraTools: [subagentsTool], mode: "tui", getSystemPrompt: () => `${SUBAGENT_TAG}Explore"/>` });
+		await withPlatform("darwin", async () => {
+			await s.start();
+			const facts = { env: process.env, hasUI: true, mode: "tui", tools: [{ name: "bash", sourceInfo: { path: extensionPath } }, subagentsTool], systemPrompt: `${SUBAGENT_TAG}Explore"/>` };
+			const evidence = leadEvidence(facts);
+			expect(evidence.ok).toBe(false);
+			if (evidence.ok) throw new Error("the facts must fail the proof");
+			expect(kindStatus(s)).toContain(evidence.missing);
+		});
+	}, 20_000);
 });

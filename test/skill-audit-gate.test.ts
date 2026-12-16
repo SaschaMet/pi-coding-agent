@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
+import { resetDangerState, setDangerMode } from "../.pi/extensions/lib/danger.ts";
 import {
 	auditTurnActive,
 	classifyPath,
@@ -3696,5 +3697,36 @@ describe("skill-audit-gate: project overlays from the policy file", () => {
 		fs.writeFileSync(policyFile, JSON.stringify({ version: 1, projects: { [proj]: { overlays: [inner] } } }), { mode: 0o600 });
 		expect(skillRoots(proj, agentDir, home, []).some((entry) => entry.root.startsWith(real(inner) + path.sep))).toBe(false);
 		expect(verifiedSkillEntry(loadGateState(proj, agentDir, home, createGateCache(), []), path.join(innerSkill, "SKILL.md")).ok).toBe(false);
+	});
+});
+
+// --- danger mode: the gate never stands down ---------------------------------------
+
+describe("skill-audit-gate stays on in danger mode", () => {
+	beforeEach(() => resetDangerState());
+	afterEach(() => resetDangerState());
+
+	// A top-level danger session: the old stand-down returned undefined here.
+	const topCtx = (): Record<string, unknown> => ({ ...makeCtx().ctx, getSystemPrompt: () => "You are pi." });
+
+	it("tool_call: an unaudited skill write is blocked with danger mode on", async () => {
+		setDangerMode(true);
+		const pi = registerGate();
+		const blocked = await toolCall(pi, "write", { path: path.join(unauditedDir, "new.md"), content: "x" }, topCtx());
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("/skill-import");
+	});
+
+	it("input: /skill:unaudited is handled with danger mode on", async () => {
+		setDangerMode(true);
+		const pi = registerGate();
+		(pi as unknown as Record<string, unknown>).getCommands = () => [
+			{ name: "skill:unaudited", source: "skill", sourceInfo: { path: path.join(unauditedDir, "SKILL.md") } },
+		];
+		const { ctx, notifications } = makeCtx();
+		const top = { ...ctx, getSystemPrompt: () => "You are pi." };
+		expect(await sendInput(pi, "/skill:unaudited", top)).toEqual({ action: "handled" });
+		expect(notifications.length).toBe(1);
+		expect(notifications[0]!.message).toContain("/skill:unaudited");
 	});
 });

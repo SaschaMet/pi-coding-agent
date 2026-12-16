@@ -6,7 +6,7 @@ import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolCallEventResult
 import type * as GuardCore from "../security/guard-core.ts";
 import type * as PolicyModule from "../security/policy.ts";
 import { isShadowedProjectCopy, resolvePathWithRealAncestor } from "./lib/extension-helpers.ts";
-import { shouldStandDown } from "./lib/danger.ts";
+import { guardsStandDown, sessionFacts } from "./lib/session-kind.ts";
 import {
 	auditFile,
 	delegationsDir,
@@ -274,7 +274,7 @@ export default function workflowGuard(pi: ExtensionAPI): void {
 	pi.on(
 		"tool_call",
 		async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
-			if (shouldStandDown(ctx)) return undefined;
+			if (guardsStandDown(ctx, sessionFacts(pi, ctx))) return undefined;
 			if (event.toolName !== "SubagentWorkflow") return undefined;
 			const holder = globalThis as Record<symbol, unknown>;
 			if (!holder[GATE_PATCH_MARKER]) {

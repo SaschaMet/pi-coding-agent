@@ -2,11 +2,12 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import securityGuardExtension from "../.pi/extensions/security-guard.ts";
 import { canonicalToolName, checkPolicy, evaluateToolCall } from "../.pi/security/guard-core.ts";
 import * as guardCore from "../.pi/security/guard-core.ts";
 import { policy } from "../.pi/security/policy.ts";
+import { isHumanSession, sessionFacts } from "../.pi/extensions/lib/session-kind.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 import { fakeSecrets, promptCases, scanCostCases, toolCases, type ToolCase } from "./fixtures/security/cases.ts";
 
@@ -702,5 +703,266 @@ describe("refusal reasons name the cause", () => {
 		expect(decide("docker inspect web --format '{{.Name}}'").decision).toBe("allow");
 		expect(decide("docker inspect --type container --format '{{.Name}}' web").decision).toBe("allow");
 		expect(decide("docker inspect web").decision).toBe("deny");
+	});
+});
+
+// --- deny kinds and the human stand-down -------------------------------------------------
+
+// The kind a decision carries.
+const kindOf = (verdict: { decision: string; reason?: string; kind?: string }): string | undefined => verdict.kind;
+
+describe("guard-core deny kinds", () => {
+	const call = (tool: string, input: Record<string, unknown>) =>
+		evaluateToolCall({ tool, input, cwd: repos.feature, home: os.homedir() }, policy);
+
+	// One fixture per kind: every kind the core can produce is produced by a real command or path.
+	const kindFixtures: Array<[string, string, Record<string, unknown>]> = [
+		["credential-path", "read", { path: "~/.ssh/id_rsa" }],
+		["env-dump", "bash", { command: "printenv" }],
+		["dotenv", "bash", { command: "cat .env" }],
+		["command-rule", "bash", { command: "claude --dangerously-skip-permissions" }],
+		["git", "bash", { command: "git -c core.sshCommand=x fetch origin" }],
+		["stash", "bash", { command: "git stash pop" }],
+		["push", "bash", { command: "git push origin main" }],
+		["rm", "bash", { command: "rm -rf ~" }],
+		["unchecked", "bash", {}],
+	];
+
+	it("produces every kind from at least one fixture", () => {
+		const seen = new Set<string>();
+		for (const [kind, tool, input] of kindFixtures) {
+			const verdict = call(tool, input);
+			expect(verdict.decision, kind).toBe("deny");
+			expect(kindOf(verdict), kind).toBe(kind);
+			seen.add(kind);
+		}
+		expect([...seen].sort()).toEqual(
+			["command-rule", "credential-path", "dotenv", "env-dump", "git", "push", "rm", "stash", "unchecked"].sort(),
+		);
+	});
+
+	it("exports the human stand-down kinds from guard-core without push", () => {
+		const kinds = (guardCore as unknown as Record<string, ReadonlySet<string>>).HUMAN_STAND_DOWN_KINDS;
+		expect(kinds.has("push")).toBe(false);
+		for (const kind of ["git", "stash", "rm"]) expect(kinds.has(kind), kind).toBe(true);
+	});
+
+	it("skips the stand-down kinds and keeps every other check", () => {
+		const evaluate = evaluateToolCall as unknown as (
+			call: Parameters<typeof evaluateToolCall>[0],
+			policy: Parameters<typeof evaluateToolCall>[1],
+			options?: { skipKinds: ReadonlySet<string> },
+		) => ReturnType<typeof evaluateToolCall>;
+		const skip = new Set(["git", "stash", "push", "rm"]);
+		const decideWith = (command: string, options?: { skipKinds: ReadonlySet<string> }) =>
+			evaluate({ tool: "bash", input: { command }, cwd: repos.feature, home: os.homedir() }, policy, options);
+
+		// The git kinds stand down; the env dump in the second segment still denies.
+		const mixed = decideWith("git push origin main && printenv", { skipKinds: skip });
+		expect(mixed.decision).toBe("deny");
+		expect(kindOf(mixed)).toBe("env-dump");
+
+		// Without the skip, the first segment's push deny wins.
+		const plain = decideWith("git push origin main && printenv");
+		expect(plain.decision).toBe("deny");
+		expect(kindOf(plain)).toBe("push");
+
+		// A credential path in a later segment survives the skip; the path is built at run time.
+		const credPath = ["~", ".ssh", "id_x"].join("/");
+		const cred = decideWith(`rm -rf ~ ; cat ${credPath}`, { skipKinds: skip });
+		expect(cred.decision).toBe("deny");
+		expect(kindOf(cred)).toBe("credential-path");
+
+		// A plain push is allowed with the skip.
+		expect(decideWith("git push origin main", { skipKinds: skip }).decision).toBe("allow");
+	});
+
+	// The size and shape bounds fail closed: no kind in the skip set can lift them.
+	it("never lets skipKinds lift a fail-closed bound", () => {
+		const everyKind = new Set(kindFixtures.map(([kind]) => kind));
+		const evaluate = evaluateToolCall as unknown as (
+			call: Parameters<typeof evaluateToolCall>[0],
+			policy: Parameters<typeof evaluateToolCall>[1],
+			options?: { skipKinds: ReadonlySet<string> },
+		) => ReturnType<typeof evaluateToolCall>;
+		const nested = (depth: number) => {
+			let command = "true";
+			for (let i = 0; i < depth; i++) command = `sh -c '${command.replaceAll("'", `'\\''`)}'`;
+			return command;
+		};
+		const bounded: Array<[string, Record<string, unknown>]> = [
+			["too deep", { command: nested(6) }],
+			["too large", { command: `echo ${"a".repeat(policy.maxScanChars + 1)}` }],
+			["too many git words", { command: Array.from({ length: 64 }, () => "git").join(" ") }],
+			["no command string", {}],
+		];
+		const lifted: string[] = [];
+		for (const [name, input] of bounded) {
+			const verdict = evaluate({ tool: "bash", input, cwd: repos.feature, home: os.homedir() }, policy, { skipKinds: everyKind });
+			if (verdict.decision !== "deny" || kindOf(verdict) !== "unchecked") lifted.push(name);
+		}
+		expect(lifted).toEqual([]);
+	});
+
+	it("keeps today's decision and kind without options", () => {
+		const evaluate = evaluateToolCall as unknown as (
+			call: Parameters<typeof evaluateToolCall>[0],
+			policy: Parameters<typeof evaluateToolCall>[1],
+			options?: { skipKinds: ReadonlySet<string> },
+		) => ReturnType<typeof evaluateToolCall>;
+		// Each fixture is asserted by the deny kind it produces, never by message wording.
+		const fixtures: Array<[string, string]> = [
+			["git stash pop", "stash"],
+			["printenv", "env-dump"],
+			["cat .env", "dotenv"],
+			["rm -rf ~", "rm"],
+			["git push --force origin main", "push"],
+		];
+		for (const [command, kind] of fixtures) {
+			const plain = evaluate({ tool: "bash", input: { command }, cwd: repos.feature, home: os.homedir() }, policy);
+			const withEmpty = evaluate(
+				{ tool: "bash", input: { command }, cwd: repos.feature, home: os.homedir() },
+				policy,
+				{ skipKinds: new Set() },
+			);
+			expect(plain, command).toEqual(withEmpty);
+			expect(plain.decision, command).toBe("deny");
+			expect(kindOf(plain), command).toBe(kind);
+		}
+	});
+});
+
+describe("security guard: human session keeps the secret kinds, drops the git kinds", () => {
+	const SUBAGENTS_TOOL = {
+		name: "Agent",
+		sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" },
+	};
+
+	// The human proof reads the live env, so the worker markers must be stubbed away.
+	beforeEach(() => {
+		vi.stubEnv("CMUX_PI_HOOKS_DISABLED", undefined as unknown as string);
+		vi.stubEnv("WB_WORKER", undefined as unknown as string);
+		vi.stubEnv("ORCA_TERMINAL_HANDLE", undefined as unknown as string);
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	function handlerFor(pi: ReturnType<typeof createFakePi>): ToolCallHandler {
+		securityGuardExtension(asExtensionAPI(pi) as never);
+		const handlers = pi.handlers.get("tool_call") ?? [];
+		expect(handlers).toHaveLength(1);
+		return handlers[0] as ToolCallHandler;
+	}
+
+	const humanPi = () => {
+		const pi = createFakePi();
+		pi.getAllTools = () => [SUBAGENTS_TOOL];
+		return pi;
+	};
+	const humanCtx = { hasUI: true, mode: "tui", getSystemPrompt: () => "You are pi." };
+	const agentCtx = { hasUI: false, mode: "print", getSystemPrompt: () => "You are pi." };
+
+	// The fixture itself: the human ctx + pi prove a human session, the agent ctx does not.
+	it("the human fixture is a human session and the agent fixture is not", () => {
+		expect(isHumanSession(sessionFacts(humanPi() as never, humanCtx as never))).toBe(true);
+		expect(isHumanSession(sessionFacts(createFakePi() as never, agentCtx as never))).toBe(false);
+	});
+
+	// The kept kinds block in a human session exactly as today.
+	it("blocks credential reads, env dumps, dotenv and command rules in a human session", async () => {
+		const handler = handlerFor(humanPi());
+		const blocked: Array<[string, string, Record<string, unknown>]> = [
+			["credential read (file tool)", "read", { path: "~/.pi/agent/auth.json" }],
+			["credential read (bash)", "bash", { command: "cat ~/.ssh/id_rsa" }],
+			["env dump", "bash", { command: "printenv" }],
+			["dotenv read", "bash", { command: "cat .env" }],
+			["dotenv mention", "bash", { command: "echo .env.local" }],
+			["command rule", "bash", { command: "claude --dangerously-skip-permissions" }],
+		];
+		for (const [name, tool, input] of blocked) {
+			const result = await handler({ toolName: tool, input }, { ...humanCtx, cwd: repos.feature });
+			expect(result?.block, name).toBe(true);
+			expect(result?.reason, name).toBeTruthy();
+		}
+	});
+
+	const protectedBranch = policy.protectedBranches.find((name) => !name.includes("*")) as string;
+	const featureBranch = ["feature", "topic"].join("/");
+
+	// The stand-down kinds pass in a human session.
+	it("lets git, stash and rm pass in a human session", async () => {
+		const handler = handlerFor(humanPi());
+		for (const command of ["git -c core.sshCommand=x fetch origin", "git stash", "git stash drop", "rm -rf ~/scratch-tmp"]) {
+			const result = await handler({ toolName: "bash", input: { command } }, { ...humanCtx, cwd: repos.feature });
+			expect(result?.block, command).not.toBe(true);
+		}
+	});
+
+	// push is not a stand-down kind: the protected-branch rules hold for a human too.
+	it("refuses protected-branch pushes in a human session and lets feature pushes pass", async () => {
+		const handler = handlerFor(humanPi());
+		const refused = [
+			`git push origin ${protectedBranch}`,
+			`git push --force origin ${protectedBranch}`,
+			`git push origin --delete ${protectedBranch}`,
+			`git push origin :${protectedBranch}`,
+		];
+		for (const command of refused) {
+			const result = await handler({ toolName: "bash", input: { command } }, { ...humanCtx, cwd: repos.feature });
+			expect(result?.block, command).toBe(true);
+		}
+		for (const command of [`git push origin ${featureBranch}`, `git push --force-with-lease origin ${featureBranch}`]) {
+			const result = await handler({ toolName: "bash", input: { command } }, { ...humanCtx, cwd: repos.feature });
+			expect(result?.block, command).not.toBe(true);
+		}
+	});
+
+	it("labels the protected-branch refusals as push under the human skip set", () => {
+		const skipKinds = (guardCore as unknown as Record<string, ReadonlySet<string>>).HUMAN_STAND_DOWN_KINDS;
+		const evaluate = evaluateToolCall as unknown as (
+			call: Parameters<typeof evaluateToolCall>[0],
+			policy: Parameters<typeof evaluateToolCall>[1],
+			options?: { skipKinds: ReadonlySet<string> },
+		) => ReturnType<typeof evaluateToolCall>;
+		for (const command of [
+			`git push origin ${protectedBranch}`,
+			`git push --force origin ${protectedBranch}`,
+			`git push origin --delete ${protectedBranch}`,
+			`git push origin :${protectedBranch}`,
+		]) {
+			const verdict = evaluate({ tool: "bash", input: { command }, cwd: repos.feature, home: os.homedir() }, policy, { skipKinds });
+			expect(verdict.decision, command).toBe("deny");
+			expect(kindOf(verdict), command).toBe("push");
+		}
+	});
+
+	// nono bounds bash; it does not bound the outside-sandbox runner or PowerShell.
+	it("keeps every git, rm and stash check for run_outside_sandbox and powershell in a human session", async () => {
+		const handler = handlerFor(humanPi());
+		for (const tool of ["run_outside_sandbox", "powershell"]) {
+			for (const command of ["git push origin main", "rm -rf ~/scratch-tmp", "git stash drop"]) {
+				const result = await handler({ toolName: tool, input: { command } }, { ...humanCtx, cwd: repos.feature });
+				expect(result?.block, `${tool}: ${command}`).toBe(true);
+			}
+		}
+	});
+
+	it("lets a git-kind command pass and refuses a protected push for the bridged bash name in a human session", async () => {
+		const handler = handlerFor(humanPi());
+		const ctx = { ...humanCtx, cwd: repos.feature };
+		const passes = await handler({ toolName: "mcp__custom-tools__bash", input: { command: "git stash drop" } }, ctx);
+		expect(passes?.block).not.toBe(true);
+		const refused = await handler({ toolName: "mcp__custom-tools__bash", input: { command: `git push origin ${protectedBranch}` } }, ctx);
+		expect(refused?.block).toBe(true);
+	});
+
+	// An agent session keeps every git, stash, push and rm check.
+	it("still blocks git push, stash and rm in an agent session", async () => {
+		const handler = handlerFor(createFakePi());
+		for (const command of ["git push origin main", "git stash drop", "rm -rf ~/scratch-tmp", "git push --force origin main"]) {
+			const result = await handler({ toolName: "bash", input: { command } }, { ...agentCtx, cwd: repos.feature });
+			expect(result?.block, command).toBe(true);
+		}
 	});
 });

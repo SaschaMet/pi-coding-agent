@@ -422,6 +422,9 @@ An **overlay** is a private pi package — a repo holding the skills, agents and
 | `~/.config/gh` | gh CLI config with its token — denied to the sandbox |
 | `~/.config/glab-cli` | glab CLI config with its token — readable only inside the glab command sandbox (macOS) |
 | `~/.claude/.credentials.json` | Claude Code login — denied to the sandbox |
+| `~/.mcp-auth` (MCP OAuth token cache) | credential path in `policy.ts`: refused to every tool call, denied in human reach |
+| `~/.codex/auth.json` (another coding CLI's login) | credential path in `policy.ts`: refused to every tool call, denied in human reach |
+| `~/.claude.json` (Claude Code user config, can hold tokens) | credential path in `policy.ts`: refused to every tool call, denied in human reach |
 | `.cmux/cmux.json` | cmux workspace command presets (tracked in git, never synced to `~/.pi/agent`; example copy in `examples/machine-config/repo/.cmux/cmux.json`; e.g. a "pi Team" preset that boots workers with `npm run agent -- --new-session --model iqRouter/grunt:medium`) |
 | `graphify-out/graph.json` | The repo code graph; its presence arms the graphify-first guard (created by the `graphify` CLI) |
 | `.pi/scratch/`, `.pi/logs/`, `.claude/` | Scratch, logs, local Claude settings (gitignored) |

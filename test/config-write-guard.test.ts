@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import configWriteGuard from "../.pi/extensions/config-write-guard.ts";
+import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
 import {
 	asExtensionAPI,
 	createFakePi,
@@ -762,5 +763,58 @@ describe("config write guard extension", () => {
 		expect(result?.block).toBe(true);
 		expect(result?.reason).toContain("internal error");
 		expect(result?.reason).toContain("dialog boom");
+	});
+});
+
+describe("config write guard: human session", () => {
+	beforeEach(() => {
+		vi.stubEnv("CMUX_PI_HOOKS_DISABLED", undefined as unknown as string);
+		vi.stubEnv("WB_WORKER", undefined as unknown as string);
+		vi.stubEnv("ORCA_TERMINAL_HANDLE", undefined as unknown as string);
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	const subagentsTool = {
+		name: "Agent",
+		sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" },
+	};
+
+	// The guard keeps checking protected config in a human session; it never stands down for one.
+	function humanGuard(...extensions: Array<(pi: never) => void>) {
+		const pi = createFakePi();
+		pi.getAllTools = () => [subagentsTool];
+		for (const extension of extensions) extension(asExtensionAPI(pi) as never);
+		return pi;
+	}
+
+	const humanCtx = (ui: ReturnType<typeof answeringUi>) =>
+		makeCtx({ hasUI: true, ui, mode: "tui", getSystemPrompt: () => "You are pi." });
+
+	it("blocks a human write to a protected config path when the dialog is declined", async () => {
+		const pi = humanGuard(configWriteGuard);
+		const ui = answeringUi("No");
+		const result = await toolCall(pi, "write", { path: projectProtected() }, humanCtx(ui));
+		expect(result?.block).toBe(true);
+		expect(ui.select).toHaveBeenCalledTimes(1);
+	});
+
+	it("blocks a human write to another protected config path when the dialog is unanswered", async () => {
+		const pi = humanGuard(configWriteGuard);
+		const ui = answeringUi(undefined);
+		const result = await toolCall(pi, "write", { path: agentProtected() }, humanCtx(ui));
+		expect(result?.block).toBe(true);
+		expect(ui.select).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not let a human write the skill-audit ledger through silently", async () => {
+		// The ledger is protected by the skill-audit gate, not the protected-config list, so
+		// both guards are registered: the write must be blocked by one of them.
+		const pi = humanGuard(configWriteGuard, skillAuditGateExtension);
+		const ui = answeringUi("No");
+		const ledger = path.join(cwd, ".pi", "skill-audit", "ledger.json");
+		const result = await toolCall(pi, "write", { path: ledger, content: "{}" }, humanCtx(ui));
+		expect(result?.block).toBe(true);
 	});
 });

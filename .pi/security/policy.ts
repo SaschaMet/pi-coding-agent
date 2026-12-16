@@ -37,8 +37,10 @@ export const policy: Policy = {
 	// .secrets holds the server's relocated .env files; credentialDirNames matches only `secrets`.
 	// .config/gh holds the gh token, pi-git-write.json the human's write allowlist: only the gh and ssh
 	// command sandboxes may read them. .config/glab-cli holds the GitLab token: only the glab command sandbox.
-	credentialHomeDirs: [".ssh", ".aws", ".gnupg", ".kube", ".secrets", ".config/gh", ".config/glab-cli"],
-	credentialHomeFiles: [".npmrc", ".pi/agent/auth.json", ".pi/agent/models.json", ".claude/.credentials.json", ".config/nono/pi-git-write.json"],
+	// .mcp-auth is an MCP OAuth token cache, .codex/auth.json another coding CLI's auth file, and
+	// .claude.json Claude Code's user config, which can hold tokens.
+	credentialHomeDirs: [".ssh", ".aws", ".gnupg", ".kube", ".secrets", ".config/gh", ".config/glab-cli", ".mcp-auth"],
+	credentialHomeFiles: [".npmrc", ".pi/agent/auth.json", ".pi/agent/models.json", ".claude/.credentials.json", ".config/nono/pi-git-write.json", ".codex/auth.json", ".claude.json"],
 	credentialExtensions: [".pem", ".key"],
 	// .gh: a per-repo gh config (direnv GH_CONFIG_DIR=<repo>/.gh) holds a token inside a project folder.
 	credentialDirNames: ["secrets", ".gh"],

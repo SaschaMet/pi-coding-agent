@@ -459,3 +459,46 @@ describe("workflow gate guard", () => {
 		expect(messages.some((message) => message.includes("later"))).toBe(false);
 	});
 });
+describe("workflow guard: human session", () => {
+	beforeEach(() => {
+		vi.stubEnv("CMUX_PI_HOOKS_DISABLED", undefined as unknown as string);
+		vi.stubEnv("WB_WORKER", undefined as unknown as string);
+		vi.stubEnv("ORCA_TERMINAL_HANDLE", undefined as unknown as string);
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	const subagentsTool = {
+		name: "Agent",
+		sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" },
+	};
+
+	it("a human session runs the workflow tool while the patch markers are missing", async () => {
+		const holder = globalThis as Record<symbol, unknown>;
+		const hadGate = Object.hasOwn(holder, GATE_PATCH_MARKER);
+		const hadRole = Object.hasOwn(holder, ROLE_PATCH_MARKER);
+		try {
+			delete holder[GATE_PATCH_MARKER];
+			delete holder[ROLE_PATCH_MARKER];
+
+			const pi = createFakePi();
+			pi.getAllTools = () => [subagentsTool];
+			workflowGuardExtension(pi as any);
+			const handler = (pi.handlers.get("tool_call") ?? [])[0] as (
+				event: { toolName: string; toolCallId: string; input: Record<string, unknown> },
+				ctx: unknown,
+			) => Promise<{ block?: boolean; reason?: string } | undefined>;
+			const ctx = { ...fakeCtx(process.cwd()), hasUI: true, mode: "tui", getSystemPrompt: () => "You are pi." };
+
+			// The agent session is blocked here by the backstop; the human session is allowed.
+			const result = await handler({ toolName: "SubagentWorkflow", toolCallId: "1", input: {} }, ctx);
+			expect(result).toBeUndefined();
+		} finally {
+			if (hadGate) holder[GATE_PATCH_MARKER] = "workflow-gate-guard@0.26.3";
+			else delete holder[GATE_PATCH_MARKER];
+			if (hadRole) holder[ROLE_PATCH_MARKER] = "spawn-role-model@0.26.3";
+			else delete holder[ROLE_PATCH_MARKER];
+		}
+	});
+});
