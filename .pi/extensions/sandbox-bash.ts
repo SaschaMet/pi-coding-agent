@@ -61,14 +61,19 @@ import {
 	mergeRefreshedAuditRules,
 	seatbeltRuleLimitProblem,
 	sessionLimitSubjects,
+	listHumanReach,
+	profileReach,
 	startFolderAccess,
 	versionAtLeast,
 	type WorkdirAccess,
 	wrapCommand,
 } from "./lib/sandbox-bash.ts";
+import { sessionFacts, sessionKind } from "./lib/session-kind.ts";
 
 const SANDBOX_BASH_REGISTERED = Symbol.for("pi.extensions.sandbox-bash.registered");
 const STATUS_KEY = "sandbox";
+// The session kind is a separate footer entry, so the sandbox status text stays byte-identical.
+export const SESSION_KIND_STATUS_KEY = "session-kind";
 const PROBE_TIMEOUT_MS = 10_000;
 // A tool call that arrives before any session_start must not wait forever.
 const READY_TIMEOUT_MS = 30_000;
@@ -125,6 +130,8 @@ const localBash = createLocalBashOperations();
 
 type Json = Record<string, unknown>;
 
+type SessionKind = { kind: "human" } | { kind: "agent"; missing: string };
+
 type State =
 	| { kind: "pending" }
 	| { kind: "off" }
@@ -147,6 +154,7 @@ type State =
 			local?: PiLocalGrants;
 			docker: { ok: boolean; detail: string };
 			warnings: string[];
+			sessionKind: SessionKind;
 	  };
 type Active = Extract<State, { kind: "active" }>;
 
@@ -203,6 +211,12 @@ function describeState(state: State, runnerFallback = false): Report | undefined
 	const grants = leadGrants.length ? ` +${leadGrants.length} grants${writes ? ` (${writes} write)` : ""}` : "";
 	const fallback = runnerFallback ? ` (${RUNNER_FALLBACK_NOTICE})` : "";
 	return { status: `sandbox: nono${noAccess}${grants}${fallback}`, level: "warning", extraNotices: state.warnings };
+}
+
+// The session kind is its own footer entry (SESSION_KIND_STATUS_KEY), so the sandbox status above
+// stays byte-identical. Human names the kind; agent also names the missing proof.
+function kindStatusText(kind: SessionKind): string {
+	return kind.kind === "human" ? "human session" : `agent session: ${kind.missing}`;
 }
 
 // SANDBOX_RUNTIME=1 lets an agent's skill check see the sandbox; nono enforces the real rules.
@@ -294,6 +308,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	let profileGeneration = 0;
 	let runnerFallback = false;
 	let warnedRunnerFallback = false;
+	let sessionKindState: SessionKind | undefined;
 	const retiredRunners = new WeakSet<Runner>();
 
 	function runnerMode(current: State): boolean {
@@ -603,7 +618,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		return `NEEDS_HUMAN: the trust-store rules cannot be built (${trustStoreRulesProblem(realCwd, realAgentDir)}); bash stays off`;
 	}
 
-	async function start(ctx: ExtensionContext): Promise<State> {
+	async function start(ctx: ExtensionContext, kind: SessionKind): Promise<State> {
 		// Danger mode: the top-level session runs bash without nono; subagents keep the
 		// sandbox. The getFlag fallback removes the extension-load-order race.
 		if (!isSubagentContext(ctx) && (isDangerMode() || pi.getFlag("danger") === true)) return { kind: "off" };
@@ -716,6 +731,10 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			sshPublicKeys: process.platform === "darwin" ? sshPublicKeys(home) : undefined,
 			ghConfigDirs: ghConfig.dirs,
 		};
+		// A human session on macOS gets the home folder's children read; the agent render is unchanged.
+		if (profileReach(kind.kind === "human", process.platform) === "human") {
+			input.humanReach = listHumanReach(canonicalPath(home));
+		}
 
 		const roots = profileWritableRoots(buildSessionProfile(base, input), { cwd: ctx.cwd, home, tmpdir: os.tmpdir() }, access);
 		for (const folder of ghConfigRenameRisks(ghConfig.dirs, roots)) {
@@ -738,7 +757,18 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		// Started before the probe so the Node start-up overlaps it; bash stays inactive until both settle.
 		const dockerRender = renderDockerConfig();
 		const probe = await runProbe();
-		if (probe.code !== 0) {
+		if (probe.code !== 0 && input.humanReach) {
+			// Human reach must never cost a session its sandbox: drop it, rewrite the agent profile and probe again.
+			const firstFailure = `nono probe failed (exit ${probe.code}): ${probe.stderr.trim().slice(0, 200)}`;
+			input.humanReach = undefined;
+			writeProfile(profilePath, base, input);
+			const retry = await runProbe();
+			if (retry.code !== 0) {
+				fs.rmSync(profilePath, { force: true });
+				return blocked(`nono probe failed (exit ${retry.code}): ${retry.stderr.trim().slice(0, 200)}`);
+			}
+			warnings.push(`human reach dropped: ${firstFailure}`);
+		} else if (probe.code !== 0) {
 			fs.rmSync(profilePath, { force: true });
 			return blocked(`nono probe failed (exit ${probe.code}): ${probe.stderr.trim().slice(0, 200)}`);
 		}
@@ -764,6 +794,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			local,
 			docker,
 			warnings,
+			sessionKind: kind,
 		};
 	}
 
@@ -924,13 +955,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 
 	async function grantAccess(params: { path: string; access?: GrantAccess; reason: string }, ctx: ExtensionContext) {
 		const home = os.homedir();
-		const lead = leadEvidence({
-			env: process.env,
-			hasUI: ctx.hasUI,
-			mode: ctx.mode,
-			tools: safely(() => pi.getAllTools(), []),
-			systemPrompt: safely(() => ctx.getSystemPrompt(), undefined),
-		});
+		const lead = leadEvidence(sessionFacts(pi, ctx));
 		if (!lead.ok) throw new Error(`NEEDS_LEAD: ${lead.missing}`);
 		const current = await refreshed(ctx);
 		if (current.kind !== "active") {
@@ -985,6 +1010,10 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	});
 
 	function report(ctx: ExtensionContext): void {
+		// The session kind is set first so the sandbox status stays the last setStatus call.
+		if (sessionKindState) {
+			ctx.ui?.setStatus(SESSION_KIND_STATUS_KEY, kindStatusText(sessionKindState));
+		}
 		const line = describeState(state, runnerFallback);
 		if (!line) return;
 		ctx.ui?.setStatus(STATUS_KEY, line.status);
@@ -1009,8 +1038,10 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 				markReady = resolve;
 			});
 		}
+		const kind = sessionKind(sessionFacts(pi, ctx));
+		sessionKindState = kind;
 		try {
-			state = await start(ctx);
+			state = await start(ctx, kind);
 		} catch (error) {
 			state = blocked(errorMessage(error));
 		}
@@ -1040,6 +1071,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			const localPaths = piLocalPaths(s.local);
 			const lines = [
 				`Sandbox active (nono ${s.version}: ${s.nonoPath})`,
+				`Session kind: ${s.sessionKind.kind === "human" ? "human" : `agent (${s.sessionKind.missing})`}`,
 				`Profile: ${s.profilePath}`,
 				access === "none" ? `Project access: no project access (${s.accessReason ?? s.cwd})` : `Project access: read-write (${s.cwd})`,
 				`Unix sockets: none (cmux socket denied: ${s.input.cmuxDeny.join(", ")}; orchestration runs through the cmux_orchestrate tool)`,

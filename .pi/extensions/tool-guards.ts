@@ -7,7 +7,7 @@ import type {
     ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { checkCmuxSurface } from "./lib/cmux-guard.ts";
-import { shouldStandDown } from "./lib/danger.ts";
+import { guardsStandDown, sessionFacts } from "./lib/session-kind.ts";
 import {
     findEscapes,
     literalSurfaceRefs,
@@ -121,7 +121,7 @@ export default function toolGuards(pi: ExtensionAPI): void {
     });
 
     pi.on("tool_call", async (event: ToolCallEvent, ctx): Promise<ToolCallEventResult | undefined> => {
-        if (shouldStandDown(ctx)) return undefined;
+        if (guardsStandDown(ctx, sessionFacts(pi, ctx))) return undefined;
         const input = event.input as { command?: unknown; cmd?: unknown };
         const command = input.command ?? input.cmd;
         if (event.toolName === "bash" || event.toolName === OUTSIDE_TOOL) {

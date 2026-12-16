@@ -67,6 +67,27 @@ async function loadSecurityRefusal(): Promise<Refusal> {
 	}
 }
 
+// The human proof is a leaf module (danger and subagent-tag only), so a static import is safe here.
+import { isHumanSession, sessionFacts } from "./lib/session-kind.ts";
+
+// The file tools cannot see nono's deny groups. Every secret store those groups and the credential
+// lists name lives in a hidden home folder or under ~/Library, so a human read pass covers only
+// the other home folders. grep stays out: it reads file contents, and a root like ~/Documents
+// would print credential files the bash sandbox denies. The home folder itself passes for ls and
+// find, which return names only.
+const HUMAN_PASS_TOOLS = new Set(["read", "ls", "find"]);
+function passesHumanRead(toolName: string, target: string): boolean {
+	if (!HUMAN_PASS_TOOLS.has(toolName)) return false;
+	const home = resolvePathWithRealAncestor(os.homedir());
+	if (!isWithinRoot(target, home)) return false;
+	const first = path.relative(home, target).split(path.sep)[0] ?? "";
+	if (first === "") return toolName !== "read";
+	if (first.startsWith(".")) return false;
+	// APFS ignores case: ~/library is ~/Library.
+	const name = process.platform === "darwin" ? first.toLowerCase() : first;
+	return name !== "library";
+}
+
 const READ_BOUNDARY_GUARD_REGISTERED = Symbol.for("pi.extensions.read-boundary-guard.registered");
 const GUARDED_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls"]);
 // Tools that take one search root and recurse from it: rooted at an ancestor of the owner
@@ -643,6 +664,10 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 				refused = undefined;
 			}
 			if (refused) return { block: true, reason: refused };
+
+			// A human session passes read, ls and find on non-hidden home folders; everything else
+			// keeps today's question. Mutating tools and reads outside home are unchanged.
+			if (passesHumanRead(event.toolName, resolvedTarget) && isHumanSession(sessionFacts(pi, ctx))) return undefined;
 
 			const reason = `Path '${inputPath}' is outside the current working directory and requires approval.`;
 			if (!ctx.hasUI) {

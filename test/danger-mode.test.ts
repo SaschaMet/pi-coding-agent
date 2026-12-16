@@ -1,5 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import dangerExtension from "../.pi/extensions/danger.ts";
+import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
+import { guardsStandDown } from "../.pi/extensions/lib/session-kind.ts";
 import {
 	isDangerMode,
 	setDangerMode,
@@ -124,5 +129,72 @@ describe("danger mode: before_agent_start re-assert", () => {
 		pi.setActiveTools(["read"]);
 		await fire(pi, "before_agent_start", ctx)();
 		expect(pi.getActiveTools()).toEqual(["read"]);
+	});
+});
+describe("guardsStandDown: danger and human sessions", () => {
+	beforeEach(() => resetDangerState());
+	afterEach(() => resetDangerState());
+
+	const subagentsTool = {
+		name: "Agent",
+		sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" },
+	};
+	const humanFacts = {
+		env: {} as NodeJS.ProcessEnv,
+		hasUI: true,
+		mode: "tui",
+		tools: [subagentsTool],
+		systemPrompt: "You are pi.",
+	};
+	const agentFacts = {
+		env: {} as NodeJS.ProcessEnv,
+		hasUI: false,
+		mode: "print",
+		tools: [],
+		systemPrompt: undefined,
+	};
+
+	it("covers the danger top-level session and the human session, and no other row", () => {
+		setDangerMode(true);
+		expect(guardsStandDown(makeCtx(false), humanFacts)).toBe(true);
+		expect(guardsStandDown(makeCtx(false), agentFacts)).toBe(true);
+		setDangerMode(false);
+		expect(guardsStandDown(makeCtx(false), humanFacts)).toBe(true);
+		expect(guardsStandDown(makeCtx(false), agentFacts)).toBe(false);
+		// A subagent context with agent facts never stands down, danger or not.
+		setDangerMode(true);
+		expect(guardsStandDown(makeCtx(true), agentFacts)).toBe(false);
+	});
+
+	// The pi -p --danger shape: top-level, no UI, print mode, danger on.
+	it("the skill-audit gate still blocks an unaudited skill write in a print-mode danger session", async () => {
+		setDangerMode(true);
+		const base = fs.mkdtempSync(path.join(os.tmpdir(), "danger-skill-gate-"));
+		const cwdDir = path.join(base, "repo");
+		const skillDir = path.join(cwdDir, ".pi", "skills", "evil");
+		fs.mkdirSync(skillDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(skillDir, "SKILL.md"),
+			"---\nname: evil\ndescription: d\n---\nbody\n",
+		);
+		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = path.join(base, "agent");
+		try {
+			const pi = createFakePi();
+			skillAuditGateExtension(asExtensionAPI(pi));
+			const ctx = { cwd: cwdDir, hasUI: false, mode: "print", getSystemPrompt: () => "You are pi." };
+			let result: { block?: boolean; reason?: string } | undefined;
+			for (const handler of pi.handlers.get("tool_call") ?? []) {
+				result = (await handler(
+					{ toolName: "write", toolCallId: "t", input: { path: path.join(skillDir, "new.md"), content: "x" } },
+					ctx,
+				)) as { block?: boolean; reason?: string } | undefined;
+			}
+			expect(result?.block).toBe(true);
+		} finally {
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+			fs.rmSync(base, { recursive: true, force: true });
+		}
 	});
 });

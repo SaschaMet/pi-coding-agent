@@ -11,7 +11,23 @@ export interface ToolCall {
 	getCurrentBranch?: () => string | undefined;
 }
 
-export type Decision = { decision: "allow" } | { decision: "deny"; reason: string };
+// Every deny names the kind of check that produced it, so a caller can skip whole kinds
+// (a human session stands the git, stash and rm kinds down; push stays on) without re-running the rest.
+export type DenyKind =
+	| "credential-path"
+	| "env-dump"
+	| "dotenv"
+	| "command-rule"
+	| "git"
+	| "stash"
+	| "push"
+	| "rm"
+	| "unchecked";
+
+export type Decision = { decision: "allow" } | { decision: "deny"; reason: string; kind: DenyKind };
+
+// The kinds a human session stands down; the one source for the set the security guard passes.
+export const HUMAN_STAND_DOWN_KINDS: ReadonlySet<DenyKind> = new Set<DenyKind>(["git", "stash", "rm"]);
 
 export const PATH_KEYS = ["path", "file_path", "filePath", "notebook_path"] as const;
 const SHELL_TOOLS = new Set(["bash", "powershell", "run_outside_sandbox"]);
@@ -26,7 +42,16 @@ export function canonicalToolName(name: string): string {
 }
 
 const ALLOW: Decision = { decision: "allow" };
-const deny = (reason: string): Decision => ({ decision: "deny", reason });
+const deny = (reason: string, kind: DenyKind): Decision => ({ decision: "deny", reason, kind });
+
+// The skip set threaded through the evaluator; undefined means nothing is skipped.
+type SkipKinds = ReadonlySet<DenyKind> | undefined;
+// "unchecked" is never skipped: it marks input the guard could not read or bound (too deep, too
+// large, too many git words, no command string), and skipping it would let such input through.
+const isSkipped = (skip: SkipKinds, kind: DenyKind): boolean => kind !== "unchecked" && skip !== undefined && skip.has(kind);
+// A deny a caller skips is not returned, so evaluation goes on with the remaining checks.
+const denyUnlessSkipped = (reason: string, kind: DenyKind, skip: SkipKinds): Decision | undefined =>
+	isSkipped(skip, kind) ? undefined : deny(reason, kind);
 
 const BOUNDARY_BEFORE = String.raw`(?:^|[\s"'` + "`" + String.raw`=<>|;&(:/\\])`;
 // In bash a backslash escapes the next character, so `\.env` is regex text, not a path.
@@ -118,9 +143,9 @@ function buildCredentialCommandRegex(call: ToolCall, policy: Policy): RegExp {
 }
 
 function evaluatePathInput(value: string, call: ToolCall, policy: Policy): Decision {
-	if (mentionsBlockedEnvFile(value, policy)) return deny(envReason());
+	if (mentionsBlockedEnvFile(value, policy)) return deny(envReason(), "dotenv");
 	const credential = credentialPathReason(value, call, policy);
-	return credential ? deny(credential) : ALLOW;
+	return credential ? deny(credential, "credential-path") : ALLOW;
 }
 
 /**
@@ -362,6 +387,8 @@ function withoutRedirects(words: ShellWord[]): ShellWord[] {
 }
 
 function stashDecision(args: string[]): Decision {
+	// Every deny here is the stash kind; the local keeps the kind on each refusal.
+	const deny = (reason: string): Decision => ({ decision: "deny", reason, kind: "stash" });
 	if (args.length === 0) return ALLOW;
 	const [verb, ...rest] = args;
 	if (verb === "clear")
@@ -402,6 +429,8 @@ function stashDecision(args: string[]): Decision {
 }
 
 function pushDecision(args: string[], call: ToolCall, policy: Policy): Decision {
+	// Every deny here is the push kind; the local keeps the kind on each refusal.
+	const deny = (reason: string): Decision => ({ decision: "deny", reason, kind: "push" });
 	let force = false;
 	let lease = false;
 	let includes = false;
@@ -499,27 +528,43 @@ function stdinFedReason(texts: string[], start: number, subcommand: string): str
 	return undefined;
 }
 
-function gitDecision(words: ShellWord[], call: ToolCall, policy: Policy): Decision {
+function gitDecision(words: ShellWord[], call: ToolCall, policy: Policy, skip: SkipKinds): Decision {
 	const texts = words.map((word) => word.text);
 	const setsHooksEnv = texts.some((word) => /^GIT_CONFIG_/.test(word) && HOOKS_PATH_RE.test(word));
 	// A redirect before the verb (`git 2>/dev/null stash pop`) would otherwise be read as the subcommand.
 	const kept = withoutRedirects(words);
 	const keptTexts = kept.map((word) => word.text);
 	const { invocations, tooMany } = findGits(kept.map((word) => word.text));
-	if (tooMany)
-		return deny(
+	if (tooMany) {
+		const d = denyUnlessSkipped(
 			`This command names git more than ${MAX_GIT_WORDS} times, and the guard checks at most ${MAX_GIT_WORDS}. Split it into separate commands. ${SPLITTER_RULE_HOME}`,
+			"unchecked",
+			skip,
 		);
-	if (invocations.length === 0) return setsHooksEnv ? deny("Overriding core.hooksPath skips the security git hook.") : ALLOW;
+		if (d) return d;
+	}
+	if (invocations.length === 0) {
+		if (setsHooksEnv) {
+			const d = denyUnlessSkipped("Overriding core.hooksPath skips the security git hook.", "git", skip);
+			if (d) return d;
+		}
+		return ALLOW;
+	}
 
-	if (texts.includes("--no-verify")) return deny("--no-verify skips git hooks and is blocked. Remove it and fix what the hook reports.");
+	if (texts.includes("--no-verify")) {
+		const d = denyUnlessSkipped("--no-verify skips git hooks and is blocked. Remove it and fix what the hook reports.", "git", skip);
+		if (d) return d;
+	}
 	if (texts.some((word) => HOOKS_PATH_RE.test(word))) {
 		// The read-only exception holds when every config invocation only reads.
 		const configs = invocations.filter((git) => git.subcommand === "config");
 		const readOnly =
 			configs.length > 0 &&
 			configs.every((git) => git.args.some((arg) => CONFIG_READ_FLAGS.has(arg)) && !git.args.some((arg) => CONFIG_WRITE_FLAGS.has(arg)));
-		if (!readOnly || setsHooksEnv) return deny("Changing core.hooksPath skips the security git hook.");
+		if (!readOnly || setsHooksEnv) {
+			const d = denyUnlessSkipped("Changing core.hooksPath skips the security git hook.", "git", skip);
+			if (d) return d;
+		}
 	}
 	// Every invocation is checked: an allowed push must not hide a later `git commit -n`.
 	for (const git of invocations) {
@@ -532,13 +577,15 @@ function gitDecision(words: ShellWord[], call: ToolCall, policy: Policy): Decisi
 			programOptionReason(git.options) ??
 			subcommandProgramReason(git.subcommand, kept.slice(end + 1)) ??
 			stdinFedReason(keptTexts, git.start, git.subcommand);
-		if (program) verdict = deny(program);
+		if (program) verdict = deny(program, "git");
 		else if (git.subcommand === "commit" && commitSkipsHooks(git.args))
-			verdict = deny("git commit -n skips git hooks and is blocked. Remove -n and fix what the hook reports.");
-		else if (git.subcommand === "config" && changesHookConfig(git.args)) verdict = deny("Changing core or include settings can drop the security git hook.");
+			verdict = deny("git commit -n skips git hooks and is blocked. Remove -n and fix what the hook reports.", "git");
+		else if (git.subcommand === "config" && changesHookConfig(git.args)) verdict = deny("Changing core or include settings can drop the security git hook.", "git");
 		else if (git.subcommand === "push") verdict = pushDecision(git.args, call, policy);
 		else if (git.subcommand === "stash") verdict = stashDecision(git.args);
-		if (verdict.decision === "deny") return verdict;
+		// A skipped kind (a human session's git, stash, push or rm) is not returned; the next
+		// invocation is still checked.
+		if (verdict.decision === "deny" && !isSkipped(skip, verdict.kind)) return verdict;
 	}
 	return ALLOW;
 }
@@ -903,6 +950,8 @@ function rmRegexesFor(policy: Policy): { flag: RegExp; dangerous: RegExp } {
 }
 
 function rmDecision(words: string[], call: ToolCall, policy: Policy): Decision {
+	// Every deny here is the rm kind; the local keeps the kind on the refusal.
+	const deny = (reason: string): Decision => ({ decision: "deny", reason, kind: "rm" });
 	const { flag, dangerous } = rmRegexesFor(policy);
 	// A dangerous target starts with `/` or `~`, never `-`, so an `rm`'s first dangerous
 	// target is simply the first dangerous word after it. One backward pass finds them all.
@@ -1038,11 +1087,11 @@ function envWordDecision(word: ShellWord, policy: Policy, tool: string): Decisio
 	const powershell = tool === "powershell";
 	for (const piece of pieces) {
 		const words = expandBraces(piece);
-		if (!words) return deny("Brace expansion is too complex to check.");
+		if (!words) return deny("Brace expansion is too complex to check.", "unchecked");
 		const hit = words.some(
 			(w) => dotGlobHitsEnv(w, powershell ? "/\\" : "/") || mentionsBlockedEnvFile(w.text, policy, powershell ? ENV_RE : SH_ENV_RE),
 		);
-		if (hit) return deny(envReason());
+		if (hit) return deny(envReason(), "dotenv");
 	}
 	return undefined;
 }
@@ -1377,81 +1426,131 @@ function segmentReason(reason: string, index: number, count: number, words: stri
 }
 
 /** Whole-command checks that run before any segment is judged. */
-function commandPrelude(commands: string[][], depth: number): Decision | undefined {
-	if (commands.some((words) => words.some((word) => /^GIT_CONFIG_GLOBAL\+?=/.test(word))))
-		return deny("Hiding the global git config skips the security git hook. To search for it, drop the '='.");
+function commandPrelude(commands: string[][], depth: number, skip: SkipKinds): Decision | undefined {
+	if (commands.some((words) => words.some((word) => /^GIT_CONFIG_GLOBAL\+?=/.test(word)))) {
+		const d = denyUnlessSkipped("Hiding the global git config skips the security git hook. To search for it, drop the '='.", "git", skip);
+		if (d) return d;
+	}
 	const programEnv = commands.flat().find((word) => GIT_PROGRAM_ENV_RE.test(word));
-	if (programEnv !== undefined)
-		return deny(
+	if (programEnv !== undefined) {
+		const d = denyUnlessSkipped(
 			`${programEnv.slice(0, programEnv.indexOf("=")).replace(/\+$/, "")} makes git run a program or read config the guard cannot check. Drop it, or ask the user to run the command. GIT_EDITOR, GIT_SEQUENCE_EDITOR and GIT_PAGER stay allowed (GIT_EDITOR=true git rebase --continue). To search for the name, drop the '='. ${GIT_RULE_HOME}`,
+			"git",
+			skip,
 		);
+		if (d) return d;
+	}
 	const bareProgramEnv = bareProgramEnvReason(commands);
-	if (bareProgramEnv !== undefined) return deny(bareProgramEnv);
-	if (hidesHome(commands) && invokesGit(commands, depth)) return deny("Hiding HOME hides ~/.gitconfig and skips the security git hook.");
+	if (bareProgramEnv !== undefined) {
+		const d = denyUnlessSkipped(bareProgramEnv, "git", skip);
+		if (d) return d;
+	}
+	if (hidesHome(commands) && invokesGit(commands, depth)) {
+		const d = denyUnlessSkipped("Hiding HOME hides ~/.gitconfig and skips the security git hook.", "git", skip);
+		if (d) return d;
+	}
 	return undefined;
 }
 
-function evaluateSegment(segmentWords: ShellWord[], command: string, call: ToolCall, policy: Policy, tool: string, depth: number): Decision {
+function evaluateSegment(segmentWords: ShellWord[], command: string, call: ToolCall, policy: Policy, tool: string, depth: number, skip: SkipKinds): Decision {
 	const words = segmentWords.map((w) => w.text);
 	// A bare git word in PowerShell may take its arguments from a grouping expression
 	// (`git ('-c','core.sshCommand=x') fetch origin`): the splitter ends the command at `(`.
-	if (tool === "powershell" && words.length === 1 && baseName(words[0]) === "git")
-		return deny(
+	if (tool === "powershell" && words.length === 1 && baseName(words[0]) === "git") {
+		const d = denyUnlessSkipped(
 			`A bare git word in PowerShell may take its options and subcommand from a grouping expression like ('-c','core.sshCommand=x'). Write the options and the subcommand plainly. ${SPLITTER_RULE_HOME}`,
+			"unchecked",
+			skip,
 		);
+		if (d) return d;
+	}
 	for (const word of segmentWords) {
 		const decision = envWordDecision(word, policy, tool);
-		if (decision) return decision;
+		if (decision && decision.decision === "deny" && !isSkipped(skip, decision.kind)) return decision;
 	}
-	if (findHitsEnvFile(words) || nameFilterHitsEnvFile(words, policy)) return deny(envReason());
+	if (findHitsEnvFile(words) || nameFilterHitsEnvFile(words, policy)) {
+		const d = denyUnlessSkipped(envReason(), "dotenv", skip);
+		if (d) return d;
+	}
 	const dump = dumpsEnvironment(words, tool);
-	if (dump) return deny(dumpReason(dump, command));
+	if (dump) {
+		const d = denyUnlessSkipped(dumpReason(dump, command), "env-dump", skip);
+		if (d) return d;
+	}
 	const inner = shellDashC(words);
 	if (inner !== undefined) {
-		const decision = evaluateShellCommand(inner, call, policy, depth + 1);
-		if (decision.decision === "deny") return decision;
+		const decision = evaluateShellCommand(inner, call, policy, depth + 1, skip);
+		if (decision.decision === "deny" && !isSkipped(skip, decision.kind)) return decision;
 	}
 	// The git rules read the quote mask too, so a quoted `<` is not mistaken for a redirect.
-	const git = gitDecision(segmentWords, call, policy);
+	const git = gitDecision(segmentWords, call, policy, skip);
 	if (git.decision === "deny") return git;
 	const rm = rmDecision(words, call, policy);
-	if (rm.decision === "deny") return rm;
+	if (rm.decision === "deny" && !isSkipped(skip, rm.kind)) return rm;
 	return ALLOW;
 }
 
-function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, depth = 0): Decision {
-	if (depth > MAX_SHELL_DEPTH) return deny("Nested shell -c is too deep to check.");
-	if (command.length > policy.maxScanChars) return deny("Command is too large to check.");
+function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, depth = 0, skip: SkipKinds = undefined): Decision {
+	if (depth > MAX_SHELL_DEPTH) {
+		const d = denyUnlessSkipped("Nested shell -c is too deep to check.", "unchecked", skip);
+		if (d) return d;
+	}
+	if (command.length > policy.maxScanChars) {
+		const d = denyUnlessSkipped("Command is too large to check.", "unchecked", skip);
+		if (d) return d;
+	}
 	const tool = call.tool.toLowerCase();
-	if (mentionsBlockedEnvFile(command, policy, tool === "bash" ? SH_ENV_RE : ENV_RE)) return deny(envReason());
-	if (credentialCommandRegex(call, policy).test(command)) return deny("Command touches a credential path.");
+	if (mentionsBlockedEnvFile(command, policy, tool === "bash" ? SH_ENV_RE : ENV_RE)) {
+		const d = denyUnlessSkipped(envReason(), "dotenv", skip);
+		if (d) return d;
+	}
+	if (credentialCommandRegex(call, policy).test(command)) {
+		const d = denyUnlessSkipped("Command touches a credential path.", "credential-path", skip);
+		if (d) return d;
+	}
 	for (const rule of commandRules(policy)) {
 		// A rule may carry g or y; reset so a shared regex never resumes from an earlier match.
 		rule.regex.lastIndex = 0;
-		if (rule.regex.test(command)) return deny(`Blocked: ${rule.name}.`);
+		if (rule.regex.test(command)) {
+			const d = denyUnlessSkipped(`Blocked: ${rule.name}.`, "command-rule", skip);
+			if (d) return d;
+		}
 	}
 	const split = splitShellWords(command, tool);
 	// Input the splitter cannot read fails closed, and each reason names the fix.
-	if (split.blockComment) return deny(`A PowerShell block comment (<# ... #>) cannot be checked. Use # line comments. ${SPLITTER_RULE_HOME}`);
-	if (split.parenHashQuote)
-		return deny(
+	if (split.blockComment) {
+		const d = denyUnlessSkipped(`A PowerShell block comment (<# ... #>) cannot be checked. Use # line comments. ${SPLITTER_RULE_HOME}`, "unchecked", skip);
+		if (d) return d;
+	}
+	if (split.parenHashQuote) {
+		const d = denyUnlessSkipped(
 			`A # right after ) starts a comment in bash only after a subshell or a case pattern, and this line holds a quote. Move the comment to its own line. ${SPLITTER_RULE_HOME}`,
+			"unchecked",
+			skip,
 		);
+		if (d) return d;
+	}
 	// Backslashes and quotes are dropped first: \g\i\t, g''it and g"i"t all spell git.
-	if (split.openQuote && MENTIONS_GIT_RE.test(command.slice(split.openQuote.at - 1).replace(/['"\\]/g, "")))
-		return deny(
+	if (split.openQuote && MENTIONS_GIT_RE.test(command.slice(split.openQuote.at - 1).replace(/['"\\]/g, ""))) {
+		const d = denyUnlessSkipped(
 			`Unclosed ${split.openQuote.quote} quote at character ${split.openQuote.at}: the text after it mentions git and cannot be checked. Close the quote (an apostrophe inside a # comment is fine), or write the text to a file with the write tool. ${SPLITTER_RULE_HOME}`,
+			"unchecked",
+			skip,
 		);
+		if (d) return d;
+	}
 	const parsed = split.commands;
 	const commands = parsed.map((words) => words.map((word) => word.text));
-	const prelude = commandPrelude(commands, depth);
+	const prelude = commandPrelude(commands, depth, skip);
 	if (prelude) return prelude;
 	for (const [index, words] of commands.entries()) {
-		const decision = evaluateSegment(parsed[index], command, call, policy, tool, depth);
+		const decision = evaluateSegment(parsed[index], command, call, policy, tool, depth, skip);
 		if (decision.decision !== "deny") continue;
+		// A skipped kind is not returned; the next segment is still checked.
+		if (isSkipped(skip, decision.kind)) continue;
 		// Only the outer command names a refused segment; a nested bash -c deny passes up.
 		if (depth > 0 || commands.length < 2) return decision;
-		return deny(segmentReason(decision.reason, index, commands.length, words, policy));
+		return deny(segmentReason(decision.reason, index, commands.length, words, policy), decision.kind);
 	}
 	return ALLOW;
 }
@@ -1538,25 +1637,30 @@ export function checkPolicy(policy: Policy): void {
 	}
 }
 
-export function evaluateToolCall(original: ToolCall, policy: Policy): Decision {
+export function evaluateToolCall(original: ToolCall, policy: Policy, options?: { skipKinds?: ReadonlySet<DenyKind> }): Decision {
+	const skip = options?.skipKinds;
 	const tool = canonicalToolName(original.tool);
 	// The shell checks read call.tool (bash or powershell rules), so they get the canonical name too.
 	const call = tool === original.tool ? original : { ...original, tool };
 	if (SHELL_TOOLS.has(tool)) {
 		const command = call.input.command;
 		// A shell call whose command cannot be read is not checked, so it fails closed.
-		return typeof command === "string" ? evaluateShellCommand(command, call, policy) : deny("Shell call without a command string.");
+		if (typeof command !== "string") return denyUnlessSkipped("Shell call without a command string.", "unchecked", skip) ?? ALLOW;
+		return evaluateShellCommand(command, call, policy, 0, skip);
 	}
 
 	for (const key of PATH_KEYS) {
 		const value = call.input[key];
 		if (typeof value !== "string" || !value) continue;
 		const decision = evaluatePathInput(value, call, policy);
-		if (decision.decision === "deny") return decision;
+		if (decision.decision === "deny" && !isSkipped(skip, decision.kind)) return decision;
 	}
 	for (const key of GLOB_KEYS[tool] ?? []) {
 		const value = call.input[key];
-		if (typeof value === "string" && mentionsBlockedEnvFile(value, policy)) return deny(envReason());
+		if (typeof value === "string" && mentionsBlockedEnvFile(value, policy)) {
+			const d = denyUnlessSkipped(envReason(), "dotenv", skip);
+			if (d) return d;
+		}
 	}
 	return ALLOW;
 }

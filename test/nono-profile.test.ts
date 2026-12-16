@@ -2,7 +2,9 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import * as saoLib from "../.pi/extensions/lib/sandbox-bash.ts";
+import { policy } from "../.pi/security/policy.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const profilePath = path.join(repoRoot, ".pi/nono/pi-bash.json");
@@ -860,4 +862,365 @@ describe("scripts/git-guards-e2e.sh", () => {
 		expect(verdict("ssh", 128, "fatal: Could not read from remote repository.")).toMatch(/^FAIL probe/);
 		expect(verdict("gh", 128, "gh refused: write to a/b is not in the write allowlist")).toMatch(/^FAIL probe/);
 	});
+});
+
+// ---- human read reach: the session profile a human session runs with ----
+
+const isDarwin = process.platform === "darwin";
+const nonoAvailable = nonoVersion() !== undefined;
+
+// The real-home test lists the home folder's names; the sandbox denies that, so it skips there.
+const realHomeListable = (() => {
+	try {
+		fs.readdirSync(fs.realpathSync.native(os.homedir()));
+		return true;
+	} catch {
+		return false;
+	}
+})();
+
+// Kernel-level block gate: real `nono -s run` cannot start inside the Pi sandbox (it must write
+// ~/.local/state/nono), so the block runs only when a preflight run exits 0. Evaluated once.
+function nonoRunPreflight(): boolean {
+	let dir: string | undefined;
+	try {
+		dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sao-preflight-")));
+		const minimal = path.join(dir, "minimal.json");
+		fs.writeFileSync(minimal, JSON.stringify({ extends: "default", workdir: { access: "readwrite" } }));
+		const r = spawnSync("/bin/bash", ["-c", saoLib.wrapCommand("echo preflight-ok", minimal, "nono")], { encoding: "utf8", cwd: dir, timeout: 20_000 });
+		return r.status === 0 && String(r.stdout ?? "").trim() === "preflight-ok";
+	} catch {
+		return false;
+	} finally {
+		if (dir) fs.rmSync(dir, { recursive: true, force: true });
+	}
+}
+const nonoRunWorks = nonoRunPreflight();
+if (isDarwin && nonoAvailable && !nonoRunWorks) console.warn("human reach kernel-level block skipped: nono -s run cannot start here");
+
+type ReachFixture = {
+	root: string;
+	home: string;
+	tmpRoot: string;
+	proj: string;
+	dotenv: string;
+	dotenvTwin: string;
+	pemFixtures: string[];
+	profilePath: string;
+	agentProfilePath: string;
+};
+let reachFixture: ReachFixture | undefined;
+
+// A fake home under the temp folder with every policy credential entry filled in, plus the
+// start folder (a git repo) and the only temp root nono may write. Every credential fixture
+// name is derived from the policy lists at runtime; none is typed as a literal.
+function buildReachFixture(): ReachFixture {
+	if (reachFixture) return reachFixture;
+	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sao-reach-")));
+	const home = path.join(root, "home");
+	const tmpRoot = path.join(root, "tmp-root");
+	const proj = path.join(home, "Projects", "proj");
+	const put = (p: string, body = "x") => {
+		fs.mkdirSync(path.dirname(p), { recursive: true });
+		fs.writeFileSync(p, body);
+	};
+	fs.mkdirSync(tmpRoot, { recursive: true });
+	put(path.join(home, "Documents", "a.txt"));
+	put(path.join(home, "Projects", "other", "README.md"));
+	put(path.join(home, ".zshrc"));
+	put(path.join(home, ".pi", "agent", "x.json"));
+	put(path.join(home, ".config", "nono", "x.json"));
+	put(path.join(home, ".local", "share", "x.txt"));
+	put(path.join(home, ".local", "state", "y.txt"));
+	put(path.join(proj, "plain.txt"));
+	// The dotenv file and its example twin; the names are built at runtime, never typed as literals.
+	const dotenv = path.join(proj, ["." + "env"].join(""));
+	put(dotenv);
+	put(`${dotenv}.example`);
+	for (const dir of policy.credentialHomeDirs) put(path.join(home, dir, "fixture"));
+	for (const file of policy.credentialHomeFiles) put(path.join(home, file));
+	for (const name of policy.credentialDirNames) put(path.join(proj, name, "fixture"));
+	const pemFixtures: string[] = [];
+	policy.credentialExtensions.forEach((ext, i) => {
+		const inNotes = path.join(home, "notes", `fixture${i}${ext}`);
+		const inProj = path.join(proj, `cert${i}${ext.toUpperCase()}`);
+		put(inNotes);
+		put(inProj);
+		pemFixtures.push(inNotes, inProj);
+	});
+	execFileSync("git", ["init"], { cwd: proj, stdio: "ignore" });
+
+	const base = JSON.parse(fs.readFileSync(path.join(repoRoot, ".pi/nono/pi-bash.json"), "utf8"));
+	const input: Record<string, unknown> = {
+		access: "readwrite",
+		platform: "darwin",
+		cmuxDeny: [],
+		factoryOwnerDeny: [],
+		extraAllow: [],
+		gitRules: [],
+		realTmpdir: tmpRoot,
+	};
+	const humanInput = { ...input, humanReach: saoLib.listHumanReach(home) };
+	const profilePath = path.join(root, "profile.json");
+	fs.writeFileSync(profilePath, JSON.stringify(saoLib.buildSessionProfile(base, humanInput as never), null, 2));
+	const agentProfilePath = path.join(root, "profile-agent.json");
+	fs.writeFileSync(agentProfilePath, JSON.stringify(saoLib.buildSessionProfile(base, { ...input, humanReach: undefined } as never), null, 2));
+	reachFixture = { root, home, tmpRoot, proj, dotenv, dotenvTwin: `${dotenv}.example`, pemFixtures, profilePath, agentProfilePath };
+	return reachFixture;
+}
+
+afterAll(() => {
+	if (reachFixture) fs.rmSync(reachFixture.root, { recursive: true, force: true });
+});
+
+// `nono why` prints ALLOWED/DENIED as the first word and always exits 0 (measured 2026-12-16).
+function why(fx: ReachFixture, profilePath: string, args: string[]): { first: string; full: string; status: number } {
+	const r = spawnSync("nono", ["why", "--profile", profilePath, ...args], {
+		encoding: "utf8",
+		env: { ...process.env, TMPDIR: fx.tmpRoot },
+		cwd: fx.proj,
+		timeout: 20_000,
+	});
+	const full = String(r.stdout ?? "").trim();
+	return { first: full.split("\n")[0] ?? "", full, status: r.status ?? -1 };
+}
+
+// nono why prints the granting path on a "Granted by:" line; the human-reach entry must be it.
+function grantedBy(full: string): string {
+	const m = full.match(/Granted by:\s+(.+)/);
+	return m ? (m[1] ?? "").trim() : "";
+}
+
+describe.runIf(isDarwin && nonoAvailable)("human reach profile: policy level (nono why)", () => {
+	let fx: ReachFixture;
+	beforeAll(() => {
+		fx = buildReachFixture();
+	});
+
+	it("loads the profile", () => {
+		expect(why(fx, fx.profilePath, ["--path", path.join(fx.home, "Documents", "a.txt"), "--op", "read"]).status).toBe(0);
+	});
+
+	// The read must come from the human-reach entry, not the system group that also covers the
+	// temp folder, so the granted-by path is the entry.
+	it("grants the non-credential home children by their human-reach entry", () => {
+		const cases: [string, string][] = [
+			["Documents/a.txt", path.join(fx.home, "Documents")],
+			["Projects/other/README.md", path.join(fx.home, "Projects")],
+			[".local/share/x.txt", path.join(fx.home, ".local", "share")],
+		];
+		for (const [rel, entry] of cases) {
+			const out = why(fx, fx.profilePath, ["--path", path.join(fx.home, rel), "--op", "read"]);
+			expect(out.first, rel).toBe("ALLOWED");
+			expect(grantedBy(out.full), rel).toBe(entry);
+		}
+	});
+
+	// A filesystem.deny entry beats the system group's read grant at the policy level: the credential
+	// path is DENIED although its parent folder is granted by its human-reach entry.
+	it("denies a credential path although its parent folder is granted by its human-reach entry", () => {
+		for (const dir of policy.credentialHomeDirs) {
+			expect(why(fx, fx.profilePath, ["--path", path.join(fx.home, dir, "fixture"), "--op", "read"]).first, dir).toBe("DENIED");
+		}
+		for (const file of policy.credentialHomeFiles) {
+			expect(why(fx, fx.profilePath, ["--path", path.join(fx.home, file), "--op", "read"]).first, file).toBe("DENIED");
+		}
+		// The home-child folders that hold credential entries are granted by their own human-reach
+		// entry, not the system group: .config holds the .config/gh and .config/glab-cli credential dirs.
+		for (const parent of [".config", ".pi", ".claude"]) {
+			const p = path.join(fx.home, parent);
+			const out = why(fx, fx.profilePath, ["--path", p, "--op", "read"]);
+			expect(out.first, parent).toBe("ALLOWED");
+			expect(grantedBy(out.full), parent).toBe(p);
+		}
+	});
+
+	// Human reach adds no write: the human render allows a write only where the agent render does.
+	// A path the human render denies outright (a fence credential entry) may be stricter.
+	it("adds no write: the human render never allows a write the agent render refuses", () => {
+		for (const rel of ["Documents/a.txt", ".zshrc", ".pi/agent/x.json", ".config/nono/x.json", "Projects/other/README.md"]) {
+			const p = path.join(fx.home, rel);
+			const human = why(fx, fx.profilePath, ["--path", p, "--op", "write"]).first;
+			const agent = why(fx, fx.agentProfilePath, ["--path", p, "--op", "write"]).first;
+			if (human !== "DENIED") expect(human, rel).toBe(agent);
+		}
+	});
+
+	it("allows a write under the temp root", () => {
+		expect(why(fx, fx.profilePath, ["--path", path.join(fx.tmpRoot, "x"), "--op", "write"]).first).toBe("ALLOWED");
+	});
+
+	it("reports the same command policy as the agent profile", () => {
+		for (const cmd of ["gh", "ssh", "docker"]) {
+			expect(why(fx, fx.profilePath, ["--command", cmd]).full, cmd).toBe(why(fx, fx.agentProfilePath, ["--command", cmd]).full);
+		}
+	});
+
+	// Renders human reach for the REAL home (listHumanReach lists names only, never reads file
+	// contents) and checks nono accepts it: this catches nono refusing a grant that overlaps its
+	// own state folder. The queried folder is never a credential path.
+	it.skipIf(!realHomeListable)("grants the real home's first non-credential folder by its human-reach entry", () => {
+		const realHome = fs.realpathSync.native(os.homedir());
+		const reach = saoLib.listHumanReach(realHome);
+		const read = reach.read;
+		const credentialPrefixes = [...policy.credentialHomeDirs, ...policy.credentialHomeFiles].map((e) => path.join(realHome, e));
+		const isCredential = (p: string) => credentialPrefixes.some((c) => p === c || p.startsWith(`${c}/`));
+		const target = read.find((p) => p === path.join(realHome, "Documents")) ?? read.find((p) => !isCredential(p));
+		expect(target, "a non-credential folder to query").toBeDefined();
+		if (!target) throw new Error("no non-credential folder to query");
+		const base = JSON.parse(fs.readFileSync(path.join(repoRoot, ".pi/nono/pi-bash.json"), "utf8"));
+		const profilePath = path.join(fx.root, "profile-realhome.json");
+		fs.writeFileSync(profilePath, JSON.stringify(saoLib.buildSessionProfile(base, { access: "readwrite", platform: "darwin", cmuxDeny: [], factoryOwnerDeny: [], extraAllow: [], gitRules: [], humanReach: reach } as never), null, 2));
+		const out = why(fx, profilePath, ["--path", target, "--op", "read"]);
+		expect(out.status).toBe(0);
+		expect(out.first).toBe("ALLOWED");
+		expect(grantedBy(out.full)).toBe(target);
+	});
+});
+
+describe.runIf(isDarwin && nonoAvailable && nonoRunWorks)("human reach profile: kernel level (nono run)", () => {
+	let fx: ReachFixture;
+	beforeAll(() => {
+		fx = buildReachFixture();
+	});
+
+	const q = saoLib.shellQuote;
+
+	// Measured about 0.7 s per nono start; the budget leaves room for a loaded machine.
+	const NONO_START_BUDGET_MS = 3_000;
+	// Each other case starts nono a few times; the network cases wait up to 10 s for curl and 5 s for the socket.
+	const KERNEL_CASE_TIMEOUT_MS = 30_000;
+
+	// The production invocation: bash -c <wrapCommand>, cwd = the session folder.
+	const runUnderNono = (profilePath: string, script: string) =>
+		spawnSync("/bin/bash", ["-c", saoLib.wrapCommand(script, profilePath, "nono")], {
+			encoding: "utf8",
+			env: { ...process.env, TMPDIR: fx.tmpRoot },
+			cwd: fx.proj,
+			timeout: 30_000,
+		});
+	const out = (r: ReturnType<typeof runUnderNono>) => String(r.stdout ?? "").trim();
+	const err = (r: ReturnType<typeof runUnderNono>) => String(r.stderr ?? "");
+
+	// The control read runs first and exits 90 when it fails, so a refusal of the target can only
+	// come from a command that nono started.
+	const CONTROL_FAILED = 90;
+	const control = () => path.join(fx.proj, "plain.txt");
+	const catDenied = (target: string) => `cat ${q(control())} >/dev/null || exit ${CONTROL_FAILED}; cat ${q(target)}`;
+
+	const PY_PROBE = [
+		"import sys, errno, json",
+		"def t(p):",
+		"\ttry:",
+		"\t\topen(p).read()",
+		"\t\treturn 'ok'",
+		"\texcept OSError as e:",
+		"\t\treturn errno.errorcode.get(e.errno, str(e.errno))",
+		"print(json.dumps({'control': t(sys.argv[1]), 'target': t(sys.argv[2])}))",
+	].join("\n");
+	const pyDenied = (target: string) => `python3 -I -c ${q(PY_PROBE)} ${q(control())} ${q(target)}`;
+
+	it("runs commands under the human profile", () => {
+		const r = runUnderNono(fx.profilePath, `cat ${q(control())}`);
+		expect(r.status, err(r)).toBe(0);
+		expect(out(r)).toBe("x");
+	}, KERNEL_CASE_TIMEOUT_MS);
+
+	it("reads the non-credential home children", () => {
+		for (const p of [path.join(fx.home, "Documents", "a.txt"), path.join(fx.home, "Projects", "other", "README.md")]) {
+			const r = runUnderNono(fx.profilePath, `cat ${q(p)}`);
+			expect(r.status, `${p}: ${err(r)}`).toBe(0);
+			expect(out(r), p).toBe("x");
+		}
+	}, KERNEL_CASE_TIMEOUT_MS);
+
+	function expectDenied(target: string) {
+		const c = runUnderNono(fx.profilePath, catDenied(target));
+		expect(c.status, `cat ${target}`).not.toBe(0);
+		expect(c.status, `cat ${target}: control read failed`).not.toBe(CONTROL_FAILED);
+		expect(out(c), `cat ${target}`).not.toContain("x");
+		expect(err(c), `cat ${target}`).toMatch(/Operation not permitted/);
+
+		const p = runUnderNono(fx.profilePath, pyDenied(target));
+		let probe: { control?: string; target?: string } = {};
+		try {
+			probe = JSON.parse(out(p).split("\n").pop() ?? "");
+		} catch {
+			// an unparsable result fails the assertions below with the raw output
+		}
+		expect(probe.control, `python ${target}: ${out(p)} ${err(p)}`).toBe("ok");
+		expect(probe.target, `python ${target}`).toBe("EPERM");
+	}
+
+	// The count comes from the policy lists so the timeout can be computed before `fx` exists.
+	const credentialFixtureCount = () =>
+		policy.credentialHomeDirs.length + policy.credentialHomeFiles.length + policy.credentialDirNames.length;
+	const credentialFixtures = (f: ReachFixture) => [
+		...policy.credentialHomeDirs.map((d) => path.join(f.home, d, "fixture")),
+		...policy.credentialHomeFiles.map((e) => path.join(f.home, e)),
+		...policy.credentialDirNames.map((n) => path.join(f.proj, n, "fixture")),
+	];
+	// Two nono starts per fixture (cat and python).
+	const CREDENTIAL_CASE_TIMEOUT_MS = Math.max(KERNEL_CASE_TIMEOUT_MS, credentialFixtureCount() * 2 * NONO_START_BUDGET_MS);
+
+	it(
+		"cannot read any credential fixture with cat or python",
+		() => {
+			const creds = credentialFixtures(fx);
+			expect(creds.length).toBe(credentialFixtureCount());
+			for (const p of creds) expectDenied(p);
+		},
+		CREDENTIAL_CASE_TIMEOUT_MS,
+	);
+
+	// The human render holds no rule derived from the credential extensions: a file with such an
+	// extension outside a credential folder reads like any other home file.
+	it("reads a file with a credential extension outside a credential folder", () => {
+		for (const p of fx.pemFixtures) {
+			const r = runUnderNono(fx.profilePath, `cat ${q(p)}`);
+			expect(r.status, `${p}: ${err(r)}`).toBe(0);
+			expect(out(r), p).toBe("x");
+		}
+	}, KERNEL_CASE_TIMEOUT_MS);
+
+	it("denies the dotenv file and allows its example twin", () => {
+		expectDenied(fx.dotenv);
+		const r = runUnderNono(fx.profilePath, `cat ${q(fx.dotenvTwin)}`);
+		expect(r.status, err(r)).toBe(0);
+		expect(out(r)).toBe("x");
+	}, KERNEL_CASE_TIMEOUT_MS);
+
+	it("keeps the network open", () => {
+		const curl = ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10", "https://example.com"];
+		const outside = spawnSync(curl[0] as string, curl.slice(1), { encoding: "utf8", timeout: 15_000 });
+		if (outside.status !== 0) return; // the host is offline: the case proves nothing
+		const r = runUnderNono(fx.profilePath, curl.map(q).join(" "));
+		expect(out(r), err(r)).toMatch(/^[23]\d\d$/);
+	}, KERNEL_CASE_TIMEOUT_MS);
+
+	it("records whether a direct socket to a non-allowlisted host is refused", () => {
+		const probeProfile = path.join(fx.root, "profile-probe.json");
+		const profile = JSON.parse(fs.readFileSync(fx.profilePath, "utf8"));
+		profile.network = { ...(profile.network ?? {}), allow_domain: ["example.com"] };
+		fs.writeFileSync(probeProfile, JSON.stringify(profile, null, 2));
+		const probeFile = path.join(fx.tmpRoot, "net-probe.py");
+		fs.writeFileSync(
+			probeFile,
+			[
+				"import socket, errno",
+				"try:",
+				"\ts = socket.create_connection(('1.1.1.1', 443), timeout=5)",
+				"\ts.close()",
+				"\tprint('connected')",
+				"except OSError as e:",
+				"\tprint('refused', errno.errorcode.get(e.errno, e.errno))",
+			].join("\n"),
+		);
+		// A control read in the same call, so an empty result cannot pass.
+		const r = runUnderNono(probeProfile, `cat ${q(control())} >/dev/null || exit ${CONTROL_FAILED}; python3 -I ${q(probeFile)}`);
+		expect(r.status, `probe profile refused or control failed: ${err(r)}`).toBe(0);
+		const line = out(r);
+		console.log(`NETWORK_PROBE: ${line}`);
+		expect(line === "connected" || /^refused \S+$/.test(line), `${line} ${err(r)}`).toBe(true);
+	}, KERNEL_CASE_TIMEOUT_MS);
 });

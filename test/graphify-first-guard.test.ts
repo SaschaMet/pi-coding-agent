@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import graphifyFirstGuard, { GRAPHIFY_USED_TYPE } from "../.pi/extensions/graphify-first-guard.ts";
 // Namespace import: the unseen-input constant is exported by the GREEN implementation,
 // so the RED run sees `undefined` instead of failing the whole file at load time.
@@ -883,5 +883,40 @@ describe("lib/graphify-first: the probe table from a real session", () => {
         expect(isTextSearchCommand(`grep -rn foo ${outsideDir}`, tmpDir)).toBe(false);
         expect(isTextSearchCommand(`find ${outsideDir} -name '*.md'`, tmpDir)).toBe(false);
         expect(isTextSearchCommand("grep -rn foo ../sibling", tmpDir)).toBe(false);
+    });
+});
+
+describe("graphify-first-guard: human session", () => {
+    beforeEach(() => {
+        vi.stubEnv("CMUX_PI_HOOKS_DISABLED", undefined as unknown as string);
+        vi.stubEnv("WB_WORKER", undefined as unknown as string);
+        vi.stubEnv("ORCA_TERMINAL_HANDLE", undefined as unknown as string);
+    });
+    afterEach(() => {
+        vi.unstubAllEnvs();
+    });
+
+    const subagentsTool = {
+        name: "Agent",
+        sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" },
+    };
+
+    it("a human session's first search runs while the graph exists and is unused", async () => {
+        withGraph();
+        const pi = createFakePi();
+        pi.getAllTools = () => [subagentsTool];
+        graphifyFirstGuard(asExtensionAPI(pi));
+        const ctx = { cwd: tmpDir, hasUI: true, mode: "tui", getSystemPrompt: () => "You are pi." };
+        const fire = async (payload: unknown) => {
+            for (const handler of pi.handlers.get("tool_call") ?? []) {
+                const result = await handler(payload, ctx);
+                if (result) return result;
+            }
+            return undefined;
+        };
+
+        // The agent session is blocked here (case a); the human session is allowed.
+        const verdict = await fire({ toolCallId: "c", toolName: "bash", input: { command: "grep -rn x src/" } });
+        expect(verdict).toBeUndefined();
     });
 });

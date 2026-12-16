@@ -864,3 +864,45 @@ describe("tool-guards: sleep rule with open workers", () => {
         expect(await fire("tool_call", { toolCallId: "c", toolName: "bash", input: { command: "sleep 120" } })).toBeUndefined();
     });
 });
+
+describe("tool-guards: human session", () => {
+    beforeEach(() => {
+        vi.stubEnv("CMUX_PI_HOOKS_DISABLED", undefined as unknown as string);
+        vi.stubEnv("WB_WORKER", undefined as unknown as string);
+        vi.stubEnv("ORCA_TERMINAL_HANDLE", undefined as unknown as string);
+    });
+    afterEach(() => {
+        vi.unstubAllEnvs();
+    });
+
+    const subagentsTool = {
+        name: "Agent",
+        sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" },
+    };
+
+    it("a human session is not stopped by the repeat guard on the third identical call", async () => {
+        const pi = createFakePi();
+        pi.getAllTools = () => [subagentsTool];
+        toolGuards(asExtensionAPI(pi));
+        const ctx = { cwd: process.cwd(), hasUI: true, mode: "tui", abort: vi.fn(), getSystemPrompt: () => "You are pi." };
+
+        const fire = async (event: string, payload: unknown) => {
+            for (const handler of pi.handlers.get(event) ?? []) {
+                const result = await handler(payload, ctx);
+                if (result) return result;
+            }
+            return undefined;
+        };
+        const run = async () => {
+            const verdict = await fire("tool_call", { toolCallId: "c", toolName: "bash", input: { command: "ls" } });
+            if (verdict?.block) return verdict;
+            await fire("tool_result", { toolCallId: "c", toolName: "bash", input: { command: "ls" }, content: [{ type: "text", text: "a" }], isError: false });
+            return undefined;
+        };
+
+        // The agent session is blocked on the third identical call; the human session is allowed.
+        expect(await run()).toBeUndefined();
+        expect(await run()).toBeUndefined();
+        expect(await run()).toBeUndefined();
+    });
+});

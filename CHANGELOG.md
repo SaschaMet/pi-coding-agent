@@ -2,6 +2,9 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-16
+- #143 — Human sessions read the home folder and skip agent guards; agent sessions unchanged. The session kind is decided once in lib/session-kind.ts, every guard-core deny carries a kind a human session can skip, and the skill-audit gate stays on in danger mode.
+
 ## 2026-12-15
 - #142 — ledger: record pi-lens 4.6.2 skill audits (PASS). pi-lens 4.6.1 -> 4.6.2; the four shipped skills are byte-identical to the audited 4.6.1 versions, so PASS entries were recorded for 4.6.2.
 - #141 — chore(patches): mark pi-lens declaration-walk-ignore reviewed for 4.6.2. Re-reviewed against pristine 4.6.2: patch still needed and correct, only the Reviewed-Version header moves.
