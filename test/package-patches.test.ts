@@ -8,6 +8,7 @@ import {
     applyPatch,
     checkPatch,
     listPatches,
+    formatStatus,
     runCheck,
 } from "../.pi/extensions/lib/package-patches.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
@@ -22,6 +23,11 @@ Reviewed-Version: ${reviewed}
 +TWO
  three
 `;
+
+// Skipped when the bridge is not installed in the global agent dir; the reason is printed so a skip is visible.
+const INSTALLED_BRIDGE = path.join(os.homedir(), ".pi", "agent", "npm", "node_modules", "pi-claude-bridge");
+const bridgeInstalled = fs.existsSync(path.join(INSTALLED_BRIDGE, "src", "index.ts"));
+if (!bridgeInstalled) process.stderr.write("\nSKIPPED: pi-claude-bridge patch tests (package not installed in the global agent dir)\n");
 
 let agentDir: string;
 let target: string;
@@ -340,6 +346,85 @@ createRequire(import.meta.url)("./cli-runtime.js");
     it("carries a Reviewed-Version so a pi update raises the review", () => {
         // A version, not a specific one: a review bump is config and touches no test.
         expect(checkPatch(agentDir, installedPatch()).reviewed).toMatch(/^\d+\.\d+\.\d+$/);
+    });
+});
+
+describe.skipIf(!bridgeInstalled)("the shipped disable-user-hooks patch", () => {
+    const repoPatch = path.resolve(
+        import.meta.dirname,
+        "..",
+        ".pi",
+        "patches",
+        "pi-claude-bridge",
+        "disable-user-hooks.patch",
+    );
+    const PKG_FILES = ["package.json", "src/index.ts"];
+
+    // The installed copy may or may not carry the patch. Reversing it when it applies makes the
+    // fixture pristine either way, so the tests hold before and after the human applies it.
+    const pristinePackage = () => {
+        const dir = path.join(agentDir, "npm", "node_modules", "pi-claude-bridge");
+        for (const file of PKG_FILES) {
+            fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+            fs.copyFileSync(path.join(INSTALLED_BRIDGE, file), path.join(dir, file));
+        }
+        const git = (args: string[]) =>
+            spawnSync("git", ["apply", ...args, repoPatch], {
+                cwd: dir,
+                encoding: "utf8",
+                env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(dir) },
+            });
+        if (git(["-R", "--check"]).status === 0) git(["-R"]);
+        return path.join(dir, "src", "index.ts");
+    };
+
+    // The package name comes from the patch's location under <agentDir>/patches.
+    const installedPatch = () => {
+        const dir = path.join(agentDir, "patches", "pi-claude-bridge");
+        fs.mkdirSync(dir, { recursive: true });
+        const target = path.join(dir, "disable-user-hooks.patch");
+        fs.copyFileSync(repoPatch, target);
+        return target;
+    };
+
+    // The `settings: {` block nearest before an anchor, up to its matching brace.
+    const settingsBlock = (source: string, anchor: string): string => {
+        const at = source.indexOf(anchor);
+        expect(at).toBeGreaterThan(-1);
+        const start = source.lastIndexOf("settings: {", at);
+        expect(start).toBeGreaterThan(-1);
+        let depth = 0;
+        for (let i = source.indexOf("{", start); i < source.length; i++) {
+            if (source[i] === "{") depth++;
+            if (source[i] === "}" && --depth === 0) return source.slice(start, i + 1);
+        }
+        throw new Error("settings block is not closed");
+    };
+
+    it("is needed on a pristine package, applies once and stays applied", () => {
+        pristinePackage();
+        const patch = installedPatch();
+        expect(checkPatch(agentDir, patch).state).toBe("needed");
+        expect(applyPatch(agentDir, patch)).toBe("applied");
+        expect(applyPatch(agentDir, patch)).toBe("applied");
+        const line = runCheck(agentDir).statuses.map(formatStatus).find((l) => l.startsWith("pi-claude-bridge/disable-user-hooks"));
+        expect(line).toContain(": applied");
+    });
+
+    it("turns hooks off for the provider query and leaves the summary query alone", () => {
+        const index = pristinePackage();
+        const before = fs.readFileSync(index, "utf8");
+        expect(applyPatch(agentDir, installedPatch())).toBe("applied");
+        const after = fs.readFileSync(index, "utf8");
+        expect(settingsBlock(after, "claudeMdExcludes")).toContain("disableAllHooks: true");
+        expect(settingsBlock(after, '"safe-mode"')).toBe(settingsBlock(before, '"safe-mode"'));
+    });
+
+    it("carries a Purpose and a Reviewed-Version", () => {
+        // A version, not a specific one: a review bump is config and touches no test.
+        const status = checkPatch(agentDir, installedPatch());
+        expect(status.reviewed).toMatch(/^\d+\.\d+\.\d+$/);
+        expect(fs.readFileSync(repoPatch, "utf8")).toMatch(/^Purpose:\s*\S/m);
     });
 });
 

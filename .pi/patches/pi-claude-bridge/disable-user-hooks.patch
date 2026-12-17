@@ -1,0 +1,14 @@
+Purpose: turn off every Claude Code hook for the provider query, so pi's own guard is the only judge of a pi tool call and prompt and a hook refusal cannot end a bridge turn
+Requires: src/index.ts builds the provider query settings with claudeMdExcludes, includeGitInstructions and outputStyle; the isolated-summary query already runs with --safe-mode
+Reviewed-Version: 0.13.3
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -2113,6 +2113,8 @@
+ 				includeGitInstructions: false,
+ 				// A user's output style is persona text written for standalone Claude Code; pi owns the persona here.
+ 				outputStyle: "default",
++				// Pi's guard judges every pi tool call and prompt; a user hook would judge them again, and its refusal ends the whole turn.
++				disableAllHooks: true,
+ 			},
+ 			systemPrompt: providerSettings.systemPromptPreset
+ 				? { type: "preset", preset: providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }

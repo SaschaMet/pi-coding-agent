@@ -54,8 +54,9 @@ const EXCLUDED_TOP_LEVEL_PATHS = new Set([
 	// Plannotator per-machine runtime settings (e.g. the agentTool flag),
 	// written by the extension at runtime — never mirrored in either direction.
 	"plannotator.json",
-	// Security-guard judged-call records — per-machine runtime state written by
-	// pi's guard and deleted by the Claude Code hook; never mirrored in either direction.
+	// Leftover per-machine state from an older security-guard version; nothing writes it now.
+	// Never mirrored in either direction (a push would stop on it as pending deletes, a pull
+	// would import it). The entry can go once no machine holds the folder.
 	"state",
 	// pi's own crash log, written at the agent dir's top level by the runtime's
 	// uncaught-exception handler — per-machine runtime state: a push must not

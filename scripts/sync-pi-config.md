@@ -38,7 +38,7 @@ All files under `.pi/` except:
 | `subagents.json` | pi-subagents scheduling policy, per machine. The repo copy pins `"schedulingEnabled": false` (project-local policy, applies to this repo only); the global `~/.pi/agent/subagents.json` needs the same key set once per machine, or the skill-audit gate blocks every `Agent`/`SubagentWorkflow` call in any other repo (fail closed) |
 | `plannotator.json` | Plannotator per-machine runtime settings (e.g. the agentTool flag), written by the extension at runtime; never mirrored in either direction |
 | `skill-import.json` | `/skill-import` config: holds the per-machine absolute repo path that `/skill-import` installs into; a push must not delete it, a pull must not copy it into the project |
-| `state` | Security-guard judged-call records: per-machine runtime state written by Pi's guard and deleted by the Claude Code hook |
+| `state` | Leftover state from an older security-guard version; nothing writes it now. Delete the folder by hand when convenient |
 | `crashes.json` | pi's own crash log (uncaught-exception records), written by the runtime at the top level of the agent dir: per-machine, a push must not delete it, a pull must not import it into the repo |
 | `install/`, `bin/pi` | pi's self-managed install (managed releases, staging, launcher): a push never copies, overwrites, deletes, or lists the global copies — deleting either removes the running pi; a pull imports nothing from the global install and deletes a repo-side twin like any other target-only file |
 
@@ -92,7 +92,7 @@ Sync only ships the files. Point git and Claude at them once, by hand. The hook 
    }
    ```
 
-   The `perl` alarm kills a check still running after 25 s, before Claude's 30 s timeout, and `|| exit 2` turns that into a block. Without it, Claude allows a call whose check runs too long. `check-install.ts` warns when either part is missing.
+   The `perl` alarm kills a check still running after 25 s, before Claude's 30 s timeout, and `|| exit 2` turns that into a block. Without it, Claude allows a call whose check runs too long. `check-install.ts` warns when either part is missing. The hook guards plain Claude Code sessions; Pi does not need it (its bridge runs Claude Code with all hooks off and Pi's own guard judges every call).
 
 Undo:
 

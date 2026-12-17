@@ -1378,7 +1378,7 @@ describe("sync-pi-config", () => {
 		).toBe(true);
 	});
 
-	it("does not delete target-only security-guard records during push", () => {
+	it("does not delete a leftover target-only state folder during push", () => {
 		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-guard-state-");
 		writeJson(path.join(globalAgentDir, "state", "guard-judged", "toolu_abc"), {
 			tool: "bash",

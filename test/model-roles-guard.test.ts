@@ -471,6 +471,17 @@ describe("model roles guard", () => {
 		expect(input.model).toBe("openrouter/z-ai/glm-5.3-flash");
 		expect(input.thinking).toBe("low");
 	});
+
+	it("blocks isolated: true on the Agent tool for a non-role type", async () => {
+		const handler = registeredHandler();
+
+		const result = await callAgent(handler, { subagent_type: "general-purpose", isolated: true, prompt: "x" });
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toMatch(/isolated/);
+
+		const plain = await callAgent(handler, { subagent_type: "general-purpose", prompt: "x" });
+		expect(plain?.block).not.toBe(true);
+	});
 });
 
 type SpawnModelVerdict =
@@ -529,6 +540,40 @@ describe("decideSpawnModel", () => {
 		expect(decideSpawnModel({ type: "research", model: "zai/glm-5.3" }, "workflow agent").kind).toBe("block");
 		expect(decideSpawnModel({ type: "general-purpose" }, "spawn")).toEqual({ kind: "pass" });
 		expect(decideSpawnModel({}, "spawn")).toEqual({ kind: "pass" });
+	});
+
+	it("blocks isolated: true for every kind of spawn and leaves the same spawns without it unchanged", () => {
+		const cases: Array<{ name: string; req: { type?: string; model?: string }; plain: SpawnModelVerdict }> = [
+			{
+				name: "role type",
+				req: { type: "research" },
+				plain: { kind: "fill", model: "openrouter/z-ai/glm-5.3-flash", thinking: "low" },
+			},
+			{ name: "non-role type with a union model", req: { type: "general-purpose", model: "zai/glm-5.3" }, plain: { kind: "pass" } },
+			{ name: "non-role type without a model", req: { type: "general-purpose" }, plain: { kind: "pass" } },
+			{ name: "no type and no model", req: {}, plain: { kind: "pass" } },
+		];
+		for (const { name, req, plain } of cases) {
+			const blocked = decideSpawnModel({ ...req, isolated: true }, "spawn");
+			expect(blocked.kind, name).toBe("block");
+			if (blocked.kind === "block") expect(blocked.reason, name).toMatch(/isolated/);
+			expect(decideSpawnModel({ ...req }, "spawn"), name).toEqual(plain);
+			expect(decideSpawnModel({ ...req, isolated: false }, "spawn"), name).toEqual(plain);
+		}
+	});
+
+	it("blocks a truthy non-boolean isolated value, which the runner also treats as isolated", () => {
+		for (const isolated of [1, "yes"]) {
+			const verdict = decideSpawnModel({ type: "general-purpose", isolated }, "spawn");
+			expect(verdict.kind, String(isolated)).toBe("block");
+		}
+	});
+
+	it("blocks isolated: true before the roles file is loaded", () => {
+		fs.writeFileSync(rolesFile, "{ not json");
+		const verdict = decideSpawnModel({ type: "general-purpose", isolated: true }, "spawn");
+		expect(verdict.kind).toBe("block");
+		if (verdict.kind === "block") expect(verdict.reason).toMatch(/isolated/);
 	});
 
 	it("factory carrier choices: every research option passes at low, a level-excluded model blocks", () => {
@@ -679,22 +724,6 @@ describe("role prompt spawns", () => {
 		expect(result?.block).toBe(true);
 		expect(result?.reason).toContain(promptFile());
 		expect(result?.reason).toMatch(/symlink/);
-	});
-
-	it("blocks a role-prompt spawn whose call asks for isolated: true", async () => {
-		writeRoleWithPrompt({ file: "valid" });
-		writeDefinition("description: Test role.");
-		const handler = registeredHandler();
-
-		const result = await callAgent(handler, { subagent_type: "r", isolated: true, prompt: "write the thing" });
-
-		expect(result?.block).toBe(true);
-		expect(result?.reason).toContain("r");
-		expect(result?.reason).toMatch(/isolated/);
-
-		// without the flag the same call passes
-		const plain = await callAgent(handler, { subagent_type: "r", prompt: "write the thing" });
-		expect(plain?.block).not.toBe(true);
 	});
 
 	it("blocks a role-prompt spawn whose call asks for inherit_context: true", async () => {

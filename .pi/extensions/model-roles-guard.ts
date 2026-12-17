@@ -58,6 +58,13 @@ export function decideSpawnModel(
     const asked = req.model === "" ? undefined : req.model;
     const type = typeof req.type === "string" ? req.type.trim().toLowerCase() : undefined;
     const coreRole = type !== undefined && CORE_ROLE_NAMES.includes(type);
+    // `isolated` loads no extensions, so neither the security guard nor the bash
+    // sandbox would run in that agent, on any provider. Checked before every pass.
+    // Truthy, not `=== true`: the runner treats any truthy value as isolated, and
+    // the programmatic route forwards the value untyped.
+    if (req.isolated) {
+        return { kind: "block", reason: `${label}: isolated: true loads no extensions, so no security guard and no bash sandbox would run in that agent — drop it.` };
+    }
     // No model and no agent type means the subagent inherits the parent's,
     // which the session's own model selection already vetted.
     if (asked === undefined && type === undefined) return { kind: "pass" };
@@ -82,7 +89,7 @@ export function decideSpawnModel(
     // the union across roles: the caller named the role, so only that
     // role's models and levels apply.
     if (type !== undefined && hasRole(roles, type))
-        return decideRoleSpawn(roles, type, asked, req.thinking, req.isolated, req.inherit_context, label, cwd);
+        return decideRoleSpawn(roles, type, asked, req.thinking, req.inherit_context, label, cwd);
     if (asked === undefined) return { kind: "pass" };
     // Exact ids only: a fuzzy name would silently pick a model the
     // roles never intended.
@@ -116,26 +123,18 @@ function decideRoleSpawn(
     role: string,
     named: unknown,
     thinking: unknown,
-    isolated: unknown,
     inheritContext: unknown,
     label: string,
     cwd: string,
 ): SpawnModelDecision {
     // A role with its own system prompt must not lose it or the guards behind it:
-    // `isolated` loads no extensions at all, `inherit_context` forks the engineering
-    // conversation into the role agent, a bad prompt file leaves nothing to load,
-    // and a definition that skips the rules-injection extension would run the role
-    // prompt with no guard behind it. Every route forwards the flags it was
-    // given — the Agent tool from the call parameters, the workflow and
-    // programmatic routes through the spawn-model hook — so this check covers
-    // all of them.
+    // `inherit_context` forks the engineering conversation into the role agent, a
+    // bad prompt file leaves nothing to load, and a definition that sets `isolated`
+    // or skips the rules-injection extension would run the role prompt with no
+    // guard behind it. Every route forwards the flag it was given — the Agent tool
+    // from the call parameters, the workflow and programmatic routes through the
+    // spawn-model hook — so this check covers all of them.
     if (roles.roles[role].systemPrompt !== undefined) {
-        if (isolated === true) {
-            return {
-                kind: "block",
-                reason: `${label}: role ${role} has its own system prompt; isolated: true would load no extensions and no guards — drop it.`,
-            };
-        }
         if (inheritContext === true) {
             return {
                 kind: "block",

@@ -8,7 +8,7 @@ The guard is installed once per machine:
 
 - `git config --global core.hooksPath ~/.pi/agent/security/git-hooks` makes git run the guard's hooks in every repo.
 - `git config --global core.excludesFile ~/.pi/agent/security/gitignore-global` ignores `.env` files everywhere.
-- `~/.claude/settings.json` runs `guard-cli.ts` before every Claude tool call and on every prompt.
+- `~/.claude/settings.json` runs `guard-cli.ts` before every Claude tool call and on every prompt in a plain Claude Code session; Pi's bridge runs no Claude hooks.
 - PI loads `~/.pi/agent/extensions/security-guard.ts` in every session.
 
 `core.hooksPath` changes one rule of git: git no longer runs `.git/hooks/<name>` by itself. The guard's dispatcher runs it instead, after its own scan (see [gates-and-guards.md](gates-and-guards.md)). Repo hooks keep working. Tools that **install** hooks need one extra step (below).
