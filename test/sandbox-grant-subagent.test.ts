@@ -4,17 +4,29 @@ import path from "node:path";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { DEFAULT_AGENTS } from "../.pi/npm/node_modules/@tintinweb/pi-subagents/src/default-agents.ts";
-import { buildAgentPrompt } from "../.pi/npm/node_modules/@tintinweb/pi-subagents/src/prompts.ts";
 import { SUBAGENT_TAG } from "../.pi/extensions/lib/sandbox-bash.ts";
 import { createFakeUi } from "./helpers/fake-pi.ts";
-import { createPatchedSubagentsCopy, type PatchedSubagentsCopy } from "./helpers/patched-subagents.ts";
+import { createPatchedSubagentsCopy, SUBAGENTS_PKG, type PatchedSubagentsCopy } from "./helpers/patched-subagents.ts";
+
+// The package loads from the global agent dir install; nothing installs <repo>/.pi/npm any more.
+const installed = fs.existsSync(path.join(SUBAGENTS_PKG, "src/default-agents.ts"));
+// A skip is not a pass: the reason is printed so a skipped run is visible in the gate output.
+if (!installed) process.stderr.write("\nSKIPPED: pi-subagents prompt contract (pi-subagents not installed in the global agent dir)\n");
+
+// Filled in beforeAll from the installed package.
+let DEFAULT_AGENTS: Map<string, Record<string, unknown>>;
+let buildAgentPrompt: (config: Record<string, unknown>, cwd: string, env: Record<string, unknown>, parent: string) => string;
 
 // AC12: the lead check must tell a real pi-subagents child session from its lead. Both run in one
 // process with the real package and the real sandbox-bash extension; only the model is scripted.
 const repoRoot = path.resolve(import.meta.dirname, "..");
 
-describe("pi-subagents prompt contract (AC12)", () => {
+describe.skipIf(!installed)("pi-subagents prompt contract (AC12)", () => {
+	beforeAll(async () => {
+		({ DEFAULT_AGENTS } = (await import(path.join(SUBAGENTS_PKG, "src/default-agents.ts"))) as never);
+		({ buildAgentPrompt } = (await import(path.join(SUBAGENTS_PKG, "src/prompts.ts"))) as never);
+	});
+
 	it("puts the subagent tag in the system prompt of every default agent, in both prompt modes", () => {
 		const env = { isGitRepo: false, branch: "", platform: "darwin" };
 		expect(DEFAULT_AGENTS.size).toBeGreaterThan(0);

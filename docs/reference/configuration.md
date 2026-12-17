@@ -35,7 +35,7 @@ pi's self-managed install — `install/` and the `bin/pi` launcher — is guarde
 
 Two files merge instead of overwrite:
 
-- **`settings.json`**: repo keys win over global keys — with one exception on a push: `defaultProvider`, `defaultModel`, `enabledModels` and `theme` are first-install defaults, so a value the global file already has stays (the repo value lands only when the key is missing; `enabledModels` is kept whole, never merged). The `packages` array merges by identity — an npm spec by package name, any other entry by exact string or its `source`; the global entry wins on a match, an entry only the global file names (for example a linked personal overlay) survives a push, and a non-string entry is kept. Machine-local keys (`lastChangelogVersion`) stay. Any other key you edit in the global file is overwritten by the next push, so make durable changes in the repo's `.pi/settings.json` and push; pick a model per session with `/model` (it never changes the startup default) or per run with `pi --model <pattern>`.
+- **`settings.json`**: repo keys win over global keys — with one exception on a push: `defaultProvider`, `defaultModel`, `enabledModels` and `theme` are first-install defaults, so a value the global file already has stays (the repo value lands only when the key is missing; `enabledModels` is kept whole, never merged). The tracked package list merges by identity — the project's `globalPackages` entries merge into the global `packages` array (an npm spec by package name, any other entry by exact string or its `source`; the global entry wins on a match, an entry only the global file names (for example a linked personal overlay) survives a push, and a non-string entry is kept). Machine-local keys (`lastChangelogVersion`) stay. Any other key you edit in the global file is overwritten by the next push, so make durable changes in the repo's `.pi/settings.json` and push; pick a model per session with `/model` (it never changes the startup default) or per run with `pi --model <pattern>`.
 - **`mcp.json`**: servers merge by name; on a conflict the global entry wins, and a server only the global file names (for example your own `atlassian` entry) survives a push.
 
 ## Protected config
@@ -66,7 +66,7 @@ Details: [gates-and-guards.md](gates-and-guards.md) (Config write guard).
 | `defaultProvider` | string | `iqRouter` | Startup provider |
 | `defaultModel` | string | `grunt` | Startup model |
 | `enabledModels` | string[] | `zai/glm-5.[3-9]*`, `claude-bridge/claude-*-5-[2-9]*`, `iqRouter/*` | Patterns for startup selection and model cycling |
-| `packages` | array | 12 entries: 11 npm specs + `./local-packages/pii-redaction.ts` | What Pi installs and loads; local packages run before npm packages |
+| `globalPackages` | array | 12 entries: 11 npm specs + `./local-packages/pii-redaction.ts` | The tracked global package list. The sync writes it into the global `packages` key, which Pi reads and imports; a project `packages` key would import every package twice. Local packages run before npm packages |
 | `extensions` | string[] | `[]` | Extra extension files or directories |
 | `theme` | string | `my-dark` | Theme name (file in `~/.pi/agent/themes/`; default `system`) |
 | `hideThinkingBlock` | boolean | `true` | Hide thinking blocks in the transcript (default `false`) |
@@ -356,7 +356,7 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 
 - **Path**: `.pi/local-packages/` (tracked). Currently one entry: `pii-redaction.ts`.
 - **Protected**: edits ask first ([Protected config](#protected-config)).
-- **Who writes it**: you. Load one by adding `"./local-packages/<file>.ts"` to `packages` in `.pi/settings.json`; local packages run before npm packages.
+- **Who writes it**: you. Load one by adding `"./local-packages/<file>.ts"` to `globalPackages` in `.pi/settings.json`, then run the sync (`npm run pi:sync-global`); the entry resolves against the global agent dir. Local packages run before npm packages.
 - **What breaks**: a local package that throws at load is skipped (and `sandbox-failsafe.ts` then blocks bash rather than let an unsandboxed bash through).
 
 ## Overlay configuration

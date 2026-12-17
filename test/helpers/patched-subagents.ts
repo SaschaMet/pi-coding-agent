@@ -4,7 +4,20 @@ import os from "node:os";
 import path from "node:path";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
-export const SUBAGENTS_PKG = path.join(REPO_ROOT, ".pi/npm/node_modules/@tintinweb/pi-subagents");
+// Sessions load the package from the global agent dir's npm root; nothing installs
+// <repo>/.pi/npm any more. The path is the real install root, not PI_CODING_AGENT_DIR:
+// the vitest setup isolates that variable to an empty dir per test file, and these
+// tests read installed package code only, never agent config, so the config isolation
+// still holds.
+export const SUBAGENTS_PKG = path.join(
+	os.homedir(),
+	".pi",
+	"agent",
+	"npm",
+	"node_modules",
+	"@tintinweb",
+	"pi-subagents",
+);
 const PATCH_DIR = path.join(REPO_ROOT, ".pi/patches/@tintinweb/pi-subagents");
 const ALL_PATCHES = ["prompt-forwarding", "spawn-role-model", "workflow-gate-guard"] as const;
 
@@ -29,7 +42,7 @@ export function createPatchedSubagentsCopy(patches: readonly SubagentPatchName[]
 		fs.cpSync(path.join(SUBAGENTS_PKG, "src"), path.join(root, "src"), { recursive: true });
 		fs.cpSync(path.join(SUBAGENTS_PKG, "package.json"), path.join(root, "package.json"));
 		// The package's bare imports resolve from two trees: the repo's node_modules
-		// (pi-coding-agent and friends) and .pi/npm/node_modules (the package's own
+		// (pi-coding-agent and friends) and the global npm root (the package's own
 		// deps like ajv). Link the union so the copy resolves like the real package.
 		const nodeModules = path.join(root, "node_modules");
 		fs.mkdirSync(nodeModules);

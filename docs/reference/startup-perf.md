@@ -22,6 +22,16 @@ Baseline of 2026-12-16 (base commit 48165a1):
 - Token numbers are chars/4 estimates, as in `/context`.
 - The script only measures. It writes nothing outside the temp dir and stdout.
 
+## Packages imported twice
+
+Pi 1.10.0 loads user-scope packages (`~/.pi/agent/settings.json` → `~/.pi/agent/npm/node_modules`) in a pass before project trust is known (`loadProjectTrustExtensions` in `dist/core/resource-loader.js:383-387`), then loads the final set, where a project entry replaces the user entry of the same identity (`dedupePackages` in `dist/core/package-manager.js:1557`). A package named in both lists is therefore imported from both roots.
+
+Measured cost: project-side imports summed about 1.0 s in one `PI_TIMING=1` run — `@tintinweb/pi-subagents` 446 ms, `pi-lens` 161, `pi-claude-bridge` 150, `pi-spark` 84, `pi-zentui` 49, the rest under 30 each. `npm run weigh` settled median was 3.81 s and 3.91 s before the fix.
+
+Fix: `.pi/settings.json` tracks the list under `globalPackages`, a key Pi ignores, and the sync writes it into the global `packages` key. The rule: never add a `packages` key to `.pi/settings.json` that repeats global entries.
+
+The worktree hook did not show in rows above 10 ms, so it stays awaited.
+
 ## Investigation notes (2026-07-22)
 
 > **Dated snapshot (2026-07-22).** The numbers in this section and below were measured on that date. They are notes, not current measurements — the stack has grown since (e.g. the extension count in the table below). Re-measure with `PI_TIMING=1` before acting on any figure here.

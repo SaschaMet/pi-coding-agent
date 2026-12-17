@@ -37,6 +37,12 @@ function makeAgentDir(prefix: string): string {
         path.join(root, "extensions"),
         { recursive: true },
     );
+    // The required-package check looks in the global install root; the fixture gets
+    // the package so only the case that tests its absence fails on it.
+    fs.mkdirSync(
+        path.join(root, "npm", "node_modules", "@tintinweb", "pi-subagents"),
+        { recursive: true },
+    );
     return root;
 }
 
@@ -215,6 +221,34 @@ describe.concurrent("scripts/smoke.ts", () => {
             expect(result.status).toBe(0);
             expect(result.stdout).toContain("Smoke check passed.");
             expect(result.stderr).not.toContain("Warning (expected drift):");
+        },
+    );
+
+    // The package check must look where sessions actually load from — the global
+    // agent dir — not the repo's own tree.
+    it(
+        "required-package check looks in the global install root",
+        { timeout: SMOKE_TEST_TIMEOUT },
+        async ({ expect }) => {
+            // Built inline, not via makeAgentDir: that helper may grow a package stub
+            // once the check moves, and this case needs the dir without one.
+            const root = fs.mkdtempSync(
+                path.join(process.env.TMPDIR ?? "/tmp", "smoke-nopkg-"),
+            );
+            tmpRoots.push(root);
+            fs.cpSync(
+                path.join(REPO_ROOT, ".pi", "extensions"),
+                path.join(root, "extensions"),
+                { recursive: true },
+            );
+
+            const result = await runSmoke(root);
+
+            expect(result.status).toBe(1);
+            expect(result.stderr).toContain("Missing required package");
+            expect(result.stderr).toContain(
+                path.join(root, "npm", "node_modules", "@tintinweb", "pi-subagents"),
+            );
         },
     );
 });

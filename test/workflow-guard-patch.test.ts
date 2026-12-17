@@ -12,7 +12,7 @@ import { createPatchedSubagentsCopy, SUBAGENTS_PKG, type PatchedSubagentsCopy } 
 // copy. The tests import from a temp copy patched with this worktree's patches.
 const installed = fs.existsSync(path.join(SUBAGENTS_PKG, "src/workflow/host.ts"));
 // A skip is not a pass: the reason is printed so a skipped run is visible in the gate output.
-if (!installed) process.stderr.write("\nSKIPPED: workflow gate guard (pi-subagents not installed under .pi/npm)\n");
+if (!installed) process.stderr.write("\nSKIPPED: workflow gate guard (pi-subagents not installed in the global agent dir)\n");
 
 const GATE_POLICY_KEY = Symbol.for("pi.extensions.workflow-guard.gate-policy");
 const SPAWN_MODEL_KEY = Symbol.for("pi.extensions.model-roles-guard.spawn-model");

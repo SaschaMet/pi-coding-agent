@@ -8,7 +8,7 @@
         "claude-bridge/claude-*-5-[2-9]*",
         "iqRouter/*"
     ],
-    "packages": [
+    "globalPackages": [
         "npm:@tintinweb/pi-subagents",
         "./local-packages/pii-redaction.ts",
         "npm:@raquezha/noheadroom@latest",

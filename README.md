@@ -185,7 +185,7 @@ pisync() {
 - `.pi/settings.json`: Pi settings and the package list (11 npm + the local `pii-redaction.ts`)
 - `.pi/SYSTEM.md`: durable agent rules
 - `.pi/extensions/`: quality gates, guards, tools
-- `.pi/local-packages/`: extensions loaded as `packages` entries, so they run before npm packages
+- `.pi/local-packages/`: extensions loaded as `globalPackages` entries (synced into the global `packages` list), so they run before npm packages
 - `.pi/agents/`: subagent role definitions
 - `.pi/skills/`: project-local skills
 - `.pi/skill-library/`: on-demand skills, loaded only when named

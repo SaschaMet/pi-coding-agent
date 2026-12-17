@@ -34,13 +34,13 @@ Dev utilities outside the runtime: bidirectional config sync (`.pi/` ↔ `~/.pi/
 - `git-guards-e2e.sh` — end-to-end check of the macOS gh/ssh guards against real nono; run in a normal terminal, never inside Pi. `git-guards-e2e-profile.ts` renders the session profile it tests against.
 - `git-pointer-check.ts` — verifies git worktree pointer files without running git (git follows the very pointers it checks); fails closed non-zero. Run it over a main checkout before trusting a worktree an agent used.
 - `check-extension-compat.ts` — checks extensions against the installed pi version ranges; shares the managed/project-only path logic with `sync-pi-config.ts`.
-- `shell/pi-update.zsh` — zsh wrapper: runs `pi update` from this repo so one update covers global and project packages (`pi` only updates the cwd's `.pi/npm`).
+- `shell/pi-update.zsh` — zsh wrapper: runs `pi update` on the global install that sessions load packages from; honors `PI_REAL_BIN`.
 
 ## Local Contracts
 
 - `sync-pi-config.ts`: `EXCLUDED_TOP_LEVEL_PATHS` (`auth.json`, `sessions`, `npm`, `models.json`, `trust.json`, `AGENTS.md` top-level) must never be synced or deleted. Keep the list fail-safe (personal/machine data and the project-local root `AGENTS.md` stay out; nested `AGENTS.md` files still sync). pi's self-managed install (`install/` and the `bin/pi` launcher) is preserved by its own rule with the same guarantee: a push never deletes or overwrites it, a pull never imports it.
 - Extension directories are pruned from local **only** when the global extension carries a `.pi-managed` marker. Never prune unmarked directories.
-- `settings.json` and `mcp.json` are merge-synced, never overwritten: settings keep target-only keys and merge `packages`; mcp merges `mcpServers`. Preserve this.
+- `settings.json` and `mcp.json` are merge-synced, never overwritten: settings keep target-only keys and move the tracked package list between the project's `globalPackages` and the global `packages` key by direction (a project `packages` key stays project-only); mcp merges `mcpServers`. Preserve this.
 - Scripts are standalone and independently runnable; no cross-imports between scripts.
 - `push` keeps file modes (synced git hooks need their exec bit) and refuses to run when `.pi/security/policy.ts` does not load. Sync never writes global git config or `~/.claude/settings.json`.
 
