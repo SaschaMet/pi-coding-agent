@@ -22,6 +22,7 @@ const phrase = (count: number): string => phraseWords(count).join(" ");
 // The name and limits come from the policy, never from a literal: the rule may change
 // them and these tests must follow.
 const expectNoHit = (scan: ReturnType<typeof scanText>) => {
+	expect(scan.tooLarge).toBe(false);
 	expect(scan.blocked).not.toContain(policy.seedPhrase.name);
 	expect(scan.warned).not.toContain(policy.seedPhrase.name);
 };
@@ -142,6 +143,149 @@ describe("seed phrase non-hits", () => {
 	});
 });
 
+describe("seed phrase with punctuation and list markers — hits", () => {
+	it.each([".", "!", "?", "...", "?!"])("blocks a phrase followed by %s", (mark) => {
+		const scan = scanText(`${phrase(policy.seedPhrase.minRun)}${mark}`, policy);
+		expect(scan.blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it("blocks a phrase as the end of a sentence inside prose", () => {
+		const scan = scanText(`my backup words are ${phrase(policy.seedPhrase.minRun)}. Is that safe?`, policy);
+		expect(scan.blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it.each([
+		["straight double", "\"", "\""],
+		["curly double", "\u201C", "\u201D"],
+		["straight single", "'", "'"],
+		["curly single", "\u2018", "\u2019"],
+		["German low-high", "\u201E", "\u201C"],
+	])("blocks a phrase wrapped in %s quotes", (_label, open, close) => {
+		const scan = scanText(`${open}${phrase(policy.seedPhrase.minRun)}${close}`, policy);
+		expect(scan.blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it("blocks a quoted phrase that ends with a period", () => {
+		const scan = scanText(`"${phrase(policy.seedPhrase.minRun)}."`, policy);
+		expect(scan.blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it("blocks a phrase in quotes inside a sentence", () => {
+		const scan = scanText(`she wrote "${phrase(policy.seedPhrase.minRun)}" yesterday`, policy);
+		expect(scan.blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it.each([".", ")"])("blocks a numbered list with %s markers, one item per line", (end) => {
+		const text = phraseWords(policy.seedPhrase.minRun).map((x, i) => `${i + 1}${end} ${x}`).join("\n");
+		expect(scanText(text, policy).blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it.each([".", ")"])("blocks a numbered list with %s markers on one line", (end) => {
+		const text = phraseWords(policy.seedPhrase.minRun).map((x, i) => `${i + 1}${end} ${x}`).join(" ");
+		expect(scanText(text, policy).blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it("blocks a 24-word numbered list with two-digit markers", () => {
+		const text = phraseWords(2 * policy.seedPhrase.minRun).map((x, i) => `${i + 1}. ${x}`).join("\n");
+		expect(scanText(text, policy).blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it.each(["-", "*", "\u2022"])("blocks a bulleted list with %s", (bullet) => {
+		const text = phraseWords(policy.seedPhrase.minRun).map((x) => `${bullet} ${x}`).join("\n");
+		expect(scanText(text, policy).blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it("blocks a numbered list whose last item ends with a period", () => {
+		const w = phraseWords(policy.seedPhrase.minRun);
+		const text = w.map((x, i) => (i === w.length - 1 ? `${i + 1}. ${x}.` : `${i + 1}. ${x}`)).join("\n");
+		expect(scanText(text, policy).blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it("blocks a bulleted list whose last item ends with a period and a quote", () => {
+		const w = phraseWords(policy.seedPhrase.minRun);
+		const text = w.map((x, i) => (i === w.length - 1 ? `- ${x}."` : `- ${x}`)).join("\n");
+		expect(scanText(text, policy).blocked).toContain(policy.seedPhrase.name);
+	});
+
+	it("blocks a numbered list under a header line", () => {
+		const text = `Recovery words:\n${phraseWords(policy.seedPhrase.minRun).map((x, i) => `${i + 1}. ${x}`).join("\n")}`;
+		expect(scanText(text, policy).blocked).toContain(policy.seedPhrase.name);
+	});
+});
+
+describe("seed phrase with punctuation and list markers — non-hits", () => {
+	it.each([".", "!", "?", ",", ":", ";"])("does not hit two runs of six words split by %s", (mark) => {
+		const w = phraseWords(policy.seedPhrase.minRun);
+		w[5] += mark;
+		expectNoHit(scanText(w.join(" "), policy));
+	});
+
+	it("does not hit a phrase one word short that ends with a period", () => {
+		expectNoHit(scanText(`${phrase(policy.seedPhrase.minRun - 1)}.`, policy));
+	});
+
+	it("does not hit a numbered list one item short", () => {
+		const text = phraseWords(policy.seedPhrase.minRun - 1).map((x, i) => `${i + 1}. ${x}`).join("\n");
+		expectNoHit(scanText(text, policy));
+	});
+
+	it("does not hit the dictated sentence with a period at the end", () => {
+		expectNoHit(scanText("question what else you need you feel that ready then that ready okay.", policy));
+	});
+
+	it("does not hit the dictated sentence wrapped in quotes", () => {
+		expectNoHit(scanText(`"question what else you need you feel that ready then that ready okay"`, policy));
+	});
+
+	it.each([".", ")"])("does not hit a list where the marker is glued to the word (%s)", (end) => {
+		const text = phraseWords(policy.seedPhrase.minRun).map((x, i) => `${i + 1}${end}${x}`).join(" ");
+		expectNoHit(scanText(text, policy));
+	});
+
+	it("does not hit list markers without words", () => {
+		const numbered = Array.from({ length: policy.seedPhrase.minRun }, (_, i) => `${i + 1}.`).join("\n");
+		expectNoHit(scanText(numbered, policy));
+		const bullets = Array(policy.seedPhrase.minRun).fill("-").join("\n");
+		expectNoHit(scanText(bullets, policy));
+	});
+
+	it("does not hit a long number at a sentence end joining two runs", () => {
+		// A year or version number is a normal token and must keep breaking the run.
+		const w = phraseWords(policy.seedPhrase.minRun);
+		const long = "9".repeat(policy.seedPhrase.numberMarkerMaxDigits + 1) + ".";
+		expectNoHit(scanText([...w.slice(0, 6), long, ...w.slice(6)].join(" "), policy));
+	});
+
+	it("does not hit a numbered list of prose lines", () => {
+		const pool = phraseWords(3 * policy.seedPhrase.minRun);
+		const text = Array.from(
+			{ length: policy.seedPhrase.minRun },
+			(_, i) => `${i + 1}. ${pool[3 * i]} ${pool[3 * i + 1]} qzxv ${pool[3 * i + 2]}`,
+		).join("\n");
+		expectNoHit(scanText(text, policy));
+	});
+
+	it("does not hit a run split by an opening quote mid-run", () => {
+		const w = phraseWords(policy.seedPhrase.minRun);
+		expectNoHit(scanText([...w.slice(0, 6), `"${w[6]}`, ...w.slice(7)].join(" "), policy));
+	});
+
+	it("does not hit a standalone period token between two runs", () => {
+		const w = phraseWords(policy.seedPhrase.minRun);
+		expectNoHit(scanText([...w.slice(0, 6), ".", ...w.slice(6)].join(" "), policy));
+	});
+
+	it("does not hit a non-list word with a trailing period between two runs", () => {
+		const w = phraseWords(policy.seedPhrase.minRun);
+		expectNoHit(scanText([...w.slice(0, 6), "qzxv.", ...w.slice(6)].join(" "), policy));
+	});
+
+	it("does not hit a bare two-digit number without a marker end between two runs", () => {
+		const w = phraseWords(policy.seedPhrase.minRun);
+		expectNoHit(scanText([...w.slice(0, 6), "12", ...w.slice(6)].join(" "), policy));
+	});
+});
+
 describe("seed phrase scope", () => {
 	it("warns instead of blocking in commit scope", () => {
 		// A committed word list or fixture only warns: the commit must succeed.
@@ -163,6 +307,28 @@ describe("seed phrase block message", () => {
 			expect(message, `pair ${i}`).not.toContain(`${tokens[i]} ${tokens[i + 1]}`);
 		}
 	});
+
+	it("names the pattern without echoing a numbered list", () => {
+		const w = phraseWords(policy.seedPhrase.minRun);
+		const text = w.map((x, i) => `${i + 1}. ${x}`).join("\n");
+		const message = scanBlockMessage(scanText(text, policy), policy);
+		expect(message).toContain(policy.seedPhrase.name);
+		for (let i = 0; i + 1 < w.length; i++) {
+			expect(message, `pair ${i}`).not.toContain(`${w[i]} ${w[i + 1]}`);
+		}
+		for (let i = 0; i < w.length; i++) {
+			expect(message, `item ${i}`).not.toContain(`${i + 1}. ${w[i]}`);
+		}
+	});
+
+	it("names the pattern without echoing a quoted phrase with a period", () => {
+		const w = phraseWords(policy.seedPhrase.minRun);
+		const message = scanBlockMessage(scanText(`"${phrase(policy.seedPhrase.minRun)}."`, policy), policy);
+		expect(message).toContain(policy.seedPhrase.name);
+		for (let i = 0; i + 1 < w.length; i++) {
+			expect(message, `pair ${i}`).not.toContain(`${w[i]} ${w[i + 1]}`);
+		}
+	});
 });
 
 describe("seed phrase scan cost", () => {
@@ -180,6 +346,50 @@ describe("seed phrase scan cost", () => {
 
 	it("scans one huge letter token in linear time", () => {
 		const text = "a".repeat(policy.maxScanChars);
+		const start = performance.now();
+		const scan = scanText(text, policy);
+		const elapsed = performance.now() - start;
+		expectNoHit(scan);
+		expect(elapsed).toBeLessThan(1000);
+	});
+
+	it("scans a near-limit text of list markers only in linear time", () => {
+		const unit = "12. - ";
+		const repeats = Math.floor((policy.maxScanChars - 1) / unit.length);
+		const text = unit.repeat(repeats);
+		expect(text.length).toBeLessThanOrEqual(policy.maxScanChars);
+		const start = performance.now();
+		const scan = scanText(text, policy);
+		const elapsed = performance.now() - start;
+		expectNoHit(scan);
+		expect(elapsed).toBeLessThan(1000);
+	});
+
+	it("scans a near-limit text of list words each followed by a period in linear time", () => {
+		const cycle = phraseWords(policy.seedPhrase.minRun).map((x) => `${x}. `).join("");
+		const repeats = Math.floor((policy.maxScanChars - 1) / cycle.length);
+		const text = cycle.repeat(repeats);
+		expect(text.length).toBeLessThanOrEqual(policy.maxScanChars);
+		const start = performance.now();
+		const scan = scanText(text, policy);
+		const elapsed = performance.now() - start;
+		expectNoHit(scan);
+		expect(elapsed).toBeLessThan(1000);
+	});
+
+	it("scans one huge quote token in linear time", () => {
+		const text = "'".repeat(policy.maxScanChars);
+		expect(text.length).toBeLessThanOrEqual(policy.maxScanChars);
+		const start = performance.now();
+		const scan = scanText(text, policy);
+		const elapsed = performance.now() - start;
+		expectNoHit(scan);
+		expect(elapsed).toBeLessThan(1000);
+	});
+
+	it("scans one huge digit token ending in a period in linear time", () => {
+		const text = "1".repeat(policy.maxScanChars - 1) + ".";
+		expect(text.length).toBeLessThanOrEqual(policy.maxScanChars);
 		const start = performance.now();
 		const scan = scanText(text, policy);
 		const elapsed = performance.now() - start;
