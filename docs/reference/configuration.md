@@ -154,12 +154,20 @@ This file configured the removed `pi-mcp-adapter` package, which replaced Pi's b
 - The `pi-mcp-adapter` package is not installed on this machine.
 - Pi now uses built-in MCP (`.pi/mcp.json` above). If you find a leftover `.pi/mcp-adapter.json`, it is safe to delete.
 
+### `.pi-lens.json` — pi-lens tool switches
+
+- **Paths**: `.pi-lens.json` (tracked, repo root, this repo only; not synced) and `~/.pi-lens/config.json` (per-machine, every project; example in `examples/machine-config/pi-lens/config.json`).
+- **Who writes it**: you. pi-lens never writes it; start a new session after a change.
+- **Purpose**: `tools.<name>.enabled: false` removes a pi-lens tool from the tool list. Off here: `project_report` and `effective_config`, which no session called in 14 days. The nearest file wins per field.
+- **What breaks**: nothing; turn a tool back on with `"enabled": true`.
+
 ### `.pi/subagents.json` — subagent scheduling switch
 
-- **Paths**: `.pi/subagents.json` (tracked, `{"schedulingEnabled": false}`) and `~/.pi/agent/subagents.json` (per-machine, sync-excluded, runtime display flags like `showModel`).
+- **Paths**: `.pi/subagents.json` (tracked, `{"schedulingEnabled": false, "workflowToolExposure": "skill"}`) and `~/.pi/agent/subagents.json` (per-machine, sync-excluded, runtime display flags like `showModel`).
 - **Protected**: edits ask first ([Protected config](#protected-config)).
 - **Who writes it**: you, on both levels. The extension writes the global one at runtime.
 - **Purpose**: `"schedulingEnabled": false` turns off pi-subagents' background scheduled jobs (files under `.pi/subagent-schedules/`). The skill-audit gate reads the effective value the same way pi-subagents does: the repo's `.pi/subagents.json` overrides the global `subagents.json`, and only boolean `false` turns scheduling off.
+- **`workflowToolExposure`**: `"skill"` keeps the `SubagentWorkflow` authoring manual out of the tool description; the tool carries one line that points to pi-subagents' `workflow-authoring` skill, which the model must read before it writes a workflow script. The skill-audit gate keys package skills by installed version, so that skill needs a ledger entry for the installed pi-subagents version; without one its text is untrusted data, and the model writes scripts without the reference. The package default `"inline"` sends the whole manual in every session; `"deferred"` hides the tool until searched.
 - **What breaks if missing**: this repo's copy disables scheduling here. **Until the global `~/.pi/agent/subagents.json` also has `"schedulingEnabled": false`, every `Agent`/`SubagentWorkflow` call in any other repo is blocked (fail closed).** Set it once per machine — a setup step in [docs/setup.md](../setup.md).
 
 ### `~/.pi/agent/skill-import.json` — where `/skill-import` installs

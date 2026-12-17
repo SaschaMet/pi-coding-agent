@@ -1,3 +1,4 @@
 {
-	"schedulingEnabled": false
+	"schedulingEnabled": false,
+	"workflowToolExposure": "skill"
 }

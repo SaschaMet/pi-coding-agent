@@ -123,7 +123,7 @@ Decide this before any tool call, and say which mode you are in.
 | **A — Provided image** | The user supplied one or more images: screenshot, mockup, Figma export, photo of a screen, moodboard, competitor page | Do **not** generate. Read section 0.B in full — it overrides the generation instructions in the rest of this file. |
 | **B — Generated image** | No image supplied, and image generation is available in this runtime | The whole file applies exactly as written. Ignore section 0.B. |
 | **C — No image, no generation** | No image supplied, and this runtime cannot generate one | Say so plainly. Ask for an image, or offer to build from a written brief using `taste-skill` instead. Do **not** invent a reference from memory and do not pretend a generation step happened. |
-| **D — Image supplied, you cannot see it** | An image is attached but this model has no vision | Do not guess from the filename. Say it plainly and get the image described by a vision-capable model — this library's host offers a `vision-offload` skill for exactly that — or ask the user to describe it. |
+| **D — Image supplied, you cannot see it** | An image is attached but this model has no vision | Do not guess from the filename. Say it plainly and get the image described by a vision-capable model — or ask the user to describe it. |
 
 **Mode D's ceiling.** A description is not a measurement. It can carry layout, hierarchy, mood, and
 rough palette; it cannot carry a type scale ratio, a spacing cadence, or a sampled hex — which is
