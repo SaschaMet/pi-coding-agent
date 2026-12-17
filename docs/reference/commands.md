@@ -159,6 +159,7 @@ From `package.json`; all run from the repo root.
 | `agent` | `tsx src/main.ts` — local bootstrap session | Running this stack from the repo (also the cmux worker command) |
 | `agent:private` | Headroom + Presidio, then the bootstrap with `--private` | Private (redacted) sessions |
 | `smoke` | `scripts/smoke.ts` — extension and resource discovery check; collects every failure; `-- --expect-drift` (or `SMOKE_EXPECT_DRIFT=1`) turns global-copy drift into a warning | After sync or extension changes |
+| `weigh` | `scripts/weigh.ts` — prints fixed context (registered and sent tools, per group), the settled-startup median over 5 time-limited starts, guard-code and test lines; only measures | Before and after a change to context, startup or code size; normal terminal only |
 | `gate` | `scripts/gate.ts` — typecheck, test and smoke in one run; every check runs even after a failure, each exit code is printed, non-zero if any failed; `-- --expect-drift` goes to smoke only | Quality gate (one command) |
 | `typecheck` | `tsc --noEmit` | Quality gate |
 | `test` / `test:coverage` | `scripts/test-run.ts` runs `vitest run --configLoader runner` (coverage adds `--coverage`; the loader flag lets vitest start in sandboxed linked worktrees); max 8 workers via `TEST_WORKERS`. A full-suite run (no test files named) first takes a machine-wide lock, so full runs from several sessions take turns; it prints the holder while waiting and gives up after 20 minutes. Runs that name test files never wait. `PI_TEST_LOCK=off` skips the lock; `PI_TEST_LOCK_DIR` moves the lock folder (default `$TMPDIR/pi-coding-agent-full-suite.lock`). A plain full `npm test` skips sandbox-only tests for speed; `PI_TEST_SANDBOX=1 npm test` opts them in, and targeted or coverage runs always include them | Quality gate |
@@ -182,6 +183,7 @@ Run from the repo root unless noted. Sync and container scripts are also reachab
 | `scripts/patch-retry.ts` | Retry-backoff patch, idempotent | Via `postinstall` / `pi:patch-retry` |
 | `scripts/pi-package-patches.ts` | Package-patch check/apply CLI | Via `pi:package-patches` |
 | `scripts/smoke.ts` | Extension/resource discovery smoke check; `--expect-drift` turns extension-copy drift into a warning | Via `npm run smoke [-- --expect-drift]` |
+| `scripts/weigh.ts` | Measuring script; also loads itself into a print-mode Pi as an extension with one `weigh-dump` command to read the live prompt and tool list | Via `npm run weigh`, in a normal terminal |
 | `scripts/gate.ts` | Runs typecheck, test and smoke, all of them regardless of earlier failures; prints each exit code | Via `npm run gate [-- --expect-drift]` |
 | `scripts/test-run.ts` + `scripts/test-lock.ts` | Test wrapper and its full-suite lock: a folder made with `mkdir` holds the owner's pid, start time and cwd; a dead holder or one older than 30 minutes is taken over | Via `npm test` / `npm run test:coverage` |
 | `scripts/headroom-up.sh` | Ensure the Headroom proxy runs; `--quiet` for pre-hooks | Via npm scripts; health: `curl -fsS http://127.0.0.1:8788/health` |

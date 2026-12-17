@@ -2,6 +2,9 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-17
+- #144 — weigh: one command prints the weights of this Pi setup. npm run weigh prints fixed context (registered and sent tools, per group), the settled-startup median over 5 time-limited starts, guard-code lines and test lines; baseline and how to measure in docs/reference/startup-perf.md
+
 ## 2026-12-16
 - #143 — Human sessions read the home folder and skip agent guards; agent sessions unchanged. The session kind is decided once in lib/session-kind.ts, every guard-core deny carries a kind a human session can skip, and the skill-audit gate stays on in danger mode.
 
@@ -11,6 +14,7 @@ Notable changes to this repository, newest first. Every PR adds one entry under 
 - #140 — Freeze the provider_quota prompt section per session. The quota section is the cached prefix of every request; it was re-rendered from live readings every turn, so each reading change re-billed the whole conversation. Render it once per session at its first successful render and reuse the frozen text.
 
 ## 2026-12-14
+- #139 — ledger: record one skill audit, sort pi-lens entries. One new PASS entry (risk tier L2) for a skill kept outside this repo; the pi-lens 4.6.1 entries are sorted, their content unchanged.
 - #138 — grill modes: delegate or answer, without the wall of text. Step 5 of the coding workflow replaces the grill wall of text: a fresh review worker prepares a dossier, the human picks one of four answering modes (cards, browser, guarded delegation, full delegation), and one sign-off ends the grill and serves as the approval step; the grill-me, create-spec and cmux-orchestration skills, SYSTEM.md, SUBAGENT.md and the plannotator reference carry the new rules, and the three changed skills are re-audited in the branch ledger
 
 ## 2026-12-13
