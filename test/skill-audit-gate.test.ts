@@ -2995,6 +2995,15 @@ describe("skill-audit-gate: local packages linked through the global settings", 
 		writeOverlayLedger([entryFor("project-skills", "ov-skill", overlaySkill, { permissionsSha256: SHA })]);
 	});
 
+	it("an unaudited skill in a linked package root names the command and the package folder", () => {
+		link(overlay);
+		const fresh = makeSkill(path.join(overlay, ".pi", "skills", "ov-new"), "ov-new");
+		const verdict = verifySkill(freshState(), fresh);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("/skill-import --reaudit ov-new");
+		expect(verdict.reason).toContain(real(overlay));
+	});
+
 	describe("linkedLocalPackages", () => {
 		it("returns the real path of a local directory named by a string or a source object", () => {
 			const second = path.join(base, "second");
@@ -3728,5 +3737,118 @@ describe("skill-audit-gate stays on in danger mode", () => {
 		expect(await sendInput(pi, "/skill:unaudited", top)).toEqual({ action: "handled" });
 		expect(notifications.length).toBe(1);
 		expect(notifications[0]!.message).toContain("/skill:unaudited");
+	});
+});
+
+// --- static-check entries and the commands the messages hand to agents -----------------
+
+describe("skill-audit-gate: ledger entries from the static check", () => {
+	it("verifies a skill whose entry carries checkedBy and one whose entry lacks it", () => {
+		const checked = makeSkill(path.join(repo, ".pi", "skills", "checked"), "checked");
+		const plain = makeSkill(path.join(repo, ".pi", "skills", "plain"), "plain");
+		const extra = { checkedBy: "static-check" } as Partial<LedgerEntry>;
+		writeProjectLedger([entryFor("project-skills", "checked", checked, extra), entryFor("project-skills", "plain", plain)]);
+		const state = loadLedger(projectLedgerPath(repo));
+		expect("entries" in state && (state.entries.get("project-skills:checked") as Record<string, unknown> | undefined)?.checkedBy).toBe("static-check");
+		expect(verifySkill(freshState(), checked).ok).toBe(true);
+		expect(verifySkill(freshState(), plain).ok).toBe(true);
+	});
+});
+
+describe("skill-audit-gate: messages carry the command only the human can run", () => {
+	const reaudit = (name: string) => `/skill-import --reaudit ${name}`;
+
+	it("tool block on an unaudited skill names the skill's command", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const blocked = await toolCall(pi, "grep", { path: unauditedDir, pattern: "name" }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain(reaudit("unaudited"));
+	});
+
+	it("tool block on a hash-mismatched skill names the skill's command", async () => {
+		fs.appendFileSync(path.join(auditedDir, "references", "a.md"), "tampered\n");
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const blocked = await toolCall(pi, "grep", { path: auditedDir, pattern: "name" }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain(reaudit("audited"));
+	});
+
+	it("a skill folder without a readable name says to add the name, then names the command for its folder", () => {
+		const dir = path.join(repo, ".pi", "skills", "nameless");
+		write(path.join(dir, "SKILL.md"), "---\ndescription: no name here\n---\nbody\n");
+		const verdict = verifySkill(freshState(), dir);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("name: nameless");
+		expect(verdict.reason).toContain(reaudit("nameless"));
+	});
+
+	it("a standalone file without a readable name uses the file name without .md", () => {
+		const file = path.join(repo, ".pi", "skills", "loose.md");
+		write(file, "---\ndescription: no name here\n---\nbody\n");
+		const verdict = verifySkill(freshState(), file);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain("name: loose");
+		expect(verdict.reason).toContain(reaudit("loose"));
+	});
+
+	it("a skill name that cannot be a ledger name says to fix the name line first", () => {
+		const dir = path.join(repo, ".pi", "skills", "oddname");
+		write(path.join(dir, "SKILL.md"), "---\nname: Odd_Name\ndescription: d\n---\nbody\n");
+		const verdict = verifySkill(freshState(), dir);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).not.toContain(reaudit("Odd_Name"));
+		expect(verdict.reason).toContain("name:");
+	});
+
+	it("the /skill: refusal carries the command with the skill's name", async () => {
+		const pi = registerGate();
+		(pi as unknown as Record<string, unknown>).getCommands = () => [
+			{ name: "skill:unaudited", source: "skill", sourceInfo: { path: path.join(unauditedDir, "SKILL.md") } },
+		];
+		const { ctx, notifications } = makeCtx();
+		expect(await sendInput(pi, "/skill:unaudited", ctx)).toEqual({ action: "handled" });
+		expect(notifications[0]!.message).toContain(reaudit("unaudited"));
+	});
+
+	it("the prompt notice names one command per blocked skill", async () => {
+		makeSkill(path.join(repo, ".pi", "skills", "rogue"), "rogue");
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		await emitStart(pi, [skillObject("unaudited"), skillObject("rogue")], ctx);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]!.message).toContain(reaudit("unaudited"));
+		expect(notifications[0]!.message).toContain(reaudit("rogue"));
+	});
+
+	it("the prompt notice never echoes an invalid name inside a command", async () => {
+		const dir = path.join(repo, ".pi", "skills", "Odd_Name");
+		write(path.join(dir, "SKILL.md"), "---\nname: Odd_Name\ndescription: d\n---\nbody\n");
+		const pi = registerGate();
+		const { ctx, notifications } = makeCtx();
+		await emitStart(pi, [skillObject("unaudited"), skillObject("Odd_Name")], ctx);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]!.message).toContain(reaudit("unaudited"));
+		expect(notifications[0]!.message).not.toContain(reaudit("Odd_Name"));
+		expect(notifications[0]!.message).toContain("name: line");
+	});
+
+	it("the trust-folder write refusal names the re-audit and the install command", async () => {
+		const pi = registerGate();
+		const { ctx } = makeCtx();
+		const blocked = await toolCall(pi, "write", { path: projectLedgerPath(repo), content: "{}" }, ctx);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("/skill-import --reaudit");
+		expect(blocked?.reason).toContain("/skill-import <folder>");
+	});
+
+	it("a loaded skill file outside every root names the install command for its folder", () => {
+		const folder = path.join(base, "elsewhere", "thing");
+		const file = path.join(folder, "SKILL.md");
+		write(file, SKILL_MD("thing"));
+		const verdict = verifyLoadedSkillFile(freshState(), file);
+		expect(verdict.ok).toBe(false);
+		expect(verdict.reason).toContain(`/skill-import ${folder}`);
 	});
 });

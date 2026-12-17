@@ -42,6 +42,25 @@ const SKILL_FILE = "SKILL.md";
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const STANDALONE_PLACES = ["/skill-import"] as const;
 
+/**
+ * The one line an agent relays when a skill does not verify: the exact command, and that
+ * only the human can run it. A linked package is cleared from a session inside its own
+ * folder (two levels above its `.pi/skills` root); every other root from the library repo.
+ */
+function clearCommandFor(name: string, root?: SkillRoot): string {
+	if (!NAME_PATTERN.test(name)) {
+		return `fix its name: line first (it must match ${NAME_PATTERN}); only the human can then clear it with ${STANDALONE_PLACES[0]} --reaudit <fixed name>`;
+	}
+	const where = root?.linked === true ? `in ${path.dirname(path.dirname(root.root))}` : "in the library repo";
+	return `only the human can clear this: ${STANDALONE_PLACES[0]} --reaudit ${name} ${where}`;
+}
+
+/** Same line for a skill with no readable name: the fix comes first. */
+function nameFirstCommand(base: string, root?: SkillRoot): string {
+	if (!NAME_PATTERN.test(base)) return clearCommandFor(base, root);
+	return `add name: ${base} to its frontmatter; then ${clearCommandFor(base, root)}`;
+}
+
 export type LocationKind =
 	| "project-skills"
 	| "library"
@@ -64,6 +83,8 @@ export type LedgerEntry = {
 	permissionsSha256?: string;
 	/** Tier the auditor assigned in the audit turn; absent = audited before tiers existed, or no valid tier line. */
 	riskTier?: RiskTier;
+	/** Absent = a model audit turn ran before the human approved; `static-check` = the file-level check found nothing and the human approved without a model. The gate treats both alike. */
+	checkedBy?: "static-check";
 };
 
 /** Loaded trust store: entries by key, or an error that blocks every skill (fail closed). */
@@ -947,7 +968,7 @@ function needsUncachedHash(root: SkillRoot, uncached: boolean): boolean {
 function verifyFolder(state: GateState, root: SkillRoot, skillDir: string, uncached = false): VerifyResult {
 	const name = skillNameOfFolder(skillDir);
 	if (name === undefined) {
-		return { ok: false, reason: `skill folder ${skillDir} has no readable SKILL.md name; run ${STANDALONE_PLACES[0]} to audit it` };
+		return { ok: false, reason: `skill folder ${skillDir} has no readable SKILL.md name; ${nameFirstCommand(path.basename(skillDir), root)}` };
 	}
 	const ledger = ledgerStateFor(state, root.ledgerPath);
 	if ("error" in ledger) return { ok: false, reason: ledger.error, ledgerError: true };
@@ -956,16 +977,16 @@ function verifyFolder(state: GateState, root: SkillRoot, skillDir: string, uncac
 		.map((key) => ledger.entries.get(key))
 		.filter((entry): entry is LedgerEntry => entry !== undefined);
 	if (entries.length === 0) {
-		return { ok: false, reason: `skill "${name}" (${keys[0]}) is not audited; run ${STANDALONE_PLACES[0]}` };
+		return { ok: false, reason: `skill "${name}" (${keys[0]}) is not audited; ${clearCommandFor(name, root)}` };
 	}
 	const hashed = needsUncachedHash(root, uncached) ? hashSkillFolder(skillDir) : treeSha256Cached(state, skillDir);
 	if ("error" in hashed) {
-		return { ok: false, reason: `cannot hash skill folder ${skillDir}: ${hashed.error}; run ${STANDALONE_PLACES[0]}` };
+		return { ok: false, reason: `cannot hash skill folder ${skillDir}: ${hashed.error}; ${clearCommandFor(name, root)}` };
 	}
 	if (!entries.some((entry) => entry.treeSha256 === hashed.treeSha256)) {
 		return {
 			ok: false,
-			reason: `hash mismatch for skill "${name}" — the folder changed after the audit; run ${STANDALONE_PLACES[0]}`,
+			reason: `hash mismatch for skill "${name}" — the folder changed after the audit; ${clearCommandFor(name, root)}`,
 		};
 	}
 	return { ok: true };
@@ -1000,7 +1021,7 @@ function verifyStandalone(state: GateState, root: SkillRoot, file: string): Veri
 		if (piWouldLoadAsSkill(content)) {
 			return {
 				ok: false,
-				reason: `standalone skill file ${file} has frontmatter but no readable name; Pi would load it under its folder-name fallback; run ${STANDALONE_PLACES[0]}`,
+				reason: `standalone skill file ${file} has frontmatter but no readable name; Pi would load it under its folder-name fallback; ${nameFirstCommand(path.basename(file, ".md"), root)}`,
 			};
 		}
 		return { ok: true };
@@ -1010,16 +1031,16 @@ function verifyStandalone(state: GateState, root: SkillRoot, file: string): Veri
 	const key = ledgerKeyOf(root, name);
 	const entry = ledger.entries.get(key);
 	if (entry === undefined) {
-		return { ok: false, reason: `skill "${name}" (${key}) is not audited; run ${STANDALONE_PLACES[0]}` };
+		return { ok: false, reason: `skill "${name}" (${key}) is not audited; ${clearCommandFor(name, root)}` };
 	}
 	const hashed = hashSkillFile(file);
 	if ("error" in hashed) {
-		return { ok: false, reason: `cannot hash ${file}: ${hashed.error}; run ${STANDALONE_PLACES[0]}` };
+		return { ok: false, reason: `cannot hash ${file}: ${hashed.error}; ${clearCommandFor(name, root)}` };
 	}
 	if (hashed.treeSha256 !== entry.treeSha256) {
 		return {
 			ok: false,
-			reason: `hash mismatch for skill "${name}" — the file changed after the audit; run ${STANDALONE_PLACES[0]}`,
+			reason: `hash mismatch for skill "${name}" — the file changed after the audit; ${clearCommandFor(name, root)}`,
 		};
 	}
 	return { ok: true };
@@ -1103,13 +1124,13 @@ export function verifyLoadedSkillFile(state: GateState, filePath: string): Verif
 	if (cls.kind === "outside") {
 		return {
 			ok: false,
-			reason: `skill file ${filePath} sits outside every audited skill root; move it under a root and run ${STANDALONE_PLACES[0]}`,
+			reason: `skill file ${filePath} sits outside every audited skill root; move it under a root; only the human can install it: ${STANDALONE_PLACES[0]} ${path.dirname(path.resolve(state.repoRoot, filePath))}`,
 		};
 	}
 	if (cls.kind !== "skill-folder" && cls.kind !== "standalone-skill") {
 		return {
 			ok: false,
-			reason: `skill file ${filePath} is not an audited skill folder or standalone skill; move it under a scanned skill root and run ${STANDALONE_PLACES[0]}`,
+			reason: `skill file ${filePath} is not an audited skill folder or standalone skill; move it under a scanned skill root; only the human can install it: ${STANDALONE_PLACES[0]} ${path.dirname(path.resolve(state.repoRoot, filePath))}`,
 		};
 	}
 	return verifyPath(state, filePath);

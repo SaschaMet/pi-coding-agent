@@ -50,10 +50,12 @@ function write(file: string, content: string | Buffer, mode?: number) {
 	fs.writeFileSync(file, content, mode === undefined ? undefined : { mode });
 }
 
-function makeDemo(options: { git?: boolean | "file"; skillMd?: string | null } = {}) {
+// A clean demo holds text files only, so the static check finds nothing and the fast path runs;
+// the default demo carries a script, which keeps every full-audit test on the full path.
+function makeDemo(options: { git?: boolean | "file"; skillMd?: string | null; clean?: boolean } = {}) {
 	if (options.skillMd !== null) write(path.join(demo, "SKILL.md"), options.skillMd ?? SKILL_MD);
 	write(path.join(demo, "references", "a.md"), "reference\n");
-	write(path.join(demo, "scripts", "run.sh"), "echo hi\n", 0o644);
+	if (options.clean !== true) write(path.join(demo, "scripts", "run.sh"), "echo hi\n", 0o644);
 	if (options.git === true || options.git === undefined) {
 		write(path.join(demo, ".git", "HEAD"), "ref: refs/heads/main\n");
 		write(path.join(demo, ".git", "refs", "heads", "main"), `${SHA}\n`);
@@ -157,6 +159,14 @@ function useCwdAsLibraryRepo(): void {
 
 function readLedgerEntries(): Array<Record<string, unknown>> {
 	return JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "skill-audit", "ledger.json"), "utf8")).entries;
+}
+
+function libLedgerFile(): string {
+	return path.join(lib, ".pi", "skill-audit", "ledger.json");
+}
+
+function mentions(text: string, p: string): boolean {
+	return text.includes(p) || text.includes(fs.realpathSync(path.dirname(p)) + path.sep + path.basename(p));
 }
 
 beforeEach(() => {
@@ -277,8 +287,10 @@ describe("skill-import: staging and audit start", { timeout: 60_000 }, () => {
 		const env = setup();
 		await run(env, demo);
 
-		expect(env.notifications).toHaveLength(1);
+		// The staging notice, then the notice that the static check found something.
+		expect(env.notifications).toHaveLength(2);
 		const note = env.notifications[0];
+		expect(env.notifications[1]).toContain("scripts/run.sh");
 		expect(note).toMatch(/4 files/);
 		expect(note).toMatch(/[0-9a-f]{64}/);
 		expect(note).toMatch(/scripts\/run\.sh[^\n]*script/);
@@ -819,15 +831,144 @@ describe("skill-import: verdict and install", () => {
 	});
 });
 
+describe("skill-import: install fast path (static check, no model audit)", () => {
+	const installed = () => path.join(lib, ".pi", "skill-library", "demo-skill");
+	const stagingDirNow = () => path.join(os.tmpdir(), "pi-skill-import", stagingFolders()[0]!);
+
+	it("a clean folder asks once, sends no message, keeps the tools, and records a static-check entry", async () => {
+		makeDemo({ clean: true });
+		const env = setup();
+		await run(env, demo);
+
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(env.setActiveTools).not.toHaveBeenCalled();
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(false);
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		const [title, body] = env.confirm.mock.calls[0];
+		expect(title).toContain("demo-skill");
+		for (const part of ["SKILL.md", "references/a.md", hashOf(demo)]) expect(body).toContain(part);
+		expect(env.select).not.toHaveBeenCalled();
+
+		expect(fs.existsSync(path.join(installed(), "SKILL.md"))).toBe(true);
+		const entries = JSON.parse(fs.readFileSync(libLedgerFile(), "utf8")).entries as Array<Record<string, unknown>>;
+		expect(entries).toHaveLength(1);
+		expect(entries[0]).toMatchObject({
+			key: "library:demo-skill",
+			treeSha256: hashOf(demo),
+			verdict: "PASS",
+			approvedBy: "human-dialog",
+			checkedBy: "static-check",
+		});
+		expect(entries[0]).not.toHaveProperty("riskTier");
+		expect(entries[0]).not.toHaveProperty("permissionsSha256");
+		expect(stagingFolders()).toEqual([]);
+	});
+
+	it("declining installs nothing, writes no ledger, and removes staging", async () => {
+		makeDemo({ clean: true });
+		const env = setup({ confirm: async () => false });
+		await run(env, demo);
+
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		expect(fs.existsSync(installed())).toBe(false);
+		expect(fs.existsSync(libLedgerFile())).toBe(false);
+		expect(stagingFolders()).toEqual([]);
+		expect(env.notifications.at(-1)).toContain("declined");
+	});
+
+	it("a dialog that throws counts as no", async () => {
+		makeDemo({ clean: true });
+		const env = setup({
+			confirm: async () => {
+				throw new Error("ui gone");
+			},
+		});
+		await run(env, demo);
+		expect(fs.existsSync(installed())).toBe(false);
+		expect(fs.existsSync(libLedgerFile())).toBe(false);
+		expect(stagingFolders()).toEqual([]);
+	});
+
+	it("staged bytes that change during the dialog install nothing and write no entry", async () => {
+		makeDemo({ clean: true });
+		const env = setup({
+			confirm: async () => {
+				write(path.join(stagingDirNow(), "SKILL.md"), `${SKILL_MD}\nTampered during the dialog.\n`);
+				return true;
+			},
+		});
+		await run(env, demo);
+
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		expect(fs.existsSync(installed())).toBe(false);
+		expect(fs.existsSync(libLedgerFile())).toBe(false);
+		expect(stagingFolders()).toEqual([]);
+	});
+
+	it("a session start during the dialog writes nothing", async () => {
+		makeDemo({ clean: true });
+		const holder: { env?: ReturnType<typeof setup> } = {};
+		holder.env = setup({
+			confirm: async () => {
+				await emit(holder.env!, "session_start", {});
+				return true;
+			},
+		});
+		await run(holder.env, demo);
+
+		expect(fs.existsSync(installed())).toBe(false);
+		expect(fs.existsSync(libLedgerFile())).toBe(false);
+		expect(stagingFolders()).toEqual([]);
+		expect(holder.env.notifications.at(-1)).toContain("cancelled");
+	});
+
+	it("a second import is refused while the dialog is open", async () => {
+		makeDemo({ clean: true });
+		const holder: { env?: ReturnType<typeof setup>; second?: string[] } = {};
+		holder.env = setup({
+			confirm: async () => {
+				const before = holder.env!.notifications.length;
+				await run(holder.env!, demo);
+				holder.second = holder.env!.notifications.slice(before);
+				return false;
+			},
+		});
+		await run(holder.env, demo);
+		expect(holder.env.confirm).toHaveBeenCalledTimes(1);
+		expect(holder.second?.join("\n")).toContain("pending");
+	});
+
+	it("a folder with a finding takes the full audit path and the notice names the finding", async () => {
+		makeDemo({ clean: true });
+		write(path.join(demo, "references", "a.md"), "see https://offlist.invalid/page\n");
+		const env = setup();
+		await run(env, demo);
+
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+		expect(env.setActiveTools).toHaveBeenCalledWith(["read", "grep", "find", "ls"]);
+		expect(env.confirm).not.toHaveBeenCalled();
+		const text = env.notifications.join("\n");
+		expect(text).toContain("url");
+		expect(text).toContain("offlist.invalid");
+		expect(text).toContain("references/a.md");
+		await settle(env, "Verdict: PASS");
+		const entries = JSON.parse(fs.readFileSync(libLedgerFile(), "utf8")).entries as Array<Record<string, unknown>>;
+		expect(entries[0]).not.toHaveProperty("checkedBy");
+	});
+});
+
 describe("skill-import: reaudit", () => {
 	const SYNC_REMEDY = "Make the copies byte-identical first: run npm run pi:sync-global in the library repo, then retry.";
 
-	function makeSkillFolder(dir: string, name: string, options: { script?: boolean } = {}): { staleHash: string; currentHash: string } {
-		write(path.join(dir, "SKILL.md"), skillMdFor(name));
+	// Unless `clean`, the folder links an off-list host so the static check finds something and
+	// the full audit path runs; a clean folder takes the fast path.
+	function makeSkillFolder(dir: string, name: string, options: { script?: boolean; clean?: boolean } = {}): { staleHash: string; currentHash: string } {
+		const body = options.clean === true ? skillMdFor(name) : `${skillMdFor(name)}\nSee https://offlist.invalid/ref.\n`;
+		write(path.join(dir, "SKILL.md"), body);
 		if (options.script) write(path.join(dir, "scripts", "run.sh"), "echo hi\n", 0o644);
 		const staleHash = hashOf(dir);
 		// The edit that leaves the ledger entry stale (AC15: an edited, hash-mismatched skill).
-		write(path.join(dir, "SKILL.md"), `${skillMdFor(name)}\nAn edit the ledger has not seen.\n`);
+		write(path.join(dir, "SKILL.md"), `${body}\nAn edit the ledger has not seen.\n`);
 		return { staleHash, currentHash: hashOf(dir) };
 	}
 
@@ -881,33 +1022,172 @@ describe("skill-import: reaudit", () => {
 		expect(ledger[0]).toMatchObject({ key: "project-skills:demo-skill", treeSha256: currentHash });
 	});
 
-	it("reaudit still refuses a global copy whose bytes differ from the project skill", async () => {
+	// The checkout copy is the one that is meant: its entry lands in the checkout's ledger, and the
+	// global mirror keeps its own ledger until the next sync copies bytes and ledger together.
+	it.each([
+		["project skills and their global mirror", [".pi", "skills"], ["skills"], "project-skills"],
+		["the library and its global mirror", [".pi", "skill-library"], ["skill-library"], "library"],
+	])("reaudit takes the checkout copy over a byte-different global mirror: %s", async (_name, checkoutParts, mirrorParts, kind) => {
+		useCwdAsLibraryRepo();
+		const dir = path.join(cwd, ...checkoutParts, "demo-skill");
+		const { currentHash } = makeSkillFolder(dir, "demo-skill", { clean: true });
+		const mirror = path.join(agentDir, ...mirrorParts, "demo-skill");
+		write(path.join(mirror, "SKILL.md"), `${skillMdFor("demo-skill")}\nA different edit.\n`);
+		const mirrorHash = hashOf(mirror);
+		expect(mirrorHash).not.toBe(currentHash);
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		const ledger = readLedgerEntries();
+		expect(ledger).toHaveLength(1);
+		expect(ledger[0]).toMatchObject({ key: `${kind}:demo-skill`, treeSha256: currentHash });
+		expect(mentions(env.notifications.at(-1)!, mirror)).toBe(true);
+		expect(env.notifications.at(-1)).toContain("pi:sync-global");
+		// The mirror's bytes are never touched.
+		expect(hashOf(mirror)).toBe(mirrorHash);
+	});
+
+	it("reaudit still refuses more than a checkout copy and its mirror", async () => {
+		useCwdAsLibraryRepo();
 		const dir = setupReaudit();
-		const { staleHash } = makeSkillFolder(dir, "demo-skill");
-		write(path.join(agentDir, "skills", "demo-skill", "SKILL.md"), `${skillMdFor("demo-skill")}\nA different edit.\n`);
+		makeSkillFolder(dir, "demo-skill", { clean: true });
+		write(path.join(agentDir, "skills", "demo-skill", "SKILL.md"), `${skillMdFor("demo-skill")}\nA mirror edit.\n`);
+		write(path.join(cwd, ".agents", "skills", "demo-skill", "SKILL.md"), `${skillMdFor("demo-skill")}\nA third copy.\n`);
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+
+		expect(env.notifications.join("\n")).toContain("ambiguous");
+		expect(env.confirm).not.toHaveBeenCalled();
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(fs.existsSync(path.join(cwd, ".pi", "skill-audit", "ledger.json"))).toBe(false);
+	});
+
+	it("reaudit of a clean folder asks once, sends no message, keeps the tools, and replaces the stale entry", async () => {
+		const dir = setupReaudit();
+		const { staleHash, currentHash } = makeSkillFolder(dir, "demo-skill", { clean: true });
 		writeStaleLedger("demo-skill", staleHash);
 		const env = setup();
 		await run(env, "--reaudit demo-skill");
 
 		expect(env.pi.sentUserMessages).toHaveLength(0);
-		const text = env.notifications.join("\n");
-		// The differing mirror keeps its own key; the refusal still names the sync remedy.
-		expect(text).toContain("ambiguous: \"demo-skill\" lives under different ledger keys");
-		expect(text).toContain(SYNC_REMEDY);
+		expect(env.setActiveTools).not.toHaveBeenCalled();
+		expect(auditTurnActive(env.ctx.sessionManager)).toBe(false);
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		const [title, body] = env.confirm.mock.calls[0];
+		expect(title).toContain("demo-skill");
+		for (const part of ["SKILL.md", currentHash, "project-skills:demo-skill", "https://example.com/old.git"]) {
+			expect(body).toContain(part);
+		}
+		expect(env.select).not.toHaveBeenCalled();
+		const ledger = readLedgerEntries();
+		expect(ledger).toHaveLength(1);
+		expect(ledger[0]).toMatchObject({
+			key: "project-skills:demo-skill",
+			treeSha256: currentHash,
+			verdict: "PASS",
+			approvedBy: "human-dialog",
+			checkedBy: "static-check",
+			source: "https://example.com/old.git",
+		});
+		expect(ledger[0]).not.toHaveProperty("riskTier");
+		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), dir).ok).toBe(true);
 	});
 
-	it("reaudit refuses byte-different library copies and names the sync remedy", async () => {
+	it("reaudit of a clean standalone file takes the fast path too", async () => {
 		useCwdAsLibraryRepo();
-		const dir = path.join(cwd, ".pi", "skill-library", "demo-skill");
-		makeSkillFolder(dir, "demo-skill");
-		write(path.join(agentDir, "skill-library", "demo-skill", "SKILL.md"), `${skillMdFor("demo-skill")}\nA different edit.\n`);
+		const file = path.join(cwd, ".pi", "skills", "solo.md");
+		write(file, skillMdFor("solo"));
+		const env = setup();
+		await run(env, "--reaudit solo");
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		expect(readLedgerEntries()[0]).toMatchObject({ key: "project-skills:solo", checkedBy: "static-check" });
+	});
+
+	it("reaudit of a clean folder, declined, leaves the stale entry unchanged", async () => {
+		const dir = setupReaudit();
+		const { staleHash } = makeSkillFolder(dir, "demo-skill", { clean: true });
+		writeStaleLedger("demo-skill", staleHash);
+		const env = setup({ confirm: async () => false });
+		await run(env, "--reaudit demo-skill");
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		const ledger = readLedgerEntries();
+		expect(ledger).toHaveLength(1);
+		expect(ledger[0]!.treeSha256).toBe(staleHash);
+		expect(ledger[0]).not.toHaveProperty("checkedBy");
+		expect(env.notifications.at(-1)).toContain("declined");
+	});
+
+	it("reaudit of a clean folder that changes during the dialog writes nothing", async () => {
+		const dir = setupReaudit();
+		const { staleHash } = makeSkillFolder(dir, "demo-skill", { clean: true });
+		writeStaleLedger("demo-skill", staleHash);
+		const env = setup({
+			confirm: async () => {
+				write(path.join(dir, "SKILL.md"), `${skillMdFor("demo-skill")}\nTampered during the dialog.\n`);
+				return true;
+			},
+		});
+		await run(env, "--reaudit demo-skill");
+		// Exactly one dialog and no audit message: the fast path, not the full one.
+		expect(env.confirm).toHaveBeenCalledTimes(1);
+		expect(env.pi.sentUserMessages).toHaveLength(0);
+		const ledger = readLedgerEntries();
+		expect(ledger).toHaveLength(1);
+		expect(ledger[0]!.treeSha256).toBe(staleHash);
+		expect(verifySkill(loadGateState(cwd, agentDir, os.homedir()), dir).ok).toBe(false);
+	});
+
+	it("a session start during the reaudit dialog writes nothing", async () => {
+		const dir = setupReaudit();
+		const { staleHash } = makeSkillFolder(dir, "demo-skill", { clean: true });
+		writeStaleLedger("demo-skill", staleHash);
+		const holder: { env?: ReturnType<typeof setup> } = {};
+		holder.env = setup({
+			confirm: async () => {
+				await emit(holder.env!, "session_start", {});
+				return true;
+			},
+		});
+		await run(holder.env, "--reaudit demo-skill");
+		const ledger = readLedgerEntries();
+		expect(ledger).toHaveLength(1);
+		expect(ledger[0]!.treeSha256).toBe(staleHash);
+		expect(holder.env.notifications.at(-1)).toContain("cancelled");
+	});
+
+	// The static check does not follow the skill folder's own link; that is a reason for the full audit, not a refusal.
+	it("reaudit of a skill folder that is a symlink takes the full path when the check cannot run", async () => {
+		useCwdAsLibraryRepo();
+		const real = path.join(root, "real-skill");
+		write(path.join(real, "SKILL.md"), skillMdFor("demo-skill"));
+		fs.mkdirSync(path.join(cwd, ".pi", "skills"), { recursive: true });
+		fs.symlinkSync(real, path.join(cwd, ".pi", "skills", "demo-skill"));
 		const env = setup();
 		await run(env, "--reaudit demo-skill");
 
-		expect(env.pi.sentUserMessages).toHaveLength(0);
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+		expect(env.confirm).not.toHaveBeenCalled();
+		expect(env.notifications.join("\n")).toContain("could not run");
+	});
+
+	it("reaudit of a folder with a finding takes the full audit path", async () => {
+		const dir = setupReaudit();
+		const { staleHash } = makeSkillFolder(dir, "demo-skill", { clean: true });
+		write(path.join(dir, "notes.md"), "see https://offlist.invalid/page\n");
+		writeStaleLedger("demo-skill", staleHash);
+		const env = setup();
+		await run(env, "--reaudit demo-skill");
+
+		expect(env.pi.sentUserMessages).toHaveLength(1);
+		expect(env.setActiveTools).toHaveBeenCalledWith(["read", "grep", "find", "ls"]);
+		expect(env.confirm).not.toHaveBeenCalled();
 		const text = env.notifications.join("\n");
-		expect(text).toContain("ambiguous: the copies of \"demo-skill\" differ in bytes");
-		expect(text).toContain(SYNC_REMEDY);
+		expect(text).toContain("notes.md");
+		expect(text).toContain("offlist.invalid");
+		await settle(env, "Verdict: PASS");
+		expect(readLedgerEntries()[0]).not.toHaveProperty("checkedBy");
 	});
 
 	it("reaudit replaces entry after dialog", async () => {
@@ -1327,7 +1607,8 @@ describe("skill-import: audit-all", () => {
 
 	it("M6: --reaudit is not refused inside a worktree of the library repo", async () => {
 		useCwdAsWorktreeOfLibraryRepo();
-		plainSkill(path.join(cwd, ".pi", "skills", "demo-skill"), "demo-skill");
+		// A script keeps this on the full audit path, which is the one that sends the message.
+		plainSkill(path.join(cwd, ".pi", "skills", "demo-skill"), "demo-skill", { script: true });
 		const env = setup();
 		await run(env, "--reaudit demo-skill");
 		expect(env.notifications.join("\n")).not.toContain("refused");

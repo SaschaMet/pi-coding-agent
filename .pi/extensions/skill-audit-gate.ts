@@ -10,6 +10,7 @@ import {
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { firstNonEmptyString, isShadowedProjectCopy, resolveInputPath } from "./lib/extension-helpers.ts";
+import { NAME_PATTERN } from "./lib/skill-import.ts";
 	import {
 	agentConfigDisablesGate,
 	agentDefinitionNonCompliance,
@@ -50,6 +51,11 @@ const SHELL_TOOLS = new Set(["bash", "powershell", "run_outside_sandbox"]);
 // stays a documented residual — and a scheduled job fires later from a timer, so schedule
 // arguments are refused outright below (review 3 N5).
 const SUBAGENT_TOOLS = new Set(["Agent", "SubagentWorkflow"]);
+
+// A name that cannot be a ledger name never goes into a command: the raw text came from a skill.
+function clearStep(name: string): string {
+	return NAME_PATTERN.test(name) ? `/skill-import --reaudit ${name}` : "fix the name: line of that skill first";
+}
 
 function toolPathInput(toolName: string, input: Record<string, unknown>): string | undefined {
 	if (toolName === "read" || toolName === "write" || toolName === "edit") {
@@ -286,7 +292,7 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 					notified = true;
 					notify(
 						ctx,
-						`skill-audit-gate: ${blocked.length} skill(s) blocked (not audited): ${blocked.join(", ")} — run /skill-import to audit them`,
+						`skill-audit-gate: ${blocked.length} skill(s) blocked (not audited): ${blocked.join(", ")} — only the human can clear them: ${blocked.map(clearStep).join("; ")}`,
 						"warning",
 					);
 				}
@@ -349,7 +355,7 @@ export default function skillAuditGate(pi: ExtensionAPI): void {
 				// writes it, behind the human dialog. Reads stay open (F9: reading does no harm).
 				return {
 					block: true,
-					reason: `skill-audit-gate: ${resolved} is inside the skill-audit trust folder; only /skill-import writes it`,
+					reason: `skill-audit-gate: ${resolved} is inside the skill-audit trust folder; only the human writes it: /skill-import --reaudit <name> for an installed skill, /skill-import <folder> for a new one`,
 				};
 			}
 			if (WRITE_TOOLS.has(event.toolName) && isAgentDefinitionFile(state, resolved)) {
