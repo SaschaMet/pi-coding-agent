@@ -1,6 +1,30 @@
-# `pi` / terminal startup performance — investigation notes (2026-07-22)
+# `pi` / terminal startup performance
 
-> **Dated snapshot (2026-07-22).** The numbers below were measured on that date. They are notes, not current measurements — the stack has grown since (e.g. the extension count in the table below). Re-measure with `PI_TIMING=1` before acting on any figure here.
+## Current weights (npm run weigh)
+
+Baseline of 2026-12-16 (base commit 48165a1):
+
+| Weight | Value | How it was taken |
+| --- | --- | --- |
+| Fixed context | 44.4k tokens | registered tools, research model, `/context` in a fresh `pi --no-session` TUI before the first message |
+| Settled startup (median) | 3.70 s | median of settled starts |
+| Guard code | 34,396 lines | `*.ts` directly in `.pi/extensions`, `.pi/extensions/lib`, `.pi/security` |
+| Tests | 62,438 lines | `*.ts` directly in `test/` |
+
+### How to measure
+
+- Run `npm run weigh` in a normal terminal. Pi cannot start inside the nono sandbox.
+- Context: a print-mode run loads the script as an extension and calls its `weigh-dump` command. It writes the live prompt and tool list to a temp file. No model request is made.
+- Startup: 5 starts in a pseudo-terminal from `/usr/bin/script`, with a `sleep` pipe as its stdin (macOS `script` refuses a socket as stdin, and stdin from `/dev/null` sends ctrl+d, which quits Pi). A failed start prints the child's last output line. A start is settled at its last output before 1 s of silence. Each start has a time limit. After the kill, the script keeps reading output until the streams close, because a killed Pi can block in exit until its output is drained.
+- Lines: newlines (as `wc -l`) of the `*.ts` files directly in the guard folders and directly in `test/`; subfolders are not counted.
+- Registered vs sent: registered is every tool Pi knows. Sent is the active tool list of Pi. A provider bridge may still drop tools after that.
+- Exit code is non-zero when a start fails or the context cannot be read.
+- Token numbers are chars/4 estimates, as in `/context`.
+- The script only measures. It writes nothing outside the temp dir and stdout.
+
+## Investigation notes (2026-07-22)
+
+> **Dated snapshot (2026-07-22).** The numbers in this section and below were measured on that date. They are notes, not current measurements — the stack has grown since (e.g. the extension count in the table below). Re-measure with `PI_TIMING=1` before acting on any figure here.
 
 Findings and changes from a session investigating slow terminal and `pi` startup.
 Kept here (rather than upstream) at the user's request, even though the two

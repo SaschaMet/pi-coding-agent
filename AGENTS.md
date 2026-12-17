@@ -48,6 +48,7 @@ Durable rules (communication, safety, research, the coding workflow, comments) l
 - `npm test` — vitest unit + integration; a full run takes a machine-wide lock so parallel sessions take turns (`PI_TEST_LOCK=off` skips it). It skips the sandbox-only tests (nono sandbox + runner, mandate fence, seatbelt, docker guard, mandate) for speed; run `PI_TEST_SANDBOX=1 npm test` when you change the sandbox. A targeted run (`npm test -- <file>`) is never gated.
 - `npm run test:coverage` — vitest with v8 coverage; always runs the full suite (the sandbox gate never applies to it).
 - `npm run smoke` — extension/resource discovery smoke check.
+- `npm run weigh` — prints fixed context, startup median, guard-code and test lines; runs outside the sandbox only (Pi cannot start inside nono).
 - `npm run gate` — typecheck + test + smoke in one run; every check runs, each exit code printed, non-zero if any failed. `-- --expect-drift` forwards to smoke only.
 - For sync changes: `npm run pi:pull-global` / `npm run pi:sync-global`.
 

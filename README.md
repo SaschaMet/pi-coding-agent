@@ -44,7 +44,7 @@ cd pi-coding-agent
 | [`docs/reference/wt-deps.md`](docs/reference/wt-deps.md) | Worktree dependency reuse across checkouts |
 | [`docs/reference/cmux-sidebar.md`](docs/reference/cmux-sidebar.md) | cmux sidebar pills and tab naming (cmux 0.65.2) |
 | [`docs/reference/implementation-workflow.md`](docs/reference/implementation-workflow.md) | Editing checklist for agent sessions |
-| [`docs/reference/startup-perf.md`](docs/reference/startup-perf.md) | Startup performance notes |
+| [`docs/reference/startup-perf.md`](docs/reference/startup-perf.md) | Current weights (`npm run weigh`) and startup performance notes |
 | [`.pi/docs/debug-extension-guide.md`](.pi/docs/debug-extension-guide.md) | The `/debug`, `/fix-attempt`, `/trace` workflow |
 | [`scripts/sync-pi-config.md`](scripts/sync-pi-config.md) | Sync usage, exclusions, and the security-guard install commands |
 | [`Headroom-Readme.md`](Headroom-Readme.md) | How the noheadroom/Headroom compression stack works |
@@ -77,6 +77,7 @@ These are intended. Do not work around them. Full rules, decision order, and how
 | `npm run dev` | Same, with file watch (pre-hooks run too). |
 | `npm run agent:private` | Start Headroom and Presidio, then the bootstrap with `--private` (PII redaction on). |
 | `npm run smoke` | Extension and resource discovery check. |
+| `npm run weigh` | Prints the weights of this setup: fixed context (registered and sent tools), settled-startup median, guard-code and test lines. Run in a normal terminal; Pi cannot start inside the sandbox. |
 | `npm run gate` | Quality gate in one run: typecheck, test, smoke — all run, each exit code printed, non-zero if any failed. `-- --expect-drift` forwards to smoke. |
 | `npm run typecheck` / `npm test` / `npm run test:coverage` | Quality gate: `tsc --noEmit`, vitest, coverage. |
 | `npm run pi:sync-global` / `pi:pull-global` | Push this repo's `.pi/` to `~/.pi/agent`, or pull it back. Both mirror and delete. |
