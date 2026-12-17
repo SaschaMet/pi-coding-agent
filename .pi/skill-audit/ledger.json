@@ -120,12 +120,13 @@
       "key": "global-skills:graphify",
       "name": "graphify",
       "locationKind": "global-skills",
-      "treeSha256": "0cb6cdd0bc17a66ed6a8788c2f2829eec78b7efc56207354a6924793a1e42c4b",
+      "treeSha256": "ce84024e59c78aa2983e8e76982cc2159c9837206fa7bd17ae72c36c573f7ef3",
       "verdict": "REVIEW",
-      "auditedAt": "2026-12-01T22:08:36.738Z",
+      "auditedAt": "2026-12-17T12:23:02.043Z",
       "source": "global",
       "commit": null,
-      "approvedBy": "human-dialog"
+      "approvedBy": "human-dialog",
+      "riskTier": "L3"
     },
     {
       "key": "global-skills:grill-me",
@@ -327,6 +328,18 @@
       "source": "global",
       "commit": null,
       "approvedBy": "human-dialog"
+    },
+    {
+      "key": "global-skills:work-dashboard",
+      "name": "work-dashboard",
+      "locationKind": "global-skills",
+      "treeSha256": "bbf011e1e0a0e82930f205b750977878100d9ff0c888327da050cc068d5e5419",
+      "verdict": "PASS",
+      "auditedAt": "2026-12-17T12:23:02.044Z",
+      "source": "global",
+      "commit": null,
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "library:add-coding-standard",
@@ -639,6 +652,18 @@
       "source": "npm:@tintinweb/pi-subagents@0.26.3",
       "commit": null,
       "approvedBy": "human-dialog"
+    },
+    {
+      "key": "package:@tintinweb/pi-subagents@0.27.0:workflow-authoring",
+      "name": "workflow-authoring",
+      "locationKind": "package:@tintinweb/pi-subagents@0.27.0",
+      "treeSha256": "ad1a3fb992600fb9357e00be4c17894853808d391a39474a830eeb6bd9e3aea1",
+      "verdict": "PASS",
+      "auditedAt": "2026-12-17T12:18:20.206Z",
+      "source": "npm:@tintinweb/pi-subagents@0.27.0",
+      "commit": null,
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     },
     {
       "key": "package:pi-lens@4.5.3:pi-lens-ast-grep",
@@ -1055,7 +1080,7 @@
       "locationKind": "project-skills",
       "treeSha256": "4b8c298d08d24c058c6cb89423144f8a4ffc398461dc9d427e5c882cf07350c3",
       "verdict": "PASS",
-      "auditedAt": "2026-12-11T15:08:28.281Z",
+      "auditedAt": "2026-12-16T18:52:10.528Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog",
@@ -1138,6 +1163,18 @@
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog"
+    },
+    {
+      "key": "project-skills:work-dashboard",
+      "name": "work-dashboard",
+      "locationKind": "project-skills",
+      "treeSha256": "bbf011e1e0a0e82930f205b750977878100d9ff0c888327da050cc068d5e5419",
+      "verdict": "PASS",
+      "auditedAt": "2026-12-17T08:39:51.774Z",
+      "source": "local",
+      "commit": null,
+      "approvedBy": "human-dialog",
+      "riskTier": "L2"
     }
   ]
 }

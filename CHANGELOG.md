@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-17
+- #151 — Clarify step: workflow step 0 and clarify model role. Adds a read-only clarify agent on its own role prompt that returns one question or a one-line task before research, plus /clarify
 - #148 — Pi's bridge runs no Claude Code hooks. A pi-claude-bridge patch sets disableAllHooks on the provider query; the judged-call records and the hook's record lookup are deleted; the Claude hook now guards plain Claude Code sessions only; the spawn guard refuses every spawn that sets isolated
 - #149 — Skill audits: a plain-text skill needs one yes, no audit turn. A static check with no model runs before the audit turn of /skill-import and --reaudit; a folder with no finding gets its entry after one human yes on its file list and hash (checkedBy static-check), any finding runs the full audit; --reaudit audits the checkout copy over a stale global mirror; every gate refusal names /skill-import --reaudit <name>
 - #150 — Lean Pi step 10: image reading through the ocr role. An ocr agent file makes the type exist: it reads images with the read tool and no other tool, the model-roles guard fills the model from the ocr role, and the delegation policy names the type for images

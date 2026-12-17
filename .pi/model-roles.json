@@ -114,6 +114,18 @@
                     "thinking": "low"
                 }
             ]
+        },
+        "clarify": {
+            "description": "Judges whether a request's intent is clear; returns one question or a one-line task as JSON. Never edits.",
+            "model": "iqRouter/grunt",
+            "thinking": "high",
+            "systemPrompt": "~/.pi/agent/agents/role-prompts/clarify.md",
+            "alternatives": [
+                {
+                    "model": "claude-bridge/claude-sonnet-5-5",
+                    "thinking": "medium"
+                }
+            ]
         }
     },
     "models": {
