@@ -10,7 +10,8 @@ The project-local PI config tree — the source of truth for the global PI runti
 
 - `.pi/settings.json` — local PI settings (default model, enabled models, the tracked global package list under `globalPackages`, extensions, theme).
 - `.pi/SYSTEM.md` — durable agent rules (single origin; referenced by root `AGENTS.md`). Copied to `~/.claude/CLAUDE.md` on sync.
-- `.pi/agents/` — subagent role definitions (`generic-readonly`, `generic-worker`, `research`, `review`, `implementation`, `adversarial`, `ocr`) for `@tintinweb/pi-subagents`. Personal agents live in your own overlay, not here.
+- `.pi/agents/` — subagent role definitions (`generic-readonly`, `generic-worker`, `research`, `review`, `implementation`, `adversarial`, `ocr`, `clarify`) for `@tintinweb/pi-subagents`; `agents/role-prompts/` holds role prompt files a role names with `systemPrompt` (the agent loader reads only top-level `*.md`). Personal agents live in your own overlay, not here.
+- `.pi/prompts/` — Pi prompt templates, one `/` command per file (`/clarify`); synced to `~/.pi/agent/prompts/`.
 - `.pi/skills/` — project-local skills (`create-spec`, `code-review`, `graphify`, `eli5`, …).
 - `.pi/extensions/` — quality-gate + boundary-guard extensions (see child).
 - `.pi/security/` — the shared security policy (`policy.ts`), its pure evaluator (`guard-core.ts`), the Claude hook and git pre-commit CLI (`guard-cli.ts`), the docker/gh/ssh/glab command allow-list checkers (`docker-policy.ts`, `gh-policy.ts`, `ssh-policy.ts`, `glab-policy.ts` plus their `-guard-cli.ts` entry points on the shared `guard-harness.ts`, started by the `.pi/bin/guard` launcher), the human-owned push allowlist (`git-write-allowlist.ts`), the read-only install check (`check-install.ts`), the global git hook dispatcher (`git-hooks/`), and the global git ignore file. Synced to `~/.pi/agent/security/`; see `docs/reference/gates-and-guards.md`.

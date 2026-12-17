@@ -28,6 +28,7 @@ const ROLE_FILES: ReadonlyArray<{ stem: string; readOnly: boolean; noShell: bool
 	{ stem: "review", readOnly: true, noShell: false },
 	{ stem: "implementation", readOnly: false, noShell: false },
 	{ stem: "ocr", readOnly: true, noShell: true },
+	{ stem: "clarify", readOnly: true, noShell: true },
 ];
 
 const toolsOf = (frontmatter: Record<string, string>): string[] =>
