@@ -1611,21 +1611,50 @@ function wordListOf(rule: WordRunPattern): ReadonlySet<string> {
 	return words;
 }
 
+/** A token that only marks a list item: a bullet, or 1 to numberMarkerMaxDigits marker digits and one marker end. */
+function isListMarker(token: string, rule: WordRunPattern): boolean {
+	if (rule.bulletMarkers.includes(token)) return true;
+	const last = token.length - 1;
+	if (last < 1 || last > rule.numberMarkerMaxDigits || !rule.numberMarkerEnds.includes(token[last])) return false;
+	for (let i = 0; i < last; i++) if (!rule.numberMarkerDigits.includes(token[i])) return false;
+	return true;
+}
+
 /**
- * True when minRun whitespace-separated list words in a row hold at least minDistinct
- * distinct words. One pass over the tokens with a window of minRun, so the cost is linear
- * in the text; a regex over repeated word groups would backtrack.
+ * A token's word with leading opening quotes and trailing closing marks stripped, and which
+ * side was stripped: an opening quote starts a fresh run, a closing mark ends the run after the word.
+ */
+function tokenWord(token: string, rule: WordRunPattern): { word: string; opens: boolean; closes: boolean } {
+	let start = 0;
+	while (start < token.length && rule.openingQuotes.includes(token[start])) start++;
+	let end = token.length;
+	while (end > start && rule.closingMarks.includes(token[end - 1])) end--;
+	return { word: token.slice(start, end), opens: start > 0, closes: end < token.length };
+}
+
+/**
+ * True when minRun list words in a row hold at least minDistinct distinct words. List markers
+ * are skipped; a leading opening quote starts a fresh run; trailing closing marks end the run
+ * after the word; any other character touching a word breaks the run. One pass over the tokens
+ * with a window of minRun, so the cost is linear in the text; a regex over repeated word groups
+ * would backtrack.
  */
 function hasWordRun(text: string, rule: WordRunPattern): boolean {
 	const words = wordListOf(rule);
 	const window: string[] = [];
 	const counts = new Map<string, number>();
+	const clear = (): void => {
+		window.length = 0;
+		counts.clear();
+	};
 	const token = /\S+/g;
 	for (let match = token.exec(text); match !== null; match = token.exec(text)) {
-		const word = match[0].toLowerCase();
+		const raw = match[0].toLowerCase();
+		if (isListMarker(raw, rule)) continue;
+		const { word, opens, closes } = tokenWord(raw, rule);
+		if (opens) clear();
 		if (!words.has(word)) {
-			window.length = 0;
-			counts.clear();
+			clear();
 			continue;
 		}
 		window.push(word);
@@ -1637,6 +1666,7 @@ function hasWordRun(text: string, rule: WordRunPattern): boolean {
 			else counts.set(dropped, left);
 		}
 		if (window.length === rule.minRun && counts.size >= rule.minDistinct) return true;
+		if (closes) clear();
 	}
 	return false;
 }

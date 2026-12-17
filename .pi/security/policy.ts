@@ -30,6 +30,18 @@ export interface WordRunPattern {
 	minRun: number;
 	/** Distinct words a window of minRun must hold; prose repeats its small words. */
 	minDistinct: number;
+	/** Characters stripped from a token's start; the word after them starts a fresh run (an opening quote). */
+	openingQuotes: string;
+	/** Sentence punctuation and closing quotes stripped from a token's end; the word before them counts and ends the run. */
+	closingMarks: string;
+	/** Tokens that only mark a list item; they neither count nor break the run. */
+	bulletMarkers: string[];
+	/** Characters that end a numbered item marker such as `1.` or `1)`; such a token is neutral like a bullet. */
+	numberMarkerEnds: string;
+	/** Characters a numbered item marker's number is made of. */
+	numberMarkerDigits: string;
+	/** Most digits in a numbered marker: a phrase has at most 24 items, and a longer number (a year, a version) must keep breaking the run. */
+	numberMarkerMaxDigits: number;
 	modes: Record<ScanScope, PatternMode>;
 }
 
@@ -127,16 +139,24 @@ export const policy: Policy = {
 			mode: "warn",
 		},
 	],
-	// A wallet seed phrase: BIP39 English words separated only by whitespace. Dictated prose
-	// can be 12 list words in a row but repeats its small words; a real 12-word phrase repeats
-	// one word in about 3% of cases, so a window may hold one repeat. A commit only warns: a
-	// committed word list or test fixture is plain list words and must not stop every commit.
+	// A wallet seed phrase: BIP39 English words separated by whitespace, with list markers
+	// skipped and a closing mark allowed after a word. Dictated prose can be 12 list words in
+	// a row but repeats its small words; a real 12-word phrase repeats one word in about 3% of
+	// cases, so a window may hold one repeat. A commit only warns: a committed word list or
+	// test fixture is plain list words and must not stop every commit.
 	seedPhrase: {
 		name: "BIP39 seed phrase",
 		wordListFile: "bip39-english.txt",
 		wordCount: 2048,
 		minRun: 12,
 		minDistinct: 11,
+		// A comma, colon, semicolon or any other character touching a word still breaks the run.
+		openingQuotes: "\"'“‘„",
+		closingMarks: ".!?\"'”’“",
+		bulletMarkers: ["-", "*", "•"],
+		numberMarkerEnds: ".)",
+		numberMarkerDigits: "0123456789",
+		numberMarkerMaxDigits: 2,
 		modes: { prompt: "block", commit: "warn" },
 	},
 	maxScanChars: 1_000_000,
