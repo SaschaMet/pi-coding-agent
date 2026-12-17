@@ -1,7 +1,9 @@
-// Pure evaluator for policy.ts. No PI, no filesystem, erasable TypeScript only,
-// so plain `node` can run it from the Claude hook and the git hook.
+// Evaluator for policy.ts. No PI, erasable TypeScript only, so plain `node` can run it from
+// the Claude hook and the git hook. Its one file read is the word list a policy rule names.
+import fs from "node:fs";
 import path from "node:path";
-import type { Policy } from "./policy.ts";
+import { fileURLToPath } from "node:url";
+import type { Policy, ScanScope, WordRunPattern } from "./policy.ts";
 
 export interface ToolCall {
 	tool: string;
@@ -1583,14 +1585,75 @@ function secretPatterns(policy: Policy): { name: string; mode: string; regex: Re
 	return compiled;
 }
 
-/** Names the secret patterns found in the text; never returns the matched values. */
-export function scanText(text: string, policy: Policy): ScanResult {
+const loadedWordLists = new WeakMap<WordRunPattern, ReadonlySet<string>>();
+
+/**
+ * The rule's word list, read once. Throws when the file is missing or is not exactly
+ * wordCount unique lower-case words, so every caller fails closed instead of scanning
+ * with a partial list. Only a good list is cached, so a broken one fails every scan.
+ */
+function wordListOf(rule: WordRunPattern): ReadonlySet<string> {
+	const cached = loadedWordLists.get(rule);
+	if (cached) return cached;
+	let text: string;
+	try {
+		text = fs.readFileSync(fileURLToPath(new URL(rule.wordListFile, import.meta.url)), "utf8");
+	} catch (error) {
+		throw new Error(`${rule.name} word list ${rule.wordListFile} is unreadable (${error instanceof Error ? error.message : String(error)})`);
+	}
+	const lines = text.split("\n");
+	if (lines.at(-1) === "") lines.pop();
+	const words = new Set(lines);
+	if (lines.length !== rule.wordCount || words.size !== rule.wordCount || lines.some((word) => !/^[a-z]+$/.test(word))) {
+		throw new Error(`${rule.name} word list ${rule.wordListFile} must hold ${rule.wordCount} unique lower-case words`);
+	}
+	loadedWordLists.set(rule, words);
+	return words;
+}
+
+/**
+ * True when minRun whitespace-separated list words in a row hold at least minDistinct
+ * distinct words. One pass over the tokens with a window of minRun, so the cost is linear
+ * in the text; a regex over repeated word groups would backtrack.
+ */
+function hasWordRun(text: string, rule: WordRunPattern): boolean {
+	const words = wordListOf(rule);
+	const window: string[] = [];
+	const counts = new Map<string, number>();
+	const token = /\S+/g;
+	for (let match = token.exec(text); match !== null; match = token.exec(text)) {
+		const word = match[0].toLowerCase();
+		if (!words.has(word)) {
+			window.length = 0;
+			counts.clear();
+			continue;
+		}
+		window.push(word);
+		counts.set(word, (counts.get(word) ?? 0) + 1);
+		if (window.length > rule.minRun) {
+			const dropped = window.shift() as string;
+			const left = (counts.get(dropped) ?? 1) - 1;
+			if (left === 0) counts.delete(dropped);
+			else counts.set(dropped, left);
+		}
+		if (window.length === rule.minRun && counts.size >= rule.minDistinct) return true;
+	}
+	return false;
+}
+
+/**
+ * Names the secret patterns found in the text; never returns the matched values.
+ * The scope decides the mode of a rule that differs by scope; the default is the stricter prompt scope.
+ */
+export function scanText(text: string, policy: Policy, scope: ScanScope = "prompt"): ScanResult {
 	if (text.length > policy.maxScanChars) return { blocked: [], warned: [], tooLarge: true };
 	const result: ScanResult = { blocked: [], warned: [], tooLarge: false };
 	for (const pattern of secretPatterns(policy)) {
 		if (!pattern.regex.test(text)) continue;
 		(pattern.mode === "block" ? result.blocked : result.warned).push(pattern.name);
 	}
+	const seed = policy.seedPhrase;
+	if (hasWordRun(text, seed)) (seed.modes[scope] === "block" ? result.blocked : result.warned).push(seed.name);
 	return result;
 }
 
@@ -1635,6 +1698,8 @@ export function checkPolicy(policy: Policy): void {
 		const shapeProbe = evaluateToolCall({ tool: "bash", input: { command }, cwd: "/", home: "/nonexistent" }, policy);
 		if (shapeProbe.decision !== "deny") throw new Error("policy check failed: a comment, a line continuation or a second git word hides a force push");
 	}
+	// Loads the word list, so sync refuses to ship a policy whose list is missing or wrong.
+	wordListOf(policy.seedPhrase);
 }
 
 export function evaluateToolCall(original: ToolCall, policy: Policy, options?: { skipKinds?: ReadonlySet<DenyKind> }): Decision {

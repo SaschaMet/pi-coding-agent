@@ -1786,6 +1786,8 @@ describe("sync-pi-config", () => {
 				realPolicy().replace('maxScanChars: 1_000_000', 'maxScanChars: 1_000_000, rmFlag: "("'),
 				/regular expression|Invalid/i,
 			],
+			// setupProject copies only guard-core.ts and policy.ts, so the word list is absent.
+			["misses its word list", realPolicy(), /word list/],
 		])("refuses a policy that %s and leaves the global copy untouched", (_label, source, error) => {
 			const project = setupProject(source);
 			const result = runSyncScript(project.cwd, project.home, project.agentDir);

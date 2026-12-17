@@ -60,7 +60,7 @@ Sync leaves `sandbox-run/` files of crashed sessions behind. Files whose pid no 
 
 ## Security Guard (`security/`)
 
-`push` first imports `.pi/security/policy.ts` and `guard-core.ts`, compiles every pattern, and checks that reading `.env` is denied. If any step fails, push exits non-zero and writes nothing, so the last good global copy stays in place. PI, Claude, and every commit fail closed on a broken policy, so this check guards all three.
+`push` first imports `.pi/security/policy.ts` and `guard-core.ts`, compiles every pattern, checks that reading `.env` is denied, and loads the seed-phrase word list (`bip39-english.txt`, exactly 2,048 unique words). If any step fails, push exits non-zero and writes nothing, so the last good global copy stays in place. PI, Claude, and every commit fail closed on a broken policy, so this check guards all three.
 
 Sync only ships the files. Point git and Claude at them once, by hand. The hook runs `node` on `.ts` files, so it needs Node 22.18 or later.
 

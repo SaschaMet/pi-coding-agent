@@ -326,7 +326,8 @@ describe("committed files", () => {
 			const full = path.join(REPO_ROOT, file);
 			if (!fs.existsSync(full) || fs.statSync(full).size > policy.maxScanChars) return false;
 			const text = fs.readFileSync(full, "utf8");
-			return !text.includes("\0") && isScanBlocked(scanText(text, policy));
+			// The shipped word list is a committed file: it mirrors the commit scan and must only warn.
+			return !text.includes("\0") && isScanBlocked(scanText(text, policy, "commit"));
 		});
 		expect(offenders).toEqual([]);
 	});

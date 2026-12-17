@@ -281,15 +281,16 @@ The read-boundary guard once read a project `.pi/trust.json` as an allowlist of 
 
 ### `.pi/security/` — machine-wide security rules
 
-- **Paths**: `.pi/security/` (tracked: 13 `.ts` files plus `git-hooks/` and `gitignore-global`) → `~/.pi/agent/security/`.
+- **Paths**: `.pi/security/` (tracked: 14 `.ts` files plus `bip39-english.txt`, `git-hooks/` and `gitignore-global`) → `~/.pi/agent/security/`.
 - **Protected**: edits ask first ([Protected config](#protected-config)).
-- **Who writes it**: you, in the repo. A push refuses to run if `policy.ts` fails to load.
+- **Who writes it**: you, in the repo. A push refuses to run if `policy.ts` fails to load or the seed-phrase word list is missing or malformed.
 - **Contents**:
 
 | File | Role |
 | --- | --- |
-| `policy.ts` | The machine-wide rules as data: credential paths and extensions, protected branches, rm flags, command rules, secret regexes |
-| `guard-core.ts` | Pure evaluator for the policy (runs on plain node) |
+| `policy.ts` | The machine-wide rules as data: credential paths and extensions, protected branches, rm flags, command rules, secret regexes, the seed-phrase rule |
+| `guard-core.ts` | Evaluator for the policy (runs on plain node; its one file read is the word list) |
+| `bip39-english.txt` | The BIP39 English word list (2,048 words) the seed-phrase rule reads |
 | `guard-cli.ts` | Claude hook CLI + git pre-commit scanner, both loading `policy.ts` |
 | `docker-policy.ts`, `gh-policy.ts`, `ssh-policy.ts`, `glab-policy.ts` | Rule sets for the four command guards |
 | `docker-guard-cli.ts`, `gh-guard-cli.ts`, `ssh-guard-cli.ts`, `glab-guard-cli.ts` | The allow-list checkers `bin/guard` starts |
