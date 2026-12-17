@@ -1162,7 +1162,6 @@ describe("run_outside_sandbox: mandate proof and pause", () => {
             "NONO_CAP_FILE",
             "CMUX_PI_LEAD",
             "WB_WORKER",
-            "ORCA_TERMINAL_HANDLE",
         ]) {
             savedEnv[name] = process.env[name];
         }
@@ -1171,7 +1170,6 @@ describe("run_outside_sandbox: mandate proof and pause", () => {
         delete process.env.NONO_CAP_FILE;
         delete process.env.CMUX_PI_LEAD;
         delete process.env.WB_WORKER;
-        delete process.env.ORCA_TERMINAL_HANDLE;
     });
 
     afterEach(() => {
@@ -1344,7 +1342,6 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
             "NONO_CAP_FILE",
             "CMUX_PI_LEAD",
             "WB_WORKER",
-            "ORCA_TERMINAL_HANDLE",
         ]) {
             savedEnv[name] = process.env[name];
         }
@@ -1353,7 +1350,6 @@ describe("run_outside_sandbox: mandate decision", { timeout: 60_000 }, () => {
         delete process.env.NONO_CAP_FILE;
         delete process.env.CMUX_PI_LEAD;
         delete process.env.WB_WORKER;
-        delete process.env.ORCA_TERMINAL_HANDLE;
     });
 
     afterEach(() => {

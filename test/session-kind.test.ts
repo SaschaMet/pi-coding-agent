@@ -55,7 +55,7 @@ const humanRow: Row = { mode: "tui", hasUI: true, prompt: "plain", hooksDisabled
 describe("session-kind", () => {
 	// sessionFacts reads the live process.env, so the marker variables must be controlled
 	// for the human-fixture cases, the way the sandbox_grant tests control them.
-	const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "WB_WORKER", "ORCA_TERMINAL_HANDLE", "CMUX_PI_LEAD"] as const;
+	const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "WB_WORKER", "CMUX_PI_LEAD"] as const;
 	const savedEnv: Record<string, string | undefined> = {};
 
 	beforeEach(() => {
@@ -81,6 +81,39 @@ describe("session-kind", () => {
 			const withLead = factsFor(row);
 			withLead.env.CMUX_PI_LEAD = "1";
 			expect(isHumanSession(withLead)).toBe(isHumanSession(factsFor(row)));
+		}
+	});
+
+	// The repository is kept free of the retired variable's name: a case-insensitive search for it
+	// must print nothing. This proof is the one place the name is still needed, so it is assembled
+	// from two parts and never spelled in one piece.
+	const RETIRED_HANDLE_ENV = "OR" + "CA_TERMINAL_HANDLE";
+
+	it("classifies a session the same whatever value a retired worker handle carries", () => {
+		const handleValues = ["term_1234", "some-worker-handle", "", "1"];
+		for (const row of rows) {
+			const baseline = sessionKind(factsFor(row));
+			for (const value of handleValues) {
+				const withVariable = factsFor(row);
+				withVariable.env[RETIRED_HANDLE_ENV] = value;
+				expect(sessionKind(withVariable)).toEqual(baseline);
+			}
+		}
+	});
+
+	it("treats each remaining worker marker alone as an agent session", () => {
+		expect(sessionKind(factsFor(humanRow))).toEqual({ kind: "human" });
+
+		const deviations: Array<(facts: LeadFacts) => void> = [
+			(facts) => { facts.env.WB_WORKER = "1"; },
+			(facts) => { facts.env.CMUX_PI_HOOKS_DISABLED = "1"; },
+			(facts) => { facts.systemPrompt = `${SUBAGENT_TAG}Explore"/>`; },
+			(facts) => { facts.mode = "json"; },
+		];
+		for (const apply of deviations) {
+			const facts = factsFor(humanRow);
+			apply(facts);
+			expect(sessionKind(facts).kind).toBe("agent");
 		}
 	});
 

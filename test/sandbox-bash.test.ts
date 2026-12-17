@@ -1620,10 +1620,7 @@ const saved = {
 	PI_NONO_LOCAL: process.env.PI_NONO_LOCAL,
 	PI_NONO_PROFILE: process.env.PI_NONO_PROFILE,
 	SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
-	ORCA_TERMINAL_HANDLE: process.env.ORCA_TERMINAL_HANDLE,
 };
-// A leftover worker terminal handle in the runner's shell must not turn a test session into a worker.
-const ORCA_SIGNALS = ["ORCA_TERMINAL_HANDLE"];
 
 beforeEach(() => {
 	binDir = path.join(scratch, "bin");
@@ -1639,7 +1636,6 @@ beforeEach(() => {
 	delete process.env.PI_NONO_PROFILE;
 	delete process.env.CMUX_SOCKET_PATH;
 	delete process.env.WB_WORKER;
-	for (const name of ORCA_SIGNALS) delete process.env[name];
 });
 
 afterEach(() => {
@@ -2269,7 +2265,7 @@ describe("lead grant rules", () => {
 
 	it("protectedPaths lists credentials from policy.ts, Pi/nono data and the personal folders", () => {
 		const list = protectedPaths(home);
-		for (const rel of [".ssh", ".aws", ".kube", ".npmrc", ".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono", ".config/orca", ".orca", ".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/sandbox-run", ".pi/agent/sessions", ".claude/.credentials.json", ".local/state/nono", "Library/Keychains", "Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library"]) {
+		for (const rel of [".ssh", ".aws", ".kube", ".npmrc", ".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono", ".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/sandbox-run", ".pi/agent/sessions", ".claude/.credentials.json", ".local/state/nono", "Library/Keychains", "Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library"]) {
 			expect(list, rel).toContain(path.join(home, rel));
 		}
 		expect(list).toContain("/Volumes");
@@ -2686,7 +2682,6 @@ describe("lead evidence", () => {
 	it.each([
 		["no UI", { hasUI: false }, /interactive UI/],
 		["WB_WORKER", { env: { WB_WORKER: "1" } }, /WB_WORKER/],
-		["a worker terminal handle", { env: { ORCA_TERMINAL_HANDLE: "structworker_1" } }, /worker terminal handle/],
 		["a cmux worker", { env: { CMUX_PI_HOOKS_DISABLED: "1" } }, /CMUX_PI_HOOKS_DISABLED/],
 		["no Agent tool", { tools: [{ name: "bash" }] }, /pi-subagents/],
 		["an unreadable system prompt", { systemPrompt: undefined }, /system prompt/],
@@ -2834,7 +2829,6 @@ describe("sandbox_grant", () => {
 	it.each([
 		["no UI", { hasUI: false }, {}, /NEEDS_LEAD: no interactive UI/],
 		["WB_WORKER=1", {}, { WB_WORKER: "1" }, /NEEDS_LEAD: worker session/],
-		["a worker terminal handle", {}, { ORCA_TERMINAL_HANDLE: "structworker_9" }, /NEEDS_LEAD: worker terminal handle/],
 		["CMUX_PI_HOOKS_DISABLED=1", {}, { CMUX_PI_HOOKS_DISABLED: "1" }, /NEEDS_LEAD: cmux worker/],
 		["the subagent tag", { getSystemPrompt: () => `${SUBAGENT_TAG}Explore"/>` }, {}, /NEEDS_LEAD: subagent session/],
 		["rpc mode", { mode: "rpc" }, {}, /NEEDS_LEAD: neither a Pi TUI/],
@@ -3124,85 +3118,6 @@ describe("sandbox_grant", () => {
 	it("answers NEEDS_HUMAN while the sandbox is off or blocked", async () => {
 		const s = await lead({ flags: { "no-sandbox": true } });
 		await expect(s.grant({ path: target })).rejects.toThrow(/^NEEDS_HUMAN: the sandbox is not active/);
-	});
-});
-
-describe("Orca integration is gone (narrowing only)", () => {
-	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
-	const facts = (over: Record<string, unknown> = {}) => ({
-		env: {} as NodeJS.ProcessEnv,
-		hasUI: true,
-		mode: "rpc",
-		tools: [{ name: "bash" }, subagentsTool],
-		systemPrompt: "You are pi.",
-		...over,
-	});
-
-	it.each([
-		["TERM_PROGRAM=Orca", { TERM_PROGRAM: "Orca" }],
-		["ORCA_PANE_KEY", { ORCA_PANE_KEY: "p1" }],
-		["ORCA_CHAT_SCRATCH_DIR", { ORCA_CHAT_SCRATCH_DIR: "/s" }],
-		["ORCA_BOT_TOOLS_TOKEN and a term_ handle", { ORCA_BOT_TOOLS_TOKEN: "t", ORCA_TERMINAL_HANDLE: "term_1" }],
-	])("(a) %s alone is no lead evidence outside the TUI", (_name, env) => {
-		const res = leadEvidence(facts({ env }) as any);
-		expect(res.ok).toBe(false);
-		expect(res.ok ? "" : res.missing).toMatch(/neither a Pi TUI nor a human-driven lead/);
-	});
-
-	it("(a) a bot folder under ~/.orca/bots is no lead evidence", () => {
-		const res = leadEvidence(facts() as any);
-		expect(res.ok).toBe(false);
-	});
-
-	it("(a) a non-term_ terminal handle still marks a worker, even in the TUI", () => {
-		const res = leadEvidence(facts({ mode: "tui", env: { ORCA_TERMINAL_HANDLE: "structworker_1" } }) as any);
-		expect(res.ok).toBe(false);
-	});
-
-	it("(b) a write grant under ~/orca/workspaces/<repo> is refused as outside the write roots", () => {
-		const home = fs.mkdtempSync(path.join(os.tmpdir(), "sbx-home-"));
-		try {
-			const repo = path.join(home, "orca", "workspaces", "repo");
-			fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
-			const res = checkLeadGrant(
-				{ path: repo, access: "write" },
-				{ home: fs.realpathSync(home), env: {} as NodeJS.ProcessEnv, platform: "darwin", realpath: (p: string) => fs.realpathSync(p), exists: (p: string) => fs.existsSync(p) } as any,
-			);
-			expect(res.ok).toBe(false);
-			expect(res.ok ? "" : res.reason).toMatch(/write root|outside/i);
-			expect(writeRoots(fs.realpathSync(home), "darwin")).toEqual([path.join(fs.realpathSync(home), "Projects")]);
-		} finally {
-			fs.rmSync(home, { recursive: true, force: true });
-		}
-	});
-
-	it("(c) the session profile carries no Orca socket, CLI or data folder even with ORCA_* env and metadata present", async () => {
-		installFakeNono();
-		const data = path.join(scratch, "orca-data");
-		fs.mkdirSync(path.join(data, "cli", "bin"), { recursive: true });
-		fs.mkdirSync(path.join(data, "orcad-artifacts", "linux-x64-glibc", "runtimes"), { recursive: true });
-		fs.writeFileSync(path.join(data, "cli", "bin", "orca"), "#!/bin/sh\n");
-		const sock = path.join(scratch, "o.sock");
-		fs.writeFileSync(sock, "");
-		fs.writeFileSync(path.join(data, "orca-runtime.json"), JSON.stringify({ authToken: "AUTHSECRET", transports: [{ kind: "unix", endpoint: sock }] }));
-		const names = { ORCA_USER_DATA_PATH: data, ORCA_CHAT_SCRATCH_DIR: path.join(scratch, "chat"), ORCA_PANE_KEY: "p1", ORCA_BOT_TOOLS_TOKEN: "BOTSECRET", TERM_PROGRAM: "Orca" };
-		const saved = Object.fromEntries(Object.keys(names).map((k) => [k, process.env[k]]));
-		Object.assign(process.env, names);
-		try {
-			for (const platform of ["darwin", "linux"] as const) {
-				const s = setup();
-				await withPlatform(platform, () => s.start());
-				const json = JSON.stringify(s.profile());
-				expect(json, platform).not.toMatch(/orca|AUTHSECRET|BOTSECRET/i);
-				expect(json).not.toContain(sock);
-				expect(await s.sandboxReport()).not.toMatch(/orca/i);
-			}
-		} finally {
-			for (const [k, v] of Object.entries(saved)) {
-				if (v === undefined) delete process.env[k];
-				else process.env[k] = v;
-			}
-		}
 	});
 });
 
@@ -4322,7 +4237,7 @@ describe("profileReach and listHumanReach", () => {
 
 describe("human reach wiring in the extension", () => {
 	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
-	const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "WB_WORKER", "ORCA_TERMINAL_HANDLE", "HOME"] as const;
+	const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "WB_WORKER", "HOME"] as const;
 	const saved: Record<string, string | undefined> = {};
 	let fakeHome: string;
 	let childFolder: string;
@@ -4400,7 +4315,7 @@ describe("human reach wiring in the extension", () => {
 
 describe("session kind status line", () => {
 	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
-	const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "WB_WORKER", "ORCA_TERMINAL_HANDLE"] as const;
+	const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "WB_WORKER"] as const;
 	const saved: Record<string, string | undefined> = {};
 
 	// The session kind is its own footer entry (SESSION_KIND_STATUS_KEY), so the sandbox status

@@ -394,25 +394,25 @@ describe("sync-pi-config", () => {
 				expect(fs.existsSync(folder)).toBe(false);
 			});
 
-			it("treats a global-only orca-*.ts extension like any other global-only file", async () => {
-				const { cwd, home, agentDir } = setupCliFixture("pi-sync-orca-gone-");
-				const orcaFile = path.join(agentDir, "extensions", "orca-agent-status.ts");
-				fs.mkdirSync(path.dirname(orcaFile), { recursive: true });
-				fs.writeFileSync(orcaFile, "// left over\n");
+			it("treats a global-only retired-*.ts extension like any other global-only file", async () => {
+				const { cwd, home, agentDir } = setupCliFixture("pi-sync-retired-ext-");
+				const retiredFile = path.join(agentDir, "extensions", "retired-agent-status.ts");
+				fs.mkdirSync(path.dirname(retiredFile), { recursive: true });
+				fs.writeFileSync(retiredFile, "// left over\n");
 
 				const dry = await runCli(cwd, home, agentDir, ["push", "--dry-run"]);
 				expect(dry.status).toBe(0);
-				expect(dry.stdout).toMatch(/Would delete[^\n]*\n(?:\s+- [^\n]*\n)*\s+- extensions\/orca-agent-status\.ts/);
-				expect(fs.existsSync(orcaFile)).toBe(true);
+				expect(dry.stdout).toMatch(/Would delete[^\n]*\n(?:\s+- [^\n]*\n)*\s+- extensions\/retired-agent-status\.ts/);
+				expect(fs.existsSync(retiredFile)).toBe(true);
 
 				const blocked = await runCli(cwd, home, agentDir, ["push"]);
 				expect(blocked.status).toBe(1);
 				expect(blocked.stderr).toContain("--allow-delete");
-				expect(fs.existsSync(orcaFile)).toBe(true);
+				expect(fs.existsSync(retiredFile)).toBe(true);
 
 				const allowed = await runCli(cwd, home, agentDir, ["push", "--allow-delete"]);
 				expect(allowed.status).toBe(0);
-				expect(fs.existsSync(orcaFile)).toBe(false);
+				expect(fs.existsSync(retiredFile)).toBe(false);
 			});
 
 			it("push --dry-run names no path inside a local package that only the global settings name", async () => {

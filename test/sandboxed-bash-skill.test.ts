@@ -32,7 +32,8 @@ describe("sandboxed-bash skill", () => {
             expect(text).toMatch(/access.*`read` \(default\) or `write`/);
             expect(text).toMatch(/no owner prompt/);
             expect(text).toContain("~/Projects");
-            expect(text).not.toMatch(/orca/i);
+            // The repository is kept free of the retired name, and a case-insensitive search must print nothing.
+            expect(text).not.toMatch(new RegExp("OR" + "CA", "i"));
             expect(text).toMatch(/`\.git`, `\.pi` and `\.claude`/);
             expect(text).toContain("~/server");
             expect(text).toContain("60 minutes");

@@ -38,9 +38,6 @@ export function leadEvidence(f: LeadFacts): { ok: true } | { ok: false; missing:
 	const no = (missing: string) => ({ ok: false as const, missing });
 	if (!f.hasUI) return no("no interactive UI in this session");
 	if (f.env.WB_WORKER === "1") return no("worker session (WB_WORKER=1)");
-	// Kept from the retired Orca setup: a leftover worker handle must still mean "worker", never lead.
-	const handle = f.env.ORCA_TERMINAL_HANDLE;
-	if (handle && !handle.startsWith("term_")) return no("worker terminal handle");
 	if (f.env.CMUX_PI_HOOKS_DISABLED === "1") return no("cmux worker (CMUX_PI_HOOKS_DISABLED=1)");
 	if (!ownsSubagentsAgentTool(f.tools)) return no("no Agent tool from the pi-subagents extension in this session");
 	if (f.systemPrompt === undefined) return no("the system prompt cannot be read");
