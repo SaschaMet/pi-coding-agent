@@ -141,6 +141,29 @@ describe("global pre-commit scan", () => {
 		expect(result.stderr).toMatch(/split/i);
 	});
 
+	it("warns for a staged seed phrase and for the word list itself, and commits", () => {
+		// The shipped word list and a fixture phrase are committed files: they only warn.
+		stage("docs/word-list.txt", fs.readFileSync(path.join(REPO_ROOT, ".pi/security/bip39-english.txt"), "utf8"));
+		stage("notes/phrase.txt", `${fakeSecrets.seedPhrase}\n`);
+		const result = commit();
+		expect(result.status).toBe(0);
+		expect(result.stderr).toContain(policy.seedPhrase.name);
+		expect(result.stderr).not.toContain(fakeSecrets.seedPhrase);
+	});
+
+	it("fails closed when the word list is missing", () => {
+		const listFile = path.join(security, "bip39-english.txt");
+		const saved = fs.readFileSync(listFile);
+		fs.rmSync(listFile);
+		try {
+			stage("src/e.ts", "export const e = 5;\n");
+			const result = commit();
+			expect(result.status).not.toBe(0);
+		} finally {
+			fs.writeFileSync(listFile, saved);
+		}
+	});
+
 	it("fails closed when the policy is missing", () => {
 		const policyFile = path.join(security, "policy.ts");
 		const saved = fs.readFileSync(policyFile);

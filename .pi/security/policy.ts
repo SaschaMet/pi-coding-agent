@@ -17,6 +17,22 @@ export interface CommandRule {
 	flags?: string;
 }
 
+/** Where a scan runs: a prompt about to reach a model, or text staged for a commit. */
+export type ScanScope = "prompt" | "commit";
+
+/** A run of words that are all on one public word list, such as a wallet seed phrase. */
+export interface WordRunPattern {
+	name: string;
+	/** One lower-case word per line; a relative path resolves next to guard-core.ts. */
+	wordListFile: string;
+	wordCount: number;
+	/** Consecutive list words that make a hit. */
+	minRun: number;
+	/** Distinct words a window of minRun must hold; prose repeats its small words. */
+	minDistinct: number;
+	modes: Record<ScanScope, PatternMode>;
+}
+
 export interface Policy {
 	envAllowedSuffixes: string[];
 	credentialHomeDirs: string[];
@@ -28,6 +44,7 @@ export interface Policy {
 	rmDangerousTarget: string;
 	commandRules: CommandRule[];
 	secretPatterns: SecretPattern[];
+	seedPhrase: WordRunPattern;
 	maxScanChars: number;
 	rotateSentence: string;
 }
@@ -110,6 +127,18 @@ export const policy: Policy = {
 			mode: "warn",
 		},
 	],
+	// A wallet seed phrase: BIP39 English words separated only by whitespace. Dictated prose
+	// can be 12 list words in a row but repeats its small words; a real 12-word phrase repeats
+	// one word in about 3% of cases, so a window may hold one repeat. A commit only warns: a
+	// committed word list or test fixture is plain list words and must not stop every commit.
+	seedPhrase: {
+		name: "BIP39 seed phrase",
+		wordListFile: "bip39-english.txt",
+		wordCount: 2048,
+		minRun: 12,
+		minDistinct: 11,
+		modes: { prompt: "block", commit: "warn" },
+	},
 	maxScanChars: 1_000_000,
 	rotateSentence: "If this was a real key, rotate it now.",
 };

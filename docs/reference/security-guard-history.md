@@ -25,8 +25,8 @@ One policy now protects PI, Claude Code, and every git commit on this machine:
 
 | File (synced to `~/.pi/agent/…`) | Role |
 | --- | --- |
-| `.pi/security/policy.ts` | All rules as data: `.env` and credential paths, protected branches, `rm` targets, command regexes, 11 secret patterns (9 block, 2 warn). |
-| `.pi/security/guard-core.ts` | Pure evaluator run by plain `node`: tool calls, shell splitting, git push/commit/config analysis, `-c` re-check (depth 3), `scanText`, `checkPolicy`. |
+| `.pi/security/policy.ts` | All rules as data: `.env` and credential paths, protected branches, `rm` targets, command regexes, 11 secret patterns (9 block, 2 warn), and the BIP39 seed-phrase rule (block in prompts, warn in commits; word list `bip39-english.txt`, added 2026-12-18). |
+| `.pi/security/guard-core.ts` | Evaluator run by plain `node` (pure until 2026-12-18; now it reads the seed-phrase word list): tool calls, shell splitting, git push/commit/config analysis, `-c` re-check (depth 3), `scanText`, `checkPolicy`. |
 | `.pi/extensions/security-guard.ts` | PI adapter: blocks tool calls, drops prompts with secrets; blocks everything and drops every prompt when the core cannot load. |
 | `.pi/security/guard-cli.ts` | Claude hook adapter (blocks only with exit 2) and the git `pre-commit` scan (lockfiles skipped, 5 MB limit). |
 | `.pi/security/git-hooks/` | `dispatch` plus 14 wrappers; runs the scan, then hands every hook to the repo's own `.git/hooks/<name>`. |
@@ -63,7 +63,7 @@ Grills 1 and 2 were answered by an agent (their reports were lost); grill 3 was 
 | Claude hook timeout | `timeout: 30`, 1M-char cap on scanned text, block only with exit 2; later a 25 s `alarm` wrapper (linear-checks plan) | A timed-out hook lets the call through; JSON output that fails validation does too |
 | Claude hook location | `~/.claude/settings.json` by hand, no sudo managed settings | User decision; a repo's `disableAllHooks` is an accepted gap |
 | Sync check | Push refuses a policy that does not load and writes nothing | One broken file would block PI, Claude, and every commit |
-| BIP39 and lockfile warning | Cut | No requirement; noise |
+| BIP39 and lockfile warning | Cut; BIP39 added 2026-12-18 (lockfile warning stays cut) | No requirement then; once Pi's bridge ran no Claude hooks, nothing blocked a bare seed phrase in a Pi prompt (entry below) |
 | `rm` rule | Only `/`, `~`, `$HOME`, `~<user>`, and their direct children, all flag forms | The legacy rule blocked normal deletes and missed `rm -r -f /` |
 | Legacy hooks | Removed after a 99-case side-by-side diff showed nothing real lost | Duplication; legacy `--dangerously-skip-permissions` hook never worked |
 | Push target built at run time | Blocked (`$(…)`, `$VAR`, backticks) | Cannot be checked, so it fails closed |
@@ -134,7 +134,7 @@ Listed with reasons in [gates-and-guards.md](gates-and-guards.md#not-covered-her
 - Delete the two `~/.claude/settings.json` backups after a day of normal use.
 - Load `init-project` once in an interactive session and confirm Step 1 reports the guard check (in print mode the report was hidden by a gates correction).
 - Restart agent sessions that started before a sync; they run the old guard.
-- Follow-ups: injection warning on tool output (then `prompt-injection-defender.sh` can go); optional BIP39 check in the new guard (then `scan-secrets.sh` can go).
+- Follow-ups: injection warning on tool output (then `prompt-injection-defender.sh` can go). The BIP39 check landed on 2026-12-18; `scan-secrets.sh` can go once the synced policy runs on the machine.
 
 ## Working documents (local only)
 
@@ -164,7 +164,16 @@ Listed with reasons in [gates-and-guards.md](gates-and-guards.md#not-covered-her
 ## 2026-12-17: Pi's bridge runs no Claude Code hooks
 
 - What: the local patch `disable-user-hooks.patch` sets `disableAllHooks: true` in pi-claude-bridge's provider query settings (the isolated-summary query already runs with `--safe-mode`, which drops hooks). The judged-call records, their sweep and the hook's record lookup are deleted. `guard-cli.ts` judges every call it receives and serves plain Claude Code sessions. The sync keeps excluding `state`, because machines still hold leftover files there.
-- Why: two judges for one call, a hook deny ended the whole bridge turn, and the record handshake added a wait (up to 1.5 s per call) and a forgery surface. The two adapters' rules are unchanged. `scan-secrets.sh` (BIP39 seed phrases in prompts) and `prompt-injection-defender.sh` no longer run in Pi's bridge turns, and Pi's guard has no bare seed-phrase rule, so such a prompt now reaches a bridge model.
+- Why: two judges for one call, a hook deny ended the whole bridge turn, and the record handshake added a wait (up to 1.5 s per call) and a forgery surface. The two adapters' rules are unchanged. `scan-secrets.sh` (BIP39 seed phrases in prompts) and `prompt-injection-defender.sh` no longer run in Pi's bridge turns, and Pi's guard had no bare seed-phrase rule, so such a prompt reached a bridge model (closed on 2026-12-18, entry below).
 - Verified: `test/security-parity.test.ts` (Pi's guard writes no state file for a bridge-model call; the hook denies a bridged name without a record lookup or a wait) and `test/package-patches.test.ts` (the patch applies, sets the flag on the provider query only, carries a Purpose and a Reviewed-Version).
 - Live check, to run after the human's sync and `npm run pi:package-patches -- apply`: a refused bash call in a bridge-model subagent returns a tool error and the subagent continues.
 - The spawn guard now refuses a call that sets `isolated` (any truthy value) on the Agent tool and programmatic routes, the routes that carry the flag (owner's decision from 14 days of data: 1,133 `Agent` calls, none isolated), because such an agent runs with no guard and no sandbox and the Claude hook no longer covered it on bridge models. Open: an agent definition that sets the flag itself (checked only for role-prompt roles).
+
+## 2026-12-18: the guard blocks a bare seed phrase in a prompt
+
+- What: a new policy rule, `seedPhrase` in `policy.ts`, with the BIP39 English word list as data in `.pi/security/bip39-english.txt` (2,048 words, the upstream `bip-0039/english.txt`, sha256 starting `2f5eed53 a4727b4b` (`shasum -a 256` to check)). A hit is 12 whitespace-separated tokens in a row, each a list word in any letter case, with at least 11 distinct words among them. `scanText` takes a scope: prompts (Pi's input handler, the Claude `UserPromptSubmit` hook, and the default) block; the git commit scan (`guard-cli.ts pre-commit`) only warns.
+- Why: since Pi's bridge runs no Claude Code hooks (entry above), the human's `scan-secrets.sh` no longer ran for Pi on Claude models, and the policy matched only the `seed_phrase = <value>` form. The rule ports that hook's rule (runs of list words separated only by whitespace) and adds the distinct-word floor, because a dictated sentence of 13 list words in a row would hit a plain run rule.
+- Why commits only warn: a committed word list or test fixture is plain list words; a block would stop every commit that touches one, including the commit that ships the list.
+- Fails closed: a missing or malformed word list makes every scan throw (prompt dropped, commit refused), and `checkPolicy` loads the list, so the sync push refuses it.
+- Known gaps: punctuation touching a word (numbered lists, bullets, commas, JSON arrays, and a period or quote right after a 12-word phrase), invisible characters such as a zero-width space, more than one repeated word in a 12-word phrase, a phrase split over two prompts, other BIP39 languages. Listed in [gates-and-guards.md](gates-and-guards.md).
+- Verified: `test/security-seed-phrase.test.ts` (hits by length, separator and case; non-hits for 11 words, a broken run, punctuation, the dictated sentence, repeats; commit scope warns; the message never echoes the phrase; linear time on a 1M-character text; fail closed on a missing, short or repeating list), the shared prompt cases in `test/fixtures/security/cases.ts` (Pi and the Claude hook both drop the phrase), `test/security-git-hook.test.ts` (a staged word list and phrase commit with a warning; a missing list fails the commit), and `test/sync-pi-config.test.ts` (push refuses a policy whose list is missing).

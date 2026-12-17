@@ -42,7 +42,7 @@ Dev utilities outside the runtime: bidirectional config sync (`.pi/` ↔ `~/.pi/
 - Extension directories are pruned from local **only** when the global extension carries a `.pi-managed` marker. Never prune unmarked directories.
 - `settings.json` and `mcp.json` are merge-synced, never overwritten: settings keep target-only keys and move the tracked package list between the project's `globalPackages` and the global `packages` key by direction (a project `packages` key stays project-only); mcp merges `mcpServers`. Preserve this.
 - Scripts are standalone and independently runnable; no cross-imports between scripts.
-- `push` keeps file modes (synced git hooks need their exec bit) and refuses to run when `.pi/security/policy.ts` does not load. Sync never writes global git config or `~/.claude/settings.json`.
+- `push` keeps file modes (synced git hooks need their exec bit) and refuses to run when `.pi/security/policy.ts` does not load or its seed-phrase word list is missing or malformed. Sync never writes global git config or `~/.claude/settings.json`.
 
 ## Work Guidance
 

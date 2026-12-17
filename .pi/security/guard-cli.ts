@@ -111,7 +111,7 @@ function stagedAddedLines(): string[] {
 function scanChunks(lines: string[], core: Core, policy: Policy): GuardCore.ScanResult {
 	const total: GuardCore.ScanResult = { blocked: [], warned: [], tooLarge: false };
 	const merge = (text: string) => {
-		const scan = core.scanText(text, policy);
+		const scan = core.scanText(text, policy, "commit");
 		total.tooLarge ||= scan.tooLarge;
 		for (const name of scan.blocked) if (!total.blocked.includes(name)) total.blocked.push(name);
 		for (const name of scan.warned) if (!total.warned.includes(name)) total.warned.push(name);

@@ -1,6 +1,8 @@
 // Shared allow/deny cases for every security adapter. Tool names are PI names;
 // the parity test maps them to Claude names. Secret-shaped strings are built
 // at runtime so no committed file matches a blocking pattern.
+import fs from "node:fs";
+import path from "node:path";
 
 export type Expectation = "allow" | "deny";
 
@@ -983,12 +985,20 @@ export interface PromptCase {
 }
 
 // Built at runtime so the committed source never holds a matching string.
+// The seed phrase is built from the shipped BIP39 list at a stride coprime with
+// the list length: distinct and synthetic, never a real wallet phrase.
+const bip39Words = fs
+	.readFileSync(path.join(import.meta.dirname, "..", "..", "..", ".pi/security/bip39-english.txt"), "utf8")
+	.split("\n")
+	.filter((line) => line !== "");
+
 export const fakeSecrets = {
 	aws: "AKIA" + "Q7".repeat(8),
 	github: "ghp" + "_" + "a1B2".repeat(9),
 	pemHeader: "-----BEGIN " + "RSA PRIVATE KEY-----",
 	hex64: "ab12".repeat(16),
 	assignment: "api_key" + " = " + "Zq9".repeat(6),
+	seedPhrase: Array.from({ length: 12 }, (_, i) => bip39Words[(i * 389 + 7) % bip39Words.length]).join(" "),
 };
 
 export const promptCases: PromptCase[] = [
@@ -997,5 +1007,8 @@ export const promptCases: PromptCase[] = [
 	{ name: "PEM header", text: `${fakeSecrets.pemHeader}\nabc`, expect: "block", pattern: "PEM private-key block header" },
 	{ name: "64-hex digest", text: `image@sha256:${fakeSecrets.hex64}`, expect: "warn", pattern: "Hex private key" },
 	{ name: "generic assignment", text: fakeSecrets.assignment, expect: "warn", pattern: "Secret-like variable assignment" },
+	{ name: "BIP39 seed phrase", text: `restore wallet ${fakeSecrets.seedPhrase}`, expect: "block", pattern: "BIP39 seed phrase" },
+	// 13 list words in a row but only 9 distinct per 12-word window: dictated prose, not a phrase.
+	{ name: "prose of list words", text: "question what else you need you feel that ready then that ready okay", expect: "allow" },
 	{ name: "plain prompt", text: "refactor the login handler", expect: "allow" },
 ];
