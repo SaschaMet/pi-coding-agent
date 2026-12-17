@@ -152,9 +152,19 @@ Listed with reasons in [gates-and-guards.md](gates-and-guards.md#not-covered-her
 
 ## 2026-12-02: one verdict for bridged tools
 
+- Superseded on 2026-12-17: Pi's bridge runs no Claude Code hooks, and the records described here are deleted.
+
 - What: pi's guard records every bridged tool call it judged — allow or deny — as `<agent dir>/state/guard-judged/<tool call id>` with content `{"tool":"<pi tool name>"}`. The Claude Code hook polls for that record for up to 1.5 s, unlinks it on a match, and skips its own check only then. Records older than 10 minutes are pruned when the guard loads. The global sync excludes `state`, so a push cannot delete or block on live records.
 - Why: a forbidden bridged call was blocked twice. Pi's deny is a tool error the model can react to, but the hook's exit 2 ended the whole bridge turn, so the human had to type "continue".
 - Rejected first design: a process-wide `PI_SECURITY_GUARD=1` env marker. It leaked to `isolated: true` subagents, which load no extensions, so they earned a skip without pi's guard.
 - Verified: hook and extension cases in `test/security-parity.test.ts` (record present, missing, mismatched, late, unsafe id, both verdicts) and `test/sync-pi-config.test.ts` (push keeps a target-only record).
 - Live check, to run after the sync: after `npm run pi:sync-global`, make a forbidden bridged call in a fresh Claude Code session and confirm it is denied once (a tool error the model can react to) without the hook's exit 2 ending the turn.
 - Accepted risks: an unsandboxed isolated subagent could forge a record by reading the `tool_use_id` from Claude Code's transcript, but the same process can already overwrite the hook itself; isolated bridged subagents wait 1.5 s per tool call.
+
+## 2026-12-17: Pi's bridge runs no Claude Code hooks
+
+- What: the local patch `disable-user-hooks.patch` sets `disableAllHooks: true` in pi-claude-bridge's provider query settings (the isolated-summary query already runs with `--safe-mode`, which drops hooks). The judged-call records, their sweep and the hook's record lookup are deleted. `guard-cli.ts` judges every call it receives and serves plain Claude Code sessions. The sync keeps excluding `state`, because machines still hold leftover files there.
+- Why: two judges for one call, a hook deny ended the whole bridge turn, and the record handshake added a wait (up to 1.5 s per call) and a forgery surface. The two adapters' rules are unchanged. `scan-secrets.sh` (BIP39 seed phrases in prompts) and `prompt-injection-defender.sh` no longer run in Pi's bridge turns, and Pi's guard has no bare seed-phrase rule, so such a prompt now reaches a bridge model.
+- Verified: `test/security-parity.test.ts` (Pi's guard writes no state file for a bridge-model call; the hook denies a bridged name without a record lookup or a wait) and `test/package-patches.test.ts` (the patch applies, sets the flag on the provider query only, carries a Purpose and a Reviewed-Version).
+- Live check, to run after the human's sync and `npm run pi:package-patches -- apply`: a refused bash call in a bridge-model subagent returns a tool error and the subagent continues.
+- The spawn guard now refuses a call that sets `isolated` (any truthy value) on the Agent tool and programmatic routes, the routes that carry the flag (owner's decision from 14 days of data: 1,133 `Agent` calls, none isolated), because such an agent runs with no guard and no sandbox and the Claude hook no longer covered it on bridge models. Open: an agent definition that sets the flag itself (checked only for role-prompt roles).
