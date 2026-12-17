@@ -2,6 +2,9 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-18
+- #152 — Remove the bash_mutations_disclosed gate check. The end-of-run gate no longer warns about files shell commands changed; the path extractor that fed the check is deleted and the shared bash tokenizer stays
+
 ## 2026-12-17
 - #151 — Clarify step: workflow step 0 and clarify model role. Adds a read-only clarify agent on its own role prompt that returns one question or a one-line task before research, plus /clarify
 - #148 — Pi's bridge runs no Claude Code hooks. A pi-claude-bridge patch sets disableAllHooks on the provider query; the judged-call records and the hook's record lookup are deleted; the Claude hook now guards plain Claude Code sessions only; the spawn guard refuses every spawn that sets isolated

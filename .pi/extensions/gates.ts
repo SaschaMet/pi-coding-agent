@@ -5,10 +5,8 @@ import type {
     ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { isShadowedProjectCopy, readLastCustomEntry } from "./lib/extension-helpers.ts";
-import { extractBashMutations, type BashMutation } from "./lib/bash-mutations.ts";
 import {
     buildCorrection,
-    checkBashMutationsDisclosed,
     checkChangesDisclosed,
     checkReviewRan,
     checkVerificationRan,
@@ -25,7 +23,6 @@ type GatesState = {
     enabled: boolean;
     baseline: Set<string> | null;
     toolCalls: RecordedToolCall[];
-    bashMutations: BashMutation[];
     assistantText: string;
     runOpen: boolean;
     workTreeChecked: boolean;
@@ -39,7 +36,6 @@ function defaultState(): GatesState {
         enabled: true,
         baseline: null,
         toolCalls: [],
-        bashMutations: [],
         assistantText: "",
         runOpen: false,
         workTreeChecked: false,
@@ -147,7 +143,6 @@ export default function gatesExtension(pi: ExtensionAPI): void {
         if (state.runOpen) return;
         state.runOpen = true;
         state.toolCalls = [];
-        state.bashMutations = [];
         state.assistantText = "";
         state.baseline = null;
         // The only output of the git comparison is a UI notice, so a session without UI
@@ -166,12 +161,6 @@ export default function gatesExtension(pi: ExtensionAPI): void {
             input: event.input,
             isError: event.isError,
         });
-        if (!event.isError && event.toolName === "bash") {
-            const command = event.input.command ?? event.input.cmd;
-            if (typeof command === "string") {
-                state.bashMutations.push(...extractBashMutations(command));
-            }
-        }
         return undefined;
     });
 
@@ -199,7 +188,6 @@ export default function gatesExtension(pi: ExtensionAPI): void {
                 ? []
                 : checkChangesDisclosed(state.baseline, current, state.assistantText)),
             ...checkWrittenArtifacts(state.toolCalls, ctx.cwd),
-            ...checkBashMutationsDisclosed(state.bashMutations, state.assistantText, ctx.cwd),
             ...checkVerificationRan(state.toolCalls, state.assistantText),
             ...(typeof docPath === "string" ? checkReviewRan(docPath, ctx.cwd, state.assistantText) : []),
         ];

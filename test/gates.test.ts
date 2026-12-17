@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import gatesExtension from "../.pi/extensions/gates.ts";
 import {
     buildCorrection,
-    checkBashMutationsDisclosed,
     claimsVerification,
 } from "../.pi/extensions/lib/gate-checks.ts";
 import { SCOPE_STATE_TYPE } from "../.pi/extensions/lib/spec-scope.ts";
@@ -693,134 +692,26 @@ describe("claimsVerification", () => {
     });
 });
 
-describe("checkBashMutationsDisclosed", () => {
-    const cwd = "/work/repo";
-
-    it("accepts an absolute path disclosed relative to the working directory", () => {
-        expect(
-            checkBashMutationsDisclosed([{ path: "/work/repo/docs/r/a.md" }], "Copied `docs/r/a.md`.", cwd),
-        ).toEqual([]);
-    });
-
-    it("accepts a directory whose disclosed contents are named", () => {
-        expect(
-            checkBashMutationsDisclosed(
-                [{ path: "/work/repo/docs/r" }, { path: "/work/repo/docs/r/a.md" }],
-                "Created `docs/r/a.md`.",
-                cwd,
-            ),
-        ).toEqual([]);
-    });
-
-    it("accepts a path named at the end of a plain-text sentence", () => {
-        expect(checkBashMutationsDisclosed([{ path: "docs/r/a.md" }], "I created docs/r/a.md.", cwd)).toEqual([]);
-        expect(checkBashMutationsDisclosed([{ path: "out" }], "Copied files into out.", cwd)).toEqual([]);
-    });
-
-    it("still flags a directory when only a sibling with the same prefix is named", () => {
-        const [violation] = checkBashMutationsDisclosed([{ path: "docs/r" }], "Created `docs/rx/a.md`.", cwd);
-        expect(violation).toContain("docs/r");
-    });
-
-    it("still flags an absolute path outside the working directory named only by a suffix", () => {
-        const [violation] = checkBashMutationsDisclosed([{ path: "/elsewhere/docs/a.md" }], "Wrote `docs/a.md`.", cwd);
-        expect(violation).toContain("/elsewhere/docs/a.md");
-    });
-});
-
-// extractBashMutations unit tests live in test/bash-mutations.test.ts.
-
-describe("gates bash-mutation checks", () => {
-    it("flags a bash-mutated file that the final message does not name", async () => {
+describe("gates and bash commands", () => {
+    it("shows no warning for a file a bash command changed that the final message does not name", async () => {
         const pi = withGit(createFakePi(), { status: ["", ""] });
         gatesExtension(asExtensionAPI(pi));
 
         await runAgent(pi, {
-            toolResults: [{ toolName: "bash", input: { command: "mv a.ts b.ts" } }],
+            toolResults: [{ toolName: "bash", input: { command: "mv report.md /Users/backup/report-backup.md" } }],
             assistantText: "Done.",
-        });
-
-        const [correction] = corrections(pi);
-        expect(correction).toContain("bash_mutations_disclosed");
-        expect(correction).toContain("a.ts");
-        expect(correction).toContain("b.ts");
-    });
-
-    it("accepts a bash mutation disclosed by name", async () => {
-        const pi = withGit(createFakePi(), { status: ["", ""] });
-        gatesExtension(asExtensionAPI(pi));
-
-        await runAgent(pi, {
-            toolResults: [{ toolName: "bash", input: { command: "mv a.ts b.ts" } }],
-            assistantText: "Moved `a.ts` to `b.ts`.",
         });
 
         expect(corrections(pi)).toHaveLength(0);
     });
 
-    it("flags an external bash-mutated path that git cannot see", async () => {
-        const pi = withGit(createFakePi(), { status: ["", ""] });
-        gatesExtension(asExtensionAPI(pi));
-
-        await runAgent(pi, {
-            toolResults: [
-                { toolName: "bash", input: { command: "mv report.md /Users/backup/report-backup.md" } },
-            ],
-            assistantText: "Done.",
-        });
-
-        const [correction] = corrections(pi);
-        expect(correction).toContain("/Users/backup/report-backup.md");
-    });
-
-    it("still requires disclosure after a chained bash command, with no existence check", async () => {
-        const pi = withGit(createFakePi(), { status: ["", ""] });
-        gatesExtension(asExtensionAPI(pi));
-
-        await runAgent(pi, {
-            toolResults: [{ toolName: "bash", input: { command: "cd build && mkdir out" } }],
-            assistantText: "Done.",
-        });
-
-        const [correction] = corrections(pi);
-        expect(correction).toContain("bash_mutations_disclosed");
-        expect(correction).toContain("out");
-        expect(correction).not.toContain("artifacts_exist");
-    });
-
-    it("phrases the bash disclosure correction without suggesting a revert", async () => {
-        const pi = withGit(createFakePi(), { status: ["", ""] });
-        gatesExtension(asExtensionAPI(pi));
-
-        await runAgent(pi, {
-            toolResults: [{ toolName: "bash", input: { command: "mv a.ts b.ts" } }],
-            assistantText: "Done.",
-        });
-
-        const [correction] = corrections(pi);
-        expect(correction).toContain("Name every file a shell command changed.");
-        expect(correction).not.toContain("revert");
-    });
-
-    it("ignores exempt bash targets and accepts verification claims backed by them", async () => {
+    it("accepts a verification claim backed by a bash test command with redirects", async () => {
         const pi = withGit(createFakePi(), { status: ["", ""] });
         gatesExtension(asExtensionAPI(pi));
 
         await runAgent(pi, {
             toolResults: [{ toolName: "bash", input: { command: "npm test > /dev/null 2>&1" } }],
             assistantText: "All tests pass.",
-        });
-
-        expect(corrections(pi)).toHaveLength(0);
-    });
-
-    it("does not require existence for rm and mv sources", async () => {
-        const pi = withGit(createFakePi(), { status: ["", ""] });
-        gatesExtension(asExtensionAPI(pi));
-
-        await runAgent(pi, {
-            toolResults: [{ toolName: "bash", input: { command: "rm notes.md" } }],
-            assistantText: "Removed `notes.md`.",
         });
 
         expect(corrections(pi)).toHaveLength(0);

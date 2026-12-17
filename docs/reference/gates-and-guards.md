@@ -34,7 +34,6 @@ What it records during the turn:
 
 - Each finished tool call and whether it errored. Blocked calls produce no result, so they are not recorded.
 - The last assistant message with text.
-- Paths that successful `bash` commands changed (see [Bash mutation detection](#bash-mutation-detection)).
 - A baseline of `git status --porcelain -uall` taken at the start of the turn.
 
 Checks at the end of the turn (`lib/gate-checks.ts`):
@@ -44,7 +43,6 @@ Checks at the end of the turn (`lib/gate-checks.ts`):
 | `changes_disclosed` | A file is new in `git status` since the turn began and the final message does not name it. A full path counts. A bare file name counts only when it is unique among the turn's changes. A folder named with its trailing slash (`.review-work/`) counts for every file below it. The warning lists up to 10 paths; beyond that it groups them by their first two segments (`scratch/x/ (1234 files)`). |
 | `artifacts_exist` | A successful `write` or `edit` names a path that does not exist on disk. |
 | `files_non_empty` | A successful `write` or `edit` left an empty file. |
-| `bash_mutations_disclosed` | A path changed by `bash` is not named in the final message. The name must stand alone: `docs/r` is not named by `docs/rx/a.md`. An absolute path inside the working directory also counts when named relative to it. A directory counts when a path inside it is named. |
 | `verification_actually_ran` | The final message claims success ("tests pass", "typecheck is clean", "build succeeded") and no verification command ran this turn. |
 | `review_ran` | A plan or spec is armed, every status marker in its `Changes` or `Execution Steps` section is `[x]`, the final message claims success, and the document's folder holds no `code-review-<YYYY-MM-DD>.md` (a second same-day review run adds `-2`, …). Any such file counts, whatever its date. An unreadable document is skipped. |
 
@@ -733,14 +731,6 @@ Logic in `lib/degenerate-output.ts`. Acts only when the session model's provider
 - Cache skip: after a retry is scheduled, every `iqRouter` request carries a random `cache_salt` until the next assistant reply arrives, so the server recomputes the prompt instead of reusing a cached entry. An auto-compaction request in between gets one too. Whether iqRouter, vLLM, and LMCache honour the field is checked live: the retried reply's `usage.cacheRead` must be near 0.
 
 Rollback: delete `degenerate-output.ts` and `lib/degenerate-output.ts`, then `npm run pi:sync-global`.
-
-## Bash mutation detection
-
-`lib/bash-mutations.ts` finds paths a `bash` command plausibly changed. It feeds `bash_mutations_disclosed`.
-
-- Detected: `>`, `>>`, `2>`, `&>`, `sed -i`, `mv`, `git mv`, `cp` (destination only, including `-t DIR` and `--target-directory=DIR`; sources are only read), `rm`, `touch`, `tee`, `mkdir`, `ln`.
-- Ignored: `/dev/*`, the system temp directory, tokens with shell metacharacters, options, and any command containing an unquoted heredoc (`<<`).
-- Anything it does not recognize yields nothing. It misses some changes. It never blocks.
 
 ## Subagent delegation policy (`subagent-delegation-policy.ts`)
 
