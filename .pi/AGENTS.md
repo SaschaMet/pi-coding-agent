@@ -10,7 +10,7 @@ The project-local PI config tree — the source of truth for the global PI runti
 
 - `.pi/settings.json` — local PI settings (default model, enabled models, the tracked global package list under `globalPackages`, extensions, theme).
 - `.pi/SYSTEM.md` — durable agent rules (single origin; referenced by root `AGENTS.md`). Copied to `~/.claude/CLAUDE.md` on sync.
-- `.pi/agents/` — subagent role definitions (`generic-readonly`, `generic-worker`, `research`, `review`, `implementation`, `adversarial`, `ocr`, `clarify`) for `@tintinweb/pi-subagents`; `agents/role-prompts/` holds role prompt files a role names with `systemPrompt` (the agent loader reads only top-level `*.md`). Personal agents live in your own overlay, not here.
+- `.pi/agents/` — subagent role definitions (`generic-readonly`, `generic-worker`, `research`, `review`, `implementation`, `adversarial`, `clarify`) for `@tintinweb/pi-subagents`; `agents/role-prompts/` holds role prompt files a role names with `systemPrompt` (the agent loader reads only top-level `*.md`). Personal agents live in your own overlay, not here.
 - `.pi/prompts/` — Pi prompt templates, one `/` command per file (`/clarify`); synced to `~/.pi/agent/prompts/`.
 - `.pi/skills/` — project-local skills (`create-spec`, `code-review`, `graphify`, `eli5`, …).
 - `.pi/extensions/` — quality-gate + boundary-guard extensions (see child).

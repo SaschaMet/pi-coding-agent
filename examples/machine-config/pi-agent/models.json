@@ -4,7 +4,10 @@
       "baseUrl": "https://<host>/v1",
       "api": "openai-responses",
       "apiKey": "<your-key>",
-      "models": [{ "id": "grunt", "name": "Grunt", "reasoning": true }]
+      "models": [
+        { "id": "grunt", "name": "Grunt", "reasoning": true },
+        { "id": "example-ocr", "name": "Example OCR", "input": ["text", "image"], "contextWindow": 8192, "maxTokens": 2048 }
+      ]
     }
   }
 }
