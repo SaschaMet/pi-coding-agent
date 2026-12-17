@@ -6,7 +6,7 @@ import { createPatchedSubagentsCopy, SUBAGENTS_PKG, type PatchedSubagentsCopy } 
 // The forwarding filter lives in a local patch on @tintinweb/pi-subagents.
 const installed = fs.existsSync(path.join(SUBAGENTS_PKG, "src/agent-runner.ts"));
 // A skip is not a pass: the reason is printed so a skipped run is visible in the gate output.
-if (!installed) process.stderr.write("\nSKIPPED: subagent prompt forwarding (pi-subagents not installed under .pi/npm)\n");
+if (!installed) process.stderr.write("\nSKIPPED: subagent prompt forwarding (pi-subagents not installed in the global agent dir)\n");
 
 const GUARD_TITLE = "Allow read outside current directory?\n\nPath: /elsewhere/notes.md\nCWD: /work";
 const NAME = "general-purpose#0f6e0dba";

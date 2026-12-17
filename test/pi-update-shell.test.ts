@@ -69,11 +69,11 @@ describe("piupdate and _pi_real_bin", () => {
         return { code: result.status, out: result.stdout, err: result.stderr };
     }
 
-    it("runs pi update from the repo root with the caller's args", () => {
+    it("runs pi update with the caller's args from the caller's directory", () => {
         const result = run("piupdate --extensions");
 
         expect(result.code).toBe(0);
-        expect(recorded()).toEqual([REPO_ROOT, "update", "--extensions"]);
+        expect(recorded()).toEqual([dir, "update", "--extensions"]);
     });
 
     it("passes a failing exit code through", () => {
@@ -86,16 +86,8 @@ describe("piupdate and _pi_real_bin", () => {
         const result = run('piupdate --extensions; print -r -- "$PWD"');
 
         expect(result.code).toBe(0);
-        expect(recorded()[0]).toBe(REPO_ROOT);
+        expect(recorded()[0]).toBe(dir);
         expect(result.out.trim()).toBe(dir);
-    });
-
-    it("fails without running pi when the repo folder is missing", () => {
-        const result = run(`PI_CODING_AGENT_REPO=${JSON.stringify(path.join(dir, "missing"))}; piupdate --extensions`);
-
-        expect(result.code).not.toBe(0);
-        expect(result.code).not.toBe(99);
-        expect(fs.existsSync(log)).toBe(false);
     });
 
     it.skipIf(!hasZsh)("_pi_real_bin falls back to the npm-global binary when ~/.local/bin/pi is missing", () => {

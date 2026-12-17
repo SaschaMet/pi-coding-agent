@@ -48,7 +48,7 @@ describe("sync-pi-config", () => {
 
 		writeJson(path.join(localPiDir, "settings.json"), {
 			defaultProvider: "local-provider",
-			packages: ["npm:pi-mcp-adapter@1.0.0"],
+			globalPackages: ["npm:pi-mcp-adapter@1.0.0"],
 		});
 		writeJson(path.join(globalAgentDir, "settings.json"), {
 			defaultProvider: "global-provider",
@@ -59,9 +59,13 @@ describe("sync-pi-config", () => {
 		const localAfterPull = JSON.parse(
 			fs.readFileSync(path.join(localPiDir, "settings.json"), "utf-8"),
 		) as {
-			packages: string[];
+			globalPackages: string[];
 		};
-		expect(localAfterPull.packages).toContain("npm:pi-mcp-adapter@1.0.0");
+		// The global list lands in globalPackages; the project value wins on the same identity.
+		expect(localAfterPull.globalPackages).toEqual([
+			"npm:pi-mcp-adapter@1.0.0",
+			"npm:pi-task-runner@1.0.0",
+		]);
 
 		writeJson(path.join(globalAgentDir, "settings.json"), {
 			defaultProvider: "global-provider-2",
@@ -83,7 +87,7 @@ describe("sync-pi-config", () => {
 		const odd = { skills: ["no-source"] };
 
 		writeJson(path.join(localPiDir, "settings.json"), {
-			packages: ["npm:first@1.0.0", { source: "/shared/pkg", skills: ["repo"] }, "npm:last@1.0.0"],
+			globalPackages: ["npm:first@1.0.0", { source: "/shared/pkg", skills: ["repo"] }, "npm:last@1.0.0"],
 		});
 		writeJson(globalFile, {
 			packages: [{ source: "/shared/pkg", skills: ["mine"] }, odd, 42],
@@ -99,6 +103,8 @@ describe("sync-pi-config", () => {
 			odd,
 			42,
 		]);
+		// The tracked list key is project-only; the global file never carries it.
+		expect(merged).not.toHaveProperty("globalPackages");
 	});
 
 	it("keeps target version when npm package spec conflicts", () => {
@@ -107,7 +113,7 @@ describe("sync-pi-config", () => {
 		);
 
 		writeJson(path.join(localPiDir, "settings.json"), {
-			packages: ["npm:pi-mcp-adapter@1.0.0"],
+			globalPackages: ["npm:pi-mcp-adapter@1.0.0"],
 		});
 		writeJson(path.join(globalAgentDir, "settings.json"), {
 			packages: ["npm:pi-mcp-adapter@2.0.0"],
@@ -118,9 +124,9 @@ describe("sync-pi-config", () => {
 		const localSettings = JSON.parse(
 			fs.readFileSync(path.join(localPiDir, "settings.json"), "utf-8"),
 		) as {
-			packages: string[];
+			globalPackages: string[];
 		};
-		expect(localSettings.packages).toEqual(["npm:pi-mcp-adapter@1.0.0"]);
+		expect(localSettings.globalPackages).toEqual(["npm:pi-mcp-adapter@1.0.0"]);
 	});
 
 	it("a push keeps the user's own defaults and still mirrors every other key from source", () => {
@@ -133,7 +139,7 @@ describe("sync-pi-config", () => {
 			hideThinkingBlock: true,
 			collapseChangelog: true,
 			notices: { a: 1 },
-			packages: ["npm:pi-mcp-adapter@1.0.0"],
+			globalPackages: ["npm:pi-mcp-adapter@1.0.0"],
 		});
 		writeJson(path.join(globalAgentDir, "settings.json"), {
 			defaultProvider: "global-provider",
@@ -161,6 +167,7 @@ describe("sync-pi-config", () => {
 			"npm:pi-mcp-adapter@1.0.0",
 			"npm:pi-task-runner@1.0.0",
 		]);
+		expect(globalSettings).not.toHaveProperty("globalPackages");
 	});
 
 	it("a push writes the repo default for a key the global settings lack", () => {
@@ -225,7 +232,6 @@ describe("sync-pi-config", () => {
 			enabledModels: ["global/one", "global/two"],
 			theme: "dark",
 			localOnly: true,
-			packages: [],
 		});
 	});
 
@@ -234,7 +240,7 @@ describe("sync-pi-config", () => {
 		const globalFile = path.join(globalAgentDir, "settings.json");
 		const overlay = path.join(path.dirname(globalAgentDir), "overlay");
 
-		writeJson(path.join(localPiDir, "settings.json"), { packages: ["npm:pi-mcp-adapter@1.0.0"] });
+		writeJson(path.join(localPiDir, "settings.json"), { globalPackages: ["npm:pi-mcp-adapter@1.0.0"] });
 		writeJson(globalFile, { packages: [overlay, "npm:pi-task-runner@1.0.0"] });
 
 		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
@@ -251,13 +257,87 @@ describe("sync-pi-config", () => {
 		const overlay = path.join(path.dirname(globalAgentDir), "overlay");
 		const entry = { source: overlay, skills: ["skills"] };
 
-		writeJson(path.join(localPiDir, "settings.json"), { packages: ["npm:pi-mcp-adapter@1.0.0"] });
+		writeJson(path.join(localPiDir, "settings.json"), { globalPackages: ["npm:pi-mcp-adapter@1.0.0"] });
 		writeJson(globalFile, { packages: [entry] });
 
 		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
 
 		const merged = JSON.parse(fs.readFileSync(globalFile, "utf-8")) as { packages: unknown[] };
 		expect(merged.packages).toEqual(expect.arrayContaining([entry, "npm:pi-mcp-adapter@1.0.0"]));
+	});
+
+	// The project settings track the global list under globalPackages; a project-scope
+	// packages key is project-only and must never leak into the global list.
+	it("a push never lets a project packages key reach the global packages", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-project-packages-key-");
+		const globalFile = path.join(globalAgentDir, "settings.json");
+
+		writeJson(path.join(localPiDir, "settings.json"), {
+			globalPackages: ["npm:from-list@1.0.0"],
+			packages: ["npm:project-only@1.0.0"],
+		});
+		writeJson(globalFile, { packages: ["npm:global@1.0.0"] });
+
+		syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+
+		const merged = JSON.parse(fs.readFileSync(globalFile, "utf-8")) as Record<string, unknown>;
+		expect(merged.packages).toEqual(["npm:from-list@1.0.0", "npm:global@1.0.0"]);
+		expect(merged).not.toHaveProperty("globalPackages");
+	});
+
+	// Pull writes the global list into globalPackages; the global packages key never
+	// lands in the project file, and a project packages key that exists survives.
+	it("a pull gives the project no packages key and keeps an existing one", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-pull-packages-key-");
+		const localFile = path.join(localPiDir, "settings.json");
+
+		writeJson(localFile, {
+			globalPackages: ["npm:proj@1.0.0"],
+			packages: ["npm:proj-local@1.0.0"],
+		});
+		writeJson(path.join(globalAgentDir, "settings.json"), { packages: ["npm:global@1.0.0"] });
+
+		syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+
+		const localAfter = JSON.parse(fs.readFileSync(localFile, "utf-8")) as Record<string, unknown>;
+		expect(localAfter.globalPackages).toEqual(["npm:global@1.0.0", "npm:proj@1.0.0"]);
+		expect(localAfter.packages).toEqual(["npm:proj-local@1.0.0"]);
+	});
+
+	// A fresh machine's first push is the only path that creates the global packages
+	// key from nothing; it must land as a merge, not a byte-copy, and stay stable.
+	it("a push into an agent dir with no settings.json writes the packages list and is stable", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-fresh-push-");
+		const globalFile = path.join(globalAgentDir, "settings.json");
+
+		writeJson(path.join(localPiDir, "settings.json"), {
+			globalPackages: ["npm:a@1.0.0"],
+			defaultProvider: "p",
+		});
+
+		const first = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(first.updated).toContain("settings.json");
+
+		const written = JSON.parse(fs.readFileSync(globalFile, "utf-8")) as Record<string, unknown>;
+		expect(written.packages).toEqual(["npm:a@1.0.0"]);
+		expect(written).not.toHaveProperty("globalPackages");
+
+		const second = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(second.updated).not.toContain("settings.json");
+	});
+
+	it("a pull adds no packages key to a project file that never had one", () => {
+		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-pull-no-packages-key-");
+		const localFile = path.join(localPiDir, "settings.json");
+
+		writeJson(localFile, { globalPackages: ["npm:proj@1.0.0"] });
+		writeJson(path.join(globalAgentDir, "settings.json"), { packages: ["npm:global@1.0.0"] });
+
+		syncManagedPiDirectory("pull", localPiDir, globalAgentDir);
+
+		const localAfter = JSON.parse(fs.readFileSync(localFile, "utf-8")) as Record<string, unknown>;
+		expect(localAfter.globalPackages).toEqual(["npm:global@1.0.0", "npm:proj@1.0.0"]);
+		expect(localAfter).not.toHaveProperty("packages");
 	});
 
 	it("keeps target-only settings keys on pull and push", () => {
@@ -315,7 +395,7 @@ describe("sync-pi-config", () => {
 	it("does not report merged JSON files as changed when only their layout differs", () => {
 		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-json-layout-");
 		// Pi or an editor may save these files with 4-space indentation and no final newline.
-		const settings = { defaultProvider: "p", packages: ["npm:pi-lens"], theme: "dark" };
+		const settings = { defaultProvider: "p", theme: "dark" };
 		const mcp = { mcpServers: { docs: { command: "docs-mcp" } } };
 		fs.writeFileSync(path.join(localPiDir, "settings.json"), JSON.stringify(settings, null, 4));
 		fs.writeFileSync(path.join(localPiDir, "mcp.json"), JSON.stringify(mcp, null, 4));
@@ -330,7 +410,7 @@ describe("sync-pi-config", () => {
 		const { localPiDir, globalAgentDir } = setupRoots("pi-sync-invalid-json-");
 
 		const sourceRaw =
-			'{\n  "defaultProvider": "source",\n  "packages": ["npm:pi-mcp-adapter@1.0.0"]\n}\n';
+			'{\n  "defaultProvider": "source",\n  "globalPackages": ["npm:pi-mcp-adapter@1.0.0"]\n}\n';
 		fs.writeFileSync(path.join(localPiDir, "settings.json"), sourceRaw, "utf-8");
 		fs.writeFileSync(
 			path.join(globalAgentDir, "settings.json"),

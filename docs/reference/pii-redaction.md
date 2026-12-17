@@ -36,9 +36,9 @@ Reversible PII redaction for PI model requests, backed by a local Presidio analy
 
 ## Order and providers
 
-- It is a `packages` entry (`./local-packages/pii-redaction.ts`) placed before `npm:@raquezha/noheadroom@latest` in `.pi/settings.json`. Packages load before `.pi/extensions/`, so Headroom and its message log only see tags.
+- It is a `globalPackages` entry in `.pi/settings.json`; the sync writes it into the global `packages` list, placed before `npm:@raquezha/noheadroom@latest`, and it resolves against `~/.pi/agent`. Packages load before `.pi/extensions/`, so Headroom and its message log only see tags.
 - It works for every provider, including `claude-bridge`: the bridge builds Claude Code's prompt from the redacted messages.
-- In this repo both the project and the global copy load. They share one state, so tags restore across both. The command shows up as `/pii:1` and `/pii:2`; either switches both.
+- Only the global copy loads (`~/.pi/agent/local-packages/pii-redaction.ts`); edit the repo copy and push.
 
 ## Commands
 

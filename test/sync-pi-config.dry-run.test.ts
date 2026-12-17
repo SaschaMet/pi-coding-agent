@@ -92,7 +92,7 @@ describe("sync-pi-config", () => {
 			fs.writeFileSync(path.join(globalAgentDir, "SYSTEM.md"), "global\n");
 			fs.mkdirSync(path.join(globalAgentDir, "skills", "only-global"), { recursive: true });
 			fs.writeFileSync(path.join(globalAgentDir, "skills", "only-global", "SKILL.md"), "global only\n");
-			writeJson(path.join(localPiDir, "settings.json"), { packages: ["npm:a@1.0.0"] });
+			writeJson(path.join(localPiDir, "settings.json"), { globalPackages: ["npm:a@1.0.0"] });
 			writeJson(path.join(globalAgentDir, "settings.json"), { packages: ["npm:b@1.0.0"] });
 			fs.mkdirSync(path.join(localPiDir, "extensions", "old-ext"), { recursive: true });
 			fs.writeFileSync(path.join(localPiDir, "extensions", "old-ext", "index.ts"), "local ext\n");
@@ -421,7 +421,7 @@ describe("sync-pi-config", () => {
 				fs.mkdirSync(path.join(overlay, ".pi", "skills", "private-skill"), { recursive: true });
 				fs.writeFileSync(path.join(overlay, "package.json"), "{}\n");
 				fs.writeFileSync(path.join(overlay, ".pi", "skills", "private-skill", "SKILL.md"), "x\n");
-				writeJson(path.join(cwd, ".pi", "settings.json"), { packages: ["npm:pi-mcp-adapter@1.0.0"] });
+				writeJson(path.join(cwd, ".pi", "settings.json"), { globalPackages: ["npm:pi-mcp-adapter@1.0.0"] });
 				writeJson(path.join(agentDir, "settings.json"), { packages: [overlay] });
 				const beforeAgent = treeSnapshot(agentDir);
 

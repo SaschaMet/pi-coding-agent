@@ -70,6 +70,12 @@ const MANAGED_EXTENSION_MARKER = ".pi-managed";
 const SETTINGS_RELATIVE_PATH = "settings.json";
 // Per-machine pi state: never copied between project and global.
 const MACHINE_LOCAL_SETTINGS_KEYS = ["lastChangelogVersion"];
+// The project file tracks the global package list under globalPackages; Pi reads the
+// key `packages` from user-scope settings and imports every entry it names, so a
+// package named in both lists is imported twice. The sync moves entries between the
+// two keys by direction, and neither key ever crosses into the other file.
+const GLOBAL_PACKAGES_KEY = "globalPackages";
+const PACKAGES_KEY = "packages";
 const MCP_RELATIVE_PATH = "mcp.json";
 const EXTENSIONS_RELATIVE_PATH = "extensions";
 // The trust store the skill-audit gate fails closed on: a pull must not delete a
@@ -331,20 +337,47 @@ function mergePackages(sourcePackages: unknown[], targetPackages: unknown[]): un
 // deletes the key when the target lacks it, which would strip a fresh install of its defaults.
 const USER_DEFAULT_SETTINGS_KEYS = ["defaultProvider", "defaultModel", "enabledModels", "theme"];
 
+// Moves the tracked package list between the two keys by direction. Neither key
+// crosses into the target file from the source side: a project packages key stays
+// project-only, and the global file never carries the tracked list. The target key is
+// rebuilt from the merge, and only when one side names it — a sync must not create a
+// key neither file had. A pull keeps a project packages key that already exists.
+function mergedPackageKeys(
+	merged: JsonObject,
+	sourceJson: JsonObject,
+	targetJson: JsonObject,
+	direction: Mode,
+): void {
+	// push: the project's globalPackages feeds the global packages. pull: the global
+	// packages feed the project's globalPackages.
+	const sourceKey = direction === "push" ? GLOBAL_PACKAGES_KEY : PACKAGES_KEY;
+	const targetKey = direction === "push" ? PACKAGES_KEY : GLOBAL_PACKAGES_KEY;
+
+	delete merged[PACKAGES_KEY];
+	delete merged[GLOBAL_PACKAGES_KEY];
+	if (direction === "pull" && Array.isArray(targetJson[PACKAGES_KEY])) {
+		merged[PACKAGES_KEY] = targetJson[PACKAGES_KEY];
+	}
+	const sourceList = sourceJson[sourceKey];
+	const targetList = targetJson[targetKey];
+	const sourcePackages = Array.isArray(sourceList) ? sourceList : [];
+	const targetPackages = Array.isArray(targetList) ? targetList : [];
+	if (Array.isArray(sourceList) || Array.isArray(targetList)) {
+		merged[targetKey] = mergePackages(sourcePackages, targetPackages);
+	}
+}
+
 function mergeSettingsPackages(
 	sourceBuf: Buffer,
 	targetBuf: Buffer,
-	{ keepTargetDefaults = false }: { keepTargetDefaults?: boolean } = {},
+	{ direction, keepTargetDefaults = false }: { direction: Mode; keepTargetDefaults?: boolean },
 ): Buffer | undefined {
 	const sourceJson = parseObjectJson(sourceBuf.toString("utf-8"));
 	const targetJson = parseObjectJson(targetBuf.toString("utf-8"));
 	if (!sourceJson || !targetJson) return undefined;
 
-	const sourcePackages = Array.isArray(sourceJson.packages) ? sourceJson.packages : [];
-	const targetPackages = Array.isArray(targetJson.packages) ? targetJson.packages : [];
-
 	const merged: JsonObject = { ...targetJson, ...sourceJson };
-	merged.packages = mergePackages(sourcePackages, targetPackages);
+	mergedPackageKeys(merged, sourceJson, targetJson, direction);
 	for (const key of MACHINE_LOCAL_SETTINGS_KEYS) {
 		if (key in targetJson) merged[key] = targetJson[key];
 		else delete merged[key];
@@ -393,28 +426,22 @@ function fileMode(filePath: string): number {
 	return fs.statSync(filePath).mode & 0o777;
 }
 
-// keepMode: a synced git hook without its exec bit is skipped by git silently.
+// The exec bit rides along on push: a synced git hook without it is skipped by git
+// silently, and push is the direction that also keeps the user's own settings defaults.
 function copyFileIfChanged(
 	source: string,
 	target: string,
 	relativePath: string,
-	keepMode: boolean,
+	direction: Mode,
 	dryRun: boolean,
 ): boolean {
 	const sourceBuf = fs.readFileSync(source);
-	let outputBuf: Buffer<ArrayBufferLike> = sourceBuf;
+	const targetBuf = fs.existsSync(target) ? fs.readFileSync(target) : undefined;
+	const merged = mergedOutputFor(relativePath, sourceBuf, targetBuf, direction);
+	const outputBuf = merged ?? sourceBuf;
 
-	if (fs.existsSync(target)) {
-		const targetBuf = fs.readFileSync(target);
-		let merged: Buffer | undefined;
-		if (relativePath === SETTINGS_RELATIVE_PATH) {
-			merged = mergeSettingsPackages(sourceBuf, targetBuf, { keepTargetDefaults: keepMode });
-		}
-		if (relativePath === MCP_RELATIVE_PATH) {
-			merged = mergeMcpServers(sourceBuf, targetBuf);
-		}
-		if (merged) outputBuf = merged;
-		const sameMode = !keepMode || fileMode(source) === fileMode(target);
+	if (targetBuf !== undefined) {
+		const sameMode = direction !== "push" || fileMode(source) === fileMode(target);
 		// A merge reformats JSON; equal content in a different layout is not a change.
 		if (merged && sameMode && sameJson(merged, targetBuf)) return false;
 		if (outputBuf.equals(targetBuf) && sameMode) return false;
@@ -424,8 +451,29 @@ function copyFileIfChanged(
 
 	ensureDir(path.dirname(target));
 	fs.writeFileSync(target, outputBuf);
-	if (keepMode) fs.chmodSync(target, fileMode(source));
+	if (direction === "push") fs.chmodSync(target, fileMode(source));
 	return true;
+}
+
+function mergedOutputFor(
+	relativePath: string,
+	sourceBuf: Buffer,
+	targetBuf: Buffer | undefined,
+	direction: Mode,
+): Buffer | undefined {
+	if (relativePath === SETTINGS_RELATIVE_PATH) {
+		// A missing target merges against an empty object too: a byte-copy would carry
+		// the project's globalPackages key into the global file, and the next push would
+		// strip it and report a change forever.
+		return mergeSettingsPackages(sourceBuf, targetBuf ?? Buffer.from("{}\n"), {
+			direction,
+			keepTargetDefaults: direction === "push",
+		});
+	}
+	if (relativePath === MCP_RELATIVE_PATH && targetBuf !== undefined) {
+		return mergeMcpServers(sourceBuf, targetBuf);
+	}
+	return undefined;
 }
 
 function removeFileIfExists(filePath: string, dryRun: boolean): boolean {
@@ -621,7 +669,7 @@ export function syncManagedPiDirectory(
 		const sourcePath = path.join(sourceRoot, relativePath);
 		const targetPath = path.join(targetRoot, relativePath);
 		if (
-			copyFileIfChanged(sourcePath, targetPath, relativePath, mode === "push", dryRun)
+			copyFileIfChanged(sourcePath, targetPath, relativePath, mode, dryRun)
 		) {
 			updated.push(relativePath);
 		}

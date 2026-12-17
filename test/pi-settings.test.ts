@@ -65,7 +65,16 @@ describe("settings.json", () => {
     });
 
     it("no longer lists the MCP adapter package", () => {
-        expect(settings().packages.filter((p: string) => p.includes("pi-mcp-adapter"))).toEqual([]);
+        expect(settings().globalPackages.filter((p: string) => p.includes("pi-mcp-adapter"))).toEqual([]);
+    });
+
+    it("names packages under globalPackages, never under packages", () => {
+        // Pi reads `packages` from user-scope settings and imports every entry; a project
+        // twin of the same list would import each package a second time.
+        expect(
+            settings().packages,
+            "`.pi/settings.json` must name packages under `globalPackages`, not `packages`: Pi would import each package twice",
+        ).toBeUndefined();
     });
 
     it("uses an explicit empty extensions list so the built-in MCP stays enabled", () => {

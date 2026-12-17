@@ -1,6 +1,5 @@
-# pi only updates project packages (.pi/npm) for the cwd it runs in, so
-# always update from this repo: one run then covers global and project.
-PI_CODING_AGENT_REPO="${${(%):-%x}:A:h:h:h}"
+# pi updates the global install that sessions load packages from; the repo no longer
+# bundles project packages, so the caller's directory does not matter.
 
 # pi 1.x self-installs and links ~/.local/bin/pi; a plain npm install has only the npm-global binary.
 _pi_real_bin() {
@@ -12,5 +11,5 @@ _pi_real_bin() {
 
 piupdate() {
   local pi_bin="$(_pi_real_bin)"
-  (cd "$PI_CODING_AGENT_REPO" && "$pi_bin" update "$@")
+  "$pi_bin" update "$@"
 }

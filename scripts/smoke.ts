@@ -164,12 +164,11 @@ async function main(): Promise<void> {
         fail(`Resource loader failed: ${(error as Error).message}`);
     }
 
-    // Verify the required package is actually installed in the project-local npm root
-    // (the real runtime state), so the local .pi/settings.json does not need to mirror
-    // the global settings' package list.
+    // Verify the required package is actually installed where sessions load it from:
+    // the global agent dir's npm root. The project settings track the list under
+    // globalPackages and never name packages under the key Pi reads.
     const requiredPackageDir = path.join(
-        cwd,
-        ".pi",
+        agentDir,
         "npm",
         "node_modules",
         "@tintinweb",
@@ -177,7 +176,7 @@ async function main(): Promise<void> {
     );
     if (!fs.existsSync(requiredPackageDir)) {
         fail(
-            "Missing required package: npm:@tintinweb/pi-subagents is not installed under .pi/npm/node_modules.",
+            `Missing required package: npm:@tintinweb/pi-subagents is not installed in the global agent dir at ${requiredPackageDir}.`,
         );
     }
 

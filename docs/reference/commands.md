@@ -201,7 +201,7 @@ Run from the repo root unless noted. Sync and container scripts are also reachab
 | `scripts/git-guards-e2e.sh` | End-to-end check of the macOS gh/ssh guards against real nono — run in a normal terminal, never inside Pi | Security-guard development |
 | `scripts/git-pointer-check.ts` | Verifies git pointer files (worktrees) without running git; fails closed non-zero | Worktree/trust debugging |
 | `scripts/check-extension-compat.ts` | Extension compatibility check | Developer tooling |
-| `scripts/shell/pi-update.zsh` | `piupdate` zsh function: runs `pi update` from this repo so one run covers global and project packages; honors `PI_REAL_BIN` | After upstream releases |
+| `scripts/shell/pi-update.zsh` | `piupdate` zsh function: runs `pi update` on the global install that sessions load packages from; honors `PI_REAL_BIN` | After upstream releases |
 
 ## `bin/` helpers (`.pi/bin/`, synced to `~/.pi/agent/bin/`)
 

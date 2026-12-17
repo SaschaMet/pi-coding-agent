@@ -75,7 +75,7 @@ Check: `npm install` exits 0.
 
 ## 4. Install the Pi packages
 
-Sync does **not** install packages. `.pi/settings.json` lists 11 npm packages and one local file. Install each npm package (exact names from `packages`):
+Sync does **not** install packages. `.pi/settings.json` tracks the global package list under `globalPackages`: 11 npm packages and one local file. Install each npm package (exact names from `globalPackages`):
 
 ```bash
 pi install npm:@tintinweb/pi-subagents
@@ -106,6 +106,8 @@ pi install npm:pi-zentui
 | `pi-zentui` | The Zentui terminal UI; the `my-dark` theme and `zentui.json` footer settings need it |
 
 The 12th entry, `./local-packages/pii-redaction.ts`, is a file in this repo — sync copies it (step 5). No install command.
+
+A fresh clone gets its packages through the global settings: the sync (step 5) writes `globalPackages` into `~/.pi/agent/settings.json` under `packages`, and Pi installs global packages from there — nothing installs `<repo>/.pi/npm` any more.
 
 Check: `pi list` shows all 11 packages. The first Pi start re-applies the local patches (`.pi/patches/`) and asks for one restart; check any time with `npm run pi:package-patches -- check`. One patch also targets Pi itself, `@earendil-works/pi-coding-agent`: it lands in the release install under `~/.pi/agent/install/releases/`, the binary `pi` on PATH runs from, and gives you `pi -o` as a short alias for `pi --orchestrator`.
 
@@ -152,7 +154,7 @@ mkdir -p ~/.pi/agent
 }
 ```
 
-- The synced `settings.json` sets the default to provider `iqRouter`, model `grunt`, and enables `zai/glm-5.[3-9]*`, `claude-bridge/claude-*-5-[2-9]*`, and `iqRouter/*` models. Keep the provider names so the shipped default resolves. Your own `defaultProvider`, `defaultModel`, `enabledModels` and `theme` in `~/.pi/agent/settings.json` survive a push: a value the global file already has stays, and the repo value is the first-install default; only `packages` (merged) and `lastChangelogVersion` are per-machine besides ([configuration.md](reference/configuration.md)). To change the default for a fresh machine, change `defaultProvider`/`defaultModel` in this repo's `.pi/settings.json` in your clone and push. For one session pick with `/model` (it never changes the startup default); for one run use `pi --model <pattern>`.
+- The synced `settings.json` sets the default to provider `iqRouter`, model `grunt`, and enables `zai/glm-5.[3-9]*`, `claude-bridge/claude-*-5-[2-9]*`, and `iqRouter/*` models. Keep the provider names so the shipped default resolves. Your own `defaultProvider`, `defaultModel`, `enabledModels` and `theme` in `~/.pi/agent/settings.json` survive a push: a value the global file already has stays, and the repo value is the first-install default; only the package list (the repo's `globalPackages` merges into the global `packages`) and `lastChangelogVersion` are per-machine besides ([configuration.md](reference/configuration.md)). To change the default for a fresh machine, change `defaultProvider`/`defaultModel` in this repo's `.pi/settings.json` in your clone and push. For one session pick with `/model` (it never changes the startup default); for one run use `pi --model <pattern>`.
 - Where keys come from: iqRouter is the owner's internal gateway — ask the owner for its `baseUrl` and key. Pi's built-in providers (per Pi's own providers.md, linked below): z.ai — `ZAI_API_KEY`, or `ZAI_CODING_CN_API_KEY` for the China plan (provider ids `zai` and `zai-coding-cn`); Anthropic — `/login` (OAuth or API-key flow, saved to `auth.json`) or `ANTHROPIC_API_KEY`; OpenRouter — `/login openrouter` or `OPENROUTER_API_KEY`. `claude-bridge` needs no key: install Claude Code and log in ([step 7](#7-claude-models-optional)). LM Studio is optional and local (no real key).
 - The Hindsight start script reads the `iqRouter` entry's literal `apiKey` and `baseUrl` (step 8). A key starting with `!` (a command reference) is ignored there.
 - Thinking levels are not part of the synced settings. Set them per session with `pi --model <provider>/<model>:<level>`, or per role in `.pi/model-roles.json` (synced; a role's `thinking` is one fixed level or a list of allowed levels, the first is the default).

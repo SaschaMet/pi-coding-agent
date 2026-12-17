@@ -199,7 +199,7 @@ async function runContext(handler: (event: any, ctx: any) => any, messages: any[
 describe("pii-redaction extension", () => {
     it("is registered as a package that loads before noheadroom", () => {
         const settings = JSON.parse(fs.readFileSync(path.join(__dirname, "..", ".pi", "settings.json"), "utf8"));
-        const packages: string[] = settings.packages;
+        const packages: string[] = settings.globalPackages;
         const pii = packages.indexOf("./local-packages/pii-redaction.ts");
         const noheadroom = packages.findIndex((p) => p.startsWith("npm:@raquezha/noheadroom"));
         expect(pii).toBeGreaterThanOrEqual(0);

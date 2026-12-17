@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-17
+- #146 — Packages load once at startup. The project settings track the package list under globalPackages, a key Pi ignores, so each package is imported once from the global install; the sync maps it to the global packages key
 - #145 — Lean Pi: cut fixed session context by settings and deletions. The workflow tool's authoring manual moves behind a skill pointer, two unused pi-lens tools switch off, and references to three unused skills go
 - #144 — weigh: one command prints the weights of this Pi setup. npm run weigh prints fixed context (registered and sent tools, per group), the settled-startup median over 5 time-limited starts, guard-code lines and test lines; baseline and how to measure in docs/reference/startup-perf.md
 

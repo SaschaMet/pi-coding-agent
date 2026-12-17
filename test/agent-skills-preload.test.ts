@@ -1,14 +1,21 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { loadCustomAgents } from "../.pi/npm/node_modules/@tintinweb/pi-subagents/dist/custom-agents.js";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { agentDefinitionNonCompliance, type AgentSpawnConfig } from "../.pi/extensions/lib/skill-audit-gate.ts";
+import { SUBAGENTS_PKG } from "./helpers/patched-subagents.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const projectAgentsDir = path.join(repoRoot, ".pi", "agents");
-const agentRunnerPath = path.join(repoRoot, ".pi", "npm", "node_modules", "@tintinweb", "pi-subagents", "dist", "agent-runner.js");
-const customAgentsPath = path.join(repoRoot, ".pi", "npm", "node_modules", "@tintinweb", "pi-subagents", "dist", "custom-agents.js");
+// The package loads from the global agent dir install; nothing installs <repo>/.pi/npm any more.
+const installed = fs.existsSync(path.join(SUBAGENTS_PKG, "dist/custom-agents.js"));
+// A skip is not a pass: the reason is printed so a skipped run is visible in the gate output.
+if (!installed) process.stderr.write("\nSKIPPED: agent-skills-preload (pi-subagents not installed in the global agent dir)\n");
+const agentRunnerPath = path.join(SUBAGENTS_PKG, "dist", "agent-runner.js");
+const customAgentsPath = path.join(SUBAGENTS_PKG, "dist", "custom-agents.js");
+
+// Filled in beforeAll from the installed package.
+let loadCustomAgents: (cwd: string, first: boolean, opts: unknown) => Map<string, unknown>;
 
 // The gate blocks every Agent / SubagentWorkflow call when ANY loaded agent
 // definition trips `agentDefinitionNonCompliance` (review 2 H1). This suite runs
@@ -37,7 +44,11 @@ function loadFrom(cwd: string, opts?: { packageDirs?: string[] }): Map<string, L
 	return loadCustomAgents(cwd, false, packageOpts) as unknown as Map<string, LoadedAgent>;
 }
 
-describe("agent-skills-preload", () => {
+describe.skipIf(!installed)("agent-skills-preload", () => {
+	beforeAll(async () => {
+		({ loadCustomAgents } = (await import(customAgentsPath)) as never);
+	});
+
 	const roots: string[] = [];
 	let previousAgentDir: string | undefined;
 
