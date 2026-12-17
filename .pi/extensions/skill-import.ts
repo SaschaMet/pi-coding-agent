@@ -7,8 +7,9 @@ import {
     type ExtensionCommandContext,
     type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { expandHomePath, isShadowedProjectCopy, isWithinRoot } from "./lib/extension-helpers.ts";
+import { expandHomePath, isShadowedProjectCopy, isWithinRoot, resolvePathWithRealAncestor } from "./lib/extension-helpers.ts";
 import { PERMISSIONS_FILE, parsePermissionsFile, type ParseResult } from "./lib/skill-permissions.ts";
+import { checkSkillTree, describeFindings, staticCheckSummary } from "./lib/skill-static-check.ts";
 import {
     AUDIT_TOOLS,
     buildAuditPrompt,
@@ -79,11 +80,16 @@ type SkillSubject = {
     source: string;
     commit: string | null;
     prior: LedgerEntry | null;
+    /** The global sync mirror of this checkout copy when their bytes differ; the entry lands
+     *  in the checkout's ledger and the mirror follows with the next sync. */
+    mirror?: string;
 };
+
+type InstallMode = { kind: "install"; staged: StagedSkill; target: Target; source: string; commit: string | null };
 
 type PendingImport = {
     mode:
-        | { kind: "install"; staged: StagedSkill; target: Target; source: string; commit: string | null }
+        | InstallMode
         | { kind: "reaudit"; subject: SkillSubject }
         | { kind: "audit-all"; subjects: SkillSubject[]; rows: AuditRow[]; audited: Map<string, AuditReply<Verdict | undefined> & { files: StagedFile[] }>; cursor: number; skipped: string[] };
     libraryRepo: string;
@@ -285,7 +291,11 @@ type AuditReply<V extends Verdict | undefined> = { verdict: V; riskTier: RiskTie
 /** The ledger fields one approval records; a re-audited subject and a staged install both map onto it. */
 type EntryIdentity = Pick<LedgerEntry, "key" | "name" | "locationKind" | "treeSha256" | "source" | "commit">;
 
-function entryFor(identity: EntryIdentity, verdict: "PASS" | "REVIEW", extras: { permissionsSha256?: string; riskTier?: RiskTier } = {}): LedgerEntry {
+function entryFor(
+    identity: EntryIdentity,
+    verdict: "PASS" | "REVIEW",
+    extras: { permissionsSha256?: string; riskTier?: RiskTier; checkedBy?: "static-check" } = {},
+): LedgerEntry {
     return {
         key: identity.key,
         name: identity.name,
@@ -298,7 +308,87 @@ function entryFor(identity: EntryIdentity, verdict: "PASS" | "REVIEW", extras: {
         approvedBy: "human-dialog",
         ...(extras.permissionsSha256 !== undefined ? { permissionsSha256: extras.permissionsSha256 } : {}),
         ...(extras.riskTier !== undefined ? { riskTier: extras.riskTier } : {}),
+        ...(extras.checkedBy !== undefined ? { checkedBy: extras.checkedBy } : {}),
     };
+}
+
+/** What the approval records beyond identity: the verdict, and who or what checked the skill. */
+type ApprovalExtras = { verdict: "PASS" | "REVIEW"; riskTier?: RiskTier; checkedBy?: "static-check" };
+
+const staticCheckTitle = (verb: string, name: string): string => `${verb} skill ${name}? (static check, no model audit)`;
+
+/** A dialog that throws counts as no. */
+async function confirmOrNo(ctx: ExtensionContext, title: string, body: string): Promise<boolean> {
+    try {
+        return await ctx.ui.confirm(title, body);
+    } catch {
+        return false;
+    }
+}
+
+function mirrorSuffix(subject: SkillSubject): string {
+    return subject.mirror === undefined ? "" : `; the global copy at ${subject.mirror} follows with the next npm run pi:sync-global`;
+}
+
+function fastReauditLines(subject: SkillSubject): string[] {
+    return [
+        `Source: ${subject.source}`,
+        `Commit: ${subject.commit ?? "unknown"}`,
+        `Ledger entry: ${subject.key}${subject.prior !== null ? " (replaces the current entry)" : ""}`,
+    ];
+}
+
+function freshPending(
+    mode: PendingImport["mode"],
+    scope: Pick<PendingImport, "libraryRepo" | "ledgerRoot" | "linkedPkg">,
+    ctx: ExtensionContext,
+    savedTools: string[] | undefined,
+    auditPrompt = "",
+): PendingImport {
+    return {
+        mode,
+        ...scope,
+        savedTools,
+        session: ctx.sessionManager,
+        auditing: false,
+        auditPrompt,
+        auditStarted: false,
+        assistantText: "",
+    };
+}
+
+/**
+ * Exactly a checkout copy and its global sync mirror with different bytes: the checkout is
+ * the one meant. Its entry lands in the checkout's ledger, which only checkout roots verify
+ * against; the mirror keeps verifying against the global ledger until the next sync copies
+ * bytes and ledger together. Any other pairing stays ambiguous.
+ */
+function checkoutWithMirror(
+    subjects: SkillSubject[],
+    repoRoot: string,
+    agentDir: string,
+): { checkout: SkillSubject; mirror: SkillSubject } | undefined {
+    if (subjects.length !== 2 || subjects[0]!.treeSha256 === subjects[1]!.treeSha256) return undefined;
+    const at = (subject: SkillSubject, ...parts: string[]): boolean => subject.root.root === resolvePathWithRealAncestor(path.join(...parts));
+    const pairs = [
+        [subjects[0]!, subjects[1]!],
+        [subjects[1]!, subjects[0]!],
+    ] as const;
+    for (const [checkout, mirror] of pairs) {
+        const skills =
+            checkout.root.kind === "project-skills" &&
+            checkout.root.linked !== true &&
+            at(checkout, repoRoot, ".pi", "skills") &&
+            mirror.root.kind === "global-skills" &&
+            at(mirror, agentDir, "skills");
+        const library =
+            checkout.root.kind === "library" &&
+            at(checkout, repoRoot, ".pi", "skill-library") &&
+            mirror.root.kind === "library" &&
+            at(mirror, agentDir, "skill-library");
+        if (skills || library) return { checkout, mirror };
+    }
+    return undefined;
 }
 
 function kindLabel(subject: SkillSubject): LocationKind {
@@ -485,59 +575,128 @@ export default function skillImport(pi: ExtensionAPI): void {
             ? undefined
             : await askPermissionApproval(ctx, subject.name, parsePermissionsFile(subject.dir, os.homedir()));
 
-        // The hash is taken again after the audit: the folder must be exactly the bytes
-        // the dialog showed, or nothing is written (AC15).
+        await finishReaudit(current, subject, { verdict: reply.verdict, riskTier: reply.riskTier }, permissions, "after the audit", ctx);
+    };
+
+    /**
+     * The write both reaudit paths share. The hash is taken again after the approval: the
+     * folder must be exactly the bytes the dialog showed, or nothing is written.
+     */
+    const finishReaudit = async (
+        current: PendingImport,
+        subject: SkillSubject,
+        extras: ApprovalExtras,
+        permissions: string | undefined,
+        when: string,
+        ctx: ExtensionContext,
+    ): Promise<void> => {
         const rehashed = subject.standalone ? hashSkillFile(subject.dir) : hashSkillFolder(subject.dir);
+        pending = undefined;
+        clearAuditExemption();
         if ("error" in rehashed || rehashed.treeSha256 !== subject.treeSha256) {
-            pending = undefined;
-            clearAuditExemption();
             ctx.ui.notify(
-                `skill-import refused: ${subject.name} changed after the audit; nothing written — re-run /skill-import --reaudit ${subject.name}`,
+                `skill-import refused: ${subject.name} changed ${when}; nothing written — re-run /skill-import --reaudit ${subject.name}`,
                 "error",
             );
             return;
         }
-        pending = undefined;
-        clearAuditExemption();
         try {
-            const written = writeRunLedger(
-                current,
-                [entryFor(subjectIdentity(subject), reply.verdict, { permissionsSha256: confirmedPermissions(subject.dir, permissions), riskTier: reply.riskTier })],
-            );
+            const written = writeRunLedger(current, [
+                entryFor(subjectIdentity(subject), extras.verdict, {
+                    permissionsSha256: confirmedPermissions(subject.dir, permissions),
+                    riskTier: extras.riskTier,
+                    checkedBy: extras.checkedBy,
+                }),
+            ]);
             ctx.ui.notify(
-                `skill-import: reaudited ${subject.name}; ledger entry ${subject.key} written to ${written}`,
+                `skill-import: reaudited ${subject.name}; ledger entry ${subject.key} written to ${written}${mirrorSuffix(subject)}`,
                 "info",
             );
         } catch (error) {
             ctx.ui.notify(`skill-import failed: ${(error as Error).message}`, "error");
-            return;
         }
+    };
+
+    /**
+     * The one dialog of a fast path. True only on a yes while this run is still the pending
+     * one; a session change during the dialog cancels, a no rejects.
+     */
+    const confirmFastPath = async (current: PendingImport, ctx: ExtensionContext, title: string, body: string, name: string): Promise<boolean> => {
+        const approved = await confirmOrNo(ctx, title, body);
+        if (pending !== current) {
+            ctx.ui.notify(`skill-import cancelled: the session changed during the dialog for ${name}; nothing written`, "warning");
+            return false;
+        }
+        if (!approved) {
+            reject(ctx, "declined");
+            return false;
+        }
+        return true;
+    };
+
+    /** Reaudit of a folder the static check found clean: one dialog, no model, no tool change. */
+    const runReauditFastPath = async (current: PendingImport, subject: SkillSubject, ctx: ExtensionContext): Promise<void> => {
+        const body = staticCheckSummary({
+            name: subject.name,
+            treeSha256: subject.treeSha256,
+            files: subject.files,
+            lines: fastReauditLines(subject),
+        });
+        if (!(await confirmFastPath(current, ctx, staticCheckTitle("Re-audit", subject.name), body, subject.name))) return;
+        await finishReaudit(current, subject, { verdict: "PASS", checkedBy: "static-check" }, undefined, "during the dialog", ctx);
+    };
+
+    /** Install of a staged folder the static check found clean: one dialog, no model, no tool change. */
+    const runInstallFastPath = async (
+        current: PendingImport,
+        mode: InstallMode,
+        ctx: ExtensionContext,
+    ): Promise<void> => {
+        const { staged, target, source, commit } = mode;
+        const body = staticCheckSummary({
+            name: staged.name,
+            treeSha256: staged.treeSha256,
+            files: staged.files,
+            lines: [
+                `Source: ${source}`,
+                `Commit: ${commit ?? "unknown"}`,
+                `Installs to: ${path.join(libraryDirOf(current.libraryRepo, target), staged.name)}`,
+            ],
+        });
+        if (!(await confirmFastPath(current, ctx, staticCheckTitle("Install", staged.name), body, staged.name))) return;
+        await finishInstall(current, mode, { verdict: "PASS", checkedBy: "static-check" }, undefined, ctx);
     };
 
     const settleImport = async (
         current: PendingImport,
-        mode: { kind: "install"; staged: StagedSkill; target: Target; source: string; commit: string | null },
+        mode: InstallMode,
         reply: AuditReply<"PASS" | "REVIEW">,
+        ctx: ExtensionContext,
+    ): Promise<void> => {
+        const { staged } = mode;
+        const approved = await confirmOrNo(ctx, `Install skill ${staged.name}?`, summary(mode, current.libraryRepo, reply));
+        if (!approved) return reject(ctx, "declined");
+        const permissions = await askPermissionApproval(ctx, staged.name, parsePermissionsFile(staged.stagingDir, os.homedir()));
+        await finishInstall(current, mode, { verdict: reply.verdict, riskTier: reply.riskTier }, permissions, ctx);
+    };
+
+    /** The write both install paths share: re-hash and copy the staged bytes, then record the entry. */
+    const finishInstall = async (
+        current: PendingImport,
+        mode: InstallMode,
+        extras: ApprovalExtras,
+        permissions: string | undefined,
         ctx: ExtensionContext,
     ): Promise<void> => {
         const { staged, target, source, commit } = mode;
         const { libraryRepo } = current;
-        let approved = false;
-        try {
-            approved = await ctx.ui.confirm(`Install skill ${staged.name}?`, summary(mode, libraryRepo, reply));
-        } catch {
-            approved = false;
-        }
-        if (!approved) return reject(ctx, "declined");
-        const permissions = await askPermissionApproval(ctx, staged.name, parsePermissionsFile(staged.stagingDir, os.homedir()));
-
         const result = installStaged({
             staged,
             libraryRepo,
             target,
             source,
             commit,
-            verdict: reply.verdict,
+            verdict: extras.verdict,
         });
         removeStaging(staged.stagingDir);
         pending = undefined;
@@ -551,8 +710,8 @@ export default function skillImport(pi: ExtensionAPI): void {
         const kind = target === "skills" ? "project-skills" : "library";
         const entry = entryFor(
             { key: `${kind}:${staged.name}`, name: staged.name, locationKind: kind, treeSha256: staged.treeSha256, source, commit },
-            reply.verdict,
-            { permissionsSha256: confirmedPermissions(result.installedDir, permissions), riskTier: reply.riskTier },
+            extras.verdict,
+            { permissionsSha256: confirmedPermissions(result.installedDir, permissions), riskTier: extras.riskTier, checkedBy: extras.checkedBy },
         );
         try {
             upsertLedgerEntries(libraryRepo, [entry]);
@@ -765,6 +924,8 @@ export default function skillImport(pi: ExtensionAPI): void {
                 prior,
             });
         }
+        const paired = checkoutWithMirror(subjects, repoRoot, agentDir);
+        if (paired !== undefined) return { ...paired.checkout, mirror: paired.mirror.dir };
         // A global-skills copy whose bytes match the project copy is the sync mirror: the gate
         // lets it verify against the project-skills entry, so it is one skill, not a rival.
         const distinct = subjects.filter(
@@ -909,18 +1070,25 @@ export default function skillImport(pi: ExtensionAPI): void {
                         `inside the linked package ${realCwd} --reaudit records only the package's own skills (${packageRoot}); ${subject.name} lives at ${subject.dir}`,
                     );
                 }
-                pending = {
-                    mode: { kind: "reaudit", subject },
-                    libraryRepo,
-                    ledgerRoot,
-                    linkedPkg: insidePackage ? realCwd : undefined,
-                    savedTools: [...pi.getActiveTools()],
-                    session: ctx.sessionManager,
-                    auditing: false,
-                    auditPrompt: "",
-                    auditStarted: false,
-                    assistantText: "",
-                };
+                const checked = checkSkillTree(subject.dir, true);
+                // A check that cannot run (for example the skill folder is itself a link) only
+                // costs the fast path; a hash that differs means the bytes moved, so refuse.
+                if (!isError(checked) && checked.treeSha256 !== subject.treeSha256) {
+                    return refuse(
+                        ctx,
+                        `${subject.name} changed during the static check; nothing written — re-run /skill-import --reaudit ${subject.name}`,
+                    );
+                }
+                const pendingScope = { libraryRepo, ledgerRoot, linkedPkg: insidePackage ? realCwd : undefined };
+                if (!isError(checked) && checked.findings.length === 0) {
+                    // Nothing to read but file names and bytes the check already matched: no model turn.
+                    pending = freshPending({ kind: "reaudit", subject }, pendingScope, ctx, undefined);
+                    await runReauditFastPath(pending, subject, ctx);
+                    return;
+                }
+                const why = isError(checked) ? `could not run: ${checked.error}` : `found:\n${describeFindings(checked.findings)}`;
+                ctx.ui.notify(`skill-import: full audit for ${subject.name}; the static check ${why}`, "info");
+                pending = freshPending({ kind: "reaudit", subject }, pendingScope, ctx, [...pi.getActiveTools()]);
                 pi.setActiveTools([...auditTools]);
                 pending.auditing = true;
                 startAuditTurn(pending, buildInPlaceAuditPrompt(subject.dir, subject.name, subject.treeSha256));
@@ -966,18 +1134,7 @@ export default function skillImport(pi: ExtensionAPI): void {
                     cursor: 0,
                     skipped: enumeration.skipped.filter(ownSkipped),
                 };
-                pending = {
-                    mode: run,
-                    libraryRepo,
-                    ledgerRoot,
-                    linkedPkg: insidePackage ? realCwd : undefined,
-                    savedTools: [...pi.getActiveTools()],
-                    session: ctx.sessionManager,
-                    auditing: false,
-                    auditPrompt: "",
-                    auditStarted: false,
-                    assistantText: "",
-                };
+                pending = freshPending(run, { libraryRepo, ledgerRoot, linkedPkg: insidePackage ? realCwd : undefined }, ctx, [...pi.getActiveTools()]);
                 pi.setActiveTools([...auditTools]);
                 pending.auditing = true;
                 await advanceAuditAll(pending, run, ctx);
@@ -1025,19 +1182,22 @@ export default function skillImport(pi: ExtensionAPI): void {
                 "info",
             );
 
+            // The check reads the staged bytes, and its hash must equal the one the dialog will name.
+            const checked = checkSkillTree(staged.stagingDir, false);
+            if (isError(checked) || checked.treeSha256 !== staged.treeSha256) {
+                removeStaging(staged.stagingDir);
+                return refuse(ctx, "staging changed before the static check; nothing written");
+            }
+            const mode: InstallMode = { kind: "install", staged, target: parsed.target, source, commit: provenance.commit };
+            const pendingScope = { libraryRepo, ledgerRoot: libraryRepo, linkedPkg: undefined };
+            if (checked.findings.length === 0) {
+                pending = freshPending(mode, pendingScope, ctx, undefined);
+                await runInstallFastPath(pending, mode, ctx);
+                return;
+            }
+            ctx.ui.notify(`skill-import: full audit for ${staged.name}; the static check found:\n${describeFindings(checked.findings)}`, "info");
             const auditPrompt = buildAuditPrompt(staged.stagingDir, staged.name, staged.treeSha256);
-            pending = {
-                mode: { kind: "install", staged, target: parsed.target, source, commit: provenance.commit },
-                libraryRepo,
-                ledgerRoot: libraryRepo,
-                linkedPkg: undefined,
-                savedTools: [...pi.getActiveTools()],
-                session: ctx.sessionManager,
-                auditing: false,
-                auditPrompt,
-                auditStarted: false,
-                assistantText: "",
-            };
+            pending = freshPending(mode, pendingScope, ctx, [...pi.getActiveTools()], auditPrompt);
             pi.setActiveTools([...auditTools]);
             pending.auditing = true;
             // Install mode goes through the same session-bound registration (review F1):
