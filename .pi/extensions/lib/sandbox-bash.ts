@@ -1538,7 +1538,7 @@ export function protectedPaths(home: string): string[] {
 	return [
 		...new Set([
 			...underHome(...policy.credentialHomeDirs, ...policy.credentialHomeFiles),
-			...underHome(".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono", ".config/orca", ".orca"),
+			...underHome(".gnupg", ".secrets", ".netrc", ".docker", ".git-credentials", ".config/gh", ".config/nono"),
 			...underHome(".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/sandbox-run", ".pi/agent/sessions"),
 			...underHome(".claude/.credentials.json", ".local/state/nono", "Library/Keychains"),
 			// Personal folders are never grantable by a session; a human adds one in pi-local.json.
@@ -1695,8 +1695,6 @@ export const FENCE_EXTRA_CREDENTIAL_DIRS = [
 	".docker",
 	".git-credentials",
 	".config/nono",
-	".config/orca",
-	".orca",
 	".local/state/nono",
 	"Library/Keychains",
 	".pi/agent/sandbox-run",

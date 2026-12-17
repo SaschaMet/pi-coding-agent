@@ -37,7 +37,7 @@ function tmpDir(): string {
 
 // The real ~/.pi/agent and the real local roles file must never leak into a test:
 // every in-process load sees fixture paths, restored afterwards.
-const ENV_KEYS = ["PI_CODING_AGENT_DIR", "PI_MODEL_ROLES_LOCAL", "CMUX_PI_HOOKS_DISABLED", "CMUX_PI_ROLE", "WB_WORKER", "ORCA_TERMINAL_HANDLE"] as const;
+const ENV_KEYS = ["PI_CODING_AGENT_DIR", "PI_MODEL_ROLES_LOCAL", "CMUX_PI_HOOKS_DISABLED", "CMUX_PI_ROLE", "WB_WORKER"] as const;
 let savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
 
 beforeEach(() => {

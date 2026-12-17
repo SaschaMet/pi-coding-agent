@@ -185,7 +185,7 @@ describe("wireMandate: the in-session grant", () => {
 	// fake session carries every lead fact: TUI, the pi-subagents Agent tool,
 	// a readable untagged prompt.
 
-	const MARKERS = ["NONO_CAP_FILE", "CMUX_PI_LEAD", "WB_WORKER", "ORCA_TERMINAL_HANDLE", "CMUX_PI_HOOKS_DISABLED"];
+	const MARKERS = ["NONO_CAP_FILE", "CMUX_PI_LEAD", "WB_WORKER", "CMUX_PI_HOOKS_DISABLED"];
 	const savedEnv: Record<string, string | undefined> = {};
 
 	beforeEach(() => {

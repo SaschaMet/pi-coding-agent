@@ -101,8 +101,6 @@ const NOTES_CREDENTIAL_DIRS = [
 	".docker",
 	".git-credentials",
 	".config/nono",
-	".config/orca",
-	".orca",
 	".local/state/nono",
 	"Library/Keychains",
 	".pi/agent/sandbox-run",

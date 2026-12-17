@@ -463,7 +463,6 @@ describe("workflow guard: human session", () => {
 	beforeEach(() => {
 		vi.stubEnv("CMUX_PI_HOOKS_DISABLED", undefined as unknown as string);
 		vi.stubEnv("WB_WORKER", undefined as unknown as string);
-		vi.stubEnv("ORCA_TERMINAL_HANDLE", undefined as unknown as string);
 	});
 	afterEach(() => {
 		vi.unstubAllEnvs();
