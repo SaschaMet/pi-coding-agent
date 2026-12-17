@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-17
+- #150 — Lean Pi step 10: image reading through the ocr role. An ocr agent file makes the type exist: it reads images with the read tool and no other tool, the model-roles guard fills the model from the ocr role, and the delegation policy names the type for images
 - #147 — Lean Pi step 5: remove the ORCA leftovers. The session proof no longer reads the retired worker-handle variable (a session is classified the same with or without it), and two folders that no longer exist leave the lead-grant refusal list and the fence and human-render deny list.
 - #146 — Packages load once at startup. The project settings track the package list under globalPackages, a key Pi ignores, so each package is imported once from the global install; the sync maps it to the global packages key
 - #145 — Lean Pi: cut fixed session context by settings and deletions. The workflow tool's authoring manual moves behind a skill pointer, two unused pi-lens tools switch off, and references to three unused skills go

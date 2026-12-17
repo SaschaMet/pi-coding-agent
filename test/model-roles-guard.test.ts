@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import modelRolesGuardExtension, { decideSpawnModel } from "../.pi/extensions/model-roles-guard.ts";
-import { loadModelRoles, roleOptions } from "../.pi/extensions/lib/model-roles.ts";
+import { loadModelRoles, roleNames, roleOptions } from "../.pi/extensions/lib/model-roles.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
 const SPAWN_MODEL_KEY = Symbol.for("pi.extensions.model-roles-guard.spawn-model");
@@ -348,6 +348,45 @@ describe("model roles guard", () => {
 		expect(result).toBeUndefined();
 		expect(input.model).toBe("zai/glm-5.4");
 		expect(input.thinking).toBe("high");
+	});
+
+	it("every role the files define fills its default, accepts each alternative and refuses a model of another role", async () => {
+		// A role only the local file defines, on synthetic ids: the guard must treat every
+		// role the files define alike, so nothing in the loop is special to a role the code names.
+		writeLocal({
+			roles: {
+				ocr: { model: "example/reader", thinking: "low", alternatives: [{ model: "sample/transcriber", thinking: "low" }] },
+			},
+		});
+		const handler = registeredHandler();
+		const roles = loadModelRoles(rolesFile, localFile, []);
+		const modelsOf = (role: string): string[] => roleOptions(roles, role).map((option) => option.model);
+
+		for (const role of roleNames(roles)) {
+			const [primary, ...alternatives] = roleOptions(roles, role);
+
+			const plain: Record<string, unknown> = { subagent_type: role, prompt: "read it" };
+			expect(await callAgent(handler, plain), role).toBeUndefined();
+			expect(plain, role).toMatchObject({ model: primary.model, thinking: primary.thinking });
+
+			for (const option of alternatives) {
+				const picked: Record<string, unknown> = { subagent_type: role, model: option.model };
+				expect(await callAgent(handler, picked), option.model).toBeUndefined();
+				expect(picked.thinking, option.model).toBe(option.thinking);
+			}
+
+			const foreign = roleNames(roles)
+				.filter((other) => other !== role)
+				.flatMap(modelsOf)
+				.find((model) => !modelsOf(role).includes(model));
+			const outside: Record<string, unknown> = { subagent_type: role, model: foreign };
+			const refused = await callAgent(handler, outside);
+			expect(refused?.block, `${role} with ${foreign}`).toBe(true);
+			expect(refused?.reason).toContain(role);
+			for (const option of [primary, ...alternatives]) expect(refused?.reason).toContain(option.model);
+			// a refused call is left exactly as the caller wrote it
+			expect(outside, role).toStrictEqual({ subagent_type: role, model: foreign });
+		}
 	});
 
 	it("blocks a core role type with no model when the roles file is invalid, and still passes a generic type", async () => {

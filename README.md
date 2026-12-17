@@ -200,12 +200,13 @@ pisync() {
 - `research`: read-only research subagent; model and thinking come from the research role in the roles file
 - `review`: review subagent with fresh context; model and thinking come from the review role in the roles file
 - `implementation`: mutating subagent for planned implementation; model and thinking come from the implementation role in the roles file
+- `ocr`: read-only image reader for a session whose model cannot see images; model and thinking come from the ocr role in the roles file
 
 ## Delegation
 
 - Normal inspection and edits stay in the current session.
 - Use `Agent` from `@tintinweb/pi-subagents` only when you ask for delegation.
-- Pass the role as `subagent_type` (`research`, `review`, `implementation`, `adversarial`): the model-roles guard fills that role's `model` and `thinking`. A named `model` must be one of that role's options, a named `thinking` one that option allows. Use `~/.pi/agent/bin/model-role -- <role>` (also `--fallback <n>` for alternative n, `--chain`, `--thinking <level>`, `--json`, `--describe`) for other agent types, cmux workers, and picking an alternative; for other types the guard checks the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`) and the thinking levels the file allows for that model. A role may also name its own prompt file with `systemPrompt`; its agents then run with that prompt alone plus a fixed safety block, and the tool guards and sandbox stay on.
+- Pass the role as `subagent_type` (`research`, `review`, `implementation`, `adversarial`, `ocr`): the model-roles guard fills that role's `model` and `thinking`. A named `model` must be one of that role's options, a named `thinking` one that option allows. Use `~/.pi/agent/bin/model-role -- <role>` (also `--fallback <n>` for alternative n, `--chain`, `--thinking <level>`, `--json`, `--describe`) for other agent types, cmux workers, and picking an alternative; for other types the guard checks the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`) and the thinking levels the file allows for that model. A role may also name its own prompt file with `systemPrompt`; its agents then run with that prompt alone plus a fixed safety block, and the tool guards and sandbox stay on.
 - Get background results with `get_subagent_result`. Redirect a running agent with `steer_subagent`.
 - Custom agents must live in `.pi/agents/`, `$PI_CODING_AGENT_DIR/agents/`, or a linked personal overlay's agents folder.
 

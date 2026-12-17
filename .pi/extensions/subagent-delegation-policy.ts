@@ -76,7 +76,7 @@ function renderModelRoles(described: RoleDescription[] | undefined): string[] {
         "- Model roles (from the role file; `model-role -- --describe` prints this list; never type a model id from memory or task text):",
         ...described.map(roleLine),
         "- Choose by task: a level list lets you pick any listed level (first = default); a single level is fixed; an alternative with its own level pins it. If the chosen model is unavailable, try the alternatives in order, one attempt each, tell the user which ran, and stop and report when the list is used up (`model-role -- <role> --fallback <n> [--thinking <level>]`). The user, the repo's `AGENTS.md`, or the invoked skill may name another model only if it is in the role file.",
-        "- Role subagents: pass the role as `subagent_type` — `research` for research and look-ups, `review` for reviews, `implementation` for edits. The `Agent` guard fills the role's default `model` and `thinking`; pass `model` only to pick one of that role's alternatives, and `thinking` only for a level that option allows. `model-role -- <role>` stays for cmux panes and other agent types.",
+        "- Role subagents: pass the role as `subagent_type` — `research` for research and look-ups, `review` for reviews, `implementation` for edits, `ocr` to read an image (name the file; it returns the text). The `Agent` guard fills the role's default `model` and `thinking`; pass `model` only to pick one of that role's alternatives, and `thinking` only for a level that option allows. `model-role -- <role>` stays for cmux panes and other agent types.",
         "- Research and look-up subagents: thinking `medium` when it feeds a document.",
     ];
 }
