@@ -146,7 +146,7 @@ Source: [cathrynlavery/diagram-design](https://github.com/cathrynlavery/diagram-
 
 | Skill            | What it does                                                                                                                              |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `diagram-design` | Create diagrams as self-contained HTML files with inline SVG — 54 visual types on an editorial design system, plus .drawio, Mermaid, .excalidraw, and PlantUML import. plan-view embeds the HTML file as-is; no renderer runs. |
+| `diagram-design` | Create diagrams as self-contained HTML files with inline SVG — 54 visual types on an editorial design system, plus .drawio, Mermaid, .excalidraw, and PlantUML import. |
 
 ### Frontend design taste
 

@@ -572,7 +572,7 @@ function readonlySetup(tools: string[], toolName = "bash") {
     };
 }
 
-// Real script from the vision-offload skill: a python heredoc whose body holds quotes and parentheses.
+// A real-world script shape: a python heredoc whose body holds quotes and parentheses.
 const VISION_SCRIPT = String.raw`python3 - <<'PYEOF'
 import base64, json, sys, urllib.request
 

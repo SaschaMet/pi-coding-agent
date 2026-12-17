@@ -1,0 +1,6 @@
+{
+  "tools": {
+    "project_report": { "enabled": false },
+    "effective_config": { "enabled": false }
+  }
+}
