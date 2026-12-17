@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-18
+- #155 — SYSTEM.md: drop the pointer to the removed ocr agent type. The spawn rule no longer names an agent type that was removed with the OCR-on-read change
 - #154 — Security guard: block a bare seed phrase in a prompt. Prompts holding 12 BIP39 words in a row are dropped; the commit scan only warns
 - #153 — OCR on read: a text-only session gets an image's text automatically. A new extension sends an image a text-only session reads to the ocr role's models and puts the fenced transcription into the read result; the ocr agent type is removed
 - #152 — Remove the bash_mutations_disclosed gate check. The end-of-run gate no longer warns about files shell commands changed; the path extractor that fed the check is deleted and the shared bash tokenizer stays
