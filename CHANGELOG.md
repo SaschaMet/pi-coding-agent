@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-18
+- #153 — OCR on read: a text-only session gets an image's text automatically. A new extension sends an image a text-only session reads to the ocr role's models and puts the fenced transcription into the read result; the ocr agent type is removed
 - #152 — Remove the bash_mutations_disclosed gate check. The end-of-run gate no longer warns about files shell commands changed; the path extractor that fed the check is deleted and the shared bash tokenizer stays
 
 ## 2026-12-17

@@ -169,9 +169,8 @@ describe("subagent delegation policy extension", () => {
         expect(policy).toContain("Do not delegate implementation or edits by default");
         expect(policy).toContain("A skill may direct delegation for drafting a document");
         expect(policy).toContain("pass the role as `subagent_type`");
-        // A line that names subagent_type also names the type that reads an image: a model
-        // that cannot see one has no other way to learn where an image goes.
-        expect(policy).toMatch(/^[^\n]*`subagent_type`[^\n]*`ocr`/m);
+        // the ocr role has no agent type; images reach it through the read tool
+        expect(policy).not.toMatch(/^[^\n]*`subagent_type`[^\n]*`ocr`/m);
         expect(policy).not.toContain("use `generic-readonly` for research");
         expect(policy).not.toContain("High-context repository reconnaissance stays in-session");
         expect(policy).not.toContain("High-context reconnaissance tasks: prefer");

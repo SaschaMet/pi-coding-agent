@@ -185,6 +185,7 @@ pisync() {
 - `.pi/settings.json`: Pi settings and the package list (11 npm + the local `pii-redaction.ts`)
 - `.pi/SYSTEM.md`: durable agent rules
 - `.pi/extensions/`: quality gates, guards, tools
+- `.pi/extensions/ocr-on-read.ts`: a text-only session that reads an image gets its text from the `ocr` role's model automatically. The image leaves the machine for the `ocr` role's model provider.
 - `.pi/local-packages/`: extensions loaded as `globalPackages` entries (synced into the global `packages` list), so they run before npm packages
 - `.pi/agents/`: subagent role definitions
 - `.pi/skills/`: project-local skills
@@ -200,7 +201,6 @@ pisync() {
 - `research`: read-only research subagent; model and thinking come from the research role in the roles file
 - `review`: review subagent with fresh context; model and thinking come from the review role in the roles file
 - `implementation`: mutating subagent for planned implementation; model and thinking come from the implementation role in the roles file
-- `ocr`: read-only image reader for a session whose model cannot see images; model and thinking come from the ocr role in the roles file
 - `adversarial`: read-only code-quality critic for the Attack step and diff reviews; model and thinking come from the adversarial role in the roles file
 - `clarify`: read-only judge for Coding-workflow step 0 (Clarify): returns one question or a one-line task as JSON; runs on the clarify role's own prompt file (`.pi/agents/role-prompts/clarify.md`); `/clarify [request]` runs it by hand
 
@@ -208,7 +208,7 @@ pisync() {
 
 - Normal inspection and edits stay in the current session.
 - Use `Agent` from `@tintinweb/pi-subagents` only when you ask for delegation.
-- Pass the role as `subagent_type` (`research`, `review`, `implementation`, `adversarial`, `ocr`, `clarify`): the model-roles guard fills that role's `model` and `thinking`. A named `model` must be one of that role's options, a named `thinking` one that option allows. Use `~/.pi/agent/bin/model-role -- <role>` (also `--fallback <n>` for alternative n, `--chain`, `--thinking <level>`, `--json`, `--describe`) for other agent types, cmux workers, and picking an alternative; for other types the guard checks the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`) and the thinking levels the file allows for that model. A role may also name its own prompt file with `systemPrompt`; its agents then run with that prompt alone plus a fixed safety block, and the tool guards and sandbox stay on.
+- Pass the role as `subagent_type` (`research`, `review`, `implementation`, `adversarial`, `clarify`): the model-roles guard fills that role's `model` and `thinking`. A named `model` must be one of that role's options, a named `thinking` one that option allows. Use `~/.pi/agent/bin/model-role -- <role>` (also `--fallback <n>` for alternative n, `--chain`, `--thinking <level>`, `--json`, `--describe`) for other agent types, cmux workers, and picking an alternative; for other types the guard checks the merged roles file (`.pi/model-roles.json` plus your optional `~/.config/pi/model-roles.local.json`) and the thinking levels the file allows for that model. A role may also name its own prompt file with `systemPrompt`; its agents then run with that prompt alone plus a fixed safety block, and the tool guards and sandbox stay on.
 - Get background results with `get_subagent_result`. Redirect a running agent with `steer_subagent`.
 - Custom agents must live in `.pi/agents/`, `$PI_CODING_AGENT_DIR/agents/`, or a linked personal overlay's agents folder.
 

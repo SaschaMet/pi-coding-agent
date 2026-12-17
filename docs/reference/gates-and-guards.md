@@ -735,7 +735,7 @@ Rollback: delete `degenerate-output.ts` and `lib/degenerate-output.ts`, then `np
 ## Subagent delegation policy (`subagent-delegation-policy.ts`)
 
 - Input matching "spawn a subagent for X and another for Y" is rewritten into two `Agent` calls with `research`.
-- Every turn gets a hidden delegation policy message. Main rules: delegate only when asked, use the role agent types (any role in the roles file whose name is also an agent type, listed from the file each turn; `ocr` for images; `generic-readonly` and `generic-worker` remain for skills that name them), role subagents get their model and thinking filled by the model-roles guard, other subagents inherit the parent model.
+- Every turn gets a hidden delegation policy message. Main rules: delegate only when asked, use the role agent types (any role in the roles file whose name is also an agent type, listed from the file each turn; `generic-readonly` and `generic-worker` remain for skills that name them), role subagents get their model and thinking filled by the model-roles guard, other subagents inherit the parent model.
 - Every turn also gets a small `provider_quota` section with the cached Claude and z.ai quota readings from the snapshot files (no network call, no fabricated numbers). When the Claude 5h window is above 90% used, it names each Claude-default role's first non-Claude alternative with quota left; an invalid role file yields the quota lines and no model suggestion.
 
 ## Model roles guard (`model-roles-guard.ts`)

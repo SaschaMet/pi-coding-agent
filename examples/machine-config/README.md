@@ -100,7 +100,7 @@ cat examples/machine-config/zshenv.snippet >> ~/.zshenv
 
 ## File notes
 
-**`pi-agent/models.json`** — Replace `<host>` with the gateway base URL and `<your-key>` with its key; the shipped settings default to provider `iqRouter`, model `grunt`, so keep the provider name. z.ai needs no entry here: set `ZAI_API_KEY` in your shell (Pi's built-in provider). Details: setup step 6.1.
+**`pi-agent/models.json`** — Replace `<host>` with the gateway base URL and `<your-key>` with its key; the shipped settings default to provider `iqRouter`, model `grunt`, so keep the provider name. z.ai needs no entry here: set `ZAI_API_KEY` in your shell (Pi's built-in provider). An OCR model must list `"image"` in `input` (the `example-ocr` entry shows it). Details: setup step 6.1.
 
 **`pi-agent/skill-import.json`** — Replace `<you>` with your macOS user name. `/skill-import` installs skills into that repo's library; without the file it refuses to run.
 

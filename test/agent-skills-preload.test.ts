@@ -160,7 +160,7 @@ describe.skipIf(!installed)("agent-skills-preload", () => {
 				"research.md",
 				"review.md",
 				"implementation.md",
-				"ocr.md",
+				"clarify.md",
 			]),
 		);
 		// The real loader over the real repo: the session's own roots decide.
@@ -172,24 +172,24 @@ describe.skipIf(!installed)("agent-skills-preload", () => {
 				"research",
 				"review",
 				"implementation",
-				"ocr",
+				"clarify",
 			]),
 		);
 		expect(nonCompliant(agents)).toEqual([]);
 		// The loader maps the role agents to replace mode and maps no model or
 		// thinking onto them: the roles file owns those, and the guard fills them.
-		for (const name of ["research", "review", "implementation", "ocr"]) {
+		for (const name of ["research", "review", "implementation", "clarify"]) {
 			const config = agents.get(name) as { promptMode?: string; model?: unknown; thinking?: unknown } | undefined;
 			expect(config?.promptMode, name).toBe("replace");
 			expect(config?.model, name).toBeUndefined();
 			expect(config?.thinking, name).toBeUndefined();
 		}
-		// The image reader works on text found inside an image, which nobody has reviewed:
-		// it gets the read tool and no built-in that writes or runs a command.
-		const reader = agents.get("ocr") as { builtinToolNames?: string[]; isolated?: boolean } | undefined;
+		// The clarify judge reads untrusted user text with one tool: it gets the read
+		// tool and no built-in that writes or runs a command.
+		const reader = agents.get("clarify") as { builtinToolNames?: string[]; isolated?: boolean } | undefined;
 		expect(reader?.builtinToolNames).toContain("read");
 		for (const tool of reader?.builtinToolNames ?? []) {
-			expect(["write", "edit", "bash"], `ocr lists ${tool}`).not.toContain(tool);
+			expect(["write", "edit", "bash"], `clarify lists ${tool}`).not.toContain(tool);
 		}
 		// The loader keeps an explicit false, so a caller's isolated: true cannot override it.
 		expect(reader?.isolated).toBe(false);
