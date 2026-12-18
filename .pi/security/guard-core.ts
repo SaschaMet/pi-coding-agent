@@ -10,7 +10,8 @@ export interface ToolCall {
 	input: Record<string, unknown>;
 	cwd: string;
 	home: string;
-	getCurrentBranch?: () => string | undefined;
+	/** The current branch of `dir`, or of the session folder when no folder is given. */
+	getCurrentBranch?: (dir?: string) => string | undefined;
 }
 
 // Every deny names the kind of check that produced it, so a caller can skip whole kinds
@@ -430,9 +431,132 @@ function stashDecision(args: string[]): Decision {
 	return ALLOW;
 }
 
-function pushDecision(args: string[], call: ToolCall, policy: Policy): Decision {
+export const PUSH_CHECKOUT_UNRESOLVED =
+	"The push runs in a checkout the guard cannot resolve to a plain folder (-C, --git-dir, GIT_DIR= or an earlier cd must name a literal path), so the branch it would push is unknown. Name the checkout by a literal path.";
+
+/** Where a push runs when the command moves it away from the session folder. */
+interface PushCheckout {
+	dir?: string;
+	unresolvable?: boolean;
+	/** Shell state the guard cannot follow was touched; unlike `unresolvable`, a later cd does not clear it. */
+	poisoned?: boolean;
+}
+
+// The splitter drops grouping and the operator between two commands, so `(cd a) && git push`,
+// `cd a || git push` and `cd a && git push` read alike. A push after a cd is therefore judged in
+// both folders: the one the cd names and the one the session stands in.
+const SESSION_FOLDER = undefined;
+
+// A folder word counts as literal only when the shell would not rewrite it: no expansion
+// outside single quotes, no unquoted glob, no `~user`, and not `cd -`.
+function literalDir(word: ShellWord | undefined, base: string, home: string): string | undefined {
+	if (!word || word.text === "" || word.text === "-") return undefined;
+	for (let i = 0; i < word.text.length; i++) {
+		const char = word.text[i];
+		const unquoted = isUnquoted(word, i);
+		if ((unquoted || isDoubleQuoted(word, i)) && (char === "$" || char === "`")) return undefined;
+		if (unquoted && "*?[{".includes(char)) return undefined;
+	}
+	if (isUnquoted(word, 0) && word.text.startsWith("~") && word.text !== "~" && !word.text.startsWith("~/")) return undefined;
+	return path.resolve(base, expandHome(word.text, home));
+}
+
+const GIT_DIR_ENV_RE = /^GIT_DIR\+?=/;
+const SHELL_STATE_RE = /GIT_DIR|CDPATH/;
+const DIR_CHANGERS = new Set(["cd", "pushd", "popd"]);
+// Words that may stand before a cd in one segment as the splitter returns it.
+const CD_CARRIERS = new Set(["{", "(", "!", "if", "then", "else", "elif", "do", "while", "until", "builtin", "command", "time"]);
+
+/** Folds one command segment into where a later push runs: a literal `cd` moves it, anything unreadable makes it unknown. */
+function trackCheckout(segment: ShellWord[], checkout: PushCheckout, call: ToolCall): void {
+	const first = segment[0]?.text ?? "";
+	// GIT_DIR can reach the environment in many spellings (export, set -a, read, printf -v, eval),
+	// and CDPATH changes where a relative cd lands. Neither can be followed, and no later cd undoes it.
+	if (segment.some((word) => SHELL_STATE_RE.test(word.text))) {
+		checkout.poisoned = true;
+		return;
+	}
+	const changesDir = DIR_CHANGERS.has(first) || (CD_CARRIERS.has(first) && segment.some((word) => DIR_CHANGERS.has(word.text)));
+	if (!changesDir) return;
+	// Only a plain leading cd is followed: pushd and popd keep a stack, and a cd behind a
+	// keyword or wrapper (`{ cd x`, `then cd x`, `builtin cd x`) is not read.
+	if (first !== "cd") {
+		checkout.unresolvable = true;
+		return;
+	}
+	const target = segment.slice(1).find((word) => !/^(?:--|-[LPe@]+)$/.test(word.text));
+	const dir = target === undefined ? call.home : literalDir(target, checkout.dir ?? call.cwd, call.home);
+	const relativeToUnknown = checkout.unresolvable === true && target !== undefined && !path.isAbsolute(expandHome(target.text, call.home));
+	if (dir === undefined || relativeToUnknown) {
+		checkout.unresolvable = true;
+		return;
+	}
+	checkout.dir = dir;
+	checkout.unresolvable = false;
+}
+
+/**
+ * Every folder whose branch a push may send, or "unresolvable". Git reads the branch from its git
+ * dir: the last --git-dir, else GIT_DIR, resolved in the folder the -C chain ends in; without
+ * either, that folder itself. A work tree (--work-tree, GIT_WORK_TREE) never decides the branch.
+ */
+function pushFolders(prefix: ShellWord[], options: ShellWord[], outer: PushCheckout, call: ToolCall): (string | undefined)[] | "unresolvable" {
+	if (outer.poisoned) return "unresolvable";
+	// Each entry is a folder the invocation may stand in; a relative path is resolved against all of them.
+	let dirs: string[] = outer.dir === undefined ? [call.cwd] : [outer.dir, call.cwd];
+	let baseKnown = outer.unresolvable !== true;
+	let moved = false;
+	const step = (word: ShellWord | undefined): boolean => {
+		const absolute = word !== undefined && path.isAbsolute(expandHome(word.text, call.home));
+		if (!absolute && !baseKnown) return false;
+		const next = dirs.map((base) => literalDir(word, base, call.home));
+		if (next.some((dir) => dir === undefined)) return false;
+		dirs = absolute ? [next[0] as string] : (next as string[]);
+		baseKnown = true;
+		moved = true;
+		return true;
+	};
+	let gitDir: ShellWord | undefined;
+	for (const word of prefix) {
+		if (GIT_DIR_ENV_RE.test(word.text)) gitDir = sliceWord(word, word.text.indexOf("=") + 1);
+	}
+	for (let i = 0; i < options.length; i++) {
+		const text = options[i].text;
+		if (text === "-C") {
+			if (!step(options[++i])) return "unresolvable";
+		} else if (text === "--git-dir") {
+			gitDir = options[++i];
+			if (gitDir === undefined) return "unresolvable";
+		} else if (text.startsWith("--git-dir=")) gitDir = sliceWord(options[i], text.indexOf("=") + 1);
+		// --bare makes the folder git stands in its git dir, wherever a later -C goes.
+		else if (text === "--bare") return "unresolvable";
+		else if (GIT_OPTIONS_WITH_VALUE.has(text)) i++;
+	}
+	if (gitDir !== undefined) {
+		if (!step(gitDir)) return "unresolvable";
+		// `<checkout>/.git` may be a file (a linked worktree); the checkout folder names the same branch.
+		return dirs.map((dir) => (path.basename(dir) === ".git" ? path.dirname(dir) : dir));
+	}
+	if (moved) return dirs;
+	if (outer.unresolvable) return "unresolvable";
+	return outer.dir === undefined ? [SESSION_FOLDER] : [outer.dir, SESSION_FOLDER];
+}
+
+/** The push rule in every folder the push may run in; the first refusal wins. */
+function pushDecisionEverywhere(args: string[], call: ToolCall, policy: Policy, folders: (string | undefined)[] | "unresolvable"): Decision {
+	if (folders === "unresolvable") return pushDecision(args, call, policy, { unresolvable: true });
+	for (const dir of folders) {
+		const verdict = pushDecision(args, call, policy, { dir });
+		if (verdict.decision === "deny") return verdict;
+	}
+	return ALLOW;
+}
+
+function pushDecision(args: string[], call: ToolCall, policy: Policy, checkout: PushCheckout = {}): Decision {
 	// Every deny here is the push kind; the local keeps the kind on each refusal.
 	const deny = (reason: string): Decision => ({ decision: "deny", reason, kind: "push" });
+	// An unknown checkout means an unknown branch, so nothing below could be judged.
+	if (checkout.unresolvable) return deny(PUSH_CHECKOUT_UNRESOLVED);
 	let force = false;
 	let lease = false;
 	let includes = false;
@@ -460,7 +584,7 @@ function pushDecision(args: string[], call: ToolCall, policy: Policy): Decision 
 	if (force || (includes && !lease)) return deny("Force push is blocked. Use --force-with-lease on a feature branch.");
 
 	const refspecs = positionals.slice(1);
-	const current = (): string | undefined => call.getCurrentBranch?.();
+	const current = (): string | undefined => call.getCurrentBranch?.(checkout.dir);
 	const targets: string[] = [];
 	if (refspecs.length === 0) {
 		const branch = current();
@@ -530,7 +654,7 @@ function stdinFedReason(texts: string[], start: number, subcommand: string): str
 	return undefined;
 }
 
-function gitDecision(words: ShellWord[], call: ToolCall, policy: Policy, skip: SkipKinds): Decision {
+function gitDecision(words: ShellWord[], call: ToolCall, policy: Policy, skip: SkipKinds, checkout: PushCheckout = {}): Decision {
 	const texts = words.map((word) => word.text);
 	const setsHooksEnv = texts.some((word) => /^GIT_CONFIG_/.test(word) && HOOKS_PATH_RE.test(word));
 	// A redirect before the verb (`git 2>/dev/null stash pop`) would otherwise be read as the subcommand.
@@ -583,7 +707,8 @@ function gitDecision(words: ShellWord[], call: ToolCall, policy: Policy, skip: S
 		else if (git.subcommand === "commit" && commitSkipsHooks(git.args))
 			verdict = deny("git commit -n skips git hooks and is blocked. Remove -n and fix what the hook reports.", "git");
 		else if (git.subcommand === "config" && changesHookConfig(git.args)) verdict = deny("Changing core or include settings can drop the security git hook.", "git");
-		else if (git.subcommand === "push") verdict = pushDecision(git.args, call, policy);
+		else if (git.subcommand === "push")
+			verdict = pushDecisionEverywhere(git.args, call, policy, pushFolders(kept.slice(0, git.start), kept.slice(git.start + 1, end), checkout, call));
 		else if (git.subcommand === "stash") verdict = stashDecision(git.args);
 		// A skipped kind (a human session's git, stash, push or rm) is not returned; the next
 		// invocation is still checked.
@@ -1454,7 +1579,16 @@ function commandPrelude(commands: string[][], depth: number, skip: SkipKinds): D
 	return undefined;
 }
 
-function evaluateSegment(segmentWords: ShellWord[], command: string, call: ToolCall, policy: Policy, tool: string, depth: number, skip: SkipKinds): Decision {
+function evaluateSegment(
+	segmentWords: ShellWord[],
+	command: string,
+	call: ToolCall,
+	policy: Policy,
+	tool: string,
+	depth: number,
+	skip: SkipKinds,
+	checkout: PushCheckout,
+): Decision {
 	const words = segmentWords.map((w) => w.text);
 	// A bare git word in PowerShell may take its arguments from a grouping expression
 	// (`git ('-c','core.sshCommand=x') fetch origin`): the splitter ends the command at `(`.
@@ -1481,18 +1615,18 @@ function evaluateSegment(segmentWords: ShellWord[], command: string, call: ToolC
 	}
 	const inner = shellDashC(words);
 	if (inner !== undefined) {
-		const decision = evaluateShellCommand(inner, call, policy, depth + 1, skip);
+		const decision = evaluateShellCommand(inner, call, policy, depth + 1, skip, checkout);
 		if (decision.decision === "deny" && !isSkipped(skip, decision.kind)) return decision;
 	}
 	// The git rules read the quote mask too, so a quoted `<` is not mistaken for a redirect.
-	const git = gitDecision(segmentWords, call, policy, skip);
+	const git = gitDecision(segmentWords, call, policy, skip, checkout);
 	if (git.decision === "deny") return git;
 	const rm = rmDecision(words, call, policy);
 	if (rm.decision === "deny" && !isSkipped(skip, rm.kind)) return rm;
 	return ALLOW;
 }
 
-function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, depth = 0, skip: SkipKinds = undefined): Decision {
+function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, depth = 0, skip: SkipKinds = undefined, outer: PushCheckout = {}): Decision {
 	if (depth > MAX_SHELL_DEPTH) {
 		const d = denyUnlessSkipped("Nested shell -c is too deep to check.", "unchecked", skip);
 		if (d) return d;
@@ -1545,8 +1679,11 @@ function evaluateShellCommand(command: string, call: ToolCall, policy: Policy, d
 	const commands = parsed.map((words) => words.map((word) => word.text));
 	const prelude = commandPrelude(commands, depth, skip);
 	if (prelude) return prelude;
+	// A nested shell starts where its caller stands; its own cd does not leak back out.
+	const checkout: PushCheckout = { ...outer };
 	for (const [index, words] of commands.entries()) {
-		const decision = evaluateSegment(parsed[index], command, call, policy, tool, depth, skip);
+		const decision = evaluateSegment(parsed[index], command, call, policy, tool, depth, skip, checkout);
+		trackCheckout(parsed[index], checkout, call);
 		if (decision.decision !== "deny") continue;
 		// A skipped kind is not returned; the next segment is still checked.
 		if (isSkipped(skip, decision.kind)) continue;

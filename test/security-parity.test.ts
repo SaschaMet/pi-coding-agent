@@ -332,3 +332,50 @@ describe("committed files", () => {
 		expect(offenders).toEqual([]);
 	});
 });
+
+// --- the checkout a push runs in -------------------------------------------------------------
+
+// The protected-branch rule must judge the checkout the push runs in, not the session folder's:
+// the hook CLI hands the push's own folder to the branch getter.
+describe("Claude hook CLI: the checkout the push runs in", () => {
+	it("refuses a push from another checkout on a protected branch and allows the mirror case", { timeout: 120_000 }, () => {
+		const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pi-security-parity-push-checkout-"));
+		try {
+			const init = (name: string, branch: string): string => {
+				const dir = path.join(scratch, name);
+				fs.mkdirSync(dir);
+				execFileSync("git", ["init", "-q", "-b", "main", dir]);
+				fs.writeFileSync(path.join(dir, "README.md"), "# fixture\n");
+				execFileSync("git", ["-C", dir, "add", "README.md"]);
+				execFileSync("git", ["-C", dir, "-c", "user.name=pi-test", "-c", "user.email=pi-test@example.invalid", "commit", "-q", "-m", "init"]);
+				if (branch !== "main") execFileSync("git", ["-C", dir, "checkout", "-q", "-b", branch]);
+				return dir;
+			};
+			const checkouts = { main: init("protected", "main"), feature: init("feature", "feature/x") };
+			// The reason token: the protected branch the policy protects, read from the policy module.
+			const protectedBranch = policy.protectedBranches.find((name) => name === "main") ?? "";
+			expect(protectedBranch).toBeTruthy();
+
+			// (a) The session folder sits on a feature branch, but the push runs in the main checkout.
+			const refused = runCli({
+				hook_event_name: "PreToolUse",
+				tool_name: "Bash",
+				tool_input: { command: `git -C ${checkouts.main} push` },
+				cwd: checkouts.feature,
+			});
+			expect(refused.status).toBe(2);
+			expect(refused.stderr).toContain(protectedBranch);
+
+			// (b) The mirror: the push runs in the feature checkout while the session folder is on main.
+			const allowed = runCli({
+				hook_event_name: "PreToolUse",
+				tool_name: "Bash",
+				tool_input: { command: `git -C ${checkouts.feature} push` },
+				cwd: checkouts.main,
+			});
+			expect(allowed.status).toBe(0);
+		} finally {
+			fs.rmSync(scratch, { recursive: true, force: true });
+		}
+	});
+});
