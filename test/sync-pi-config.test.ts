@@ -11,6 +11,7 @@ import {
 	protectedConfigChanges,
 } from "../scripts/sync-pi-config.ts";
 import { fakeSecrets } from "./fixtures/security/cases.ts";
+import { PROTECTED_CONFIG_ENTRIES } from "../.pi/extensions/lib/protected-config.ts";
 import { REPO_ROOT, cleanupTmpRoots, listFiles, runSyncScript, setupRoots, tmpRoots, writeJson } from "./helpers/sync-pi-config.ts";
 
 // A synced extension that imports a project-only file would fail to load from ~/.pi/agent, and a
@@ -1945,4 +1946,199 @@ describe("sync-pi-config", () => {
 		});
 	});
 
+});
+
+describe("sync --json", () => {
+	afterEach(() => {
+		cleanupTmpRoots();
+	});
+
+	// The seven keys the task names are the six of the task's example object; the example
+	// is the contract, so exactly those keys and no others are asserted.
+	const REPORT_KEYS = ["deleted", "directoriesRemoved", "dryRun", "mode", "protectedChanges", "updated"];
+
+	function setupJsonRoots(prefix: string) {
+		const { localPiDir, globalAgentDir } = setupRoots(prefix);
+		const cwd = path.dirname(localPiDir);
+		const home = path.join(path.dirname(cwd), "home");
+		fs.mkdirSync(home, { recursive: true });
+		return { localPiDir, globalAgentDir, cwd, home };
+	}
+
+	// A push fixture with one change in each list: two updated files, one global-only
+	// file, and a managed extension folder that exists globally but not in the project.
+	function setupPushFixture() {
+		const roots = setupJsonRoots("pi-sync-json-push-");
+		const written = ["docs/a.txt", "docs/sub/c.txt"];
+		for (const rel of written) writeFixtureFile(path.join(roots.localPiDir, rel), `${rel}\n`);
+		writeFixtureFile(path.join(roots.globalAgentDir, "docs/extra.md"), "extra\n");
+		writeFixtureFile(path.join(roots.globalAgentDir, "extensions/managed-ext/.pi-managed"), "");
+		writeFixtureFile(path.join(roots.localPiDir, "extensions/managed-ext/old.ts"), "old\n");
+		return { ...roots, written };
+	}
+
+	function writeFixtureFile(filePath: string, content: string): void {
+		fs.mkdirSync(path.dirname(filePath), { recursive: true });
+		fs.writeFileSync(filePath, content);
+	}
+
+	function sortedUnique(values: string[]): string[] {
+		return [...new Set(values)].sort();
+	}
+
+	// Collects the `  - <path>` lines under each of the three list sections of the text
+	// report. The protected-config heading is not one of the three, so its lines are skipped.
+	function parseReportLists(
+		stdout: string,
+	): Record<"updated" | "deleted" | "directoriesRemoved", string[]> {
+		const lists: Record<"updated" | "deleted" | "directoriesRemoved", string[]> = {
+			updated: [],
+			deleted: [],
+			directoriesRemoved: [],
+		};
+		let section: keyof typeof lists | null = null;
+		const headings: Array<[RegExp, keyof typeof lists]> = [
+			[/^Would update files \(\d+\):/, "updated"],
+			[/^Would delete files \(\d+\):/, "deleted"],
+			[/^Would delete folders \(\d+\):/, "directoriesRemoved"],
+		];
+		for (const line of stdout.split("\n")) {
+			if (line.startsWith("  - ")) {
+				if (section !== null) lists[section].push(line.slice(4).trim());
+				continue;
+			}
+			section = headings.find(([pattern]) => pattern.test(line))?.[1] ?? null;
+		}
+		return lists;
+	}
+
+	it("push dry run prints one JSON object and copies nothing", () => {
+		const fixture = setupPushFixture();
+		const result = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, [
+			"push",
+			"--dry-run",
+			"--json",
+		]);
+		expect(result.status).toBe(0);
+		const report = JSON.parse(result.stdout.trim()) as Record<string, unknown>;
+		expect(Object.keys(report).sort()).toEqual(REPORT_KEYS);
+		expect(report.mode).toBe("push");
+		expect(report.dryRun).toBe(true);
+		expect(sortedUnique(report.updated as string[])).toEqual([...fixture.written].sort());
+		expect(listFiles(fixture.globalAgentDir).sort()).toEqual([
+			"docs/extra.md",
+			"extensions/managed-ext/.pi-managed",
+		]);
+	}, 120_000);
+
+	it("real push reports dryRun false and the files land in the global folder", () => {
+		const fixture = setupJsonRoots("pi-sync-json-real-");
+		writeFixtureFile(path.join(fixture.localPiDir, "docs/a.txt"), "a\n");
+		const dry = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, [
+			"push",
+			"--dry-run",
+			"--json",
+		]);
+		const real = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, ["push", "--json"]);
+		expect(dry.status).toBe(0);
+		expect(real.status).toBe(0);
+		const report = JSON.parse(real.stdout.trim()) as Record<string, unknown>;
+		expect(report.dryRun).toBe(false);
+		expect(sortedUnique(report.updated as string[])).toEqual(
+			sortedUnique((JSON.parse(dry.stdout.trim()) as { updated: string[] }).updated),
+		);
+		expect(fs.existsSync(path.join(fixture.globalAgentDir, "docs/a.txt"))).toBe(true);
+	}, 120_000);
+
+	it("pull reports mode pull with the same keys", () => {
+		const fixture = setupJsonRoots("pi-sync-json-pull-");
+		writeFixtureFile(path.join(fixture.globalAgentDir, "docs/g.txt"), "g\n");
+		const result = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, ["pull", "--json"]);
+		expect(result.status).toBe(0);
+		const report = JSON.parse(result.stdout.trim()) as Record<string, unknown>;
+		expect(report.mode).toBe("pull");
+		expect(Object.keys(report).sort()).toEqual(REPORT_KEYS);
+	}, 120_000);
+
+	it("a pending delete stops a real push without --allow-delete and is listed with --json", () => {
+		const fixture = setupJsonRoots("pi-sync-json-delete-");
+		writeFixtureFile(path.join(fixture.localPiDir, "docs/a.txt"), "a\n");
+		writeFixtureFile(path.join(fixture.globalAgentDir, "docs/gone.md"), "gone\n");
+
+		const blocked = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, ["push"]);
+		expect(blocked.status).toBe(1);
+		expect(blocked.stderr).toContain(
+			"push would delete files or folders; rerun with --allow-delete, or preview with --dry-run",
+		);
+		expect(blocked.stdout).not.toContain("{");
+
+		const blockedJson = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, [
+			"push",
+			"--json",
+		]);
+		expect(blockedJson.status).toBe(1);
+		expect(blockedJson.stderr).toContain("docs/gone.md");
+		expect(blockedJson.stdout).not.toContain("{");
+
+		const allowed = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, [
+			"push",
+			"--allow-delete",
+			"--json",
+		]);
+		expect(allowed.status).toBe(0);
+		const report = JSON.parse(allowed.stdout.trim()) as { deleted: string[] };
+		expect(report.deleted).toContain("docs/gone.md");
+		expect(fs.existsSync(path.join(fixture.globalAgentDir, "docs/gone.md"))).toBe(false);
+	}, 120_000);
+
+	it("a protected change is in protectedChanges in the dry run and the real run", () => {
+		// The entry comes from the shared list, not a hardcoded one.
+		const entry = PROTECTED_CONFIG_ENTRIES.find((candidate) => !candidate.includes("."));
+		expect(entry).toBeDefined();
+		const fixture = setupJsonRoots("pi-sync-json-protected-");
+		const rel = `${entry}/p.txt`;
+		writeFixtureFile(path.join(fixture.localPiDir, rel), "p\n");
+		const dry = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, [
+			"push",
+			"--dry-run",
+			"--json",
+		]);
+		const real = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, ["push", "--json"]);
+		expect(dry.status).toBe(0);
+		expect(real.status).toBe(0);
+		expect((JSON.parse(dry.stdout.trim()) as { protectedChanges: string[] }).protectedChanges).toContain(rel);
+		expect((JSON.parse(real.stdout.trim()) as { protectedChanges: string[] }).protectedChanges).toContain(rel);
+	}, 120_000);
+
+	it("a folder without .pi exits 1 with the message on stderr and empty stdout", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sync-json-noop-"));
+		tmpRoots.push(root);
+		const home = path.join(root, "home");
+		fs.mkdirSync(home);
+		const result = runSyncScript(root, home, path.join(root, "agent"), ["push", "--json"]);
+		expect(result.status).toBe(1);
+		expect(result.stderr).toContain("Local .pi directory not found");
+		expect(result.stdout.trim()).toBe("");
+	}, 120_000);
+
+	it("the JSON lists equal the text report's list lines", () => {
+		const fixture = setupPushFixture();
+		const json = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, [
+			"push",
+			"--dry-run",
+			"--json",
+		]);
+		const text = runSyncScript(fixture.cwd, fixture.home, fixture.globalAgentDir, ["push", "--dry-run"]);
+		expect(json.status).toBe(0);
+		expect(text.status).toBe(0);
+		const report = JSON.parse(json.stdout.trim()) as Record<string, string[]>;
+		const sections = parseReportLists(text.stdout);
+		expect(sortedUnique(report.updated)).toEqual(sortedUnique(sections.updated));
+		expect(sortedUnique(report.deleted)).toEqual(sortedUnique(sections.deleted));
+		expect(sortedUnique(report.directoriesRemoved)).toEqual(sortedUnique(sections.directoriesRemoved));
+		// The fixture puts one entry in each list, so the comparison is not empty on any side.
+		expect(report.updated.length).toBeGreaterThan(0);
+		expect(report.deleted.length).toBeGreaterThan(0);
+		expect(report.directoriesRemoved.length).toBeGreaterThan(0);
+	}, 120_000);
 });

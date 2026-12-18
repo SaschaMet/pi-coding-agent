@@ -12,6 +12,7 @@ How the quality gates and path guards in `.pi/extensions/` decide. Source of tru
 | `security-guard.ts` | Before every tool call, and on each prompt (`input`) | Blocks `.env` and credential paths, dangerous shell commands, protected-branch and force pushes, hook bypasses, and secrets in prompts. Shares one policy with the Claude hook and the global git hook. | Blocked, and prompts dropped |
 | `sandbox-bash.ts` | Every `bash` call and every user `!` command | Runs the command inside the nono OS sandbox: limits file reads/writes, env vars and sockets, and checks every `docker` call. | Blocked (bash refuses to run) |
 | `run-outside-sandbox.ts` | Before the `run_outside_sandbox` tool runs, and before `write`/`edit` on the delegation, audit, agent-policy or approval store | Runs one command outside nono after a human dialog, a matching human-owned delegation file, or an agent approval the first agent granted with `approve_outside`; audits every call. | Blocked, fail closed |
+| `land-pr.ts` | The `land_pr` tool (a pi tool, not a hook) | Lands one pull request of the session's own repository after one human dialog: ready, squash merge pinned to the shown head commit, fast-forward, configured sync and after-commands, cleanup. Human sessions only. See Landing a pull request below. | Blocked or asks the human |
 | `tool-guards.ts` | Before every tool call; records every tool result | Blocks a call that keeps returning the same result, a `cmux send` whose target pane is not traceable, and a bash or `run_outside_sandbox` sleep over 90 s while this session's cmux workers are open. | Blocked |
 | `cmux-orchestrate.ts` | The `cmux_orchestrate` tool (a pi tool, not a hook) | Drives cmux from the pi process with a closed verb set; the sandbox denies the cmux socket to bash, so this is the only agent route. See cmux_orchestrate tool below. | Blocked or asks the human (`pane`) |
 | `graphify-first-guard.ts` | Before `bash`, `grep`, `find` calls | Blocks the session's first text search aimed at the repo while `graphify-out/graph.json` exists and no graphify query has run, redirecting to the graph. `# no-graphify` in the command bypasses; a search aimed outside the repo does not count. | Open when no graph exists |
@@ -488,6 +489,37 @@ A `bash`, `sh`, `node`, `python`, `npm run` or `npx` prefix delegates arbitrary 
 - `~/.pi/agent/extensions` is not a named store: a human "Allow once" dialog can pass a write there (the dialog shows the exact command and the audit log records it); the systematic closure is the run-outside-sandbox policy file owned by another change.
 
 Rollback: delete `.pi/extensions/run-outside-sandbox.ts`, `.pi/extensions/lib/delegations.ts` and `.pi/extensions/lib/outside-approvals.ts`, then `npm run pi:sync-global`.
+
+## Landing a pull request (`land_pr`)
+
+One tool, `land_pr` (`.pi/extensions/land-pr.ts`; the planning and checking logic in `lib/land-pr.ts`), lands one pull request of the session's own repository after a single human approval: mark a draft ready, squash merge, fast-forward the main checkout, run the configured sync and after-commands, and clean up the branch and its worktree. The input is `{ pr: <integer> }` and nothing else — there is no folder input. Only a human-driven session can call it; an agent session is refused with `NEEDS_HUMAN` and no dialog. The tool's children are not seen by the tool-call guards, so the merge rules live in the tool's code and are tested there.
+
+**The dialog.** One dialog per pull request, the approving option first. It shows: the repository, the PR number and title, the full head commit, the main checkout folder, the checks state, the steps in order, the PR's changed files (a count; the host-code files by name, first), the sync's update and delete lists, each configured command verbatim, and each cleanup item.
+
+**The steps, in order:**
+
+1. Mark a draft PR ready.
+2. Squash merge pinned to the shown head commit (`--squash --match-head-commit`; never `--admin`, `--auto`, `--merge`, `--rebase` or `--delete-branch`).
+3. Fast-forward the main checkout (`git fetch` + `git merge --ff-only`; never reset, `pull --rebase` or `checkout -f`).
+4. The configured sync (`~/.config/pi/land-pr.json`; the shown lists are compared with the real run through the sync's `--json` report).
+5. The configured after-commands.
+6. Cleanup: the PR's worktree only when registered, under `.worktrees/`, clean and not the session folder; a branch only when its tip equals the merged head commit; never forced; a fork PR deletes no branch.
+
+**What stops it before the dialog:** unknown input; an unreadable fact (`gh` missing or not logged in, no network, a binary not found outside agent-writable folders); an origin that does not match the PR's repository; a repository git config key that makes git run a program or rewrite a remote (`alias.*`, `core.sshCommand`, `core.askPass`, `core.gitProxy`, `credential.*`, URL rewrites, `filter.*`, `diff.external`, `protocol.*`); a PR not open or not merged, a base branch that is not the default branch, a conflict, failed checks, a repository that forbids squash merges (`squashMergeAllowed` of `gh repo view --json`), a head branch that is the default or a protected branch or has an unsafe name; a missing changelog line; a main checkout whose `HEAD` is not on the default branch, has local commits, or holds an uncommitted PR file.
+
+**What stops it after the yes:** the PR head moved (both commits are named); the default branch gained more than the one merge commit (the extra commits are named); the sync would touch a file that was neither shown nor changed by the PR; the sync's real lists differ from its last dry run; any step that exits non-zero or times out (later steps do not run). The human calls the tool again to continue: it shows only the remaining steps.
+
+**Host code.** When the PR changes `package.json`, `package-lock.json`, anything under `scripts/`, `.pi/extensions/`, `.pi/security/`, `.pi/bin/`, or a path the config's `hostCode` list names, the sync and the after-commands are not run under that approval; the result prints the commands for the human.
+
+**What it never does:** no `--admin`, `--auto`, `--merge` or `--rebase` merge and no `--delete-branch` on the merge call; no force of any kind (`reset`, `pull --rebase`, `checkout -f`, a forced worktree removal, `rm -rf`); no branch deletion unless its tip equals the merged head commit; no second dialog in one call.
+
+**Timeouts:** 120 s per `gh`/`git` call, 600 s for the sync, and 15 minutes for the run phase after the yes; the read phase is bounded per call, not by the 15-minute budget.
+
+**Audit:** the same file `run_outside_sandbox` writes (`PI_RUN_OUTSIDE_AUDIT` overrides it in tests), with decision `land` — one attempt line right after the yes, one line per step with its command, folder and exit code — and `declined`.
+
+**The config file:** `~/.config/pi/land-pr.json`, human-owned and outside every repository, so a repository cannot give itself commands. Schema and example: [configuration.md](configuration.md) ("The landing config").
+
+Rollback: delete `.pi/extensions/land-pr.ts` and `.pi/extensions/lib/land-pr.ts`, then `npm run pi:sync-global`.
 
 ## Agent approvals (`approve_outside`, `lib/outside-approvals.ts`)
 
