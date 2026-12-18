@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import sandboxBashExtension, { SESSION_KIND_STATUS_KEY } from "../.pi/extensions/sandbox-bash.ts";
+import { isUnguarded, resetUnguardedState, setUnguarded, UNGUARDED_NO, UNGUARDED_QUESTION, UNGUARDED_YES } from "../.pi/extensions/lib/unguarded.ts";
 import {
 	anyCase,
 	checkCwd,
@@ -60,6 +61,7 @@ import { parseAllowlist } from "../.pi/security/git-write-allowlist.ts";
 import { policy } from "../.pi/security/policy.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
+import { sessionFacts, sessionKind } from "../.pi/extensions/lib/session-kind.ts";
 
 let scratch: string;
 
@@ -1616,7 +1618,9 @@ const saved = {
 	PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
 	TMPDIR: process.env.TMPDIR,
 	CMUX_SOCKET_PATH: process.env.CMUX_SOCKET_PATH,
+	CMUX_PI_HOOKS_DISABLED: process.env.CMUX_PI_HOOKS_DISABLED,
 	WB_WORKER: process.env.WB_WORKER,
+	PI_AGENT_SPAWNED: process.env.PI_AGENT_SPAWNED,
 	PI_NONO_LOCAL: process.env.PI_NONO_LOCAL,
 	PI_NONO_PROFILE: process.env.PI_NONO_PROFILE,
 	SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
@@ -1636,6 +1640,8 @@ beforeEach(() => {
 	delete process.env.PI_NONO_PROFILE;
 	delete process.env.CMUX_SOCKET_PATH;
 	delete process.env.WB_WORKER;
+	delete process.env.CMUX_PI_HOOKS_DISABLED;
+	delete process.env.PI_AGENT_SPAWNED;
 });
 
 afterEach(() => {
@@ -1675,6 +1681,10 @@ function setup(
 		mode?: string;
 		/** The system prompt reader the context reports (absent = the fake context has none). */
 		getSystemPrompt?: () => unknown;
+		/** Whether the session context reports a UI (default true). */
+		hasUI?: boolean;
+		/** The answer the startup question gets in a flagged human session (fixture). */
+		selectAnswer?: string;
 	} = {},
 ) {
 	const cwd = options.cwd ?? projectDir;
@@ -1691,7 +1701,8 @@ function setup(
 	fake.getAllTools = () => [{ name: "bash", sourceInfo: { path: options.bashSource ?? extensionPath } }, ...(options.extraTools ?? [])];
 	sandboxBashExtension(asExtensionAPI(fake));
 	const ui = createFakeUi();
-	const sessionCtx = { cwd, hasUI: true, ui, ...(options.mode !== undefined ? { mode: options.mode } : {}), ...(options.getSystemPrompt ? { getSystemPrompt: options.getSystemPrompt } : {}) };
+	if (options.selectAnswer !== undefined) ui.select.mockResolvedValue(options.selectAnswer);
+	const sessionCtx = { cwd, hasUI: options.hasUI ?? true, ui, ...(options.mode !== undefined ? { mode: options.mode } : {}), ...(options.getSystemPrompt ? { getSystemPrompt: options.getSystemPrompt } : {}) };
 	const toolCtx = { cwd, hasUI: true, ui, sessionManager: { getSessionId: () => "test", getSessionFile: () => undefined } };
 	const start = () => Promise.all((fake.handlers.get("session_start") ?? []).map((h) => h({}, sessionCtx)));
 	const shutdown = () => Promise.all((fake.handlers.get("session_shutdown") ?? []).map((h) => h({}, sessionCtx)));
@@ -1709,7 +1720,23 @@ function setup(
 		return fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".json")).map((f) => path.join(dir, f)) : [];
 	};
 	const profile = () => JSON.parse(fs.readFileSync(profileFiles()[0], "utf8"));
-	return { fake, ui, registerTool, start, shutdown, userBash, run, text, lastStatus, toolCtx, sandboxReport, profileFiles, profile };
+	return { fake, ui, registerTool, start, shutdown, userBash, run, text, lastStatus, toolCtx, sessionCtx, sandboxReport, profileFiles, profile };
+}
+
+beforeEach(() => {
+	resetUnguardedState();
+});
+
+afterEach(() => {
+	resetUnguardedState();
+});
+
+// The fake UI's select is typed without parameters; the call arguments are read through a
+// cast, the way the other suites read them.
+function selectCall(ui: { select: unknown }): [unknown, unknown] {
+	const calls = (ui.select as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+	const call = calls.at(-1) ?? [];
+	return [call[0], call[1]];
 }
 
 describe("sandbox-bash extension (nono)", () => {
@@ -1912,21 +1939,118 @@ describe("sandbox-bash extension (nono)", () => {
 		});
 	});
 
-	it("runs unsandboxed only with --no-sandbox, and says so (AC19)", async () => {
-		const s = setup({ flags: { "no-sandbox": true } });
+	// Synthetic fixture: an Agent tool whose sourceInfo names pi-subagents, the proof a human session owns.
+	const subagentsTool = { name: "Agent", sourceInfo: { path: "/x/node_modules/@tintinweb/pi-subagents/src/index.ts", source: "npm:@tintinweb/pi-subagents" } };
+
+	// The session kind the extension computes at session_start, from the same fake tools and context.
+	const kindOf = (s: ReturnType<typeof setup>) => sessionKind(sessionFacts({ getAllTools: () => s.fake.getAllTools() }, s.sessionCtx));
+
+	it("runs unsandboxed only with --no-sandbox after the startup yes, and says so", async () => {
+		const s = setup({ flags: { "no-sandbox": true }, mode: "tui", getSystemPrompt: () => "You are pi.", extraTools: [subagentsTool] });
+		s.ui.select.mockResolvedValue(UNGUARDED_YES);
+		expect(kindOf(s).kind).toBe("human");
 		await s.start();
 		expect(s.text(await s.run("echo plain"))).toContain("plain");
 		expect(s.lastStatus()).toBe("sandbox OFF");
 		expect(s.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/^sandbox OFF/), "warning");
+		// The question is asked once, the approving option first, and the process fact is set.
+		expect(s.ui.select).toHaveBeenCalledTimes(1);
+		const [question, options] = selectCall(s.ui);
+		expect(question).toBe(UNGUARDED_QUESTION);
+		expect(options).toEqual([UNGUARDED_YES, UNGUARDED_NO]);
+		expect((options as string[])[0]).toBe(UNGUARDED_YES);
+		expect(isUnguarded()).toBe(true);
 	});
 
-	it("says sandbox OFF on stderr when there is no UI", async () => {
-		const fake = createFakePi({ flags: { "no-sandbox": true } });
-		sandboxBashExtension(asExtensionAPI(fake));
+	it("a later declined start in the same process clears the earlier yes", async () => {
+		installFakeNono();
+		const s = setup({ flags: { "no-sandbox": true, "no-sandbox-runner": true }, mode: "tui", getSystemPrompt: () => "You are pi.", extraTools: [subagentsTool] });
+		s.ui.select.mockResolvedValue(UNGUARDED_YES);
+		await s.start();
+		expect(s.lastStatus()).toBe("sandbox OFF");
+		expect(isUnguarded()).toBe(true);
+		// A restart (/new, /resume, /reload) re-fires session_start and asks again; a No
+		// there must clear the fact, or the session stays unguarded after a declined answer.
+		s.ui.select.mockResolvedValue(UNGUARDED_NO);
+		await s.start();
+		expect(s.ui.select).toHaveBeenCalledTimes(2);
+		expect(isUnguarded()).toBe(false);
+		expect(s.lastStatus()).not.toBe("sandbox OFF");
+		expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
+	});
+
+	it("a restart whose question throws synchronously clears the earlier yes", async () => {
+		installFakeNono();
+		const s = setup({ flags: { "no-sandbox": true, "no-sandbox-runner": true }, mode: "tui", getSystemPrompt: () => "You are pi.", extraTools: [subagentsTool] });
+		s.ui.select.mockResolvedValue(UNGUARDED_YES);
+		await s.start();
+		expect(isUnguarded()).toBe(true);
+		// A select that throws synchronously is no answer: the earlier yes must not
+		// survive a restart that never answered.
+		s.ui.select.mockImplementation(() => {
+			throw new Error("select broken");
+		});
+		await s.start();
+		expect(isUnguarded()).toBe(false);
+		expect(s.lastStatus()).not.toBe("sandbox OFF");
+		expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
+	});
+
+	// One deviation from the human facts per row. The sandbox must stay on, and the
+	// ignored flag must be reported together with the proof this session is missing.
+	const agentDeviations: Array<[string, Parameters<typeof setup>[0], Record<string, string | undefined>]> = [
+		["a session without a UI", { hasUI: false, mode: "tui", getSystemPrompt: () => "You are pi.", extraTools: [subagentsTool] }, {}],
+		["a subagent session", { mode: "tui", getSystemPrompt: () => `${SUBAGENT_TAG}Explore"/>`, extraTools: [subagentsTool] }, {}],
+		["a cmux worker session", { mode: "tui", getSystemPrompt: () => "You are pi.", extraTools: [subagentsTool] }, { CMUX_PI_HOOKS_DISABLED: "1" }],
+		["a session carrying the spawn marker", { mode: "tui", getSystemPrompt: () => "You are pi.", extraTools: [subagentsTool] }, { PI_AGENT_SPAWNED: "1" }],
+		["a print-mode session", { mode: "print", getSystemPrompt: () => "You are pi.", extraTools: [subagentsTool] }, {}],
+	];
+
+	it.each(agentDeviations)("keeps the sandbox under --no-sandbox for %s and reports the ignored flag", async (_name, options, env) => {
+		Object.assign(process.env, env);
+		installFakeNono();
+		const s = setup({ flags: { "no-sandbox": true, "no-sandbox-runner": true }, ...options });
+		await s.start();
+		const kind = kindOf(s);
+		if (kind.kind !== "agent") throw new Error(`fixture drifted: expected an agent session, got ${kind.kind}`);
+		expect(s.ui.select, "an agent session is never asked").not.toHaveBeenCalled();
+		expect(s.lastStatus()).not.toBe("sandbox OFF");
+		expect(s.text(await s.run("echo hi"))).toContain("NONO-WRAPPED");
+		const notices = s.ui.notify.mock.calls.map((call: any[]) => String(call[0]));
+		expect(notices.some((notice) => notice.includes("--no-sandbox") && notice.includes(kind.missing))).toBe(true);
+	});
+
+	it("a subagent started after a confirmed human session keeps the fact and stays sandboxed", async () => {
+		setUnguarded(true);
+		installFakeNono();
+		const human = setup({ flags: { "no-sandbox": true }, mode: "tui", getSystemPrompt: () => "You are pi.", extraTools: [subagentsTool] });
+		human.ui.select.mockResolvedValue(UNGUARDED_YES);
+		await human.start();
+		expect(human.lastStatus()).toBe("sandbox OFF");
+		expect(isUnguarded()).toBe(true);
+		// The subagent session in the same process: no question, the sandbox stays on, and the
+		// confirmed fact survives — a later session must not reset what the human confirmed.
+		const sub = setup({ flags: { "no-sandbox": true, "no-sandbox-runner": true }, mode: "tui", getSystemPrompt: () => `${SUBAGENT_TAG}Explore"/>`, extraTools: [subagentsTool] });
+		await sub.start();
+		expect(sub.ui.select).not.toHaveBeenCalled();
+		expect(sub.lastStatus()).not.toBe("sandbox OFF");
+		expect(sub.text(await sub.run("echo hi"))).toContain("NONO-WRAPPED");
+		expect(isUnguarded()).toBe(true);
+	});
+
+	it("warns on stderr instead of turning the sandbox off when there is no UI", async () => {
+		installFakeNono();
+		const s = setup({ hasUI: false, flags: { "no-sandbox": true, "no-sandbox-runner": true } });
 		const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 		try {
-			await Promise.all(fake.handlers.get("session_start")!.map((h) => h({}, { cwd: projectDir, hasUI: false })));
-			expect(write).toHaveBeenCalledWith(expect.stringMatching(/^sandbox OFF/));
+			await s.start();
+			const kind = kindOf(s);
+			if (kind.kind !== "agent") throw new Error(`fixture drifted: expected an agent session, got ${kind.kind}`);
+			expect(s.lastStatus()).not.toBe("sandbox OFF");
+			const stderrText = write.mock.calls.map((call: any[]) => String(call[0])).join("");
+			expect(stderrText).toContain("--no-sandbox");
+			expect(stderrText).toContain(kind.missing);
+			expect(stderrText).not.toContain("sandbox OFF");
 		} finally {
 			write.mockRestore();
 		}
@@ -3019,7 +3143,10 @@ describe("sandbox_grant", () => {
 
 		it("AC8: the grant path holds no owner prompt", () => {
 			const source = fs.readFileSync(extensionPath, "utf8");
-			expect(source).not.toMatch(/ui\.select|NEEDS_OWNER|isBotSession/);
+			// Owner-prompt mechanisms never appear; the only ui.select is the --no-sandbox
+			// startup question in start(), not a prompt on the grant path.
+			expect(source).not.toMatch(/NEEDS_OWNER|isBotSession/);
+			expect(source).not.toMatch(/ui\.select\((?!UNGUARDED_QUESTION)/);
 		});
 
 		it("AC4: a lead grants read inside ~/server on Linux with no prompt", async () => {
@@ -3116,7 +3243,8 @@ describe("sandbox_grant", () => {
 	});
 
 	it("answers NEEDS_HUMAN while the sandbox is off or blocked", async () => {
-		const s = await lead({ flags: { "no-sandbox": true } });
+		// A human session that confirmed the startup question: the sandbox is off; grant must then report NEEDS_HUMAN.
+		const s = await lead({ flags: { "no-sandbox": true }, mode: "tui", getSystemPrompt: () => "You are pi.", selectAnswer: UNGUARDED_YES });
 		await expect(s.grant({ path: target })).rejects.toThrow(/^NEEDS_HUMAN: the sandbox is not active/);
 	});
 });
@@ -4077,7 +4205,7 @@ describe("human reach profile render", () => {
 	// The fence's extra credential entries are denied in the human render too, except the ones in
 	// nono's own state folder: a deny overlapping it must not risk the profile.
 	it("denies the fence's extra credential paths in the human render, but none inside the state folder", () => {
-		const extras: readonly string[] = lib.FENCE_EXTRA_CREDENTIAL_DIRS;
+		const extras: readonly string[] = lib.EXTRA_CREDENTIAL_DIRS;
 		expect(extras.length).toBeGreaterThan(0);
 		const underState = (rel: string) => rel === ".local/state" || rel.startsWith(".local/state/");
 		const out = buildSessionProfile(base, { ...input, humanReach: reach } as any) as any;

@@ -6,6 +6,7 @@
  */
 import type { Token } from "./bash-mutations.ts";
 import { allSegments, bareName, cmuxInvocations, commandWordAfterWrapper, isCommandWrapper, stripComments, type CmuxInvocation } from "./cmux-guard.ts";
+import { AGENT_SPAWNED_ENV } from "./subagent-tag.ts";
 
 export type SurfaceKind = "shell" | "agent" | "ambiguous";
 
@@ -64,6 +65,24 @@ const hasUnsandboxedFlag = (tokens: string[]) =>
             token.includes("bypassPermissions") ||
             (token === "--permission-mode" && tokens[i + 1] !== "auto"),
     );
+
+/** The refusal both agent tools give a command that would start an agent without its sandbox. */
+export const UNSANDBOXED_AGENT_REFUSAL =
+    "the command would start an agent program without its sandbox, or names the agent-spawn marker; agents never start unsandboxed agents";
+
+/** bash reads `c"mux"` and `'pi` as the bare name, so a token counts by its name with quotes stripped. */
+const unquoteToken = (token: string): string => token.replace(/^["']+/, "").replace(/["']+$/, "");
+
+/**
+ * True when the text could start an agent program without its sandbox, or names the spawn marker.
+ * Positions do not matter: any token may be the program and any other the flag, quotes stripped and
+ * compared by base name, so `bash -c 'pi --no-sandbox'` and `~/.local/bin/pi --no-sandbox` match.
+ */
+export function launchesUnsandboxedAgent(command: string): boolean {
+    if (command.includes(AGENT_SPAWNED_ENV)) return true;
+    const tokens = command.split(/\s+/).filter(Boolean).map(unquoteToken);
+    return tokens.some((token) => AGENT_PROGRAMS.has(bareName(token))) && hasUnsandboxedFlag(tokens);
+}
 
 /**
  * Classifies text that cmux would run or type. `assigned` holds the variable

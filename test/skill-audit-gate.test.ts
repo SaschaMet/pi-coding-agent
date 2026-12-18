@@ -6,7 +6,6 @@ import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
-import { resetDangerState, setDangerMode } from "../.pi/extensions/lib/danger.ts";
 import {
 	auditTurnActive,
 	classifyPath,
@@ -37,6 +36,7 @@ import {
 	type LedgerEntry,
 } from "../.pi/extensions/lib/skill-audit-gate.ts";
 import { createFakePi, type FakePi } from "./helpers/fake-pi.ts";
+import { resetUnguardedState, setUnguarded } from "../.pi/extensions/lib/unguarded.ts";
 
 const SKILL_MD = (name: string) =>
 	`---\nname: ${name}\ndescription: test skill for the audit gate\n---\n\n# ${name}\n\nbody\n`;
@@ -3709,25 +3709,30 @@ describe("skill-audit-gate: project overlays from the policy file", () => {
 	});
 });
 
-// --- danger mode: the gate never stands down ---------------------------------------
+// --- the unguarded switch: the gate never stands down -------------------------------
 
-describe("skill-audit-gate stays on in danger mode", () => {
-	beforeEach(() => resetDangerState());
-	afterEach(() => resetDangerState());
+describe("skill-audit-gate stays on in an unguarded session", () => {
+	beforeEach(() => {
+		resetUnguardedState();
+	});
+	afterEach(() => {
+		resetUnguardedState();
+	});
 
-	// A top-level danger session: the old stand-down returned undefined here.
+	// A top-level session with the unguarded fact set: every other guard stands down for
+	// it, the skill-audit gate does not.
 	const topCtx = (): Record<string, unknown> => ({ ...makeCtx().ctx, getSystemPrompt: () => "You are pi." });
 
-	it("tool_call: an unaudited skill write is blocked with danger mode on", async () => {
-		setDangerMode(true);
+	it("tool_call: an unaudited skill write is blocked with the unguarded fact set", async () => {
+		setUnguarded(true);
 		const pi = registerGate();
 		const blocked = await toolCall(pi, "write", { path: path.join(unauditedDir, "new.md"), content: "x" }, topCtx());
 		expect(blocked?.block).toBe(true);
 		expect(blocked?.reason).toContain("/skill-import");
 	});
 
-	it("input: /skill:unaudited is handled with danger mode on", async () => {
-		setDangerMode(true);
+	it("input: /skill:unaudited is handled with the unguarded fact set", async () => {
+		setUnguarded(true);
 		const pi = registerGate();
 		(pi as unknown as Record<string, unknown>).getCommands = () => [
 			{ name: "skill:unaudited", source: "skill", sourceInfo: { path: path.join(unauditedDir, "SKILL.md") } },

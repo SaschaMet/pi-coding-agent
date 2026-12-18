@@ -17,7 +17,7 @@ import {
 import type * as AllowlistModule from "../security/git-write-allowlist.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { isSubagentContext } from "./lib/delegations.ts";
-import { isDangerMode, shouldStandDown } from "./lib/danger.ts";
+import { setUnguarded, shouldStandDown, UNGUARDED_NO, UNGUARDED_QUESTION, UNGUARDED_YES } from "./lib/unguarded.ts";
 import { runGitWorktree } from "./lib/git-worktree.ts";
 import { startRunner, type Runner } from "./lib/sandbox-runner.ts";
 import {
@@ -498,7 +498,7 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 
 	const perCall = createBashToolDefinition(process.cwd(), { spawnHook });
 	const viaRunner = createBashToolDefinition(process.cwd(), { operations: { exec: runnerExec } });
-	// Danger mode delegates to a plain local bash tool (no nono) for the top-level session.
+	// A confirmed unguarded session runs the top-level bash through this plain local tool (no nono).
 	const dangerBash = createBashToolDefinition(process.cwd(), {});
 	pi.registerTool({
 		...perCall,
@@ -619,13 +619,29 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 	}
 
 	async function start(ctx: ExtensionContext, kind: SessionKind): Promise<State> {
-		// Danger mode: the top-level session runs bash without nono; subagents keep the
-		// sandbox. The getFlag fallback removes the extension-load-order race.
-		if (!isSubagentContext(ctx) && (isDangerMode() || pi.getFlag("danger") === true)) return { kind: "off" };
 		// Only srt read this; a value inherited from a parent pi must not reach bash.
 		delete process.env.SANDBOX_GRANTS;
-		if (pi.getFlag("no-sandbox") === true) return { kind: "off" };
+		const flagged = pi.getFlag("no-sandbox") === true;
 		const warnings: string[] = [];
+		if (flagged && kind.kind === "human" && !isSubagentContext(ctx)) {
+			// Any answer but the first option keeps sandbox and guards on; the question stops
+			// a script from silently opening an unguarded session. A restart re-fires this
+			// branch, so the fact follows the latest answer: a later No clears an earlier yes.
+			// Clear before asking: a question that never answers (a synchronous throw) must
+			// not leave an earlier yes in place.
+			setUnguarded(false);
+			const answer = await Promise.resolve()
+				.then(() => ctx.ui.select(UNGUARDED_QUESTION, [UNGUARDED_YES, UNGUARDED_NO]))
+				.catch(() => undefined);
+			setUnguarded(answer === UNGUARDED_YES);
+			if (answer === UNGUARDED_YES) {
+				return { kind: "off" };
+			}
+			warnings.push("--no-sandbox declined at startup: sandbox and guards stay on");
+		}
+		if (flagged && kind.kind === "agent") {
+			warnings.push(`--no-sandbox is ignored: ${kind.missing}; bash stays sandboxed`);
+		}
 		if (pi.getFlag("sandbox-grant") !== undefined) {
 			warnings.push("--sandbox-grant is ignored: grant presets were srt-only; add per-machine paths to ~/.config/nono/pi-local.json");
 		}

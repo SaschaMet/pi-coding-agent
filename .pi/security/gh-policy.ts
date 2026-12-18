@@ -1,7 +1,7 @@
 // What gh-guard lets through. gh runs with the owner's token, so the rules are an allow-list:
 // - reads on any repo, but repo-scoped commands must name it with -R (no guessing from the folder);
-// - merges and approvals are always refused: a PR merge must meet the mandate or the human
-//   (the reason names run_outside_sandbox);
+// - merges and approvals are always refused: a merge is the human's, or goes through
+//   run_outside_sandbox;
 // - writes only for PRs, issues, CI reruns, workflow runs and release notes, only on repos in the
 //   write allowlist, never with a URL as the target;
 // - file input only from stdin ("-"), so gh can never be told to read and upload its own token file;
@@ -232,7 +232,8 @@ function checkApi(argv: string[], line: string[], allowlist: () => WriteAllowlis
 	const repo = normalizeRepo(`${match[1]}/${match[2]}`);
 	if (!repo) return { allow: false, reason: `repo ${match[1]}/${match[2]} is not owner/repo` };
 	// A merge or review submission is a PR merge or approval: the sandbox never runs
-	// it, whatever the write allowlist says, so every merge meets the mandate or the human.
+	// it, whatever the write allowlist says, so a merge is the human's, or goes through
+	// run_outside_sandbox.
 	if (PR_MERGE_REVIEW_PATH.test(pathPart)) {
 		return { allow: false, reason: "gh api pull merge or review is a PR merge or approval: run it through run_outside_sandbox" };
 	}

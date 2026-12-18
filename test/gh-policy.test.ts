@@ -121,7 +121,7 @@ describe("gh writes", () => {
 		allowed(["issue", "comment", "1", "-R", LISTED, "-b", "x"]);
 		allowed(["pr", "create", "-R", LISTED, "--head", "feature", "--title", "t", "--body-file", "-"]);
 		allowed(["pr", "comment", "3", "--repo", "saschamet/PI-coding-agent", "--body-file", "-"]);
-		// A merge is the one listed-repo write the sandbox refuses: it must meet the mandate or the human.
+		// A merge is the one listed-repo write the sandbox refuses: it must go through the human or an approved route.
 		refused(["pr", "merge", "3", "-R", LISTED, "--squash", "--delete-branch"], /run_outside_sandbox/);
 		allowed(["issue", "create", "-R", LISTED, "-t", "x", "-F", "-"]);
 		allowed(["issue", "close", "1", "-R", LISTED, "-r", "completed"]);
@@ -207,7 +207,7 @@ describe("gh writes", () => {
 	});
 });
 
-// A merge or an approval must meet the mandate or the human, so the sandbox refuses
+// A merge or an approval must go through the human or an approved route, so the sandbox refuses
 // every merge form and names the escape hatch instead of running it with the owner's token.
 describe("sandboxed merges and approvals", () => {
 	it("refuses pr merge and pr review --approve, pointing at run_outside_sandbox", () => {

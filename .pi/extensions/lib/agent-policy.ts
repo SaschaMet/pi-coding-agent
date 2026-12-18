@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { isWithinRoot, resolvePathWithRealAncestor } from "./extension-helpers.ts";
 import { within } from "./protected-config.ts";
-import { SOFT_CLASSES, trustStorePaths, type Mandate, type MandateRepo } from "./mandate-file.ts";
+import { trustStorePaths } from "./trust-store.ts";
 import {
 	agentWritableRoots,
 	errorMessage,
@@ -16,19 +16,19 @@ import {
 } from "./delegations.ts";
 
 // The human-owned agent policy file: one file that says what agents may do on
-// their own, per project checkout — merge PRs and clean up merged branches
-// (the mandate's soft classes), run named commands outside the sandbox, and
+// their own, per project checkout — run named commands outside the sandbox, and
 // edit protected config inside named paths. Nothing here grants anything; this
 // module only answers "is there a well-formed, human-owned policy, and what
 // does it say". Fail closed: a missing file, a bad file, or any error turns
-// mandate, commands and editPaths off together.
+// commands and editPaths off together.
 
 const TOP_KEYS = new Set(["version", "defaults", "projects", "note"]);
+// The one key a defaults block may still hold: it is accepted and ignored, so
+// a file written before the mandate was removed keeps loading. Any other
+// unknown key fails the file closed.
 const DEFAULTS_KEYS = new Set(["mandate"]);
-const MANDATE_DEFAULT_KEYS = new Set(["enabled", "limits", "deny", "securityLabels", "securityPaths"]);
 const PROJECT_KEYS = new Set(["github", "allow", "subagents", "commands", "editPaths", "overlays", "note"]);
 const COMMAND_KEYS = new Set(["exact", "prefixes", "expires"]);
-const GITHUB_PATTERN = /^[^/\s]+\/[^/\s]+$/;
 const ISO_PREFIX = /^\d{4}-\d{2}-\d{2}T/;
 
 // The placeholder expiry for a standing editPaths entry: the entry is built by
@@ -44,8 +44,6 @@ export interface AgentPolicyCommands {
 }
 
 export interface AgentPolicyProject {
-	github?: string;
-	allow: readonly string[];
 	subagents: boolean;
 	commands?: AgentPolicyCommands;
 	editPaths?: readonly string[];
@@ -54,18 +52,9 @@ export interface AgentPolicyProject {
 	note?: string;
 }
 
-export interface AgentPolicyMandate {
-	enabled: boolean;
-	limits: { perHour: number; perSession: number };
-	deny: readonly string[];
-	securityLabels: readonly string[];
-	securityPaths: readonly string[];
-}
-
 export interface AgentPolicy {
 	version: 1;
 	note?: string;
-	defaults?: { mandate?: AgentPolicyMandate };
 	/** Keyed by the project's real path; a key whose folder is gone is dropped. */
 	projects: Record<string, AgentPolicyProject>;
 }
@@ -91,88 +80,12 @@ function expandTilde(rawPath: string, home: string): string {
 	return rawPath;
 }
 
-// The mandate-flavor list: values are taken as written, untrimmed and empty
-// entries allowed, because these fields are labels and path fragments compared
-// as text, not commands matched against a trimmed call. Command lists use the
-// trimmed list rule instead, so a stray space cannot widen or narrow them.
-function plainStringList(raw: unknown, field: string): { values: string[] } | { error: string } {
-	if (!Array.isArray(raw)) return { error: `${field} must be a list of strings` };
-	for (const item of raw) {
-		if (typeof item !== "string") return { error: `${field} must be a list of strings` };
-	}
-	return { values: raw as string[] };
-}
-
-// Soft class names only, wherever they appear: a hard class is always the
-// human's call, and a file that tries to deny or allow one has misunderstood
-// the format.
-function softClassList(raw: unknown, field: string): { values: string[] } | { error: string } {
-	const list = plainStringList(raw, field);
-	if ("error" in list) return list;
-	for (const name of list.values) {
-		if (!(SOFT_CLASSES as readonly string[]).includes(name)) {
-			return { error: `"${name}" is not a soft class name (${field} takes soft classes only)` };
-		}
-	}
-	return list;
-}
-
-// The rate limit is a safety net for the whole session, so a value that cannot
-// bound anything (zero, negative, fractional, missing) makes the file invalid.
-function parseLimits(raw: unknown): { values: { perHour: number; perSession: number } } | { error: string } {
-	if (raw === undefined) return { values: { perHour: 30, perSession: 200 } };
-	if (!isPlainObject(raw)) return { error: "limits must be an object with perHour and perSession" };
-	for (const key of Object.keys(raw)) {
-		if (key !== "perHour" && key !== "perSession") {
-			return { error: `"${key}" is not an allowed field in limits` };
-		}
-	}
-	const perHour = raw.perHour;
-	const perSession = raw.perSession;
-	if (typeof perHour !== "number" || !Number.isInteger(perHour) || perHour < 1) {
-		return { error: `limits.perHour must be a positive integer, got ${JSON.stringify(perHour)}` };
-	}
-	if (typeof perSession !== "number" || !Number.isInteger(perSession) || perSession < 1) {
-		return { error: `limits.perSession must be a positive integer, got ${JSON.stringify(perSession)}` };
-	}
-	return { values: { perHour, perSession } };
-}
-
-function parseMandateDefaults(raw: unknown): { values: AgentPolicyMandate } | { error: string } {
-	if (!isPlainObject(raw)) return { error: "defaults.mandate must be a JSON object" };
-	for (const key of Object.keys(raw)) {
-		if (!MANDATE_DEFAULT_KEYS.has(key)) return { error: `"${key}" is not an allowed field` };
-	}
-	const enabled = raw.enabled === undefined ? true : raw.enabled;
-	if (typeof enabled !== "boolean") return { error: "enabled must be a boolean" };
-	const limits = parseLimits(raw.limits);
-	if ("error" in limits) return limits;
-	const deny = softClassList(raw.deny === undefined ? [...SOFT_CLASSES] : raw.deny, "deny");
-	if ("error" in deny) return deny;
-	const securityLabels = plainStringList(raw.securityLabels === undefined ? ["security"] : raw.securityLabels, "securityLabels");
-	if ("error" in securityLabels) return securityLabels;
-	const securityPaths = plainStringList(raw.securityPaths === undefined ? [] : raw.securityPaths, "securityPaths");
-	if ("error" in securityPaths) return securityPaths;
-	for (const item of securityPaths.values) {
-		if (!item.trim()) return { error: "securityPaths must not contain empty strings" };
-	}
-	return {
-		values: {
-			enabled,
-			limits: limits.values,
-			deny: deny.values,
-			securityLabels: securityLabels.values,
-			securityPaths: securityPaths.values,
-		},
-	};
-}
-
 // A project key must be a real folder strictly inside the home, never a trust
-// store and never a folder that holds one: the fence lets a passed command
-// write inside its root, so a root touching a store would hand the agent its
-// leash. A key whose folder no longer exists is dropped with a reported
-// problem, not a whole-file failure: cleanup removes worktrees, and bricking
-// the file over a deleted folder would take the reason and the grants at once.
+// store and never a folder that holds one: a root touching a store would hand
+// the agent its leash. A key whose folder no longer exists is dropped with a
+// reported problem, not a whole-file failure: cleanup removes worktrees, and
+// bricking the file over a deleted folder would take the reason and the grants
+// at once.
 function parseProjectKey(
 	rawKey: string,
 	home: string,
@@ -207,9 +120,9 @@ function parseProjectKey(
 	return { real };
 }
 
-// An overlay folder grants nothing on its own — no command, no edit path, no
-// mandate root — so a folder the session could forge is dropped with a reported
-// problem instead of failing the file: the human's other grants stay usable.
+// An overlay folder grants nothing on its own — no command, no edit path — so
+// a folder the session could forge is dropped with a reported problem instead
+// of failing the file: the human's other grants stay usable.
 // Containment is the case-insensitive `within`, because a macOS disk treats two
 // spellings of a folder as the same folder.
 //
@@ -269,14 +182,11 @@ function parseProject(
 	for (const field of Object.keys(raw)) {
 		if (!PROJECT_KEYS.has(field)) return { error: `"${field}" is not an allowed field` };
 	}
-	if (raw.github !== undefined && (typeof raw.github !== "string" || !GITHUB_PATTERN.test(raw.github))) {
-		return { error: `project ${key}: github must be "owner/repo", got ${JSON.stringify(raw.github)}` };
-	}
-	const allow = softClassList(raw.allow === undefined ? [] : raw.allow, "allow");
-	if ("error" in allow) return allow;
-	if (allow.values.includes("pr-merge") && raw.github === undefined) {
-		return { error: `project ${key}: allow contains pr-merge but the project has no github` };
-	}
+	// The mandate's keys are accepted and ignored: a file written before the
+	// mandate was removed still loads, so commands and editPaths stay on.
+	const problems: string[] = [];
+	if (raw.github !== undefined) problems.push(`project ${key}: "github" is ignored: the mandate mode was removed`);
+	if (raw.allow !== undefined) problems.push(`project ${key}: "allow" is ignored: the mandate mode was removed`);
 	if (raw.subagents !== undefined && typeof raw.subagents !== "boolean") {
 		return { error: "subagents must be a boolean" };
 	}
@@ -340,10 +250,8 @@ function parseProject(
 		return { error: "note must be a string of at most 200 characters" };
 	}
 	return {
-		problems: overlayProblems,
+		problems: [...problems, ...overlayProblems],
 		project: {
-			github: raw.github,
-			allow: allow.values,
 			subagents: raw.subagents ?? false,
 			commands,
 			editPaths,
@@ -355,9 +263,7 @@ function parseProject(
 
 // A dropped key still gets its project validated: the drop only narrows, and a
 // stale key must not carry a hidden error that explodes the moment the folder
-// returns. One error stays a whole-file failure: a hard class in allow means the
-// file misunderstands the mandate format, and allow is read for a project
-// whether or not its folder exists.
+// returns.
 function droppedProjectProblems(
 	rawProject: unknown,
 	rawKey: string,
@@ -366,11 +272,7 @@ function droppedProjectProblems(
 	agentDir: string,
 	realCwd: string,
 	writableRoots: readonly string[],
-): { error: string } | { problems: string[] } {
-	if (isPlainObject(rawProject)) {
-		const allow = softClassList(rawProject.allow ?? [], "allow");
-		if ("error" in allow) return { error: allow.error };
-	}
+): { problems: string[] } {
 	const project = parseProject(rawProject, real, home, agentDir, realCwd, writableRoots);
 	if ("error" in project) return { problems: [`project ${rawKey}: ${project.error}`] };
 	return { problems: project.problems };
@@ -427,23 +329,21 @@ function parseAgentPolicyChecked(
 		return { ok: false, reason: "note must be a string of at most 200 characters" };
 	}
 
-	let defaults: AgentPolicy["defaults"];
+	// A file written before the mandate was removed still loads: the block is
+	// accepted and has no effect, so commands and editPaths stay on. Any other
+	// unknown key in the block still fails the file closed.
+	const problems: string[] = [];
 	if (raw.defaults !== undefined) {
 		if (!isPlainObject(raw.defaults)) return { ok: false, reason: "defaults must be a JSON object" };
 		for (const key of Object.keys(raw.defaults)) {
 			if (!DEFAULTS_KEYS.has(key)) return { ok: false, reason: `"${key}" is not an allowed field` };
 		}
-		if (raw.defaults.mandate === undefined) {
-			defaults = {};
-		} else {
-			const mandate = parseMandateDefaults(raw.defaults.mandate);
-			if ("error" in mandate) return { ok: false, reason: mandate.error };
-			defaults = { mandate: mandate.values };
+		if (raw.defaults.mandate !== undefined) {
+			problems.push('"defaults.mandate" is ignored: the mandate mode was removed');
 		}
 	}
 
 	const projects: Record<string, AgentPolicyProject> = {};
-	const problems: string[] = [];
 	const seen = new Map<string, string>();
 	for (const [rawKey, rawProject] of Object.entries(raw.projects)) {
 		const key = parseProjectKey(rawKey, opts.home, seen);
@@ -452,17 +352,7 @@ function parseAgentPolicyChecked(
 			// A missing folder cannot be a cwd, so the key grants nothing and the
 			// rest of the file stays usable.
 			problems.push(key.dropped);
-			const checked = droppedProjectProblems(
-				rawProject,
-				rawKey,
-				key.real,
-				opts.home,
-				opts.agentDir,
-				realCwd,
-				writableRoots,
-			);
-			if ("error" in checked) return { ok: false, reason: checked.error };
-			problems.push(...checked.problems);
+			problems.push(...droppedProjectProblems(rawProject, rawKey, key.real, opts.home, opts.agentDir, realCwd, writableRoots).problems);
 			continue;
 		}
 		const project = parseProject(rawProject, key.real, opts.home, opts.agentDir, realCwd, writableRoots);
@@ -471,7 +361,7 @@ function parseAgentPolicyChecked(
 		projects[key.real] = project.project;
 	}
 
-	return { ok: true, policy: { version: 1, note: raw.note, defaults, projects }, sha256, problems };
+	return { ok: true, policy: { version: 1, note: raw.note, projects }, sha256, problems };
 }
 
 // The read re-opens with O_NOFOLLOW and compares the open fd with the stat the
@@ -546,10 +436,9 @@ export function loadAgentPolicy(
 }
 
 /**
- * The one load the mandate wiring, the command route, `/mandate status` and
- * the config write guard use: same file, home, agent dir and session cwd
- * everywhere. A missing file is the silent off state; any other problem joins
- * `problems` so the refusal can name it.
+ * The one load the command route and the config write guard use: same file,
+ * home, agent dir and session cwd everywhere. A missing file is the silent off
+ * state; any other problem joins `problems` so the refusal can name it.
  */
 export function policyForSession(ctx: { cwd: string; agentDir?: string }): {
 	loaded: AgentPolicyLoadResult;
@@ -568,41 +457,6 @@ export function policyForSession(ctx: { cwd: string; agentDir?: string }): {
 	const built = policyEntries(loaded.policy, { now: Date.now(), sourceFile: file });
 	problems.push(...built.problems);
 	return { loaded, entries: built.entries, problems };
-}
-
-/**
- * The mandate view of the policy: roots are the project keys, repos are the
- * projects, and the values come from defaults.mandate. An absent
- * defaults.mandate is the silent off state — the file may carry editPaths or
- * commands alone, and writing it for those must not arm the orchestrator.
- */
-export function policyMandate(
-	loaded: AgentPolicyLoadResult,
-): { ok: true; mandate: Mandate; sha256: string } | { ok: false; reason: string } {
-	if (!loaded.ok) return { ok: false, reason: loaded.reason };
-	const mandate = loaded.policy.defaults?.mandate;
-	if (mandate === undefined) return { ok: false, reason: "no mandate" };
-	const repos: MandateRepo[] = Object.entries(loaded.policy.projects).map(([repoPath, project]) => ({
-		path: repoPath,
-		github: project.github,
-		allow: project.allow,
-		note: project.note,
-	}));
-	return {
-		ok: true,
-		mandate: {
-			version: 1,
-			enabled: mandate.enabled,
-			roots: Object.keys(loaded.policy.projects),
-			deny: mandate.deny,
-			repos,
-			limits: mandate.limits,
-			securityLabels: mandate.securityLabels,
-			securityPaths: mandate.securityPaths,
-			note: loaded.policy.note,
-		},
-		sha256: loaded.sha256,
-	};
 }
 
 /**

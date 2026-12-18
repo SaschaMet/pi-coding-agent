@@ -2,9 +2,10 @@ import fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as sessionKindLib from "../.pi/extensions/lib/session-kind.ts";
 import * as sandboxLib from "../.pi/extensions/lib/sandbox-bash.ts";
-import { guardsStandDown, isDangerTopLevel, isHumanSession, sessionFacts, sessionKind } from "../.pi/extensions/lib/session-kind.ts";
+import { guardsStandDown, isAgentStartedEnv, isHumanSession, isUnguardedTopLevel, sessionFacts, sessionKind } from "../.pi/extensions/lib/session-kind.ts";
 import { leadEvidence, SUBAGENT_TAG, type LeadFacts } from "../.pi/extensions/lib/sandbox-bash.ts";
-import { resetDangerState, setDangerMode, shouldStandDown } from "../.pi/extensions/lib/danger.ts";
+import { AGENT_SPAWNED_ENV } from "../.pi/extensions/lib/subagent-tag.ts";
+import { resetUnguardedState, setUnguarded, shouldStandDown } from "../.pi/extensions/lib/unguarded.ts";
 
 // Synthetic fixtures only: a plain tool and an Agent tool whose sourceInfo names pi-subagents.
 const plainTool = { name: "bash" };
@@ -55,11 +56,11 @@ const humanRow: Row = { mode: "tui", hasUI: true, prompt: "plain", hooksDisabled
 describe("session-kind", () => {
 	// sessionFacts reads the live process.env, so the marker variables must be controlled
 	// for the human-fixture cases, the way the sandbox_grant tests control them.
-	const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "WB_WORKER", "CMUX_PI_LEAD"] as const;
+	const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "WB_WORKER", "CMUX_PI_LEAD", "PI_AGENT_SPAWNED"] as const;
 	const savedEnv: Record<string, string | undefined> = {};
 
 	beforeEach(() => {
-		resetDangerState();
+		resetUnguardedState();
 		for (const name of MARKER_ENV) savedEnv[name] = process.env[name];
 		for (const name of MARKER_ENV) delete process.env[name];
 	});
@@ -115,6 +116,17 @@ describe("session-kind", () => {
 			apply(facts);
 			expect(sessionKind(facts).kind).toBe("agent");
 		}
+	});
+
+	it("treats a session carrying the agent-spawned marker as an agent session", () => {
+		// The marker every process an agent tool starts carries: the same facts that prove a
+		// human session fail the proof once the marker is in the env.
+		const facts = factsFor(humanRow);
+		expect(isHumanSession(facts)).toBe(true);
+		expect(sessionKind(facts)).toEqual({ kind: "human" });
+		facts.env[AGENT_SPAWNED_ENV] = "1";
+		expect(isHumanSession(facts)).toBe(false);
+		expect(sessionKind(facts).kind).toBe("agent");
 	});
 
 	it("reports the same missing proof as leadEvidence for every failing row", () => {
@@ -173,39 +185,37 @@ describe("session-kind", () => {
 		const topLevelCtx = { getSystemPrompt: () => "You are pi." };
 		const subagentCtx = { getSystemPrompt: () => `${SUBAGENT_TAG}Explore"/>` };
 
-		it("stands down for a top-level session in danger mode even with agent facts", () => {
-			setDangerMode(true);
+		it("stands down for a top-level session with the unguarded fact even with agent facts", () => {
+			setUnguarded(true);
 			expect(guardsStandDown(topLevelCtx, agentFacts())).toBe(true);
 		});
 
-		it("stands down for a human session even without danger mode", () => {
-			setDangerMode(false);
+		it("stands down for a human session even without the unguarded fact", () => {
 			expect(guardsStandDown(topLevelCtx, humanFacts())).toBe(true);
 		});
 
-		it("stays up for a subagent in danger mode even with agent facts", () => {
-			setDangerMode(true);
+		it("stays up for a subagent with the unguarded fact even with agent facts", () => {
+			setUnguarded(true);
 			expect(guardsStandDown(subagentCtx, agentFacts())).toBe(false);
 		});
 
-		it("stays up for an agent session without danger mode", () => {
-			setDangerMode(false);
+		it("stays up for an agent session without the unguarded fact", () => {
 			expect(guardsStandDown(topLevelCtx, agentFacts())).toBe(false);
 		});
 	});
 
-	it("isDangerTopLevel matches shouldStandDown for the same ctx in every danger/ctx combination", () => {
+	it("isUnguardedTopLevel matches shouldStandDown for the same ctx in every state/ctx combination", () => {
 		const ctxs = [{ getSystemPrompt: () => "You are pi." }, { getSystemPrompt: () => `${SUBAGENT_TAG}Explore"/>` }, {}];
-		for (const danger of [false, true]) {
-			setDangerMode(danger);
+		for (const on of [false, true]) {
+			setUnguarded(on);
 			for (const ctx of ctxs) {
-				expect(isDangerTopLevel(ctx)).toBe(shouldStandDown(ctx));
+				expect(isUnguardedTopLevel(ctx)).toBe(shouldStandDown(ctx));
 			}
 		}
 	});
 });
 // The guards load this module statically, so a throwing import there would take them down; it
-// must stay a leaf over the danger and subagent-tag modules.
+// must stay a leaf over the unguarded and subagent-tag modules.
 describe("session kind module shape", () => {
 	it("imports no sandbox module and exports the proof it evaluates", () => {
 		const source = fs.readFileSync(new URL("../.pi/extensions/lib/session-kind.ts", import.meta.url), "utf8");
@@ -213,5 +223,22 @@ describe("session kind module shape", () => {
 		expect(specifiers.filter((s) => s.includes("sandbox-bash"))).toEqual([]);
 		expect(sessionKindLib.leadEvidence).toBe(sandboxLib.leadEvidence);
 		expect(sessionKindLib.ownsSubagentsAgentTool).toBe(sandboxLib.ownsSubagentsAgentTool);
+	});
+});
+
+// The one predicate for "a cmux worker or anything an agent tool started": every dialog gate
+// withholds a dialog on it.
+describe("isAgentStartedEnv", () => {
+	it("is true for a cmux worker and for a session carrying the spawn marker", () => {
+		expect(isAgentStartedEnv({ CMUX_PI_HOOKS_DISABLED: "1" })).toBe(true);
+		expect(isAgentStartedEnv({ [AGENT_SPAWNED_ENV]: "1" })).toBe(true);
+		expect(isAgentStartedEnv({ CMUX_PI_HOOKS_DISABLED: "1", [AGENT_SPAWNED_ENV]: "1" })).toBe(true);
+	});
+
+	it("is false for every other env, including the markers with another value", () => {
+		expect(isAgentStartedEnv({})).toBe(false);
+		expect(isAgentStartedEnv({ CMUX_PI_HOOKS_DISABLED: "0" })).toBe(false);
+		expect(isAgentStartedEnv({ [AGENT_SPAWNED_ENV]: "0" })).toBe(false);
+		expect(isAgentStartedEnv({ WB_WORKER: "1", CMUX_PI_LEAD: "1", CMUX_SURFACE_ID: "surface:1" })).toBe(false);
 	});
 });

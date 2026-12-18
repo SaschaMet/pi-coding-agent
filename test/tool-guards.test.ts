@@ -409,13 +409,23 @@ describe("tool-guards: cmux escape guard", () => {
     }
 
     let savedMarker: string | undefined;
+    let savedSpawned: string | undefined;
+    let savedLead: string | undefined;
     beforeEach(() => {
         savedMarker = process.env.CMUX_PI_HOOKS_DISABLED;
         delete process.env.CMUX_PI_HOOKS_DISABLED;
+        savedSpawned = process.env.PI_AGENT_SPAWNED;
+        delete process.env.PI_AGENT_SPAWNED;
+        savedLead = process.env.CMUX_PI_LEAD;
+        delete process.env.CMUX_PI_LEAD;
     });
     afterEach(() => {
         if (savedMarker === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
         else process.env.CMUX_PI_HOOKS_DISABLED = savedMarker;
+        if (savedSpawned === undefined) delete process.env.PI_AGENT_SPAWNED;
+        else process.env.PI_AGENT_SPAWNED = savedSpawned;
+        if (savedLead === undefined) delete process.env.CMUX_PI_LEAD;
+        else process.env.CMUX_PI_LEAD = savedLead;
     });
 
     it("blocks a non-text command", async () => {
@@ -491,6 +501,16 @@ describe("tool-guards: cmux escape guard", () => {
         const verdict = await call(NEW_SPLIT_COMMAND);
 
         expect(verdict?.block).toBe(true);
+        expect(ui.select).not.toHaveBeenCalled();
+    });
+
+    it("never opens a dialog for a marker session, even with a screen", async () => {
+        process.env.PI_AGENT_SPAWNED = "1";
+        const { call, ui } = escapeSetup({ hasUI: true, answer: "Allow once" });
+        const verdict = await call(NEW_SPLIT_COMMAND);
+
+        expect(verdict?.block).toBe(true);
+        expect(verdict?.reason).toMatch(/^\[CMUX-ESCAPE\]/);
         expect(ui.select).not.toHaveBeenCalled();
     });
 

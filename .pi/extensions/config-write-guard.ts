@@ -17,9 +17,9 @@ import {
 	systemTempRoots,
 } from "./lib/extension-helpers.ts";
 import { coveredByDelegationEditPaths, delegationsDir, isSubagentContext } from "./lib/delegations.ts";
-import { shouldStandDown } from "./lib/danger.ts";
+import { shouldStandDown } from "./lib/unguarded.ts";
 import { policyForSession } from "./lib/agent-policy.ts";
-import { isCmuxWorker } from "./lib/sandbox-bash.ts";
+import { isAgentStartedEnv } from "./lib/session-kind.ts";
 import { protectedConfigEntryForSession } from "./lib/protected-config.ts";
 
 const CONFIG_WRITE_GUARD_REGISTERED = Symbol.for(
@@ -300,7 +300,7 @@ export default function configWriteGuard(pi: ExtensionAPI): void {
 				if (hits.length === 0) return undefined;
 
 				// A human-authored delegation or agent-policy project pre-approves exact
-				// hits under its edit paths; a subagent or cmux worker caller is covered
+				// hits under its edit paths; a subagent or agent-started caller is covered
 				// only when the entry says so. Fail closed: a missing, corrupt, expired,
 				// unsafe or agent-dir-reaching file covers nothing, a policy that fails to
 				// load contributes nothing, and scope hits are never covered.
@@ -309,7 +309,7 @@ export default function configWriteGuard(pi: ExtensionAPI): void {
 						dir: delegationsDir(),
 						agentDir,
 						realCwd: resolvePathWithRealAncestor(ctx.cwd),
-						subagent: isSubagentContext(ctx) || isCmuxWorker(),
+						subagent: isSubagentContext(ctx) || isAgentStartedEnv(process.env),
 						// The policy judges "reaches the agent dir" against the same
 						// resolved agent dir the delegation check uses, so the two cannot
 						// disagree about which folder that is.
@@ -320,10 +320,10 @@ export default function configWriteGuard(pi: ExtensionAPI): void {
 				}
 
 				// No human to ask: block before any allow is even consulted, so a session
-				// without UI can never ride on a grant made elsewhere. A cmux worker is
-				// treated like no UI: it never reaches a dialog, so no keypress can
-				// answer one.
-				if (!ctx.hasUI || isCmuxWorker()) {
+				// without UI can never ride on a grant made elsewhere. An agent-started
+				// session is treated like no UI: it never reaches a dialog, so no keypress
+				// can answer one.
+				if (!ctx.hasUI || isAgentStartedEnv(process.env)) {
 					return {
 						block: true,
 						reason: `config-write-guard: ${hits[0].path} is protected config (sandbox, guards, extensions, tool and model routing); NEEDS_HUMAN`,

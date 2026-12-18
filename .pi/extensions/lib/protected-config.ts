@@ -18,6 +18,7 @@ export const PROTECTED_CONFIG_ENTRIES = [
 	"model-roles.json",
 	"patches",
 	"headroom",
+	"outside-approvals",
 ] as const;
 
 /**

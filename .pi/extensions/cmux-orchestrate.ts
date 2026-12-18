@@ -14,6 +14,7 @@ import {
     shortReadNote,
     buildBootLine,
     classifyScreen,
+    enterProblem,
     insideCmux,
     inputBoxState,
     MODEL_LITERAL,
@@ -26,6 +27,8 @@ import {
     textRisk,
     tokenProblem,
     withTimeTag,
+    ALLOW_ONCE,
+    DECLINE,
     TOOL_PARAMETERS,
     VERB_NAMES,
     VERB_PARAMETERS,
@@ -33,9 +36,21 @@ import {
     subagentProblem,
     type VerbParams,
 } from "./lib/cmux-orchestrate.ts";
-import { parseProcessTable, type SurfaceKind } from "./lib/cmux-escape.ts";
+// The owned-surface registries live in the lib module so the outside-sandbox
+// runner can ask whether this session owns a surface; the accessors are
+// re-exported here so existing importers keep working.
+import {
+    createdSurfaces as createdSurfacesRegistry,
+    openWorkers as openWorkersRegistry,
+    ownsSurface,
+} from "./lib/cmux-orchestrate.ts";
+
+export const openWorkers = openWorkersRegistry;
+export const createdSurfaces = createdSurfacesRegistry;
+import { launchesUnsandboxedAgent, parseProcessTable, UNSANDBOXED_AGENT_REFUSAL, type SurfaceKind } from "./lib/cmux-escape.ts";
 import { isSubagentContext } from "./lib/delegations.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
+import { isAgentStartedEnv, isHumanSession, sessionFacts } from "./lib/session-kind.ts";
 import { allowedLevels, allowedModels, defaultModelRolesPath, loadModelRoles, roleNames, type ModelRoles, type ThinkingLevel } from "./lib/model-roles.ts";
 import { rolePromptProblem } from "./lib/role-system-prompt.ts";
 
@@ -71,50 +86,11 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
-const CREATED_SURFACES = Symbol.for("pi.extensions.cmux-orchestrate.created-surfaces");
 const SURFACE_CLOCKS = Symbol.for("pi.extensions.cmux-orchestrate.surface-clocks");
-
-/**
- * Surfaces this session booted and has not closed, as `Map<surfaceRef, {agent}>`. It lives on
- * globalThis because the sleep guard in tool-guards.ts — a separate extension instance —
- * reads the open count; only this file writes it. Every probe prunes entries whose surface
- * left the table. The registry now also grants send-key and close, so a stale entry is no
- * longer harmless: it could grant a key press to a ref cmux reused for another pane. cmux
- * refs observed so far are increasing counters, so reuse is not expected (unverified).
- */
-export function openWorkers(): Map<string, { agent: string }> {
-    // SAFETY: the registry holds only what this file put there — a Map keyed by surface ref —
-    // so the double cast reads back our own shape; anything else is replaced below.
-    const holder = globalThis as unknown as Record<symbol, unknown>;
-    let workers = holder[OPEN_WORKERS];
-    if (!(workers instanceof Map)) {
-        workers = new Map<string, { agent: string }>();
-        holder[OPEN_WORKERS] = workers;
-    }
-    return workers as Map<string, { agent: string }>;
-}
-
-/**
- * Surfaces this session created with split or pane and has not closed, as `Set<surfaceRef>`.
- * Kept apart from openWorkers(): the sleep guard counts that map as running agents, and the
- * ambiguous-pane rule in send reads it. Only this file writes the set.
- */
-export function createdSurfaces(): Set<string> {
-    // SAFETY: the set holds only what this file put there — surface refs — so the double
-    // cast reads back our own shape; anything else is replaced below.
-    const holder = globalThis as unknown as Record<symbol, unknown>;
-    let created = holder[CREATED_SURFACES];
-    if (!(created instanceof Set)) {
-        created = new Set<string>();
-        holder[CREATED_SURFACES] = created;
-    }
-    return created as Set<string>;
-}
 
 /** The surfaces this session owns: those it booted plus those its split or pane created. */
 const ownedSurfaces = {
-    has: (ref: string) => openWorkers().has(ref) || createdSurfaces().has(ref),
+    has: (ref: string) => ownsSurface(ref),
 };
 
 /**
@@ -216,16 +192,31 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
 
     const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-    /** Reads a pane's screen for classification; a failed read reads as empty (fail closed). */
-    async function readScreen(surface: string): Promise<string> {
+    /** Reads a pane's screen; a failed read returns undefined so callers can fail closed. */
+    async function readScreenResult(surface: string): Promise<ExecResult | undefined> {
         const readArgv = argvFor("read-screen", { surface, lines: 40 }, process.env);
         if ("refused" in readArgv) throw new Error(`cmux_orchestrate refused: ${readArgv.refused}`);
         try {
-            const read = await exec("cmux", readArgv.argv, EXEC_TIMEOUT_MS);
-            return read.stdout;
+            return await exec("cmux", readArgv.argv, EXEC_TIMEOUT_MS);
         } catch {
-            return "";
+            return undefined;
         }
+    }
+
+    /** The screen text when the read succeeded; undefined when the read threw, exited non-zero or was killed. */
+    async function readScreenText(surface: string): Promise<string | undefined> {
+        const read = await readScreenResult(surface);
+        if (read === undefined || read.code !== 0 || read.killed === true) return undefined;
+        return read.stdout;
+    }
+
+    /**
+     * Reads a pane's screen for classification; a failed read reads as empty. The post-paste
+     * verification loops use this: there an empty screen legitimately means "nothing yet".
+     */
+    async function readScreen(surface: string): Promise<string> {
+        const read = await readScreenResult(surface);
+        return read?.stdout ?? "";
     }
 
     /** Runs one validated argv through the cmux CLI in the pi process, outside nono. */
@@ -494,6 +485,16 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             // boot line into a pane whose owner is unproven could hit the wrong pane.
             throw new Error(`cmux_orchestrate refused: ${params.surface} ${AMBIGUOUS_PANE_REFUSAL}`);
         }
+        // boot presses its own Enter after the line, so a dialog on the target would be
+        // answered by the agent: read the screen first, and refuse when it shows a dialog
+        // or cannot be read.
+        const screen = await readScreenText(params.surface as string);
+        if (screen === undefined) {
+            throw new Error(`cmux_orchestrate refused: ${params.surface}'s screen cannot be read; boot refuses to press Enter blind`);
+        }
+        if (screenShowsDialog(screen)) {
+            throw new Error(`cmux_orchestrate refused: ${params.surface} shows a dialog only the human answers; answer it first (the read-screen verb)`);
+        }
         const resolved = await resolveModel(params);
         if ("problem" in resolved) throw new Error(`cmux_orchestrate refused: ${resolved.problem}`);
         // The role reaches the boot line only for a pi pane started through modelRole, and
@@ -580,14 +581,14 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
     }
 
     /** The send flow: paste, one Enter, then read the input box until it empties — the text is never typed twice. */
-    async function sendVerb(params: VerbParams): Promise<CliToolResult> {
+    async function sendVerb(params: VerbParams, ctx: ExtensionContext): Promise<CliToolResult> {
         const surface = surfaceProblem(params.surface);
         if (surface) throw new Error(`cmux_orchestrate refused: ${surface}`);
-        // A marker session (a lead) shares the orchestrator's workspace: prose it pastes into
-        // a pane it did not boot or create reads there as a human turn, so its send goes only
-        // to a surface it owns, before any screen read or paste. An unmarked session's send
-        // keeps today's reach (any probe-agent pane, needed after a pi restart).
-        if (process.env.CMUX_PI_HOOKS_DISABLED === "1") {
+        // A session that is not the human's own shares the orchestrator's workspace: prose it
+        // pastes into a pane it did not boot or create reads there as a human turn, so its send
+        // goes only to a surface it owns, before any screen read or paste. The human's own
+        // session keeps its reach (any probe-agent pane, needed after a pi restart).
+        if (!isHumanSession(sessionFacts(pi, ctx))) {
             const owned = bootedProblem("send", params.surface as string, ownedSurfaces);
             if (owned) throw new Error(`cmux_orchestrate refused: ${owned}`);
         }
@@ -611,7 +612,11 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         }
         // One screen read before anything is typed, for every pane kind: an open dialog
         // answers to the human only, and the Enter below would pick its highlighted default.
-        const screen = await readScreen(params.surface as string);
+        // A read that cannot be read leaves the paste and the Enter blind, so send refuses.
+        const screen = await readScreenText(params.surface as string);
+        if (screen === undefined) {
+            throw new Error(`cmux_orchestrate refused: ${params.surface}'s screen cannot be read; send refuses to paste or press Enter blind`);
+        }
         if (screenShowsDialog(screen)) {
             throw new Error(`cmux_orchestrate refused: ${params.surface} shows a dialog only the human answers; answer it first (the read-screen verb)`);
         }
@@ -812,6 +817,14 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
 
     /** The only shell-command verb, and the only dialog: a human sees the exact line before it runs. */
     async function paneVerb(params: VerbParams, ctx: ExtensionContext): Promise<CliToolResult> {
+        // pane asks a human to approve the command, and an agent-started session shows no
+        // dialog, so it never reaches one: the command goes to the first agent instead.
+        if (isAgentStartedEnv(process.env)) {
+            throw new Error(
+                "cmux_orchestrate refused: pane asks a human to approve the command, and an agent-started session shows no dialog; "
+                + "report the command to the first agent instead",
+            );
+        }
         if (!ctx.hasUI) {
             throw new Error(
                 "cmux_orchestrate refused: pane needs an interactive human to approve the command, and this session has none; "
@@ -820,15 +833,18 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         }
         const textProblem = paneTextProblem(params.command, params.reason);
         if (textProblem) throw new Error(`cmux_orchestrate refused: ${textProblem}`);
+        if (launchesUnsandboxedAgent(params.command as string)) throw new Error(`cmux_orchestrate refused: ${UNSANDBOXED_AGENT_REFUSAL}`);
         const message =
             `Run this in a new cmux pane, outside the sandbox?\n\n${params.command as string}\n\nReason: ${params.reason as string}`;
-        const choice = await ctx.ui.select(message, ["No", "Allow once"]);
+        // The approving option first: Enter approves. No agent can press it:
+        // agent-started sessions show no dialog, and send-key refuses Enter on one.
+        const choice = await ctx.ui.select(message, [ALLOW_ONCE, DECLINE]);
         if (choice === undefined) {
             throw new Error(
                 `cmux_orchestrate refused: no answer to the pane dialog (dismissed, or no human watching); NEEDS_HUMAN: ask the human to approve ${params.command as string}`,
             );
         }
-        if (choice !== "Allow once") {
+        if (choice !== ALLOW_ONCE) {
             throw new Error(`cmux_orchestrate refused: the human declined running ${params.command as string} in a new pane`);
         }
         const built = argvFor("pane", params, process.env);
@@ -873,7 +889,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
                 if (sub) throw new Error(`cmux_orchestrate refused: ${sub}`);
             }
             if (verb === "boot") return await bootVerb(params as VerbParams, ctx);
-            if (verb === "send") return await sendVerb(params as VerbParams);
+            if (verb === "send") return await sendVerb(params as VerbParams, ctx);
             if (verb === "split") return await splitVerb(params as VerbParams);
             if (verb === "wait") return await waitVerb(params as VerbParams, signal);
             if (verb === "close") return await closeVerb(params as VerbParams);
@@ -883,11 +899,23 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
                 // A lead shares the orchestrator's workspace, so an Enter on a pane this session
                 // did not boot or create could answer that pane's approval dialog. The owned
                 // check gates the verb here — boot and send press their own Enter on their own
-                // surfaces and never pass through this check.
+                // surfaces and never pass through this check; boot reads the target screen
+                // first, so a dialog refuses the boot before any key.
                 const surface = surfaceProblem(params.surface);
                 if (surface) throw new Error(`cmux_orchestrate refused: ${surface}`);
                 const booted = bootedProblem("send-key", params.surface as string, ownedSurfaces);
                 if (booted) throw new Error(`cmux_orchestrate refused: ${booted}`);
+                if (params.key === "enter") {
+                    // Enter answers a dialog. Only a human answers dialogs, so an agent's Enter
+                    // goes through only onto an agent input box — and a screen that cannot be
+                    // read is no box at all: the key is refused.
+                    const screen = await readScreenText(params.surface as string);
+                    if (screen === undefined) {
+                        throw new Error(`cmux_orchestrate refused: ${params.surface}'s screen cannot be read; Enter refuses to press blind`);
+                    }
+                    const problem = enterProblem(screen);
+                    if (problem) throw new Error(`cmux_orchestrate refused: ${problem}`);
+                }
             }
             const built = argvFor(verb, params as VerbParams, process.env);
             if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);

@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { checkCmuxSurface } from "../.pi/extensions/lib/cmux-guard.ts";
+import { AGENT_SPAWNED_ENV } from "../.pi/extensions/lib/subagent-tag.ts";
 import {
     findEscapes,
+    launchesUnsandboxedAgent,
     literalSurfaceRefs,
     parseBootCommand,
     parseProcessTable,
@@ -16,6 +18,32 @@ const withModel = (value: string) => new Map([["WORKER_MODEL", value]]);
 const kindsOf = (entries: Record<string, SurfaceKind>) => new Map(Object.entries(entries));
 const kinds = (command: string, table: (Record<string, SurfaceKind> | Map<string, SurfaceKind>) = {}) =>
     findEscapes(command, table instanceof Map ? table : kindsOf(table)).map((f) => f.kind);
+
+// The one check both agent tools call before they run or type a command: true when the
+// text could start an agent program without its sandbox, or names the spawn marker.
+describe("launchesUnsandboxedAgent", () => {
+    const launches = launchesUnsandboxedAgent;
+
+    it.each([
+        "pi --no-sandbox",
+        "env FOO=1 pi --no-sandbox",
+        "bash -c 'pi --no-sandbox'",
+        "~/.local/bin/pi --no-sandbox",
+        "claude --dangerously-skip-permissions",
+        `echo ${AGENT_SPAWNED_ENV}`,
+    ])("refuses %s: an agent program with an unsandboxed flag, or the marker name", (command) => {
+        expect(launches(command)).toBe(true);
+    });
+
+    it.each([
+        "pi --model x",
+        "git --version",
+        "npm run pi:sync-global -- --dry-run",
+        "echo no-sandbox",
+    ])("lets %s through", (command) => {
+        expect(launches(command)).toBe(false);
+    });
+});
 
 describe("parseBootCommand", () => {
     it.each([

@@ -4,12 +4,23 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import configWriteGuard from "../.pi/extensions/config-write-guard.ts";
 import skillAuditGateExtension from "../.pi/extensions/skill-audit-gate.ts";
+import * as approvalsModule from "../.pi/extensions/lib/outside-approvals.ts";
 import {
 	asExtensionAPI,
 	createFakePi,
 	createFakeUi,
 	type FakePi,
 } from "./helpers/fake-pi.ts";
+
+// The approvals store module is imported statically now; the local shape keeps
+// the test's optional-call style while the module is the real one.
+interface ApprovalsModule {
+	approvalsDir?: () => string;
+}
+
+function loadApprovals(): ApprovalsModule {
+	return approvalsModule as unknown as ApprovalsModule;
+}
 
 // All fixtures live under os.tmpdir(): the sandbox denies creating .pi folders inside
 // the repo itself. A .pi folder under the session's own cwd is still live config, the
@@ -20,6 +31,8 @@ let cwd: string;
 let agentDir: string;
 let previousAgentDir: string | undefined;
 let previousHooksDisabled: string | undefined;
+let previousSpawnMarker: string | undefined;
+let previousLeadMarker: string | undefined;
 
 type Ctx = Record<string, unknown>;
 
@@ -91,10 +104,15 @@ beforeEach(() => {
 	// developer's real one.
 	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
-	// The guard reads isCmuxWorker() from the live env: the suite must not see an
-	// ambient cmux-worker marker, or every fake session looks like a worker.
+	// The guard reads the agent-started markers from the live env: the suite must not see an
+	// ambient marker (a cmux lead's own shell holds them), or every fake session looks like
+	// an agent-started one and never reaches a dialog.
 	previousHooksDisabled = process.env.CMUX_PI_HOOKS_DISABLED;
 	delete process.env.CMUX_PI_HOOKS_DISABLED;
+	previousSpawnMarker = process.env.PI_AGENT_SPAWNED;
+	delete process.env.PI_AGENT_SPAWNED;
+	previousLeadMarker = process.env.CMUX_PI_LEAD;
+	delete process.env.CMUX_PI_LEAD;
 });
 
 afterEach(() => {
@@ -102,6 +120,10 @@ afterEach(() => {
 	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
 	if (previousHooksDisabled === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
 	else process.env.CMUX_PI_HOOKS_DISABLED = previousHooksDisabled;
+	if (previousSpawnMarker === undefined) delete process.env.PI_AGENT_SPAWNED;
+	else process.env.PI_AGENT_SPAWNED = previousSpawnMarker;
+	if (previousLeadMarker === undefined) delete process.env.CMUX_PI_LEAD;
+	else process.env.CMUX_PI_LEAD = previousLeadMarker;
 	fs.rmSync(base, { recursive: true, force: true });
 });
 
@@ -193,6 +215,46 @@ describe("config write guard extension", () => {
 		expect(ui.select).toHaveBeenCalledTimes(1);
 		expect(result?.block).toBe(true);
 		expect(result?.reason).toContain("nono/pi-bash.json");
+	});
+
+	it("blocks an agent-started session's file tools on the approvals store with no dialog", async () => {
+		const pi = guard();
+		// An answer the test did not plan for would let the write through: the block
+		// assertion then fails instead of a dialog going unnoticed.
+		const ui = answeringUi("Allow once");
+		const approvals = await loadApprovals();
+		expect(typeof approvals.approvalsDir, "the store module must export approvalsDir").toBe("function");
+		// The protection must hold for the real location: the env override stays unset,
+		// so approvalsDir() resolves under the suite's agent dir.
+		const savedOverride = process.env.PI_OUTSIDE_APPROVALS_DIR;
+		delete process.env.PI_OUTSIDE_APPROVALS_DIR;
+		const savedHooks = process.env.CMUX_PI_HOOKS_DISABLED;
+		process.env.CMUX_PI_HOOKS_DISABLED = "1";
+		try {
+			const store = approvals.approvalsDir!();
+			const target = path.join(store, "approval.json");
+			fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+			fs.writeFileSync(target, "{}\n", { mode: 0o600 });
+			const attempts: Array<[string, Record<string, unknown>]> = [
+				["write", { path: target, content: "x" }],
+				["edit", { path: target, edits: [{ oldText: "a", newText: "b" }] }],
+				["ast_grep_replace", { pattern: "a", rewrite: "b", lang: "typescript", paths: [target], apply: true }],
+				["lsp_navigation", { operation: "rename", path: target, newName: "renamed", apply: true }],
+			];
+			for (const [toolName, input] of attempts) {
+				const result = await toolCall(pi, toolName, input, makeCtx({ hasUI: true, ui }));
+				expect(result?.block, `${toolName} on the approvals store`).toBe(true);
+				expect(result?.reason).toContain("NEEDS_HUMAN");
+			}
+			expect(ui.select).not.toHaveBeenCalled();
+			// A file outside the store is not blocked by this rule.
+			expect(await toolCall(pi, "write", { path: path.join(cwd, "notes.md"), content: "x" }, makeCtx({ hasUI: true, ui }))).toBeUndefined();
+		} finally {
+			if (savedOverride === undefined) delete process.env.PI_OUTSIDE_APPROVALS_DIR;
+			else process.env.PI_OUTSIDE_APPROVALS_DIR = savedOverride;
+			if (savedHooks === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
+			else process.env.CMUX_PI_HOOKS_DISABLED = savedHooks;
+		}
 	});
 
 	it("asks before writing another repo's .pi config", async () => {
@@ -815,5 +877,32 @@ describe("config write guard: human session", () => {
 		const ledger = path.join(cwd, ".pi", "skill-audit", "ledger.json");
 		const result = await toolCall(pi, "write", { path: ledger, content: "{}" }, humanCtx(ui));
 		expect(result?.block).toBe(true);
+	});
+});
+
+describe("config write guard with a marker session", () => {
+	// A session carrying the spawn marker fails the human proof like a cmux worker: it never
+	// reaches a dialog, and a write to protected config blocks with NEEDS_HUMAN.
+	let previousSpawned: string | undefined;
+
+	beforeEach(() => {
+		previousSpawned = process.env.PI_AGENT_SPAWNED;
+		process.env.PI_AGENT_SPAWNED = "1";
+	});
+
+	afterEach(() => {
+		if (previousSpawned === undefined) delete process.env.PI_AGENT_SPAWNED;
+		else process.env.PI_AGENT_SPAWNED = previousSpawned;
+	});
+
+	it("a marker session with a UI gets no dialog and blocks with NEEDS_HUMAN", async () => {
+		const pi = guard();
+		const ui = answeringUi("Allow once");
+
+		const result = await toolCall(pi, "write", { path: projectProtected() }, makeCtx({ hasUI: true, ui }));
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain("NEEDS_HUMAN");
+		expect(ui.select).not.toHaveBeenCalled();
 	});
 });

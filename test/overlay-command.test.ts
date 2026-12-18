@@ -7,6 +7,7 @@ import overlayCommand from "../.pi/extensions/overlay.ts";
 import * as agentPolicy from "../.pi/extensions/lib/agent-policy.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
 import * as overlayLib from "../.pi/extensions/lib/overlay.ts";
+import { AGENT_SPAWNED_ENV } from "../.pi/extensions/lib/subagent-tag.ts";
 import { asExtensionAPI, createFakePi, type FakePi } from "./helpers/fake-pi.ts";
 
 // The /overlay command extension: the human-only gate, every refusal message,
@@ -114,11 +115,15 @@ beforeEach(() => {
     savedEnv.PI_AGENT_POLICY = process.env.PI_AGENT_POLICY;
     savedEnv.PI_MODEL_ROLES_LOCAL = process.env.PI_MODEL_ROLES_LOCAL;
     savedEnv.CMUX_PI_HOOKS_DISABLED = process.env.CMUX_PI_HOOKS_DISABLED;
+    savedEnv.PI_AGENT_SPAWNED = process.env.PI_AGENT_SPAWNED;
+    savedEnv.CMUX_PI_LEAD = process.env.CMUX_PI_LEAD;
     savedEnv.HOME = process.env.HOME;
     process.env.PI_CODING_AGENT_DIR = agentDir;
     process.env.PI_AGENT_POLICY = policyPath;
     process.env.PI_MODEL_ROLES_LOCAL = path.join(base, "absent.local.json");
     delete process.env.CMUX_PI_HOOKS_DISABLED;
+    delete process.env[AGENT_SPAWNED_ENV];
+    delete process.env.CMUX_PI_LEAD;
     process.env.HOME = home;
     // The loader fills the roots itself from the delegations namespace; the
     // spy keeps the machine's real roots out of the list.
@@ -161,6 +166,17 @@ describe("the human gate", () => {
         // cmux lead; both are refused.
         writePolicyText(validPolicyText());
         process.env.CMUX_PI_HOOKS_DISABLED = "1";
+        const before = fs.readFileSync(policyPath, "utf8");
+        const env = setup();
+        const text = await run(env, `link ${overlayDir} --project`);
+        expect(text).not.toBe("");
+        expect(fs.readFileSync(policyPath, "utf8")).toBe(before);
+    });
+
+    it("refuses a session an agent tool started", async () => {
+        // The spawn marker covers sessions an agent tool started even when they show a UI.
+        process.env[AGENT_SPAWNED_ENV] = "1";
+        writePolicyText(validPolicyText());
         const before = fs.readFileSync(policyPath, "utf8");
         const env = setup();
         const text = await run(env, `link ${overlayDir} --project`);
@@ -352,10 +368,9 @@ describe("the policy write", () => {
     });
 
     it("refuses to create a project key", async () => {
-        // AC 45: no project key in the policy file matches the cwd. Every
-        // project key is a mandate root, so the command refuses instead of
-        // creating one, and the message prints the entry the human must add.
-        // The file stays byte-identical and no pin is written.
+        // No project key in the policy file matches the cwd, so the command
+        // refuses instead of creating one: it reports the entry the human must
+        // add, opens no dialog, and writes nothing.
         const otherRepo = make(path.join(home, "other-repo"));
         writePolicyText(JSON.stringify({
             version: 1,
@@ -366,7 +381,7 @@ describe("the policy write", () => {
         const text = await run(env, `link ${overlayDir} --project`);
         expect(text).toContain(cwd);
         expect(text).toContain(overlayDir);
-        expect(text).toMatch(/never creates a mandate root/);
+        expect(env.confirm).not.toHaveBeenCalled();
         expect(fs.readFileSync(policyPath, "utf8")).toBe(before);
         expect(fs.existsSync(path.join(agentDir, "skill-audit", "linked"))).toBe(false);
     });

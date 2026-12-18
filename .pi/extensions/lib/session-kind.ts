@@ -1,7 +1,7 @@
 // One tested place decides human vs agent. A human session passes the existing
 // proof `leadEvidence`; every fact that cannot be read means "agent" (fail-safe).
-import { shouldStandDown } from "./danger.ts";
-import { SUBAGENT_TAG } from "./subagent-tag.ts";
+import { shouldStandDown } from "./unguarded.ts";
+import { AGENT_SPAWNED_ENV, SUBAGENT_TAG } from "./subagent-tag.ts";
 
 export interface LeadToolFact {
 	name: string;
@@ -31,6 +31,14 @@ export function ownsSubagentsAgentTool(tools: readonly LeadToolFact[]): boolean 
 }
 
 /**
+ * True for a cmux worker and for anything an agent tool started. Such a session never
+ * shows a dialog: nobody watches its screen, and another agent could answer one.
+ */
+export function isAgentStartedEnv(env: NodeJS.ProcessEnv): boolean {
+	return env.CMUX_PI_HOOKS_DISABLED === "1" || env[AGENT_SPAWNED_ENV] === "1";
+}
+
+/**
  * Positive proof that a human drives this session. Every item must be present: an unknown value or a
  * missing marker is a "no". Returns the first missing proof.
  */
@@ -39,6 +47,7 @@ export function leadEvidence(f: LeadFacts): { ok: true } | { ok: false; missing:
 	if (!f.hasUI) return no("no interactive UI in this session");
 	if (f.env.WB_WORKER === "1") return no("worker session (WB_WORKER=1)");
 	if (f.env.CMUX_PI_HOOKS_DISABLED === "1") return no("cmux worker (CMUX_PI_HOOKS_DISABLED=1)");
+	if (f.env[AGENT_SPAWNED_ENV] === "1") return no("started by an agent tool");
 	if (!ownsSubagentsAgentTool(f.tools)) return no("no Agent tool from the pi-subagents extension in this session");
 	if (f.systemPrompt === undefined) return no("the system prompt cannot be read");
 	if (f.systemPrompt.includes(SUBAGENT_TAG)) return no("subagent session (its system prompt carries the subagent tag)");
@@ -49,7 +58,7 @@ export function leadEvidence(f: LeadFacts): { ok: true } | { ok: false; missing:
 /** The tool registry surface the facts need; guards and tests can pass a fake. */
 type ToolSource = { getAllTools(): readonly LeadToolFact[] };
 
-/** The session context surface the facts and the danger check need. */
+/** The session context surface the facts and the unguarded check need. */
 type SessionCtx = { hasUI?: boolean; mode?: string; getSystemPrompt?: () => unknown };
 
 // A fact that cannot be read is a fact that fails the proof, never a crash.
@@ -88,12 +97,12 @@ export function isHumanSession(facts: LeadFacts): boolean {
 	return sessionKind(facts).kind === "human";
 }
 
-/** The old danger-mode meaning, unchanged: top-level session in danger mode. */
-export function isDangerTopLevel(ctx: SessionCtx): boolean {
+/** Top-level session of a confirmed --no-sandbox start. */
+export function isUnguardedTopLevel(ctx: SessionCtx): boolean {
 	return shouldStandDown(ctx);
 }
 
-/** Guards that stand down for people and for the top-level danger session. */
+/** Guards that stand down for people and for the confirmed --no-sandbox top-level session. */
 export function guardsStandDown(ctx: SessionCtx, facts: LeadFacts): boolean {
-	return isDangerTopLevel(ctx) || isHumanSession(facts);
+	return isUnguardedTopLevel(ctx) || isHumanSession(facts);
 }

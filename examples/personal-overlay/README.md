@@ -44,7 +44,7 @@ Start a pi session inside the repo that should see the overlay:
 /overlay link ~/Projects/my-overlay --project
 ```
 
-This adds one entry under that repo's project key in `~/.config/pi/agent-policy.json` — a file only you can edit — and pins the overlay's config. The project key must already exist: every project key is a mandate root, so a link command never creates one. Restart pi and the overlay's skills and agents load in that repo and nowhere else. `/overlay list` shows the links, whether each config is valid and pinned, and the merged roles, theme and named settings; `/overlay unlink ~/Projects/my-overlay --project` removes the entry.
+This adds one entry under that repo's project key in `~/.config/pi/agent-policy.json` — a file only you can edit — and pins the overlay's config. The project key must already exist: a project key grants the repo unsandboxed commands, so a link command never creates one. Restart pi and the overlay's skills and agents load in that repo and nowhere else. `/overlay list` shows the links, whether each config is valid and pinned, and the merged roles, theme and named settings; `/overlay unlink ~/Projects/my-overlay --project` removes the entry.
 
 The command is human-only. A subagent, a cmux worker or a session with no UI is refused and prints the policy-file edit to make by hand.
 

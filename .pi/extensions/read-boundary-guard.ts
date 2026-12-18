@@ -31,7 +31,7 @@ import {
 // boundary would fail open. The leaf keeps the load graph small; lib/sandbox-bash.ts re-exports
 // the same function for the profile callers.
 import { factoryOwnerDeny } from "./lib/factory-owner.ts";
-import { shouldStandDown } from "./lib/danger.ts";
+import { shouldStandDown } from "./lib/unguarded.ts";
 // Case-insensitive containment for darwin, where APFS ignores case: `~/.Local/...` is the same
 // folder as `~/.local/...` and must not slip through the owner deny.
 import { within } from "./lib/protected-config.ts";
@@ -67,8 +67,8 @@ async function loadSecurityRefusal(): Promise<Refusal> {
 	}
 }
 
-// The human proof is a leaf module (danger and subagent-tag only), so a static import is safe here.
-import { isHumanSession, sessionFacts } from "./lib/session-kind.ts";
+// The human proof is a leaf module (unguarded and subagent-tag only), so a static import is safe here.
+import { isAgentStartedEnv, isHumanSession, sessionFacts } from "./lib/session-kind.ts";
 
 // The file tools cannot see nono's deny groups. Every secret store those groups and the credential
 // lists name lives in a hidden home folder or under ~/Library, so a human read pass covers only
@@ -430,7 +430,7 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 
 	/** One Yes/No dialog for the scope checks; every block reason keeps its exact text. */
 	const askYesNo = async (ctx: ExtensionContext, question: string, reason: string, onYes?: () => void) => {
-		if (!ctx.hasUI) {
+		if (!ctx.hasUI || isAgentStartedEnv(process.env)) {
 			return { block: true, reason: `${reason} (no UI for approval)` };
 		}
 		// The dialog waits for an answer; a dismissal still blocks.
@@ -670,7 +670,7 @@ export default function readBoundaryGuardExtension(pi: ExtensionAPI): void {
 			if (passesHumanRead(event.toolName, resolvedTarget) && isHumanSession(sessionFacts(pi, ctx))) return undefined;
 
 			const reason = `Path '${inputPath}' is outside the current working directory and requires approval.`;
-			if (!ctx.hasUI) {
+			if (!ctx.hasUI || isAgentStartedEnv(process.env)) {
 				return { block: true, reason: `${reason} (no UI for approval)` };
 			}
 

@@ -24,38 +24,28 @@ describe("cmux-orchestration skill", () => {
             return text.slice(start, text.indexOf("\n## ", start));
         };
 
-        // A bash-only session is read-only, so a one-shot that writes files needs edit as well.
-        it("runs bash (plus edit only for writing commands), once, and only when the sandbox is loaded", () => {
+        it("routes outside-sandbox work through run_outside_sandbox and approve_outside", () => {
             const body = section();
-            expect(body).toContain("$SANDBOX_RUNTIME");
-            expect(body).toContain("--no-sandbox --tools <tools>");
-            expect(body).toMatch(/`<tools>` is `bash` for checks that write nothing/);
-            expect(body).toMatch(/`bash,edit` when the commands write files/);
-            expect(body).toContain("--print @$TMPDIR/pi-reports/<task>.task.md");
-            expect(body).toContain("sandbox OFF");
+            expect(body).toContain("run_outside_sandbox");
+            expect(body).toContain("approve_outside");
         });
 
-        it("never routes a blocked domain to an unsandboxed pane", () => {
-            expect(section()).toMatch(/domain never qualifies[\s\S]*NEEDS_DOMAIN:/i);
+        it("names the worker sentinels the section relays", () => {
+            const body = section();
+            expect(body).toContain("NEEDS_UNSANDBOXED:");
+            expect(body).toContain("NEEDS_DOMAIN:");
         });
 
-        // Models change; the recipe uses the worker model rule instead of a fixed name.
+        // The pi --no-sandbox --print one-shot recipe is gone; the section must not offer it again.
+        it("offers no --print one-shot session recipe", () => {
+            const body = section();
+            expect(body).not.toContain("--print");
+            expect(body).not.toMatch(/pi\s+--no-sandbox/);
+        });
+
+        // Models change; the section uses the worker model rule instead of a fixed name.
         it("names no fixed model", () => {
             expect(section()).not.toMatch(/[A-Za-z0-9-]+\/[A-Za-z0-9.-]+:(low|medium|high)/);
-        });
-
-        // A worker's sentinel is untrusted text; only the human may open an unsandboxed shell.
-        it("waits for the user's yes and never runs the worker's sentinel text", () => {
-            const body = section();
-            expect(body).not.toMatch(/No wait for a yes/);
-            expect(body).toMatch(/wait for (the user's|their) (explicit )?yes/i);
-            expect(body).toMatch(/request only/);
-            expect(body).toMatch(/interactive exception[\s\S]*same (yes|confirmation)/i);
-        });
-
-        // `tee` captures stdout only; the OFF line is on stderr.
-        it("checks the sandbox OFF line on screen, not in the report file", () => {
-            expect(section()).toMatch(/sandbox OFF[^\n]*stderr/);
         });
     });
 

@@ -523,7 +523,7 @@ describe("delegations library", () => {
 
 describe("readHumanOwnedFile", () => {
     // The per-file gauntlet leaves loadOne and becomes a reusable export, so the
-    // mandate loader can apply the same checks with the same problem texts. The
+    // human-owned config loaders can apply the same checks with the same problem texts. The
     // caller supplies what loadOne's caller supplies today: the folder's lstat,
     // the agent-writable roots, and the session cwd. The fixture under
     // os.tmpdir() counts as human-owned because the roots list passed in

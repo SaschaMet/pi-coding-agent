@@ -7,6 +7,10 @@ import writeBoundaryGuard from "../.pi/extensions/read-boundary-guard.ts";
 import { createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
 let tmpDir: string;
+// The guards branch on the session kind, so a worker shell's agent markers must not
+// leak into a case: save, clear, and restore them around every test.
+const MARKERS = ["CMUX_PI_HOOKS_DISABLED", "CMUX_PI_LEAD", "PI_AGENT_SPAWNED"] as const;
+let savedMarkers: Record<string, string | undefined> = {};
 
 const SPEC_BODY = `# Spec: Demo
 
@@ -129,6 +133,11 @@ function armedGuard(spec: string = SPEC_BODY) {
 }
 
 beforeEach(() => {
+    savedMarkers = {};
+    for (const key of MARKERS) {
+        savedMarkers[key] = process.env[key];
+        delete process.env[key];
+    }
     // Temp is exempt from the scope checks (also with the cwd in temp), so the fixture cwd lives
     // in the repo's gitignored fixture folder.
     const fixtures = path.join(process.cwd(), "test", ".fixtures");
@@ -137,6 +146,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    for (const key of MARKERS) {
+        if (savedMarkers[key] === undefined) delete process.env[key];
+        else process.env[key] = savedMarkers[key];
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 

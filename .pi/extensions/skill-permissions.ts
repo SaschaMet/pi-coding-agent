@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isSubagentContext } from "./lib/delegations.ts";
+import { isAgentStartedEnv } from "./lib/session-kind.ts";
 import { isShadowedProjectCopy, isWithinRoot, resolveInputPath, resolvePathWithRealAncestor } from "./lib/extension-helpers.ts";
 import {
 	createGateCache,
@@ -105,10 +106,10 @@ export function judgeActivation(input: { filePath: string; cwd: string; agentDir
 	return { kind: "active", grant, commands };
 }
 
-/** Only an interactive lead session can hold grants: no subagent, no cmux worker, no headless run. */
+/** Only an interactive lead session can hold grants: no subagent, no agent-started session, no headless run. */
 export function canHoldGrants(ctx: ExtensionContext): boolean {
 	if (!ctx.hasUI) return false;
-	if (process.env.CMUX_PI_HOOKS_DISABLED === "1") return false;
+	if (isAgentStartedEnv(process.env)) return false;
 	return !isSubagentContext(ctx);
 }
 

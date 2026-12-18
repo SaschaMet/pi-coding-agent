@@ -27,6 +27,8 @@ let target: string;
 let previousAgentDir: string | undefined;
 let previousDelegationsDir: string | undefined;
 let previousHooksDisabled: string | undefined;
+let previousSpawnMarker: string | undefined;
+let previousLeadMarker: string | undefined;
 
 type Ctx = Record<string, unknown>;
 
@@ -118,10 +120,15 @@ beforeEach(() => {
     previousDelegationsDir = process.env.PI_DELEGATIONS_DIR;
     process.env.PI_DELEGATIONS_DIR = delegationsDirPath;
 
-    // The guard reads isCmuxWorker() from the live env: the suite must not see an
-    // ambient cmux-worker marker, or every fake session looks like a worker.
+    // The guard reads the agent-started markers from the live env: the suite must not see an
+    // ambient marker (a cmux lead's own shell holds them), or every fake session looks like
+    // an agent-started one and never reaches a dialog.
     previousHooksDisabled = process.env.CMUX_PI_HOOKS_DISABLED;
     delete process.env.CMUX_PI_HOOKS_DISABLED;
+    previousSpawnMarker = process.env.PI_AGENT_SPAWNED;
+    delete process.env.PI_AGENT_SPAWNED;
+    previousLeadMarker = process.env.CMUX_PI_LEAD;
+    delete process.env.CMUX_PI_LEAD;
 
     vi.spyOn(delegations, "agentWritableRoots").mockReturnValue([...systemTempRoots()]);
 });
@@ -134,6 +141,10 @@ afterEach(() => {
     else process.env.PI_DELEGATIONS_DIR = previousDelegationsDir;
     if (previousHooksDisabled === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
     else process.env.CMUX_PI_HOOKS_DISABLED = previousHooksDisabled;
+    if (previousSpawnMarker === undefined) delete process.env.PI_AGENT_SPAWNED;
+    else process.env.PI_AGENT_SPAWNED = previousSpawnMarker;
+    if (previousLeadMarker === undefined) delete process.env.CMUX_PI_LEAD;
+    else process.env.CMUX_PI_LEAD = previousLeadMarker;
     fs.rmSync(base, { recursive: true, force: true });
 });
 
@@ -378,6 +389,51 @@ describe("config write guard with a cmux worker", () => {
 
     it("a cmux worker with a UI gets no dialog and blocks with NEEDS_HUMAN", async () => {
         writeEntry("wt-edits.json", validEntry());
+        const pi = guard();
+        const ui = answeringUi("Allow once");
+
+        const result = await toolCall(pi, "write", { path: target }, makeCtx({ hasUI: true, ui }));
+
+        expect(result?.block).toBe(true);
+        expect(result?.reason).toContain("NEEDS_HUMAN");
+        expect(ui.select).not.toHaveBeenCalled();
+    });
+});
+
+describe("config write guard with a marker session", () => {
+    // A session carrying the spawn marker fails the human proof like a cmux worker: its
+    // prompt carries no subagent tag, so the marker decides. It is covered only by entries
+    // with subagents true, and never by a dialog.
+    let previousSpawned: string | undefined;
+
+    beforeEach(() => {
+        previousSpawned = process.env.PI_AGENT_SPAWNED;
+        process.env.PI_AGENT_SPAWNED = "1";
+    });
+
+    afterEach(() => {
+        if (previousSpawned === undefined) delete process.env.PI_AGENT_SPAWNED;
+        else process.env.PI_AGENT_SPAWNED = previousSpawned;
+    });
+
+    it("a marker session is covered only by entries with subagents true", async () => {
+        writeEntry("mk-edits.json", validEntry());
+        const pi = guard();
+        const markerCtx = makeCtx({ hasUI: false });
+
+        // An entry without subagents true covers nothing for the marker session.
+        const blocked = await toolCall(pi, "write", { path: target }, markerCtx);
+        expect(blocked?.block).toBe(true);
+        expect(blocked?.reason).toContain("NEEDS_HUMAN");
+
+        // The same caller is covered once an entry opts in with subagents true.
+        writeEntry("mk-sub.json", validEntry({ id: "mk-sub", subagents: true }));
+        const allowed = await toolCall(pi, "write", { path: target }, markerCtx);
+        expect(allowed).toBeUndefined();
+    });
+
+    it("a marker session with a UI gets no dialog and blocks with NEEDS_HUMAN", async () => {
+        writeEntry("mk-edits.json", validEntry());
         const pi = guard();
         const ui = answeringUi("Allow once");
 

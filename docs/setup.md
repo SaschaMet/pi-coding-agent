@@ -4,7 +4,7 @@ One ordered guide for a fresh macOS machine with `zsh`. Every step says what it 
 
 - **Pi** is the coding agent CLI this repo configures. The **agent dir** is `~/.pi/agent`, Pi's global config and package folder.
 - This repo is the **source of truth** for what Pi loads: skills, guards, agents, settings. `npm run pi:sync-global` (**push**) copies `.pi/` into the agent dir.
-- Run every step in a normal terminal. Pi's own bash runs inside the `nono` sandbox, which cannot write the agent dir, so sync and secrets stay human steps.
+- Run every step in a normal terminal. Pi's own bash runs inside the `nono` sandbox, which cannot write the agent dir, so secrets and the other human-only steps stay human steps. `npm run pi:sync-global` needs no switch: the dry run works in sandboxed bash in a human session, and the push goes through `run_outside_sandbox` (one dialog).
 - Linux differences appear as short notes where this repo documents them ([server-procedures.md](reference/server-procedures.md)).
 
 Commands marked *unverified* could not be checked from this machine (Homebrew registry and vendor docs unreachable from the sandbox); the repo itself does not document them.
@@ -109,7 +109,7 @@ The 12th entry, `./local-packages/pii-redaction.ts`, is a file in this repo — 
 
 A fresh clone gets its packages through the global settings: the sync (step 5) writes `globalPackages` into `~/.pi/agent/settings.json` under `packages`, and Pi installs global packages from there — nothing installs `<repo>/.pi/npm` any more.
 
-Check: `pi list` shows all 11 packages. The first Pi start re-applies the local patches (`.pi/patches/`) and asks for one restart; check any time with `npm run pi:package-patches -- check`. One patch also targets Pi itself, `@earendil-works/pi-coding-agent`: it lands in the release install under `~/.pi/agent/install/releases/`, the binary `pi` on PATH runs from, and gives you `pi -o` as a short alias for `pi --orchestrator`.
+Check: `pi list` shows all 11 packages. The first Pi start re-applies the local patches (`.pi/patches/`) and asks for one restart; check any time with `npm run pi:package-patches -- check`.
 
 ## 5. Push the config into the global runtime
 
@@ -345,12 +345,13 @@ Every name here is the vendor's documented switch, so the revert is trivial: uns
 
 ### 6.13 Agent policy — `~/.config/pi/agent-policy.json` (optional)
 
-One file only you can edit says what agents may do on their own, per project checkout. Four entries live in it:
+One file only you can edit says what agents may do on their own, per project checkout. Three entries live in it:
 
-- **Orchestrator mandate** (`defaults.mandate`): a session you start yourself in a terminal with `--orchestrator`, on any model, passes `run_outside_sandbox` dialogs by itself while you are away. `pi -o` is a local short alias for that flag — a patch on Pi's CLI shim, re-applied after an update by `npm run pi:package-patches -- apply` ([configuration.md](reference/configuration.md), `.pi/patches/`). Forgot the flag? Type `/orchestrator` in the running session: it grants the same after the same checks; `/orchestrator off` takes it back. A passed command runs inside a write fence (writes only in the call's git checkout and temp folders, macOS only). **Version 1 passes only `git` and `gh`:** a call passes only when every segment is a `git` or `gh` command joined by `&&`, `||`, `;` or a newline, and a script passes only when every line is one. Everything else asks. Deletes, merged cleanup and PR merges are denied by default; a project entry can allow them for one repo, pinned to its `owner/repo`. Hard classes — a program other than `git` or `gh`, a pipe, a redirect, a background job, a shell keyword, trust stores, privilege, unrecoverable forms, default-branch pushes, uploads, security PR merges — always ask, and no file content can lift them. Leads, workers and subagents get nothing from it.
-- **Project commands** (`projects.<path>.commands`): exact commands that run outside the sandbox without a dialog on the no-UI route, and — exact entries only, in a proven orchestrator session — on the interactive route. That interactive route runs the command raw, outside the fence; an accepted risk bounded by the exact-only list, the orchestrator proof, the project path, the rate limit and the audit. Keep the list short.
+- **Project commands** (`projects.<path>.commands`): exact commands that run outside the sandbox without a dialog on the no-dialog route — agent-started sessions, subagents, sessions with no UI. The interactive route never matches them. Keep the list short.
 - **Config edit paths** (`projects.<path>.editPaths`): standing pre-approval for exact writes to protected config inside the named paths, so subagents and print-mode runs are not blocked on them.
-- **Overlay links** (`projects.<path>.overlays`): the private repos (overlays) whose skills, agents and docs load in this checkout only. `/overlay link <path> --project` writes this key; it never creates a project key, because every key is a mandate root. An overlay link grants no command and no edit path.
+- **Overlay links** (`projects.<path>.overlays`): the private repos (overlays) whose skills, agents and docs load in this checkout only. `/overlay link <path> --project` writes this key; a project key grants the repo unsandboxed commands, so a link command never creates one. An overlay link grants no command and no edit path.
+
+For a session that should run without the sandbox and the guards, the single switch is `--no-sandbox` at startup: it is honoured only in a human session and asks one confirming question (the approving option first); there is no mid-session switch. Details: [gates-and-guards.md](reference/gates-and-guards.md) ("The single switch: `--no-sandbox`").
 
 ```json
 {
@@ -362,9 +363,7 @@ One file only you can edit says what agents may do on their own, per project che
 }
 ```
 
-Absent `defaults.mandate`, the mandate is off — the file may carry commands and editPaths alone.
-
-Create the file from the example (replace the project keys, the `github` entry and the `expires` placeholder with your own — until you do, the file is invalid and grants nothing):
+Create the file from the example (replace the project keys and the `expires` placeholder with your own — until you do, the file is invalid and grants nothing):
 
 ```bash
 mkdir -p ~/.config/pi
@@ -372,7 +371,7 @@ cp -n examples/machine-config/pi/agent-policy.json ~/.config/pi/agent-policy.jso
 chmod 600 ~/.config/pi/agent-policy.json
 ```
 
-The file is yours alone: the sandbox cannot write `~/.config`, and the loader checks owner, mode, symlink and location like a delegation file — anything off turns every grant in it off. Only a session you start yourself qualifies for the mandate (a pane booted through `cmux_orchestrate` carries the worker marker and fails the proof). Check: `/mandate status` prints `file ok` and `proof ok`; an allowed `git fetch` runs with no dialog and a `mandate ran:` notice; `/mandate off` brings the dialog back. Turn it off any time: delete the file (that removes the commands and editPaths grants too), set `defaults.mandate.enabled: false`, or `/mandate off`. Without the file nothing breaks — you answer the dialogs yourself. Rules, the fence and residual risks: [gates-and-guards.md](reference/gates-and-guards.md) ("Agent policy file", "Orchestrator mandate").
+The file is yours alone: the sandbox cannot write `~/.config`, and the loader checks owner, mode, symlink and location like a delegation file — anything off turns every grant in it off. Turn it off any time: delete the file (that removes the commands and editPaths grants too). Without the file nothing breaks — you answer the dialogs yourself. Rules and residual risks: [gates-and-guards.md](reference/gates-and-guards.md) ("Agent policy file", "The single switch: `--no-sandbox`").
 
 ### 6.14 Cache warming for subscription models — `~/.pi/agent/models.json` promptCache metadata (optional)
 

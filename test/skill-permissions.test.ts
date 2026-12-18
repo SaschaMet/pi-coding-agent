@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import skillPermissionsExtension, { judgeActivation } from "../.pi/extensions/skill-permissions.ts";
 import { createGateCache, hashSkillFolder, projectLedgerPath } from "../.pi/extensions/lib/skill-audit-gate.ts";
 import { SUBAGENT_TAG } from "../.pi/extensions/lib/sandbox-bash.ts";
+import { AGENT_SPAWNED_ENV } from "../.pi/extensions/lib/subagent-tag.ts";
 import { createFakePi, asExtensionAPI, createFakeUi } from "./helpers/fake-pi.ts";
 import runOutsideSandboxExtension from "../.pi/extensions/run-outside-sandbox.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
@@ -403,6 +404,8 @@ describe("activation", () => {
 	let skillDir: string;
 	const savedWorker = process.env.CMUX_PI_HOOKS_DISABLED;
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const savedSpawned = process.env.PI_AGENT_SPAWNED;
+	const savedLead = process.env.CMUX_PI_LEAD;
 
 	function writeSkill(perms: unknown | undefined): void {
 		fs.mkdirSync(skillDir, { recursive: true });
@@ -449,6 +452,8 @@ describe("activation", () => {
 		fs.writeFileSync(path.join(agentDir, "skill-import.json"), JSON.stringify({ libraryRepo: repo }));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		delete process.env.CMUX_PI_HOOKS_DISABLED;
+		delete process.env[AGENT_SPAWNED_ENV];
+		delete process.env.CMUX_PI_LEAD;
 	});
 	afterEach(() => {
 		fs.rmSync(base, { recursive: true, force: true });
@@ -456,6 +461,10 @@ describe("activation", () => {
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
 		if (savedWorker === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
 		else process.env.CMUX_PI_HOOKS_DISABLED = savedWorker;
+		if (savedSpawned === undefined) delete process.env[AGENT_SPAWNED_ENV];
+		else process.env[AGENT_SPAWNED_ENV] = savedSpawned;
+		if (savedLead === undefined) delete process.env.CMUX_PI_LEAD;
+		else process.env.CMUX_PI_LEAD = savedLead;
 	});
 
 	it("activates an approved skill with its commands", () => {
@@ -655,6 +664,17 @@ describe("activation", () => {
 		expect(e.notify).not.toHaveBeenCalled();
 	});
 
+	it("never activates in a session an agent tool started", async () => {
+		// The spawn marker covers sessions an agent tool started even when they show a UI.
+		process.env[AGENT_SPAWNED_ENV] = "1";
+		writeSkill(PERMS);
+		writeLedger(approvedSha());
+		const e = extension();
+		await e.emit("tool_result", { toolName: "read", isError: false, input: { path: path.join(skillDir, "SKILL.md") } });
+		expect(activeGrant(e.ctx.sessionManager, "demo-skill")).toBeUndefined();
+		expect(e.notify).not.toHaveBeenCalled();
+	});
+
 	it("names the cause and the fix when it refuses", async () => {
 		writeSkill(PERMS);
 		writeLedger();
@@ -676,6 +696,8 @@ describe("activation for a skill of a linked local package", () => {
 	let repo: string;
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const savedWorker = process.env.CMUX_PI_HOOKS_DISABLED;
+	const savedSpawned = process.env.PI_AGENT_SPAWNED;
+	const savedLead = process.env.CMUX_PI_LEAD;
 
 	function auditedSkill(dir: string, ledgerFile: string, name: string): void {
 		fs.mkdirSync(dir, { recursive: true });
@@ -733,6 +755,8 @@ describe("activation for a skill of a linked local package", () => {
 		fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: [pkg] }));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		delete process.env.CMUX_PI_HOOKS_DISABLED;
+		delete process.env[AGENT_SPAWNED_ENV];
+		delete process.env.CMUX_PI_LEAD;
 	});
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -741,6 +765,10 @@ describe("activation for a skill of a linked local package", () => {
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
 		if (savedWorker === undefined) delete process.env.CMUX_PI_HOOKS_DISABLED;
 		else process.env.CMUX_PI_HOOKS_DISABLED = savedWorker;
+		if (savedSpawned === undefined) delete process.env[AGENT_SPAWNED_ENV];
+		else process.env[AGENT_SPAWNED_ENV] = savedSpawned;
+		if (savedLead === undefined) delete process.env.CMUX_PI_LEAD;
+		else process.env.CMUX_PI_LEAD = savedLead;
 	});
 
 	it("gives no grant when the session's cwd is the package, and says to start pi elsewhere", () => {
