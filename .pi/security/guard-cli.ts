@@ -67,7 +67,7 @@ function claudeHook(payload: Record<string, unknown>, core: Core, policy: Policy
 				input: isRecord(payload.tool_input) ? payload.tool_input : {},
 				cwd,
 				home: os.homedir(),
-				getCurrentBranch: () => currentBranch(cwd),
+				getCurrentBranch: (dir) => currentBranch(dir ?? cwd),
 			},
 			policy,
 		);

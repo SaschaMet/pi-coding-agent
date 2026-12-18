@@ -965,3 +965,167 @@ describe("security guard: human session keeps the secret kinds, drops the git ki
 		}
 	});
 });
+
+// --- the checkout a push runs in -------------------------------------------------------------
+
+// The protected-branch rule must judge the checkout the push runs in, not the session folder's.
+describe("push rule: the checkout the push runs in", () => {
+	// The branch of a checkout, read the way the extension reads it: git symbolic-ref in that folder.
+	// Local only; no remote is contacted.
+	const branchOf = (dir: string): string | undefined => {
+		try {
+			return (
+				execFileSync("git", ["-C", dir, "symbolic-ref", "--short", "-q", "HEAD"], {
+					encoding: "utf8",
+					timeout: 2000,
+					stdio: ["ignore", "pipe", "ignore"],
+				}).trim() || undefined
+			);
+		} catch {
+			return undefined;
+		}
+	};
+	// The session folder's branch is the fallback when the command names no other checkout.
+	const decide = (command: string, cwd: string) =>
+		evaluateToolCall(
+			{ tool: "bash", input: { command }, cwd, home: os.homedir(), getCurrentBranch: (dir?: string) => branchOf(dir ?? cwd) },
+			policy,
+		);
+
+	// (a) The session folder sits on a feature branch, but the push runs in the main checkout.
+	it("refuses a push from another checkout that sits on a protected branch", () => {
+		const verdict = decide(`git -C ${repos.main} push`, repos.feature);
+		expect(verdict.decision).toBe("deny");
+		expect(kindOf(verdict)).toBe("push");
+	});
+
+	// (b) A literal cd moves the push into the main checkout.
+	it("refuses a push after a literal cd into a protected-branch checkout", () => {
+		const verdict = decide(`cd ${repos.main} && git push`, repos.feature);
+		expect(verdict.decision).toBe("deny");
+		expect(kindOf(verdict)).toBe("push");
+	});
+
+	// (c) The push runs in the feature checkout even though the session folder is on main.
+	it("judges the checkout the push runs in, not the session folder", () => {
+		expect(decide(`git -C ${repos.feature} push`, repos.main).decision).toBe("allow");
+	});
+
+	// (d) A checkout the guard cannot resolve to a literal path fails closed.
+	it("refuses a push whose checkout cannot be resolved", () => {
+		const verdict = decide(`git -C "$X" push`, repos.feature);
+		expect(verdict.decision).toBe("deny");
+		expect(kindOf(verdict)).toBe("push");
+		expect(verdict.decision === "deny" && verdict.reason).toContain(guardCore.PUSH_CHECKOUT_UNRESOLVED);
+	});
+
+	// (e) A plain push keeps using the session folder's branch.
+	it("keeps a plain push judged by the session folder", () => {
+		expect(decide("git push", repos.main).decision).toBe("deny");
+		expect(decide("git push", repos.feature).decision).toBe("allow");
+	});
+
+	const unresolved = (command: string, cwd: string): boolean => {
+		const verdict = decide(command, cwd);
+		return verdict.decision === "deny" && verdict.reason.includes(guardCore.PUSH_CHECKOUT_UNRESOLVED);
+	};
+
+	it("reads every spelling that moves git to another checkout", () => {
+		for (const command of [
+			`git --git-dir=${repos.main}/.git push`,
+			`git --git-dir ${repos.main}/.git push`,
+			`GIT_DIR=${repos.main}/.git git push`,
+			`git --git-dir=${path.relative(repos.feature, repos.main)}/.git -C ${repos.feature} push`,
+			`git -C ${repos.main} --work-tree ${repos.feature} push`,
+			`cd ${repos.main} && git --work-tree=${repos.feature} push`,
+			`cd ${path.dirname(repos.main)} && git -C ${path.basename(repos.main)} push`,
+			`cd ${repos.main} && bash -c "git push"`,
+			`cd '${repos.main}'; git push`,
+		]) {
+			expect(decide(command, repos.feature).decision, command).toBe("deny");
+		}
+	});
+
+	it("lets a push through when the invocation itself names a feature-branch checkout", () => {
+		for (const command of [`cd ${repos.main} && git -C ${repos.feature} push`, `cd "$X" && git -C ${repos.feature} push`, `git --git-dir ${repos.feature}/.git push`]) {
+			expect(decide(command, repos.main).decision, command).toBe("allow");
+		}
+		expect(decide(`cd ${repos.feature} && git push`, repos.feature).decision).toBe("allow");
+	});
+
+	// Git reads the branch from its git dir; a work tree or an earlier -C does not move it.
+	it("does not let a work tree or a later folder hide the git dir's branch", () => {
+		const gitDir = `${repos.main}/.git`;
+		for (const command of [
+			`git --work-tree ${repos.feature} push`,
+			`git --work-tree=${repos.feature} push -u origin HEAD`,
+			`GIT_WORK_TREE=${repos.feature} git push`,
+			`env GIT_WORK_TREE=${repos.feature} git push`,
+			`git -C ${repos.main} --work-tree=${repos.feature} push`,
+			`git --git-dir=${gitDir} --work-tree=${repos.feature} push`,
+			`git --git-dir=${gitDir} -C ${repos.feature} push`,
+			`GIT_DIR=${gitDir} git -C ${repos.feature} push`,
+			`GIT_DIR=${gitDir} GIT_WORK_TREE=${repos.feature} git push`,
+		]) {
+			const verdict = decide(command, repos.main);
+			expect(verdict.decision, command).toBe("deny");
+			expect(kindOf(verdict), command).toBe("push");
+		}
+	});
+
+	// The splitter cannot tell `cd a && git push` from `(cd a) && git push` or `cd a || git push`,
+	// so after a cd the session folder still counts.
+	it("judges a push after a cd in the session folder too", () => {
+		for (const command of [`cd ${repos.feature} && git push`, `(cd ${repos.feature}) && git push`, `cd ${repos.feature} || git push`, `cd ${repos.feature} && git -C . push`]) {
+			const verdict = decide(command, repos.main);
+			expect(verdict.decision, command).toBe("deny");
+			expect(kindOf(verdict), command).toBe("push");
+		}
+	});
+
+	it("fails closed when the folder a push runs in cannot be followed", () => {
+		for (const command of [
+			`cd "$X" && git push`,
+			`cd "$X" && git -C sub push`,
+			"cd - && git push",
+			`{ cd ${repos.feature}; } && git push`,
+			`if true; then cd ${repos.feature}; fi; git push`,
+			`builtin cd ${repos.feature} && git push`,
+			`pushd ${repos.feature} && git push`,
+			`export GIT_DIR=${repos.feature}/.git; git push`,
+			"GIT_DIR=$X git push",
+			"git -C ~other/repo push",
+		]) {
+			expect(unresolved(command, repos.main), command).toBe(true);
+		}
+		// An unquoted glob between git and its subcommand is refused by an earlier rule already.
+		expect(decide(`git -C ${repos.feature}* push`, repos.main).decision).toBe("deny");
+	});
+
+	it("fails closed when shell state it cannot follow decides the checkout", () => {
+		const gitDir = `${repos.main}/.git`;
+		for (const command of [
+			`git -C ${gitDir} --bare -C ${repos.feature} push`,
+			`A=1 GIT_DIR=${gitDir}; export GIT_DIR; git push`,
+			`set -a; A=1 GIT_DIR=${gitDir}; git push`,
+			`builtin export GIT_DIR=${gitDir}; git push`,
+			`if true; then export GIT_DIR=${gitDir}; fi; git push`,
+			`read GIT_DIR <<< ${gitDir}; export GIT_DIR; git push`,
+			`export GIT_DIR=${gitDir}; cd ${repos.feature}; git push`,
+			`export GIT_DIR=${gitDir}; git -C ${repos.feature} push`,
+			`export CDPATH=${repos.main}; cd docs && git push`,
+		]) {
+			expect(unresolved(command, repos.feature), command).toBe(true);
+		}
+	});
+
+	it("does not read a cd that is only an argument", () => {
+		for (const command of ["git commit -m cd && git push", "echo cd; git push"]) {
+			expect(decide(command, repos.feature).decision, command).toBe("allow");
+		}
+	});
+
+	it("does not let a nested shell's cd move the pushes after it", () => {
+		expect(decide(`bash -c "cd ${repos.feature}" && git push`, repos.main).decision).toBe("deny");
+	});
+});

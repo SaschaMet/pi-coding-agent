@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import workflowGuardExtension from "../.pi/extensions/workflow-guard.ts";
 import * as delegations from "../.pi/extensions/lib/delegations.ts";
 import * as sandboxBash from "../.pi/extensions/lib/sandbox-bash.ts";
+import { policy as securityPolicy } from "../.pi/security/policy.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
 // The gate-policy dispatcher is installed on globalThis and is non-configurable,
@@ -498,6 +500,52 @@ describe("workflow guard: human session", () => {
 			else delete holder[GATE_PATCH_MARKER];
 			if (hadRole) holder[ROLE_PATCH_MARKER] = "spawn-role-model@0.26.3";
 			else delete holder[ROLE_PATCH_MARKER];
+		}
+	});
+});
+
+// --- the checkout a push runs in -------------------------------------------------------------
+
+// The gate's command guard must judge the checkout the push runs in, not the gate's cwd:
+// the gate hands the push's own folder to the branch getter.
+describe("workflow gate: the checkout the push runs in", () => {
+	it("refuses a gate push from another checkout on a protected branch; the mirror case reaches the delegation route", { timeout: 120_000 }, async () => {
+		const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "wf-guard-push-checkout-"));
+		try {
+			const init = (name: string, branch: string): string => {
+				const dir = path.join(scratch, name);
+				fs.mkdirSync(dir);
+				execFileSync("git", ["init", "-q", "-b", "main", dir]);
+				fs.writeFileSync(path.join(dir, "README.md"), "# fixture\n");
+				execFileSync("git", ["-C", dir, "add", "README.md"]);
+				execFileSync("git", ["-C", dir, "-c", "user.name=pi-test", "-c", "user.email=pi-test@example.invalid", "commit", "-q", "-m", "init"]);
+				if (branch !== "main") execFileSync("git", ["-C", dir, "checkout", "-q", "-b", branch]);
+				return dir;
+			};
+			const checkouts = { main: init("protected", "main"), feature: init("feature", "feature/x") };
+			// The reason token: the protected branch the policy protects, read from the policy module.
+			const protectedBranch = securityPolicy.protectedBranches.find((name) => name === "main") ?? "";
+			expect(protectedBranch).toBeTruthy();
+
+			// (a) The gate runs in the feature checkout, but the push runs in the main checkout:
+			// the command guard refuses it, and the refusal is the push rule's — not the
+			// delegation route's, which an ignored folder would fall through to.
+			const refused = await runGate(`git -C ${checkouts.main} push`, checkouts.feature);
+			expect(refused.allow).toBe(false);
+			if (!refused.allow) {
+				expect(refused.reason).toContain(protectedBranch);
+				expect(refused.reason).not.toMatch(/no human-owned entry/);
+			}
+
+			// (b) The mirror: the push runs in the feature checkout. The command guard allows it,
+			// so the refusal comes from the delegation route, not the push rule.
+			const notPushRefusal = await runGate(`git -C ${checkouts.feature} push`, checkouts.main);
+			expect(notPushRefusal.allow).toBe(false);
+			if (!notPushRefusal.allow) {
+				expect(notPushRefusal.reason).toMatch(/no human-owned entry/);
+			}
+		} finally {
+			fs.rmSync(scratch, { recursive: true, force: true });
 		}
 	});
 });

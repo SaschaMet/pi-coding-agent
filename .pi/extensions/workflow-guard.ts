@@ -161,7 +161,7 @@ async function gatePolicy(req: { command: string; cwd: string; ctx: ExtensionCon
 				input: { command: req.command },
 				cwd: req.cwd,
 				 home: os.homedir(),
-				getCurrentBranch: () => currentBranch(req.cwd),
+				getCurrentBranch: (dir) => currentBranch(dir ?? req.cwd),
 			},
 			guard.policy,
 		);

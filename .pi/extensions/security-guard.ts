@@ -88,7 +88,7 @@ export default function securityGuardExtension(pi: ExtensionAPI): void {
 						input: (event.input ?? {}) as Record<string, unknown>,
 						cwd: ctx.cwd,
 						home: os.homedir(),
-						getCurrentBranch: () => currentBranch(ctx.cwd),
+						getCurrentBranch: (dir) => currentBranch(dir ?? ctx.cwd),
 					},
 					guard.policy,
 					human ? { skipKinds: guard.core.HUMAN_STAND_DOWN_KINDS } : undefined,
