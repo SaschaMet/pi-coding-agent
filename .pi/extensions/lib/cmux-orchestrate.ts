@@ -1,15 +1,63 @@
 /**
  * Pure logic for the cmux_orchestrate tool: the closed verb schema, surface-ref
- * validation, and argv construction. The extension layer (cmux-orchestrate.ts)
- * owns pi.exec, dialogs and context checks; this file has no pi, no ctx, no I/O
- * beyond the injectable socket-existence probe.
+ * validation, argv construction, and the owned-surface registries the extension
+ * layer and the outside-sandbox runner share. The extension layer
+ * (cmux-orchestrate.ts) owns pi.exec, dialogs and context checks; this file has
+ * no pi, no ctx, no I/O beyond the injectable socket-existence probe and the
+ * globalThis registries below.
  */
 import fs from "node:fs";
 import { Type } from "typebox";
 import { parseProcessTable } from "./cmux-escape.ts";
+import { AGENT_SPAWNED_ENV } from "./subagent-tag.ts";
 
 /** Refs the tool accepts: literal surface:N, never an index, UUID or variable. */
 export const SURFACE_REF = /^surface:\d+$/;
+
+const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
+const CREATED_SURFACES = Symbol.for("pi.extensions.cmux-orchestrate.created-surfaces");
+
+/**
+ * Surfaces this session booted and has not closed, as `Map<surfaceRef, {agent}>`. It lives on
+ * globalThis because the sleep guard in tool-guards.ts — a separate extension instance —
+ * reads the open count; only the extension layer writes it. Every probe prunes entries whose
+ * surface left the table. The registry now also grants send-key and close, so a stale entry is
+ * no longer harmless: it could grant a key press to a ref cmux reused for another pane. cmux
+ * refs observed so far are increasing counters, so reuse is not expected (unverified).
+ */
+export function openWorkers(): Map<string, { agent: string }> {
+	// SAFETY: the registry holds only what the extension layer put there — a Map keyed by
+	// surface ref — so the double cast reads back our own shape; anything else is replaced below.
+	const holder = globalThis as unknown as Record<symbol, unknown>;
+	let workers = holder[OPEN_WORKERS];
+	if (!(workers instanceof Map)) {
+		workers = new Map<string, { agent: string }>();
+		holder[OPEN_WORKERS] = workers;
+	}
+	return workers as Map<string, { agent: string }>;
+}
+
+/**
+ * Surfaces this session created with split or pane and has not closed, as `Set<surfaceRef>`.
+ * Kept apart from openWorkers(): the sleep guard counts that map as running agents, and the
+ * ambiguous-pane rule in send reads it. Only the extension layer writes the set.
+ */
+export function createdSurfaces(): Set<string> {
+	// SAFETY: the set holds only what the extension layer put there — surface refs — so the
+	// double cast reads back our own shape; anything else is replaced below.
+	const holder = globalThis as unknown as Record<symbol, unknown>;
+	let created = holder[CREATED_SURFACES];
+	if (!(created instanceof Set)) {
+		created = new Set<string>();
+		holder[CREATED_SURFACES] = created;
+	}
+	return created as Set<string>;
+}
+
+/** The surfaces this session owns: those it booted plus those its split or pane created. */
+export function ownsSurface(ref: string): boolean {
+	return openWorkers().has(ref) || createdSurfaces().has(ref);
+}
 
 // Role names are data from the roles files; the shape alone is checked here, and
 // model-role refuses a name no file defines.
@@ -339,6 +387,11 @@ export function paneTextProblem(command: unknown, reason: unknown): string | und
     return undefined;
 }
 
+// The pane dialog's options, exported so the dialog and the tests read the
+// same constants: the approving option must come first.
+export const ALLOW_ONCE = "Allow once";
+export const DECLINE = "No";
+
 export interface BootInput {
     agent: "pi" | "claude" | "codex" | "gemini";
     model: string;
@@ -555,6 +608,21 @@ function boxState(rows: string[], text: string): InputBoxState {
     return collapse(content).includes(collapse(text)) ? "holds-text" : "unknown";
 }
 
+/**
+ * Why an Enter must not go to this screen, or undefined when it may. Enter answers a dialog,
+ * and only a human answers dialogs, so the key goes through only onto an agent input box. A
+ * screen that cannot be read, shows a dialog, or shows no box refuses; a box that is empty or
+ * already holds text is an agent input box, so the key goes through.
+ */
+export function enterProblem(screen: string | undefined): string | undefined {
+    if (screen === undefined) return "the target screen cannot be read; Enter refuses to press blind";
+    if (screenShowsDialog(screen)) return "the target screen shows a dialog only the human answers; answer it first";
+    // "empty" and "holds-text" both mean a readable agent input box is on the screen;
+    // "unknown" means no box, so an Enter would land on a plain shell or unreadable chrome.
+    if (inputBoxState(screen, "") === "unknown") return "the target screen shows no agent input box; Enter refuses";
+    return undefined;
+}
+
 /** The argv one single-exec verb runs, or the refusal reason. Pure: env carries the caller workspace. */
 export function argvFor(verb: string, params: VerbParams, env: NodeJS.ProcessEnv): { argv: string[] } | { refused: string } {
     if (verb === "ping") return { argv: ["ping"] };
@@ -648,7 +716,7 @@ export function argvFor(verb: string, params: VerbParams, env: NodeJS.ProcessEnv
                 "--focus",
                 "false",
                 "--command",
-                params.command as string,
+                `export ${AGENT_SPAWNED_ENV}=1; ${params.command as string}`,
             ],
         };
     }

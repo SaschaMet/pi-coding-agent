@@ -43,6 +43,42 @@ function globalAgentDirForTest(): string {
 	return configured || path.join(os.homedir(), ".pi", "agent");
 }
 
+// The two markers that make a session agent-started. A case carries exactly one: both are
+// cleared first so an ambient marker (a cmux lead's own shell holds them) cannot contaminate
+// the case, and the previous values are restored afterwards.
+const MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "PI_AGENT_SPAWNED"] as const;
+
+function withOnlyMarker(env: Record<string, string>): Record<string, string | undefined> {
+	const saved: Record<string, string | undefined> = {};
+	for (const key of MARKER_ENV) saved[key] = process.env[key];
+	for (const key of MARKER_ENV) delete process.env[key];
+	for (const [key, value] of Object.entries(env)) process.env[key] = value;
+	return saved;
+}
+
+function restoreMarkers(saved: Record<string, string | undefined>): void {
+	for (const key of MARKER_ENV) {
+		if (saved[key] === undefined) delete process.env[key];
+		else process.env[key] = saved[key];
+	}
+}
+
+// The markers that make a session agent-started. The existing cases below expect a human
+// session dialog, so the suite must not see an ambient marker (a cmux lead's own shell holds
+// them); every case clears them and the file restores the previous values afterwards.
+const AGENT_MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "CMUX_PI_LEAD", "PI_AGENT_SPAWNED"] as const;
+const savedAgentMarkers: Record<string, string | undefined> = {};
+beforeEach(() => {
+	for (const key of AGENT_MARKER_ENV) savedAgentMarkers[key] = process.env[key];
+	for (const key of AGENT_MARKER_ENV) delete process.env[key];
+});
+afterEach(() => {
+	for (const key of AGENT_MARKER_ENV) {
+		if (savedAgentMarkers[key] === undefined) delete process.env[key];
+		else process.env[key] = savedAgentMarkers[key];
+	}
+});
+
 describe("read boundary guard", () => {
 	// Fixtures are in temp: the temp exemption stays off for this suite so the outside-cwd
 	// reads keep their prompt (mirroring the main-checkout suite below).
@@ -247,6 +283,36 @@ describe("read boundary guard", () => {
 		expect(editResult?.reason).toContain("read-only global PI directory");
 	});
 
+	it("blocks an agent session's write into the approvals store folder", async () => {
+		// The approvals store sits under the agent dir, which is the global read-only
+		// root: the block holds through that root. The folder name is the store's
+		// contract (the design fixes <agent dir>/outside-approvals).
+		const tmp = fs.mkdtempSync(
+			path.join(FIXTURES, "pi-read-boundary-approvals-"),
+		);
+		const pi = createFakePi();
+		readBoundaryGuardExtension(pi as any);
+		const handlers = pi.handlers.get("tool_call") ?? [];
+
+		// An agent-started session: the block needs no dialog.
+		process.env.CMUX_PI_HOOKS_DISABLED = "1";
+		try {
+			const writeResult = await handlers[0](
+				{
+					toolName: "write",
+					input: {
+						path: path.join(globalAgentDirForTest(), "outside-approvals", "approval.json"),
+						content: "x",
+					},
+				},
+				{ hasUI: true, cwd: tmp },
+			);
+			expect(writeResult?.block).toBe(true);
+		} finally {
+			delete process.env.CMUX_PI_HOOKS_DISABLED;
+		}
+	});
+
 	it("supports filePath aliases when guarding outside current directory", async () => {
 		const tmp = fs.mkdtempSync(
 			path.join(FIXTURES, "pi-read-boundary-filepath-"),
@@ -358,6 +424,33 @@ describe("read boundary guard", () => {
 			},
 		);
 		expect(allowed).toBeUndefined();
+	});
+
+	// A cmux worker and a session carrying the spawn marker fail the human proof: with a UI
+	// they take the no-UI outcome — a block that names the missing UI — and no dialog opens.
+	it.each([
+		["a cmux worker", { CMUX_PI_HOOKS_DISABLED: "1" }],
+		["a marker session", { PI_AGENT_SPAWNED: "1" }],
+	])("%s with a UI gets the no-UI outcome for an outside read, with no dialog", async (_label, env) => {
+		const tmp = fs.mkdtempSync(path.join(FIXTURES, "pi-read-boundary-marker-"));
+		const pi = createFakePi();
+		readBoundaryGuardExtension(pi as any);
+		const handlers = pi.handlers.get("tool_call") ?? [];
+		const select = vi.fn(async () => "Yes, once");
+		// Control both markers so each case carries exactly one: the suite must not see an
+		// ambient worker marker, or the marker case would not be a pure marker session.
+		const saved = withOnlyMarker(env);
+		try {
+			const result = await handlers[0](
+				{ toolName: "read", input: { path: "../secrets.txt" } },
+				{ hasUI: true, cwd: tmp, ui: { select } },
+			);
+			expect(result?.block).toBe(true);
+			expect(result?.reason).toContain("(no UI for approval)");
+			expect(select).not.toHaveBeenCalled();
+		} finally {
+			restoreMarkers(saved);
+		}
 	});
 
 	it("ignores .pi/trust.json: the agent could write that file and grant itself the path", async () => {
@@ -872,6 +965,41 @@ describe("write reach matches bash", () => {
 		expect(result?.reason).toContain("spec-order.md");
 		// the scope refusal needs no dialog choice
 		expect(select).not.toHaveBeenCalled();
+	});
+
+	// A cmux worker and a session carrying the spawn marker fail the human proof: the armed-scope
+	// question takes the no-UI outcome — a block that names the missing UI — and no dialog opens.
+	it.each([
+		["a cmux worker", { CMUX_PI_HOOKS_DISABLED: "1" }],
+		["a marker session", { PI_AGENT_SPAWNED: "1" }],
+	])("%s with a UI gets the no-UI outcome for an armed-scope question, with no dialog", async (_label, env) => {
+		setupDirs();
+		fs.mkdirSync(path.join(cwd, "docs", "specs"), { recursive: true });
+		fs.writeFileSync(
+			path.join(cwd, "docs", "specs", "spec-marker.md"),
+			"# Spec\n\n## 2. Scope\n\n**Modify:**\n- `src/**`\n\n## 3. Next\n",
+		);
+		const pi = createFakePi();
+		readBoundaryGuardExtension(pi as any);
+		await pi.commands.get("scope")!.handler("docs/specs/spec-marker.md", { cwd });
+		// Inside the cwd but outside the armed scope (src/**): only the armed-scope question
+		// (askYesNo) fires, not the outside-cwd dialog.
+		const target = path.join(cwd, "other.txt");
+		fs.writeFileSync(target, "x");
+		const select = vi.fn(async () => "Yes");
+		// Control both markers so each case carries exactly one (see withOnlyMarker).
+		const saved = withOnlyMarker(env);
+		try {
+			const result = await (pi.handlers.get("tool_call") ?? [])[0](
+				{ toolName: "write", input: { path: target, content: "y" } },
+				{ hasUI: true, cwd, ui: { select } },
+			);
+			expect(result?.block).toBe(true);
+			expect(result?.reason).toContain("(no UI for approval)");
+			expect(select).not.toHaveBeenCalled();
+		} finally {
+			restoreMarkers(saved);
+		}
 	});
 });
 

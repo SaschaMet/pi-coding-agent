@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveInputPath } from "../.pi/extensions/lib/extension-helpers.ts";
 import readBoundaryGuardExtension from "../.pi/extensions/read-boundary-guard.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
@@ -13,6 +13,23 @@ vi.mock("../.pi/extensions/lib/extension-helpers.ts", async (importOriginal) => 
 	isWithinTempDir: () => false,
 }));
 const savedNono = { profile: process.env.PI_NONO_PROFILE, local: process.env.PI_NONO_LOCAL };
+// The guard's behavior branches on the session kind, so a worker shell's agent markers must not
+// leak into a case: save, clear, and restore them around every test.
+const MARKERS = ["CMUX_PI_HOOKS_DISABLED", "CMUX_PI_LEAD", "PI_AGENT_SPAWNED"] as const;
+let savedMarkers: Record<string, string | undefined> = {};
+beforeEach(() => {
+	savedMarkers = {};
+	for (const key of MARKERS) {
+		savedMarkers[key] = process.env[key];
+		delete process.env[key];
+	}
+});
+afterEach(() => {
+	for (const key of MARKERS) {
+		if (savedMarkers[key] === undefined) delete process.env[key];
+		else process.env[key] = savedMarkers[key];
+	}
+});
 let FIXTURE_PARENT: string;
 beforeAll(() => {
 	FIXTURE_PARENT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-path-norm-")));

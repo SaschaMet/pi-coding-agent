@@ -1,12 +1,29 @@
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import readBoundaryGuardExtension from "../.pi/extensions/read-boundary-guard.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
 // AC22: security-guard blocks credential paths on its own, but this guard used to ask "Allow read outside…?"
 // for the same call afterwards. A path security-guard refuses must be blocked here too, with no prompt.
 const savedNono = { profile: process.env.PI_NONO_PROFILE, local: process.env.PI_NONO_LOCAL };
+// The guard's behavior branches on the session kind, so a worker shell's agent markers must not
+// leak into a case: save, clear, and restore them around every test.
+const MARKERS = ["CMUX_PI_HOOKS_DISABLED", "CMUX_PI_LEAD", "PI_AGENT_SPAWNED"] as const;
+let savedMarkers: Record<string, string | undefined> = {};
+beforeEach(() => {
+	savedMarkers = {};
+	for (const key of MARKERS) {
+		savedMarkers[key] = process.env[key];
+		delete process.env[key];
+	}
+});
+afterEach(() => {
+	for (const key of MARKERS) {
+		if (savedMarkers[key] === undefined) delete process.env[key];
+		else process.env[key] = savedMarkers[key];
+	}
+});
 beforeAll(() => {
 	process.env.PI_NONO_PROFILE = path.join(os.tmpdir(), `pi-no-profile-${process.pid}.json`);
 	process.env.PI_NONO_LOCAL = path.join(os.tmpdir(), `pi-no-pi-local-${process.pid}.json`);

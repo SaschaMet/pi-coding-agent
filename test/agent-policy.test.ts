@@ -354,25 +354,13 @@ describe("agent-policy library", () => {
             ["invalid JSON", (): unknown => "{ not json", "JSON"],
             ["an unknown top-level key", (r: Record<string, unknown>) => { r.extra = true; return r; }, "not an allowed field"],
             ["an unknown key inside defaults", (r: Record<string, unknown>) => { (r.defaults as Record<string, unknown>).extra = 1; return r; }, "not an allowed field"],
-            ["an unknown key inside defaults.mandate", (r: Record<string, unknown>) => {
-                ((r.defaults as Record<string, any>).mandate as Record<string, unknown>).extra = 1;
-                return r;
-            }, "not an allowed field"],
             ["an unknown key inside a project", (r: Record<string, unknown>) => { exampleRepo(r).extra = 1; return r; }, "not an allowed field"],
             ["an unknown key inside commands", (r: Record<string, unknown>) => { exampleRepo(r).commands.extra = 1; return r; }, "not an allowed field"],
             ["version 2", (r: Record<string, unknown>) => { r.version = 2; return r; }, "version"],
             ["version as a string", (r: Record<string, unknown>) => { r.version = "1"; return r; }, "version"],
-            ["a hard class in allow", (r: Record<string, unknown>) => { exampleRepo(r).allow = ["opaque"]; return r; }, "soft class"],
-            ["an unknown class in allow", (r: Record<string, unknown>) => { exampleRepo(r).allow = ["no-such-class"]; return r; }, "soft class"],
-            ["a hard class in deny", (r: Record<string, unknown>) => {
-                ((r.defaults as Record<string, any>).mandate as Record<string, unknown>).deny = ["trust-store"];
-                return r;
-            }, "soft class"],
             ["a project key outside the home", (r: Record<string, unknown>) => { (r.projects as Record<string, unknown>)["/tmp"] = {}; return r; }, "home"],
             ["a project key that equals the home", (r: Record<string, unknown>) => { (r.projects as Record<string, unknown>)["~"] = {}; return r; }, "home"],
             ["two project keys resolving to the same real path", (r: Record<string, unknown>) => { (r.projects as Record<string, unknown>)["~/./Projects"] = {}; return r; }, "duplicate"],
-            ["pr-merge without github", (r: Record<string, unknown>) => { delete exampleRepo(r).github; return r; }, "github"],
-            ["a github without owner/repo", (r: Record<string, unknown>) => { exampleRepo(r).github = "example-org"; return r; }, "github"],
             ["an editPath outside its project", (r: Record<string, unknown>) => { exampleRepo(r).editPaths = ["~/Elsewhere/scratch"]; return r; }, "inside"],
             ["an editPath reaching the agent dir", (_r: Record<string, unknown>, ctx: { home: string; agentDir: string }) => {
                 const raw = basePolicy();
@@ -382,8 +370,6 @@ describe("agent-policy library", () => {
             ["commands without expires", (r: Record<string, unknown>) => { delete exampleRepo(r).commands.expires; return r; }, "expires"],
             ["commands with a non-ISO expires", (r: Record<string, unknown>) => { exampleRepo(r).commands.expires = "2099-01-01"; return r; }, "expires"],
             ["commands with both lists empty", (r: Record<string, unknown>) => { exampleRepo(r).commands.exact = []; exampleRepo(r).commands.prefixes = []; return r; }, "non-empty"],
-            ["a zero limit", (r: Record<string, unknown>) => { (r.defaults as Record<string, any>).mandate.limits.perHour = 0; return r; }, "perHour"],
-            ["a negative limit", (r: Record<string, unknown>) => { (r.defaults as Record<string, any>).mandate.limits.perSession = -1; return r; }, "perSession"],
             ["a note over 200 characters", (r: Record<string, unknown>) => { r.note = "x".repeat(201); return r; }, "200"],
             ["a missing projects object", (r: Record<string, unknown>) => { delete r.projects; return r; }, "projects"],
             ["a command entry that is only spaces", (r: Record<string, unknown>) => { exampleRepo(r).commands.exact = ["   "]; return r; }, "empty strings"],
@@ -396,6 +382,68 @@ describe("agent-policy library", () => {
             expect(parsed.ok).toBe(false);
             if (parsed.ok) throw new Error("expected the policy off");
             expect(parsed.reason).toContain(expected);
+        });
+
+        it("loads a file written before the mandate was removed: the removed keys are accepted and ignored", () => {
+            // The old shape is invalid for the mandate parser on purpose
+            // (enabled is not a boolean): the block is ignored, so the file
+            // still loads and its commands and editPaths stay on.
+            const text = JSON.stringify({
+                version: 1,
+                defaults: { mandate: { enabled: "yes" } },
+                projects: {
+                    "~/Projects/example-repo": {
+                        github: "example-org/example-repo",
+                        allow: ["pr-merge"],
+                        commands: { exact: ["git worktree list"], prefixes: [], expires: "2099-01-01T00:00:00Z" },
+                        editPaths: ["~/Projects/example-repo/.worktrees"],
+                    },
+                },
+            });
+            const parsed = agentPolicy.parseAgentPolicy(text, { home, agentDir });
+            expect(parsed.ok).toBe(true);
+            if (!parsed.ok) throw new Error(parsed.reason);
+            // commands and editPaths take effect: the same accessors the other
+            // tests use.
+            const built = agentPolicy.policyEntries(parsed.policy, { now: 0, sourceFile: "/human/agent-policy.json" });
+            const key = fs.realpathSync(path.join(home, "Projects", "example-repo"));
+            const commandsEntry = built.entries.find((entry: delegations.DelegationEntry) => entry.exactCommands.length > 0);
+            expect(commandsEntry?.exactCommands).toEqual(["git worktree list"]);
+            expect(commandsEntry?.cwdRoots).toEqual([key]);
+            const editEntry = built.entries.find((entry: delegations.DelegationEntry) => entry.editPaths.length > 0);
+            expect(editEntry?.editPaths).toEqual([path.join(key, ".worktrees")]);
+            // The problems name each ignored key by its key token.
+            expect(parsed.problems.some((problem: string) => problem.includes("defaults.mandate"))).toBe(true);
+            expect(parsed.problems.some((problem: string) => problem.includes("github"))).toBe(true);
+            expect(parsed.problems.some((problem: string) => problem.includes("allow"))).toBe(true);
+        });
+
+        it("still fails closed for an unknown key beside the ignored ones", () => {
+            // The ignored keys open no hole: any other unknown key keeps the
+            // whole file off.
+            const text = JSON.stringify({
+                version: 1,
+                defaults: { mandate: { enabled: true }, extra: 1 },
+                projects: {
+                    "~/Projects/example-repo": { github: "example-org/example-repo", allow: ["pr-merge"], extra: 2 },
+                },
+            });
+            const parsed = agentPolicy.parseAgentPolicy(text, { home, agentDir });
+            expect(parsed.ok).toBe(false);
+            if (parsed.ok) throw new Error("expected the policy off");
+            expect(parsed.reason).toContain("not an allowed field");
+        });
+
+        it("loads a project whose allow pairs with no github", () => {
+            // The pairing check is gone: allow is ignored, so a project that
+            // today fails on it loads.
+            const text = JSON.stringify({
+                version: 1,
+                projects: { "~/Projects/example-repo": { allow: ["pr-merge"] } },
+            });
+            const parsed = agentPolicy.parseAgentPolicy(text, { home, agentDir });
+            expect(parsed.ok).toBe(true);
+            if (!parsed.ok) throw new Error(parsed.reason);
         });
 
         it("drops a project key whose folder does not exist with a reported problem, not a whole-file failure", () => {
@@ -427,68 +475,6 @@ describe("agent-policy library", () => {
             expect(parsed.problems[0]).toMatch(/does not exist/);
             expect(parsed.problems[1]).toContain("not an allowed field");
             expect(parsed.problems[1]).toContain(missingKey);
-        });
-
-        it("turns the file off for a hard class in a dropped project's allow", () => {
-            // The drop rule is about the missing folder only. A hard class in
-            // allow says the file misunderstands the mandate format, and allow is
-            // read for a project whether or not its folder exists, so that stays a
-            // whole-file failure.
-            const missingKey = `~/agent-policy-hard-${Date.now()}`;
-            const text = JSON.stringify({ version: 1, projects: { [missingKey]: { allow: ["opaque"] } } });
-            const parsed = agentPolicy.parseAgentPolicy(text, { home, agentDir });
-            expect(parsed.ok).toBe(false);
-            if (parsed.ok) throw new Error("expected the policy off");
-            expect(parsed.reason).toContain("soft class");
-        });
-    });
-
-    describe("policyMandate", () => {
-        it("maps roots to the project keys and repos to the projects, with the defaults.mandate values", () => {
-            writePolicyText(policyPath, EXAMPLE_TEXT);
-            const loaded = load(policyPath);
-            expect(loaded.ok).toBe(true);
-            if (!loaded.ok) throw new Error(loaded.reason);
-            const mapped = agentPolicy.policyMandate(loaded);
-            expect(mapped.ok).toBe(true);
-            if (!mapped.ok) throw new Error(mapped.reason);
-            expect(mapped.mandate.roots).toHaveLength(2);
-            expect(mapped.mandate.roots).toContain(fs.realpathSync(path.join(home, "Projects")));
-            expect(mapped.mandate.roots).toContain(fs.realpathSync(path.join(home, "Projects", "example-repo")));
-            expect(mapped.mandate.repos).toHaveLength(2);
-            const repo = mapped.mandate.repos.find((entry: { github?: string }) => entry.github !== undefined);
-            expect(repo?.github).toBe("example-org/example-repo");
-            expect(repo?.allow).toEqual(["pr-merge", "merged-cleanup"]);
-            expect(mapped.mandate.enabled).toBe(true);
-            expect(mapped.mandate.limits).toEqual({ perHour: 30, perSession: 200 });
-            expect(mapped.mandate.deny).toEqual(["delete", "merged-cleanup", "pr-merge"]);
-            expect(mapped.mandate.securityLabels).toEqual(["security"]);
-            expect(mapped.mandate.securityPaths).toEqual(["infra/"]);
-            expect(mapped.sha256).toBe(sha256(EXAMPLE_TEXT));
-        });
-
-        it("is off with 'no mandate' when defaults.mandate is absent", () => {
-            // Absent defaults.mandate = mandate off (silent): the file carries
-            // other grants, and writing it for editPaths alone must not arm the
-            // orchestrator.
-            writePolicyText(policyPath, JSON.stringify({ version: 1, projects: { "~/Projects": {} } }));
-            const loaded = load(policyPath);
-            expect(loaded.ok).toBe(true);
-            if (!loaded.ok) throw new Error(loaded.reason);
-            const mapped = agentPolicy.policyMandate(loaded);
-            expect(mapped.ok).toBe(false);
-            if (mapped.ok) throw new Error("expected no mandate");
-            expect(mapped.reason).toBe("no mandate");
-
-            // A defaults object without the mandate key is the same off state.
-            writePolicyText(policyPath, JSON.stringify({ version: 1, defaults: {}, projects: { "~/Projects": {} } }));
-            const withDefaults = load(policyPath);
-            expect(withDefaults.ok).toBe(true);
-            if (!withDefaults.ok) throw new Error(withDefaults.reason);
-            const mappedDefaults = agentPolicy.policyMandate(withDefaults);
-            expect(mappedDefaults.ok).toBe(false);
-            if (mappedDefaults.ok) throw new Error("expected no mandate");
-            expect(mappedDefaults.reason).toBe("no mandate");
         });
     });
 
@@ -603,7 +589,6 @@ describe("agent-policy library", () => {
                 version: 1 as const,
                 projects: {
                     [key]: {
-                        allow: [],
                         subagents: false,
                         commands: { exact: ["git worktree list"], prefixes: [], expires: "not-an-iso-date" },
                         editPaths: [path.join(key, ".worktrees")],
@@ -692,8 +677,7 @@ describe("agent-policy library", () => {
                     version: 1,
                     projects: {
                         "~/Projects/example-repo": {
-                            github: "example-org/example-repo",
-                            allow: ["pr-merge"],
+                            commands: { exact: ["git worktree list"], prefixes: [], expires: "2099-01-01T00:00:00Z" },
                             overlays: ["~/Projects/no-such-overlay"],
                         },
                     },
@@ -705,8 +689,7 @@ describe("agent-policy library", () => {
             expect(loaded.problems).toHaveLength(1);
             expect(loaded.problems[0]).toMatch(/no-such-overlay|does not exist/);
             const project = loaded.policy.projects[real(path.join(home, "Projects", "example-repo"))];
-            expect(project.github).toBe("example-org/example-repo");
-            expect(project.allow).toEqual(["pr-merge"]);
+            expect(project.commands?.exact).toEqual(["git worktree list"]);
             expect(project.overlays ?? []).toEqual([]);
         });
 

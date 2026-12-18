@@ -7,7 +7,7 @@ import type {
     ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { checkCmuxSurface } from "./lib/cmux-guard.ts";
-import { guardsStandDown, sessionFacts } from "./lib/session-kind.ts";
+import { guardsStandDown, isAgentStartedEnv, sessionFacts } from "./lib/session-kind.ts";
 import {
     findEscapes,
     literalSurfaceRefs,
@@ -15,7 +15,7 @@ import {
     type EscapeFinding,
     type SurfaceKind,
 } from "./lib/cmux-escape.ts";
-import { probeWithRetry } from "./lib/cmux-orchestrate.ts";
+import { openWorkers, probeWithRetry } from "./lib/cmux-orchestrate.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { sleepRefusal } from "./lib/sleep-guard.ts";
 import {
@@ -38,14 +38,10 @@ const BLOCK_REASON =
 const STOP_REASON = "[LOOP] Repeated a blocked call. The run is aborted so the user can step in.";
 
 const PROBE_ARGS = ["top", "--all", "--processes", "--format", "tsv"];
-/** The open-worker registry cmux-orchestrate.ts owns: surfaces this session booted and has not closed. Only the count is read here. */
-const OPEN_WORKERS = Symbol.for("pi.extensions.cmux-orchestrate.open-workers");
 
-/** How many worker panes this session booted and has not closed; a missing or non-Map registry counts as none. */
+/** How many worker panes this session booted and has not closed; the registry lives in lib/cmux-orchestrate.ts. */
 function openWorkerCount(): number {
-    // SAFETY: globalThis carries no symbol index signature in TypeScript, and only cmux-orchestrate.ts writes this key; anything but a Map reads as zero, never as a wrong count.
-    const registry = (globalThis as unknown as Record<symbol, unknown>)[OPEN_WORKERS];
-    return registry instanceof Map ? registry.size : 0;
+    return openWorkers().size;
 }
 
 /** One pause between pane probe attempts: `cmux top` flakes once in a while (task 349d). */
@@ -87,8 +83,8 @@ async function escapeVerdict(pi: ExtensionAPI, ctx: ExtensionContext, command: s
         return { block: true, reason: `[CMUX-ESCAPE] The escape check failed (${why}); blocked to stay safe. NEEDS_HUMAN` };
     }
     if (findings.length === 0) return undefined;
-    // A worker never gets a dialog: nobody watches its screen, and its prompt text could be planted.
-    const worker = process.env.CMUX_PI_HOOKS_DISABLED === "1";
+    // An agent-started session never gets a dialog: nobody watches its screen, and its prompt text could be planted.
+    const worker = isAgentStartedEnv(process.env);
     if (findings.some((finding) => finding.hard) || !ctx.hasUI || worker) {
         return { block: true, reason: escapeReason(pi, findings, "NEEDS_HUMAN", probeFailed) };
     }

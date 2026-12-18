@@ -1234,6 +1234,6 @@ function nextSteps(current: PendingImport, mode: { kind: "install"; staged: Stag
             : []),
         "  2. Check the relative links inside the skill resolve against its own folder.",
         "  3. Review the files and the new ledger entry, then commit them in " + `${current.libraryRepo}.`,
-        "  4. Run `npm run pi:sync-global` in a normal terminal, then restart pi.",
+        "  4. Sync the copies: the dry run (`npm run pi:sync-global -- --dry-run`) works in sandboxed bash; the push goes through `run_outside_sandbox` (one dialog), or the human runs `npm run pi:sync-global` in a terminal; then restart pi.",
     ].join("\n");
 }

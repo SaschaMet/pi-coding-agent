@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-18
+- #157 — Single switch --no-sandbox, and agent approvals. Danger mode and the mandate mode removed; --no-sandbox counts only in a human session after one startup question; agent-started sessions carry a spawn marker, show no dialogs and cannot press Enter on one; new approve_outside tool for audited single-use approvals; approving option first in dialogs
 - #156 — Seed-phrase rule: catch a phrase with sentence punctuation, quotes or list markers. A list marker between list words is skipped, an opening quote starts a fresh run, and sentence punctuation or a closing quote after a word ends the run after it; the character sets are policy data
 - #155 — SYSTEM.md: drop the pointer to the removed ocr agent type. The spawn rule no longer names an agent type that was removed with the OCR-on-read change
 - #154 — Security guard: block a bare seed phrase in a prompt. Prompts holding 12 BIP39 words in a row are dropped; the commit scan only warns

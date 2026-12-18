@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NO_ANSWER } from "../.pi/extensions/lib/extension-helpers.ts";
 import readBoundaryGuardExtension from "../.pi/extensions/read-boundary-guard.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
@@ -13,6 +13,21 @@ vi.mock("../.pi/extensions/lib/extension-helpers.ts", async (importOriginal) => 
 	isWithinTempDir: () => false,
 }));
 const savedNono = { profile: process.env.PI_NONO_PROFILE, local: process.env.PI_NONO_LOCAL };
+// The markers that make a session agent-started. These cases expect a human-session dialog,
+// so the suite must not see an ambient marker (a cmux lead's own shell holds them); every case
+// clears them and the file restores the previous values afterwards.
+const AGENT_MARKER_ENV = ["CMUX_PI_HOOKS_DISABLED", "CMUX_PI_LEAD", "PI_AGENT_SPAWNED"] as const;
+const savedAgentMarkers: Record<string, string | undefined> = {};
+beforeEach(() => {
+	for (const key of AGENT_MARKER_ENV) savedAgentMarkers[key] = process.env[key];
+	for (const key of AGENT_MARKER_ENV) delete process.env[key];
+});
+afterEach(() => {
+	for (const key of AGENT_MARKER_ENV) {
+		if (savedAgentMarkers[key] === undefined) delete process.env[key];
+		else process.env[key] = savedAgentMarkers[key];
+	}
+});
 let FIXTURE_PARENT: string;
 beforeAll(() => {
 	FIXTURE_PARENT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-read-boundary-no-answer-")));

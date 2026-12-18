@@ -292,63 +292,6 @@ describe("release install", () => {
     });
 });
 
-describe("the shipped -o alias patch", () => {
-    const repoPatch = path.resolve(
-        import.meta.dirname,
-        "..",
-        ".pi",
-        "patches",
-        "@earendil-works",
-        "pi-coding-agent",
-        "short-flag-orchestrator.patch",
-    );
-    // Pi's CLI shim, byte-identical across the versions this patch targets.
-    const PI_CLI_SHIM = `#!/usr/bin/env node
-import { createRequire, enableCompileCache } from "node:module";
-
-enableCompileCache();
-createRequire(import.meta.url)("./cli-runtime.js");
-`;
-
-    const writeShim = () => {
-        const dir = path.join(agentDir, "install", "releases", "1.8.0", "node_modules", "@earendil-works", "pi-coding-agent");
-        fs.mkdirSync(path.join(dir, "dist", "bundle"), { recursive: true });
-        fs.writeFileSync(path.join(agentDir, "install", "current-version"), "1.8.0\n");
-        fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ version: "1.8.0" }));
-        const shim = path.join(dir, "dist", "bundle", "cli.js");
-        fs.writeFileSync(shim, PI_CLI_SHIM);
-        return shim;
-    };
-
-    // The sync copies `.pi/patches/` onto `<agentDir>/patches/`, and the package name
-    // comes from that location, so the test copies it the same way.
-    const installedPatch = () => {
-        const dir = path.join(agentDir, "patches", "@earendil-works", "pi-coding-agent");
-        fs.mkdirSync(dir, { recursive: true });
-        const target = path.join(dir, "short-flag-orchestrator.patch");
-        fs.copyFileSync(repoPatch, target);
-        return target;
-    };
-
-    it("applies to the CLI shim and rewrites -o before pi parses", () => {
-        const shim = writeShim();
-        expect(applyPatch(agentDir, installedPatch())).toBe("applied");
-        const patched = fs.readFileSync(shim, "utf8");
-        expect(patched).toContain('"--orchestrator"');
-        // The rewrite must run before the shim loads the runtime that reads argv. The
-        // index is taken on the code line, not on any mention: the comment above it also
-        // names --orchestrator, and a loose match would pass even if the code moved below.
-        const rewrite = patched.indexOf("process.argv = process.argv.map");
-        expect(rewrite).toBeGreaterThan(-1);
-        expect(rewrite).toBeLessThan(patched.indexOf("./cli-runtime.js"));
-    });
-
-    it("carries a Reviewed-Version so a pi update raises the review", () => {
-        // A version, not a specific one: a review bump is config and touches no test.
-        expect(checkPatch(agentDir, installedPatch()).reviewed).toMatch(/^\d+\.\d+\.\d+$/);
-    });
-});
-
 describe.skipIf(!bridgeInstalled)("the shipped disable-user-hooks patch", () => {
     const repoPatch = path.resolve(
         import.meta.dirname,
@@ -431,6 +374,14 @@ describe.skipIf(!bridgeInstalled)("the shipped disable-user-hooks patch", () => 
 describe("listPatches / runCheck", () => {
     it("lists patch files across package folders", () => {
         expect(listPatches(agentDir)).toEqual([patchFile]);
+    });
+
+    it("the shipped patch folder scan finds no short-flag-orchestrator patch", () => {
+        // The -o alias patch went with the orchestrator flag: the repo's patch
+        // folder must hold no patch of that name.
+        const repoPi = path.resolve(import.meta.dirname, "..", ".pi");
+        const names = listPatches(repoPi).map((file) => path.basename(file, ".patch"));
+        expect(names).not.toContain("short-flag-orchestrator");
     });
 
     it("returns exit code 0, 1, 2 for applied, needed, conflict", () => {

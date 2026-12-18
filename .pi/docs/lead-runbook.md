@@ -23,8 +23,7 @@ How a lead runs a delegated "fix everything" brief end to end: one spec, many st
 | `gh pr merge <n> -R <owner>/<repo> --squash --delete-branch` | `gh-guard` refuses a merge in sandboxed bash, and `run_outside_sandbox` refuses a lead that carries a worker marker | The orchestrator merges, after the human's yes for a security PR |
 | `git rebase` over protected `.pi/` files in a worktree | The sandbox denies writes to protected entries, so the rebase aborts with `unable to unlink old` | Rebuild the commit with plumbing (below), then recreate the worktree |
 | `git worktree remove --force` on a worktree holding a stale protected file | `git_worktree remove` has no force option, and sandboxed git cannot reset the file | Hand it up as an exact command; the human or the orchestrator runs it outside the sandbox |
-| A mandated command stopped by the write fence (`unable to unlink old`, `Operation not permitted` on a protected path) | The fence denied a write; the checkout may be partly applied | The tool offers one dialog for the same command outside the fence (not for a snapshotted script or a pinned merge: those results say to rerun with `skipMandate: true`); set `skipMandate: true` up front for a command known to write protected `.pi` files |
-| `npm run pi:sync-global`, a Pi restart, `/skill-import --reaudit <name>` | Human steps: they change the live global copy or the audit ledger | List them as human to-dos |
+| `npm run pi:sync-global` (push), a Pi restart, `/skill-import --reaudit <name>` | The push changes the live global copy; a restart and a re-audit are human steps | The dry run works in sandboxed bash; the push goes through `run_outside_sandbox` — one dialog in a human session, an agent approval for a lead. List the rest as human to-dos |
 | Reading a folder outside the profile (for example `~/.hindsight/coding-agents`) | A cmux lead carries a worker marker, so `sandbox_grant` answers `NEEDS_LEAD` | Hand up the exact read as a script; never route around the guard |
 
 ## Rebase without `git rebase`
@@ -45,7 +44,7 @@ Check that the new commit's diff against `origin/main` has the same hunks as the
 
 ## Four rules
 
-- One program family per `run_outside_sandbox` call: a call that mixes programs is harder to judge and the mandate refuses it.
+- One program family per `run_outside_sandbox` call: a call that mixes programs is harder to judge.
 - `git` and `gh` stand alone in a call, never chained with other programs.
 - A command you verified once goes into this runbook, with its route, so the next lead does not rediscover it.
 - Recapture the initiative page (`hindsight_capture_initiative` with `relates_to_page_id`) at each handoff, so memory tracks the current plan.
@@ -57,3 +56,5 @@ Check that the new commit's diff against `origin/main` has the same hunks as the
 - `gh pr create --body-file <file>` is refused; pipe the body into `--body-file -`.
 - Specs under `docs/specs/` are gitignored: the spec never travels in a pull request. Reports and AI-Notes go to the report folder named by the brief.
 - A skill accepts one tool edit per audit: the first edit changes the folder hash, and the skill-audit gate refuses every later write until the human runs `/skill-import --reaudit <name>`. Plan the whole skill change as one edit.
+- The sandbox refuses unlinking entries under `.pi/`: a deletion of a tracked `.pi` file is `git rm --cached <path>`, and the untracked leftover stays on disk. Never `git add -A` after such a deletion — the leftover would re-enter the commit. Validate the committed tree in a fresh `git_worktree`.
+- A lead's own shell carries `CMUX_PI_HOOKS_DISABLED=1`, which changes guard behaviour in tests that do not clear it. Run the gate with `env -u CMUX_PI_HOOKS_DISABLED -u CMUX_PI_LEAD -u PI_AGENT_SPAWNED`.

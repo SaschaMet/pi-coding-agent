@@ -5,16 +5,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import cmuxOrchestrateExtension from "../.pi/extensions/cmux-orchestrate.ts";
 import { createdSurfaces } from "../.pi/extensions/cmux-orchestrate.ts";
 import * as cmuxOrchestrateExt from "../.pi/extensions/cmux-orchestrate.ts";
-import { argvFor, bootInputProblem, buildBootLine, classifyScreen, insideCmux, paneTextProblem, screenShowsDialog, SURFACE_REF, textRisk, tokenProblem } from "../.pi/extensions/lib/cmux-orchestrate.ts";
+import { ALLOW_ONCE, argvFor, bootInputProblem, buildBootLine, classifyScreen, DECLINE, insideCmux, paneTextProblem, screenShowsDialog, SURFACE_REF, textRisk, tokenProblem } from "../.pi/extensions/lib/cmux-orchestrate.ts";
 import * as cmuxOrchestrateLib from "../.pi/extensions/lib/cmux-orchestrate.ts";
+import { AGENT_SPAWNED_ENV, SUBAGENT_TAG } from "../.pi/extensions/lib/subagent-tag.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
 
 // The tool under test wraps the cmux CLI in the pi process. pi.exec is scripted per
 // test; every refusal must fire before any exec call, and every exec call must
 // carry the exact argv the verb contract documents.
 
-const ENV_KEYS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID", "CMUX_PI_HOOKS_DISABLED", "CMUX_PI_LEAD"] as const;
+const ENV_KEYS = ["CMUX_SURFACE_ID", "CMUX_SOCKET_PATH", "CMUX_WORKSPACE_ID", "CMUX_PI_HOOKS_DISABLED", "CMUX_PI_LEAD", "PI_AGENT_SPAWNED"] as const;
 const WORKSPACE = "ws-test-1";
+
+// The pane dialog labels are read from the lib module under test: the position
+// assertions follow the constants it exports.
 
 const savedEnv: Record<string, string | undefined> = {};
 let tmpDir: string;
@@ -29,6 +33,7 @@ beforeEach(() => {
     process.env.CMUX_WORKSPACE_ID = WORKSPACE;
     delete process.env.CMUX_PI_HOOKS_DISABLED;
     delete process.env.CMUX_PI_LEAD;
+    delete process.env.PI_AGENT_SPAWNED;
     // The in-process role-file check also reads the local layer; the machine's real
     // local roles file must never change what a boot may use.
     process.env.PI_MODEL_ROLES_LOCAL = path.join(tmpDir, "absent.local.json");
@@ -55,6 +60,9 @@ interface Setup {
 
 function setup(options: Setup = {}) {
     const pi = createFakePi();
+    // The default session is a real human session: a pi-subagents Agent tool in the registry,
+    // so the human proof passes and only the env markers (worker, spawn marker) fail it.
+    pi.getAllTools = () => [{ name: "Agent", sourceInfo: { path: "/fixtures/node_modules/@tintinweb/pi-subagents/agents/lead.ts" } }];
     const calls: ExecCall[] = [];
     pi.exec = vi.fn(async (command: string, args: string[] = [], _opts?: unknown) => {
         const call = { command, args };
@@ -69,7 +77,7 @@ function setup(options: Setup = {}) {
     // the fail-closed cases (a prompt that throws or returns a non-string).
     const ctx = {
         cwd: process.cwd(),
-        hasUI: options.hasUI ?? false,
+        hasUI: options.hasUI ?? true,
         ui,
         mode: "tui",
         getSystemPrompt: options.systemPromptFn ?? (() => options.systemPrompt ?? "lead prompt"),
@@ -541,10 +549,35 @@ describe("cmux_orchestrate fleet verbs", () => {
         expect(result.details.status).toBe("submitted");
     });
 
+    it("send refuses before it pastes when the target screen cannot be read, and nothing is typed", async () => {
+        // A failed read (a throw or a non-zero exit) reads as no screen at all: the paste
+        // and the Enter below would land blind, so send refuses before typing anything.
+        const throwing = setup({
+            exec: (c) => {
+                if (c.args[0] === "top") return { stdout: TABLE };
+                if (c.args[0] === "read-screen") throw new Error("cmux socket gone");
+                return { stdout: "" };
+            },
+        });
+        await expect(throwing.run({ verb: "send", surface: "surface:7", text: "build the feature now" })).rejects.toThrow(/cannot be read/);
+        expect(throwing.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+
+        const failed = setup({
+            exec: (c) => {
+                if (c.args[0] === "top") return { stdout: TABLE };
+                if (c.args[0] === "read-screen") return { stdout: "", code: 1 };
+                return { stdout: "" };
+            },
+        });
+        await expect(failed.run({ verb: "send", surface: "surface:7", text: "build the feature now" })).rejects.toThrow(/cannot be read/);
+        expect(failed.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
     it("send-key presses exactly the allowed keys on a surface this session booted", async () => {
         writeRoles();
         for (const key of ["enter", "escape", "ctrl+c"]) {
-            const s = setup({ exec: fleetExec() });
+            // The booted pane shows a pi input box, so the Enter key has an agent box to land on.
+            const s = setup({ exec: (c) => (c.args[0] === "read-screen" ? { stdout: EMPTY_BOX_SCREEN } : fleetExec()(c)) });
             await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" });
             await s.run({ verb: "send-key", surface: "surface:6", key });
             const keys = s.calls.filter((c) => c.args[0] === "send-key");
@@ -836,7 +869,7 @@ describe("cmux_orchestrate rendezvous verbs", () => {
 });
 
 describe("cmux_orchestrate human gate (pane dialog, worker rule)", () => {
-    it("pane dialogs once with No first and runs new-pane only on Allow once", async () => {
+    it("pane dialogs once with the approving option first and runs new-pane only on Allow once", async () => {
         const s = setup({ hasUI: true });
         s.ui.select.mockResolvedValue("Allow once");
         const result = await s.run({ verb: "pane", command: "tail -f /tmp/log", reason: "watch the build log" });
@@ -845,12 +878,13 @@ describe("cmux_orchestrate human gate (pane dialog, worker rule)", () => {
         expect(message).toContain("Run this in a new cmux pane, outside the sandbox?");
         expect(message).toContain("tail -f /tmp/log");
         expect(message).toContain("watch the build log");
-        expect(options).toEqual(["No", "Allow once"]);
+        expect(options[0]).toBe(ALLOW_ONCE);
+        expect(options).toContain(DECLINE);
         expect(dialogOptions?.timeout).toBeUndefined();
         expect(s.calls).toEqual([
             {
                 command: "cmux",
-                args: ["new-pane", "--workspace", WORKSPACE, "--type", "terminal", "--direction", "right", "--focus", "false", "--command", "tail -f /tmp/log"],
+                args: ["new-pane", "--workspace", WORKSPACE, "--type", "terminal", "--direction", "right", "--focus", "false", "--command", `export ${AGENT_SPAWNED_ENV}=1; tail -f /tmp/log`],
             },
         ]);
         expect(textOf(result)).toContain("exit 0");
@@ -861,6 +895,20 @@ describe("cmux_orchestrate human gate (pane dialog, worker rule)", () => {
         s.ui.select.mockResolvedValue("No");
         await expect(s.run({ verb: "pane", command: "x", reason: "why not", direction: "down" })).rejects.toThrow(/declined/);
         expect(s.calls).toEqual([]);
+    });
+
+    it("pane runs on the first option and refuses on DECLINE", async () => {
+        // The first option is the approving one: answering it runs the command.
+        const s = setup({ hasUI: true });
+        s.ui.select.mockImplementation((async (_message: string, options: string[]) => (options as string[])[0]) as never);
+        const result = await s.run({ verb: "pane", command: "tail -f /tmp/log", reason: "watch the build log" });
+        expect(textOf(result)).toContain("exit 0");
+        expect(s.calls).toHaveLength(1);
+
+        const d = setup({ hasUI: true });
+        d.ui.select.mockResolvedValue(DECLINE);
+        await expect(d.run({ verb: "pane", command: "x", reason: "why not" })).rejects.toThrow(/declined/);
+        expect(d.calls).toEqual([]);
     });
 
     it("pane refuses with NEEDS_HUMAN when the dialog times out", async () => {
@@ -880,6 +928,24 @@ describe("cmux_orchestrate human gate (pane dialog, worker rule)", () => {
     it("pane is refused for a worker without a dialog", async () => {
         const s = setup({ hasUI: true, env: { CMUX_PI_HOOKS_DISABLED: "1" } });
         await expect(s.run({ verb: "pane", command: "x", reason: "why not" })).rejects.toThrow(/SUBAGENT\.md/);
+        expect(s.ui.select).not.toHaveBeenCalled();
+        expect(s.calls).toEqual([]);
+    });
+
+    // A lead keeps the spawn verbs, but pane is a dialog: a session that is not the human's
+    // own never reaches one. The lead marker and the spawn marker both withhold the dialog.
+    it("pane refuses with no dialog in a lead session (worker marker plus lead marker)", async () => {
+        const s = setup({ hasUI: true, env: { CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" } });
+        s.ui.select.mockResolvedValue("Allow once");
+        await expect(s.run({ verb: "pane", command: "x", reason: "why not" })).rejects.toThrow(/refused/);
+        expect(s.ui.select).not.toHaveBeenCalled();
+        expect(s.calls).toEqual([]);
+    });
+
+    it("pane refuses with no dialog in a marker session", async () => {
+        const s = setup({ hasUI: true, env: { PI_AGENT_SPAWNED: "1" } });
+        s.ui.select.mockResolvedValue("Allow once");
+        await expect(s.run({ verb: "pane", command: "x", reason: "why not" })).rejects.toThrow(/refused/);
         expect(s.ui.select).not.toHaveBeenCalled();
         expect(s.calls).toEqual([]);
     });
@@ -1490,6 +1556,103 @@ describe("cmux_orchestrate send-key and close go only to a booted surface", () =
     });
 });
 
+describe("cmux_orchestrate send-key enter only on an agent input box", () => {
+    // Enter answers a dialog. Only a human answers dialogs, so the key tool reads the target
+    // screen first and refuses Enter unless it shows an agent input box and no dialog. Other
+    // keys keep their reach: no screen requirement.
+
+    /** An owned surface via the pane verb: the dialog is allowed once, the pane opens. */
+    async function ownedPane(script: (call: ExecCall) => ExecResult | undefined) {
+        const s = setup({
+            hasUI: true,
+            exec: (c) => (c.args[0] === "new-pane" ? { stdout: '{"surface_ref":"surface:8"}' } : script(c)),
+        });
+        s.ui.select.mockResolvedValue("Allow once");
+        await s.run({ verb: "pane", command: "tail -f /tmp/log", reason: "watch the build log" });
+        return s;
+    }
+
+    const keysSent = (s: ReturnType<typeof setup>): string[][] =>
+        s.calls.filter((c) => c.args[0] === "send-key").map((c) => c.args);
+
+    it("send-key enter is refused on an owned surface whose screen shows a dialog, and no key is sent", async () => {
+        const s = await ownedPane((c) =>
+            c.args[0] === "read-screen" ? { stdout: approvalDialog("Allow write outside current directory?") } : undefined,
+        );
+        await expect(s.run({ verb: "send-key", surface: "surface:8", key: "enter" })).rejects.toThrow(/refused/);
+        expect(keysSent(s)).toEqual([]);
+    });
+
+    it("send-key enter is refused when the screen cannot be read, and no key is sent", async () => {
+        const throwing = await ownedPane((c) => {
+            if (c.args[0] === "read-screen") throw new Error("cmux socket gone");
+            return undefined;
+        });
+        await expect(throwing.run({ verb: "send-key", surface: "surface:8", key: "enter" })).rejects.toThrow(/refused/);
+        expect(keysSent(throwing)).toEqual([]);
+
+        const failed = await ownedPane((c) => (c.args[0] === "read-screen" ? { stdout: "", code: 1 } : undefined));
+        await expect(failed.run({ verb: "send-key", surface: "surface:8", key: "enter" })).rejects.toThrow(/refused/);
+        expect(keysSent(failed)).toEqual([]);
+    });
+
+    it("send-key enter is refused on an owned surface whose screen shows no agent input box", async () => {
+        const s = await ownedPane((c) => (c.args[0] === "read-screen" ? { stdout: NO_BOX_SCREEN } : undefined));
+        await expect(s.run({ verb: "send-key", surface: "surface:8", key: "enter" })).rejects.toThrow(/refused/);
+        expect(keysSent(s)).toEqual([]);
+    });
+
+    it("send-key enter goes through on an owned surface with an agent input box and no dialog", async () => {
+        const s = await ownedPane((c) => (c.args[0] === "read-screen" ? { stdout: EMPTY_BOX_SCREEN } : undefined));
+        await s.run({ verb: "send-key", surface: "surface:8", key: "enter" });
+        expect(keysSent(s)).toEqual([
+            ["send-key", "--workspace", WORKSPACE, "--surface", "surface:8", "--", "enter"],
+        ]);
+    });
+
+    it("send-key ctrl+c and escape on an owned surface keep their behaviour: no screen requirement", async () => {
+        const s = await ownedPane((c) =>
+            c.args[0] === "read-screen" ? { stdout: approvalDialog("Allow write outside current directory?") } : undefined,
+        );
+        await s.run({ verb: "send-key", surface: "surface:8", key: "ctrl+c" });
+        await s.run({ verb: "send-key", surface: "surface:8", key: "escape" });
+        expect(keysSent(s)).toEqual([
+            ["send-key", "--workspace", WORKSPACE, "--surface", "surface:8", "--", "ctrl+c"],
+            ["send-key", "--workspace", WORKSPACE, "--surface", "surface:8", "--", "escape"],
+        ]);
+    });
+
+    it("boot refuses before it types anything when the target screen shows a dialog", async () => {
+        const s = setup({
+            exec: (c) => {
+                if (c.args[0] === "top") return { stdout: BOOT_SHELL_TABLE };
+                if (c.args[0] === "read-screen") return { stdout: approvalDialog("Allow write outside current directory?") };
+                return { stdout: "" };
+            },
+        });
+        await expect(
+            s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }),
+        ).rejects.toThrow(/refused/);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("boot refuses before it types anything when the target screen cannot be read", async () => {
+        // Boot presses its own Enter after the line: a screen that cannot be read (a throw
+        // or a non-zero exit) is no screen, and the Enter would land blind.
+        const s = setup({
+            exec: (c) => {
+                if (c.args[0] === "top") return { stdout: BOOT_SHELL_TABLE };
+                if (c.args[0] === "read-screen") return { stdout: "", code: 1 };
+                return { stdout: "" };
+            },
+        });
+        await expect(
+            s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }),
+        ).rejects.toThrow(/cannot be read/);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+});
+
 describe("cmux_orchestrate a lead's send goes only to a surface this session owns", () => {
     beforeEach(() => {
         vi.useFakeTimers();
@@ -1527,6 +1690,52 @@ describe("cmux_orchestrate a lead's send goes only to a surface this session own
     });
 });
 
+describe("cmux_orchestrate pane refuses an unsandboxed agent launch and marks what it runs", () => {
+    // The pane verb is the one shell-command route into a new pane: a command that starts
+    // an agent without its sandbox is refused before the dialog, and every command that
+    // runs carries the spawn marker so a pi started there fails the human proof.
+    it.each([
+        "pi --no-sandbox",
+        "claude --dangerously-skip-permissions",
+        `echo ${AGENT_SPAWNED_ENV}`,
+    ])("pane refuses %s before any dialog", async (command) => {
+        const s = setup({ hasUI: true });
+        s.ui.select.mockResolvedValue("Allow once");
+        await expect(s.run({ verb: "pane", command, reason: "an unsandboxed agent launch" })).rejects.toThrow();
+        expect(s.ui.select).not.toHaveBeenCalled();
+        expect(s.calls).toEqual([]);
+    });
+
+    it("an allowed command reaches cmux with the spawn marker exported first", async () => {
+        const s = setup({ hasUI: true });
+        s.ui.select.mockResolvedValue("Allow once");
+        await s.run({ verb: "pane", command: "tail -f /tmp/log", reason: "watch the build log" });
+        const newPane = s.calls.find((c) => c.args[0] === "new-pane");
+        expect(newPane?.args).toContain(`export ${AGENT_SPAWNED_ENV}=1; tail -f /tmp/log`);
+    });
+});
+
+describe("cmux_orchestrate a marker session (PI_AGENT_SPAWNED=1) is agent-started", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    // A session carrying the spawn marker fails the human proof like a cmux worker: its
+    // send and send-key reach only the surfaces it created or booted itself.
+    it("send is refused to a surface the session did not create, and nothing is typed", async () => {
+        const s = setup({ env: { PI_AGENT_SPAWNED: "1" }, exec: sendExec() });
+        const outcome = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello from a spawned session" }));
+        expect(outcome.message ?? "").toMatch(/a surface this session booted/);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
+    });
+
+    it("send-key is refused on a surface the session did not boot", async () => {
+        const s = setup({ env: { PI_AGENT_SPAWNED: "1" } });
+        await expect(s.run({ verb: "send-key", surface: "surface:9", key: "enter" })).rejects.toThrow(/a surface this session booted/);
+        expect(s.calls.filter((c) => c.args[0] === "send-key")).toEqual([]);
+    });
+});
+
 describe("cmux_orchestrate surfaces this session split or opened count as owned", () => {
     // A split surface whose boot failed, and a terminal pane the pane verb opened, are
     // this session's own leftovers: closing them must not be refused for never having
@@ -1550,7 +1759,13 @@ describe("cmux_orchestrate surfaces this session split or opened count as owned"
     it("a pane this session opened with the pane verb is owned: send-key and close work", async () => {
         const s = setup({
             hasUI: true,
-            exec: (c) => (c.args[0] === "new-pane" ? { stdout: '{"surface_ref":"surface:8"}' } : { stdout: "" }),
+            // The opened pane shows a pi input box, so the Enter key has an agent box to land on.
+            exec: (c) =>
+                c.args[0] === "new-pane"
+                    ? { stdout: '{"surface_ref":"surface:8"}' }
+                    : c.args[0] === "read-screen"
+                      ? { stdout: EMPTY_BOX_SCREEN }
+                      : { stdout: "" },
         });
         s.ui.select.mockResolvedValue("Allow once");
         await s.run({ verb: "pane", command: "tail -f /tmp/log", reason: "watch the build log" });
@@ -1641,11 +1856,11 @@ describe("cmux_orchestrate send to an ambiguous pane", () => {
                 if (call.args[0] === "top") return { stdout: ++topCalls === 1 ? BOOT_SHELL_TABLE : SHARED_TABLE };
                 if (call.args[0] === "identify") return { stdout: IDENTIFY };
                 if (call.args[0] === "read-screen") {
-                    // 1: the pre-paste dialog/box check sees an empty box; 2: after the paste
-                    // the box holds the text (the Enter is allowed); 3: after the Enter it is
-                    // empty again.
+                    // 1: the boot screen check sees an empty box; 2: the pre-paste dialog/box
+                    // check sees an empty box; 3: after the paste the box holds the text (the
+                    // Enter is allowed); 4: after the Enter it is empty again.
                     readCalls++;
-                    const screen = readCalls === 1 ? EMPTY_BOX_SCREEN : readCalls === 2 ? HOLDS_BOX_SCREEN : EMPTY_BOX_SCREEN;
+                    const screen = readCalls === 3 ? HOLDS_BOX_SCREEN : EMPTY_BOX_SCREEN;
                     return { stdout: screen };
                 }
                 return { code: 0 };
@@ -1787,10 +2002,10 @@ describe("cmux_orchestrate send to an ambiguous pane: box state and post-paste r
                 if (call.args[0] === "identify") return { stdout: IDENTIFY };
                 if (call.args[0] === "read-screen") {
                     readCalls++;
-                    // 1: the pre-paste box is empty; 2: the paste has not redrawn yet (pi
-                    // redraws asynchronously); 3: the box holds the pasted text; 4: after
-                    // the Enter it is empty again.
-                    const screen = readCalls === 3 ? HOLDS_BOX_SCREEN : EMPTY_BOX_SCREEN;
+                    // 1: the boot screen check sees an empty box; 2: the pre-paste box is
+                    // empty; 3: the paste has not redrawn yet (pi redraws asynchronously);
+                    // 4: the box holds the pasted text; 5: after the Enter it is empty again.
+                    const screen = readCalls === 4 ? HOLDS_BOX_SCREEN : EMPTY_BOX_SCREEN;
                     return { stdout: screen };
                 }
                 return { code: 0 };
@@ -1804,13 +2019,13 @@ describe("cmux_orchestrate send to an ambiguous pane: box state and post-paste r
         // The post-paste read waits out the same pause the verify loop uses: an unpause
         // read races pi's redraw, reports the box empty, and the text is never submitted.
         await vi.advanceTimersByTimeAsync(0);
-        expect(readCalls).toBe(1);
+        expect(readCalls).toBe(2);
         const outcome = await runWithTimers(pending);
         expect(outcome.result?.details.status).toBe("submitted");
         expect(s.calls.filter((c) => c.args[1] === "--paste")).toHaveLength(1);
         const pasteIndex = s.calls.findIndex((c) => c.args[1] === "--paste");
         expect(s.calls.slice(pasteIndex + 1).filter((c) => c.args[0] === "send-key")).toHaveLength(1);
-        expect(readCalls).toBe(4);
+        expect(readCalls).toBe(5);
     });
 
     it("three empty post-paste reads → not-delivered, no Enter, and the text may sit unsent (N4)", async () => {
@@ -1837,8 +2052,8 @@ describe("cmux_orchestrate send to an ambiguous pane: box state and post-paste r
         const pasteIndex = s.calls.findIndex((c) => c.args[1] === "--paste");
         expect(pasteIndex).toBeGreaterThanOrEqual(0);
         expect(s.calls.slice(pasteIndex + 1).filter((c) => c.args[0] === "send-key")).toEqual([]);
-        // One pre-paste read plus the three paused post-paste reads: the retry budget.
-        expect(readCalls).toBe(4);
+        // One boot read, one pre-paste read plus the three paused post-paste reads: the retry budget.
+        expect(readCalls).toBe(5);
     });
 });
 
@@ -2326,11 +2541,17 @@ describe("cmux_orchestrate send refuses an open dialog (M1)", () => {
     it("refuses an ambiguous booted pane with an open dialog, with the dialog reason (M1)", async () => {
         writeRoles();
         let topCalls = 0;
+        let readCalls = 0;
         const s = setup({
             exec: (call) => {
                 if (call.args[0] === "top") return { stdout: ++topCalls === 1 ? BOOT_SHELL_TABLE : SHARED_TABLE };
                 if (call.args[0] === "identify") return { stdout: IDENTIFY };
-                if (call.args[0] === "read-screen") return { stdout: DIALOG_SCREEN };
+                if (call.args[0] === "read-screen") {
+                    // 1: the boot screen check sees a clean pane; the dialog is open by the
+                    // time send reads the screen.
+                    readCalls++;
+                    return { stdout: readCalls === 1 ? EMPTY_BOX_SCREEN : DIALOG_SCREEN };
+                }
                 return { code: 0 };
             },
         });
@@ -2476,6 +2697,14 @@ describe("cmux_orchestrate refuses in-process subagents", () => {
         const s = setup({ systemPrompt: SUBAGENT_PROMPT });
         await s.run({ verb: "ping" });
         expect(s.calls).toEqual([{ command: "cmux", args: ["ping"] }]);
+    });
+
+    it("a subagent ctx with the production tag is refused send to an un-owned surface, and nothing is typed", async () => {
+        // No env marker: the system prompt carrying the production subagent tag is the
+        // whole proof, and the target surface belongs to nobody this session owns.
+        const s = setup({ systemPrompt: `${SUBAGENT_TAG}Explore"/> You are the research subagent.` });
+        await expect(s.run({ verb: "send", surface: "surface:9", text: "hi" })).rejects.toThrow(SUBAGENT_REFUSAL);
+        expect(s.calls.filter((c) => c.args[0] === "send" || c.args[0] === "send-key")).toEqual([]);
     });
 
     it("a getSystemPrompt that throws fails closed: close is refused, ping runs", async () => {

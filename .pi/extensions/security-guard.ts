@@ -11,7 +11,7 @@ import type {
 import type * as GuardCore from "../security/guard-core.ts";
 import type * as PolicyModule from "../security/policy.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
-import { shouldStandDown } from "./lib/danger.ts";
+import { shouldStandDown } from "./lib/unguarded.ts";
 import { isHumanSession, sessionFacts } from "./lib/session-kind.ts";
 
 const SECURITY_GUARD_REGISTERED = Symbol.for(

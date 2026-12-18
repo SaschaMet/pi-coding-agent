@@ -4,10 +4,10 @@ import path from "node:path";
 import crypto from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { agentWritableRoots, errorMessage, isPlainObject, isSubagentContext, readHumanOwnedFile } from "./lib/delegations.ts";
-import { isCmuxWorker } from "./lib/sandbox-bash.ts";
+import { isAgentStartedEnv } from "./lib/session-kind.ts";
 import { isWithinRoot, resolvePathWithRealAncestor } from "./lib/extension-helpers.ts";
 import { within } from "./lib/protected-config.ts";
-import { trustStorePaths } from "./lib/mandate-file.ts";
+import { trustStorePaths } from "./lib/trust-store.ts";
 import { agentPolicyFile, loadAgentPolicy, parseAgentPolicy, readCheckedFile } from "./lib/agent-policy.ts";
 import { activeOverlays, applyOverlayTheme, parseOverlayConfig, overlayPinPath, writeOverlayPin } from "./lib/overlay.ts";
 import { linkedLocalPackages, linkedPackageSkillRoot } from "./lib/skill-audit-gate.ts";
@@ -136,12 +136,13 @@ function parseOverlayArgs(args: string): ParsedArgs {
 	return { sub: head, target: paths[0] as string, scope: scopes[0] === "--global" ? "global" : "project" };
 }
 
-// link and unlink are refused unless a human is at a terminal. isCmuxWorker is
-// true for cmux workers AND cmux leads, so every agent-spawned session is refused.
+// link and unlink are refused unless a human is at a terminal. isAgentStartedEnv is
+// true for cmux workers, cmux leads and sessions an agent tool started, so every
+// agent-started session is refused.
 function humanGateRefusal(ctx: ExtensionContext): string | undefined {
 	if (!ctx.hasUI) return "this session has no UI";
 	if (isSubagentContext(ctx)) return "this is a subagent session";
-	if (isCmuxWorker(process.env)) return "this is a cmux session (worker or lead)";
+	if (isAgentStartedEnv(process.env)) return "this is an agent-started session (cmux worker, lead, or spawned by an agent tool)";
 	return undefined;
 }
 
@@ -402,8 +403,8 @@ function readPolicyForWrite(file: string, roots: readonly string[], realCwd: str
 }
 
 // The project key the entry belongs to must already exist and exactly one must
-// match the cwd. Creating a key from a link command would arm the orchestrator
-// mandate for that repo, because every project key is a mandate root.
+// match the cwd. Creating a key from a link command would widen what the policy
+// file grants for that repo, so the command refuses instead.
 function findMatchingProjectKey(
 	raw: Record<string, unknown>,
 	home: string,
@@ -483,7 +484,7 @@ async function projectLink(pi: ExtensionAPI, ctx: ExtensionContext, overlayReal:
 			`The policy file ${file} is missing or invalid: ${loaded.reason}.`,
 			"Create it with at least:",
 			`  { "version": 1, "projects": { "${ctx.cwd}": {} } }`,
-			"Every project key is a mandate root, so /overlay never creates one — add the key yourself.",
+			"A project key grants the repo unsandboxed commands, so /overlay never creates one — add the key yourself.",
 		].join("\n"));
 		return;
 	}
@@ -501,7 +502,7 @@ async function projectLink(pi: ExtensionAPI, ctx: ExtensionContext, overlayReal:
 		report(pi, ctx, match.matches.length === 0
 			? [
 					`No project key in ${file} matches this repo (${ctx.cwd}).`,
-					"Add one yourself — a link command never creates a mandate root:",
+					"Add one yourself — a link command never creates a project key:",
 					`  { "version": 1, "projects": { "${ctx.cwd}": { "overlays": ["${overlayReal}"] } } }`,
 				].join("\n")
 			: `More than one project key matches this repo: ${match.matches.join(", ")}. Refusing to guess.`);
