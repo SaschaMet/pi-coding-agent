@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -534,14 +535,52 @@ function isManagedInstallRelativePath(relativePath: string): boolean {
 	return normalized === "bin/pi" || normalized === "install" || normalized.startsWith("install/");
 }
 
+// A slow or huge history must not hang the sync; either limit means every leftover is kept.
+const GIT_LOG_TIMEOUT_MS = 10_000;
+const GIT_LOG_MAX_OUTPUT_BYTES = 1024 * 1024;
+// `--relative` prints paths as the delete loop spells them, `--no-renames` lists a
+// renamed file's old path, `-z` keeps special characters raw.
+const GIT_LOG_ARGS = ["log", "--relative", "--no-renames", "--diff-filter=D", "--name-only", "-z", "--format=", "--", EXTENSIONS_RELATIVE_PATH];
+
+// Extension leftovers a push may delete: only paths this branch once tracked and later
+// deleted itself, and only inside an extension directory the working tree still holds.
+// A file from elsewhere (a plugin, another branch) is not ours to remove; a dropped
+// directory is never touched because a plugin may have taken its place.
+function deletableExtensionLeftovers(localPiDir: string): ReadonlySet<string> {
+	let output: string;
+	try {
+		output = execFileSync("git", GIT_LOG_ARGS, {
+			cwd: localPiDir,
+			encoding: "utf8",
+			timeout: GIT_LOG_TIMEOUT_MS,
+			maxBuffer: GIT_LOG_MAX_OUTPUT_BYTES,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+	} catch {
+		return new Set<string>();
+	}
+
+	const existingExtensionDirs = listExtensionDirectoryNames(localPiDir);
+	const deletable = new Set<string>();
+	for (const relativePath of output.split("\0")) {
+		if (!relativePath) continue;
+		const extensionDir = getExtensionDirectoryName(relativePath);
+		if (extensionDir !== undefined && existingExtensionDirs.has(extensionDir))
+			deletable.add(relativePath);
+	}
+	return deletable;
+}
+
 function isPreservedTargetOnlyRelativePath(
 	mode: Mode,
 	relativePath: string,
 	ledgeredSkillKeys: ReadonlySet<string>,
+	repoDeletedExtensionPaths: ReadonlySet<string>,
 ): boolean {
 	if (mode === "pull" && isExtensionsRelativePath(relativePath)) return true;
 	if (mode === "push" && getExtensionDirectoryName(relativePath) !== undefined)
-		return true;
+		// A leftover goes only when the repository itself deleted that exact path.
+		return !repoDeletedExtensionPaths.has(relativePath);
 	// A skill the audit ledger covers may exist only locally; a pull must not delete it.
 	if (mode === "pull" && isLedgeredSkillPath(ledgeredSkillKeys, relativePath)) return true;
 	// Same for the ledger itself: without it every skill is blocked (fail closed).
@@ -681,10 +720,13 @@ export function syncManagedPiDirectory(
 	}
 
 	const deleted: string[] = [];
+	// One git call per push, never per file; a pull keeps every extension leftover.
+	const repoDeletedExtensionPaths =
+		mode === "push" ? deletableExtensionLeftovers(localPiDir) : new Set<string>();
 	for (const targetRelativePath of listRelativeFilesRecursive(targetRoot)) {
 		if (sourceSet.has(targetRelativePath)) continue;
 		if (underPruned(targetRelativePath)) continue;
-		if (isPreservedTargetOnlyRelativePath(mode, targetRelativePath, ledgeredSkillKeys)) continue;
+		if (isPreservedTargetOnlyRelativePath(mode, targetRelativePath, ledgeredSkillKeys, repoDeletedExtensionPaths)) continue;
 		const targetPath = path.join(targetRoot, targetRelativePath);
 		if (removeFileIfExists(targetPath, dryRun)) deleted.push(targetRelativePath);
 	}
