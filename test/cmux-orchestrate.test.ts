@@ -9,6 +9,7 @@ import { ALLOW_ONCE, argvFor, bootInputProblem, buildBootLine, classifyScreen, D
 import * as cmuxOrchestrateLib from "../.pi/extensions/lib/cmux-orchestrate.ts";
 import { AGENT_SPAWNED_ENV, SUBAGENT_TAG } from "../.pi/extensions/lib/subagent-tag.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
+import { policyFixture, type PolicyFixture } from "./helpers/git-worktree-tool.ts";
 
 // The tool under test wraps the cmux CLI in the pi process. pi.exec is scripted per
 // test; every refusal must fire before any exec call, and every exec call must
@@ -3010,5 +3011,160 @@ describe("modelLineOf and the wait model line (AC48b)", () => {
         const outcome = await runWithTimers(s.run({ verb: "wait", surface: "surface:6", token: "tok" }));
         expect(outcome.result?.details.status).toBe("prompt");
         expect(outcome.result?.details.modelLine).toBe("iqRouter/grunt:high");
+    });
+});
+
+describe("cmux_orchestrate boot cwd inside a reachable project's .worktrees (cross-repo)", () => {
+    // Two fixtures. The library cases live fully in the file's temp folder, and the
+    // tmpdir argument names a different folder, so "inside the temp folder" cannot
+    // hide the case. The registration cases need a folder outside the session folder
+    // AND outside the temp folder, plus a policy key inside the real home: the
+    // policyFixture() helper makes that base under ~/.pi-sandbox and owns the env
+    // save/restore and the writable-root spy.
+    let scratch: string;
+    let projectB: string;
+    let worktreeX: string;
+    let sessionCwd: string;
+    let tmpdirArg: string;
+    let policy: PolicyFixture;
+    let homeProjectB: string;
+
+    // surface:6 runs zsh: the pane-kind probe table for the boot cases.
+    const BOOT_TABLE = [["0", "0", "1", "process", "20", "surface:6", "zsh"]].map((row) => row.join("\t")).join("\n");
+    const bootExec = () => (call: ExecCall): ExecResult | undefined => (call.args[0] === "top" ? { stdout: BOOT_TABLE } : undefined);
+
+    const isDir = (p: string): boolean => {
+        try {
+            return fs.statSync(p).isDirectory();
+        } catch {
+            return false;
+        }
+    };
+
+    // The library call under test: with roots, the new parameter; without, today's call.
+    const resolve = (cwd: string, roots?: readonly string[]) =>
+        roots === undefined
+            ? cmuxOrchestrateLib.resolveBootCwd(cwd, sessionCwd, tmpdirArg, isDir)
+            : cmuxOrchestrateLib.resolveBootCwd(cwd, sessionCwd, tmpdirArg, isDir, roots);
+
+    beforeEach(() => {
+        scratch = path.join(tmpDir, "scratch");
+        projectB = path.join(scratch, "b");
+        worktreeX = path.join(projectB, ".worktrees", "x");
+        sessionCwd = path.join(scratch, "session");
+        tmpdirArg = path.join(scratch, "t");
+        fs.mkdirSync(worktreeX, { recursive: true });
+        fs.mkdirSync(path.join(projectB, "other"), { recursive: true });
+        fs.mkdirSync(path.join(scratch, "other-project"), { recursive: true });
+        fs.mkdirSync(sessionCwd, { recursive: true });
+        fs.mkdirSync(tmpdirArg, { recursive: true });
+
+        policy = policyFixture();
+        homeProjectB = path.join(policy.base, "b");
+        fs.mkdirSync(path.join(homeProjectB, ".worktrees", "x"), { recursive: true });
+    });
+
+    afterEach(() => {
+        policy.restore();
+        fs.rmSync(scratch, { recursive: true, force: true });
+        fs.rmSync(policy.base, { recursive: true, force: true });
+    });
+
+    const realB = (): string => fs.realpathSync(projectB);
+
+    it("AC15: a cwd strictly inside a reachable project's .worktrees/ resolves to its real path", () => {
+        expect(resolve(worktreeX, [realB()])).toEqual({ real: fs.realpathSync(worktreeX) });
+    });
+
+    it("AC16: the project's main checkout and another folder of it stay refused", () => {
+        expect(resolve(projectB, [realB()])).toHaveProperty("problem");
+        expect(resolve(path.join(projectB, "other"), [realB()])).toHaveProperty("problem");
+    });
+
+    it("AC17: the .worktrees folder itself is refused", () => {
+        expect(resolve(path.join(projectB, ".worktrees"), [realB()])).toHaveProperty("problem");
+    });
+
+    it("AC18: a cwd inside no reachable project answers exactly as the call without roots", () => {
+        const roots = [fs.realpathSync(path.join(scratch, "other-project"))];
+        const withRoots = resolve(worktreeX, roots);
+        expect(withRoots).toHaveProperty("problem");
+        expect(withRoots).toEqual(resolve(worktreeX));
+    });
+
+    it("AC19: empty roots and roots naming another project both refuse the worktree cwd", () => {
+        const otherProject = fs.realpathSync(path.join(scratch, "other-project"));
+        for (const roots of [[], [otherProject]]) {
+            expect(resolve(worktreeX, roots)).toHaveProperty("problem");
+        }
+    });
+
+    it("AC19: a link inside .worktrees that points outside the project is refused by its real path", () => {
+        const outside = path.join(scratch, "outside");
+        fs.mkdirSync(outside);
+        fs.symlinkSync(outside, path.join(projectB, ".worktrees", "escape"));
+        expect(resolve(path.join(projectB, ".worktrees", "escape"), [realB()])).toHaveProperty("problem");
+    });
+
+    it("AC15: a pi boot with cwd inside a reachable project's worktree types the checked real path", async () => {
+        policy.write({ [fs.realpathSync(homeProjectB)]: { reachable: true } });
+        writeRoles();
+        const s = setup({ exec: bootExec() });
+        await s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium", cwd: path.join(homeProjectB, ".worktrees", "x") });
+        const sends = s.calls.filter((c) => c.args[0] === "send");
+        expect(sends).toHaveLength(1);
+        const line = sends[0]?.args.at(-1);
+        expect(typeof line === "string" && line.startsWith(`cd -P -- '${fs.realpathSync(path.join(homeProjectB, ".worktrees", "x"))}' && `)).toBe(true);
+    });
+
+    it("AC16/AC19: a pi boot in the main checkout or in a worktree of a project without the field refuses before any send", async () => {
+        policy.write({ [fs.realpathSync(homeProjectB)]: {} });
+        writeRoles();
+        const s = setup({ exec: bootExec() });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", cwd: homeProjectB })).rejects.toThrow();
+        expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+        const s2 = setup({ exec: bootExec() });
+        await expect(s2.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", cwd: path.join(homeProjectB, ".worktrees", "x") })).rejects.toThrow();
+        expect(s2.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+    });
+
+    it("AC17: claude, codex and gemini panes never take a reachable worktree cwd", async () => {
+        policy.write({ [fs.realpathSync(homeProjectB)]: { reachable: true } });
+        writeRoles();
+        const cwd = path.join(homeProjectB, ".worktrees", "x");
+        for (const params of [
+            { verb: "boot", surface: "surface:6", agent: "claude", model: "claude-opus-5-5", cwd },
+            { verb: "boot", surface: "surface:6", agent: "codex", cwd },
+            { verb: "boot", surface: "surface:6", agent: "gemini", cwd },
+        ]) {
+            const s = setup({ exec: bootExec() });
+            await expect(s.run(params)).rejects.toThrow();
+            expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+        }
+    });
+
+    it("AC17: a claude pane keeps booting in the temp folder", async () => {
+        writeRoles();
+        const s = setup({ exec: bootExec() });
+        await s.run({ verb: "boot", surface: "surface:6", agent: "claude", model: "claude-opus-5-5", cwd: tmpDir });
+        const sends = s.calls.filter((c) => c.args[0] === "send");
+        expect(sends).toHaveLength(1);
+        const line = sends[0]?.args.at(-1);
+        expect(typeof line === "string" && line.startsWith(`cd -P -- '${fs.realpathSync(tmpDir)}' && `)).toBe(true);
+    });
+
+    it("AC20: a missing or empty policy file refuses the worktree boot with no send", async () => {
+        writeRoles();
+        const cwd = path.join(homeProjectB, ".worktrees", "x");
+        // Missing: the file was never written, so the override points at a missing path.
+        const s = setup({ exec: bootExec() });
+        await expect(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", cwd })).rejects.toThrow();
+        expect(s.calls.filter((c) => c.args[0] === "send")).toEqual([]);
+        // Empty: the file exists but holds no parseable policy.
+        fs.writeFileSync(policy.file, "");
+        fs.chmodSync(policy.file, 0o600);
+        const s2 = setup({ exec: bootExec() });
+        await expect(s2.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", cwd })).rejects.toThrow();
+        expect(s2.calls.filter((c) => c.args[0] === "send")).toEqual([]);
     });
 });

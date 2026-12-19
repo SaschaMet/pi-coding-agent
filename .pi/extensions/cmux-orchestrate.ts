@@ -53,6 +53,7 @@ import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { isAgentStartedEnv, isHumanSession, sessionFacts } from "./lib/session-kind.ts";
 import { allowedLevels, allowedModels, defaultModelRolesPath, loadModelRoles, roleNames, type ModelRoles, type ThinkingLevel } from "./lib/model-roles.ts";
 import { rolePromptProblem } from "./lib/role-system-prompt.ts";
+import { loadAgentPolicy, reachableRoots } from "./lib/agent-policy.ts";
 
 // One trusted route to the cmux app. Sandboxed bash cannot reach the cmux control
 // socket (the nono session profile denies it), and every verb here runs through
@@ -460,12 +461,20 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             const created = bootedProblem("boot", params.surface as string, createdSurfaces());
             if (created) throw new Error(`cmux_orchestrate refused: ${created}`);
         }
-        const cwdProblem = bootInputProblem(params, ctx.cwd, os.tmpdir(), isDir);
+        // A pi pane may boot inside a reachable project's .worktrees/ folder; every other
+        // kind runs without the pi sandbox and keeps today's two parents. A failed policy
+        // load means nothing is reachable.
+        let reachable: readonly string[] = [];
+        if (params.agent === "pi") {
+            const policy = loadAgentPolicy();
+            if (policy.ok) reachable = reachableRoots(policy.policy);
+        }
+        const cwdProblem = bootInputProblem(params, ctx.cwd, os.tmpdir(), isDir, reachable);
         if (cwdProblem) throw new Error(`cmux_orchestrate refused: ${cwdProblem}`);
         // Resolve once, now, before any await: the typed line carries this checked string and nothing re-reads the link.
         let checkedCwd: string | undefined;
         if (typeof params.cwd === "string") {
-            const resolved = resolveBootCwd(params.cwd, ctx.cwd, os.tmpdir(), isDir);
+            const resolved = resolveBootCwd(params.cwd, ctx.cwd, os.tmpdir(), isDir, reachable);
             if ("problem" in resolved) throw new Error(`cmux_orchestrate refused: ${resolved.problem}`);
             checkedCwd = resolved.real;
         }

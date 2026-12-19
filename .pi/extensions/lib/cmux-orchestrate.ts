@@ -301,6 +301,7 @@ export function bootInputProblem(
     sessionCwd: string,
     tmpdir: string,
     existsDir: (p: string) => boolean = () => true,
+    reachableRoots: readonly string[] = [],
 ): string | undefined {
     const agent = params.agent as string;
     const hasModel = params.model !== undefined;
@@ -322,7 +323,7 @@ export function bootInputProblem(
         return `agent ${agent} boots with no flags; pass surface and agent only`;
     }
     if (params.cwd !== undefined) {
-        const resolved = resolveBootCwd(params.cwd, sessionCwd, tmpdir, existsDir);
+        const resolved = resolveBootCwd(params.cwd, sessionCwd, tmpdir, existsDir, reachableRoots);
         if ("problem" in resolved) return resolved.problem;
     }
     return undefined;
@@ -337,6 +338,7 @@ export function resolveBootCwd(
     sessionCwd: string,
     tmpdir: string,
     existsDir: (p: string) => boolean = () => true,
+    reachableRoots: readonly string[] = [],
 ): { real: string } | { problem: string } {
     {
         const cwd = cwdParam as string;
@@ -352,7 +354,14 @@ export function resolveBootCwd(
             const real = realPath(parent);
             return realCwd === real || realCwd.startsWith(real.endsWith("/") ? real : `${real}/`);
         };
-        if (!within(sessionCwd) && !within(tmpdir)) {
+        // A reachable project's .worktrees/ folder is a third parent, strictly inside it:
+        // the checkout itself and the .worktrees folder itself stay refused. Real paths on
+        // both sides, so a link inside .worktrees that points elsewhere fails the prefix.
+        const inWorktrees = (root: string) => {
+            const real = realPath(root);
+            return realCwd.startsWith(`${real.endsWith("/") ? real : `${real}/`}.worktrees/`);
+        };
+        if (!within(sessionCwd) && !within(tmpdir) && !reachableRoots.some(inWorktrees)) {
             return { problem: `cwd ${cwd} is outside the session folder and the temp folder; boot from one of those` };
         }
         if (!existsDir(realCwd)) return { problem: `cwd ${cwd} is not an existing folder` };

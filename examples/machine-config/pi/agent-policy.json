@@ -3,6 +3,7 @@
   "note": "One human-owned policy: what agents may do on their own, per project checkout. Delete this file to turn every grant off.",
   "projects": {
     "~/Projects/example-project": {
+      "reachable": true,
       "subagents": false,
       "commands": {
         "exact": [

@@ -27,7 +27,7 @@ const TOP_KEYS = new Set(["version", "defaults", "projects", "note"]);
 // a file written before the mandate was removed keeps loading. Any other
 // unknown key fails the file closed.
 const DEFAULTS_KEYS = new Set(["mandate"]);
-const PROJECT_KEYS = new Set(["github", "allow", "subagents", "commands", "editPaths", "overlays", "note"]);
+const PROJECT_KEYS = new Set(["github", "allow", "subagents", "reachable", "commands", "editPaths", "overlays", "note"]);
 const COMMAND_KEYS = new Set(["exact", "prefixes", "expires"]);
 const ISO_PREFIX = /^\d{4}-\d{2}-\d{2}T/;
 
@@ -45,6 +45,8 @@ export interface AgentPolicyCommands {
 
 export interface AgentPolicyProject {
 	subagents: boolean;
+	/** The human marks this checkout reachable from sessions in other projects: worktrees under its `.worktrees/` and pi panes inside them. */
+	reachable?: boolean;
 	commands?: AgentPolicyCommands;
 	editPaths?: readonly string[];
 	/** Real overlay folders the human linked for this project; a dropped entry is absent. */
@@ -190,6 +192,9 @@ function parseProject(
 	if (raw.subagents !== undefined && typeof raw.subagents !== "boolean") {
 		return { error: "subagents must be a boolean" };
 	}
+	if (raw.reachable !== undefined && typeof raw.reachable !== "boolean") {
+		return { error: "reachable must be a boolean" };
+	}
 
 	let commands: AgentPolicyCommands | undefined;
 	if (raw.commands !== undefined) {
@@ -253,6 +258,7 @@ function parseProject(
 		problems: [...problems, ...overlayProblems],
 		project: {
 			subagents: raw.subagents ?? false,
+			reachable: raw.reachable,
 			commands,
 			editPaths,
 			overlays,
@@ -362,6 +368,14 @@ function parseAgentPolicyChecked(
 	}
 
 	return { ok: true, policy: { version: 1, note: raw.note, projects }, sha256, problems };
+}
+
+/** The real paths of the projects that carry `reachable: true`. Pure: it takes a parsed
+ *  policy; a registration maps a failed load to an empty list, so no file means nothing. */
+export function reachableRoots(policy: AgentPolicy): string[] {
+	return Object.entries(policy.projects)
+		.filter(([, project]) => project.reachable === true)
+		.map(([key]) => key);
 }
 
 // The read re-opens with O_NOFOLLOW and compares the open fd with the stat the

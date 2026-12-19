@@ -345,11 +345,12 @@ Every name here is the vendor's documented switch, so the revert is trivial: uns
 
 ### 6.13 Agent policy — `~/.config/pi/agent-policy.json` (optional)
 
-One file only you can edit says what agents may do on their own, per project checkout. Three entries live in it:
+One file only you can edit says what agents may do on their own, per project checkout. Four entries live in it:
 
 - **Project commands** (`projects.<path>.commands`): exact commands that run outside the sandbox without a dialog on the no-dialog route — agent-started sessions, subagents, sessions with no UI. The interactive route never matches them. Keep the list short.
 - **Config edit paths** (`projects.<path>.editPaths`): standing pre-approval for exact writes to protected config inside the named paths, so subagents and print-mode runs are not blocked on them.
 - **Overlay links** (`projects.<path>.overlays`): the private repos (overlays) whose skills, agents and docs load in this checkout only. `/overlay link <path> --project` writes this key; a project key grants the repo unsandboxed commands, so a link command never creates one. An overlay link grants no command and no edit path.
+- **Reachable checkouts** (`projects.<path>.reachable`): `true` lets a session started in another repository create and remove git worktrees under this checkout's `.worktrees/` folder and boot a pi pane inside one — no dialog. Before you mark a project reachable, start `pi` once in it and choose Trust (or run `/trust` there): a pane in a worktree of a project Pi does not trust yet waits on Pi's trust dialog, which only you can answer. Marking reachable means you trust that repo's extension code, git settings and checkout-time filters — list only repositories you control. Rollout order: the parser ships first — merge and sync on every machine, then add `reachable`; a machine whose parser predates the field fails the whole file. To roll back, remove the field first, then revert the code.
 
 For a session that should run without the sandbox and the guards, the single switch is `--no-sandbox` at startup: it is honoured only in a human session and asks one confirming question (the approving option first); there is no mid-session switch. Details: [gates-and-guards.md](reference/gates-and-guards.md) ("The single switch: `--no-sandbox`").
 

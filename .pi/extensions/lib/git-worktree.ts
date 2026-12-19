@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { SEATBELT_SAFE_PATH_CHARS } from "./sandbox-bash.ts";
+import { auditFile } from "./delegations.ts";
 
 // A dot-led segment is excluded so ".." can never pass as a name.
 export const WORKTREE_BRANCH = /^(handsoff|hill-climb|factory)(\/(?!\.)[A-Za-z0-9._-]+)+$/;
@@ -11,7 +12,7 @@ export const SAFE_GIT_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.hooksPat
 
 const BASE_REF = /^[A-Za-z0-9._/~^@{}-]+$/;
 const GIT_TIMEOUT_MS = 120_000;
-const PARAM_KEYS = new Set(["action", "path", "branch", "base"]);
+const PARAM_KEYS = new Set(["action", "path", "branch", "base", "repo"]);
 
 // The code graph is git-ignored, so a new worktree checks out without one and `graphify query`
 // and the graphify-first guard find nothing. A copy, not a link: a link is a write path into the
@@ -27,6 +28,8 @@ export interface WorktreeParams {
 	path: string;
 	branch?: string;
 	base?: string;
+	/** The main checkout of a reachable project every lookup runs in; the session folder stays the session folder. */
+	repo?: string;
 }
 
 export interface WorktreeResult {
@@ -43,12 +46,16 @@ export interface WorktreeResult {
 	/** One outcome line per link after git refused a remove: `relinked <path>` or `could not relink <path>: <why>`. */
 	relinked?: string[];
 	skippedLinks?: string[];
+	/** Why a refusal happened, for the audit line: `repo-not-reachable`, `repo-not-main-checkout`, or unset. */
+	code?: string;
 }
 
 export interface WorktreeOptions {
 	cwd: string;
 	realGit: string;
 	env?: NodeJS.ProcessEnv;
+	/** Real paths of the projects the human marked reachable; with `repo`, membership is checked against them. */
+	reachableRoots?: readonly string[];
 }
 
 function bad(target: string, reason: string): string {
@@ -221,7 +228,7 @@ function parseParams(params: unknown): WorktreeParams | string {
 	}
 	if (record.action !== "add" && record.action !== "remove") return 'action must be "add" or "remove"';
 	if (typeof record.path !== "string" || record.path.length === 0) return "path must be a non-empty string";
-	for (const key of ["branch", "base"]) {
+	for (const key of ["branch", "base", "repo"]) {
 		if (record[key] !== undefined && typeof record[key] !== "string") return `${key} must be a string`;
 	}
 	for (const value of Object.values(record)) {
@@ -232,6 +239,7 @@ function parseParams(params: unknown): WorktreeParams | string {
 		path: record.path,
 		branch: record.branch as string | undefined,
 		base: record.base as string | undefined,
+		repo: record.repo as string | undefined,
 	};
 }
 
@@ -255,6 +263,22 @@ function guessMainCheckout(cwd: string): string | undefined {
 
 function refuse(...lines: string[]): WorktreeResult {
 	return { ok: false, refused: lines };
+}
+
+// The named repo must be the main checkout of a project the human marked reachable: an
+// absolute path whose real path equals one of the listed roots. A relative spelling, a
+// subfolder, a worktree, an unlisted checkout or an empty list all miss.
+function resolveReachableRepo(repo: string, reachableRoots: readonly string[]): string | undefined {
+	if (!path.isAbsolute(repo)) return undefined;
+	let realRepo: string;
+	try {
+		realRepo = realpath(repo);
+	} catch {
+		return undefined;
+	}
+	// Plain equality on the stored keys: policy keys are stored real, so re-resolving a
+	// listed root would follow a link that replaced the listed folder after the load.
+	return reachableRoots.includes(realRepo) ? realRepo : undefined;
 }
 
 // Build folders a new worktree links from its main checkout; remove unlinks them first.
@@ -464,22 +488,73 @@ export function runGitWorktree(params: unknown, options: WorktreeOptions): Workt
 	}
 }
 
-function execute(rawParams: unknown, { cwd, realGit, env }: WorktreeOptions): WorktreeResult {
+// One JSON line per git_worktree call that names a repo, in the same folder as the
+// run_outside_sandbox audit; the registration writes them, the library only defines the shape.
+export interface GitWorktreeAuditLine {
+	v: 1;
+	at: string;
+	kind: "session" | "cmux-worker";
+	worker?: string;
+	cwd: string;
+	repo: string;
+	action: "add" | "remove";
+	path: string;
+	branch?: string;
+	decision: "created" | "removed" | "failed" | "refused";
+	code?: string;
+	reason?: string;
+	exitCode?: number;
+}
+
+export function gitWorktreeAuditFile(): string {
+	return path.join(path.dirname(auditFile()), "git-worktree.jsonl");
+}
+
+// The write and the "can a line be written" proof in one: with no line it creates the folder
+// (0o700) and opens the file for append (0o600) without writing, so an unwritable audit is
+// caught before git runs. Any error means no.
+export function appendGitWorktreeAudit(line?: GitWorktreeAuditLine): boolean {
+	try {
+		const file = gitWorktreeAuditFile();
+		fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+		fs.appendFileSync(file, line === undefined ? "" : `${JSON.stringify(line)}\n`, { mode: 0o600 });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function execute(rawParams: unknown, { cwd, realGit, env, reachableRoots = [] }: WorktreeOptions): WorktreeResult {
 	const parsed = parseParams(rawParams);
 	if (typeof parsed === "string") return refuse(parsed);
 	const params = parsed;
 	if (!path.isAbsolute(realGit)) return refuse("git path must be absolute");
 
+	// With repo, every lookup runs in the named checkout; the session folder stays the session
+	// folder, because the self-remove check keeps using it.
+	let workDir = cwd;
+	if (params.repo !== undefined) {
+		const real = resolveReachableRepo(params.repo, reachableRoots);
+		if (!real) {
+			return {
+				ok: false,
+				code: "repo-not-reachable",
+				refused: [`${params.repo} is not a reachable project in the agent policy file`],
+			};
+		}
+		workDir = real;
+	}
+
 	const gitEnv: NodeJS.ProcessEnv = { ...(env ?? process.env), GIT_CONFIG_NOSYSTEM: "1" };
 	for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) delete gitEnv[name];
 	const git = (args: string[]) =>
-		spawnSync(realGit, [...SAFE_GIT_ARGS, ...args], { cwd, env: gitEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS });
+		spawnSync(realGit, [...SAFE_GIT_ARGS, ...args], { cwd: workDir, env: gitEnv, encoding: "utf8", timeout: GIT_TIMEOUT_MS });
 
 	const revParse = git(["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"]);
 	const lines = revParse.status === 0 ? revParse.stdout.replace(/\n$/, "").split("\n") : [];
 	if (lines.length !== 2) {
 		// A planted pointer can make git itself fail, so name it instead of hiding it.
-		const guess = guessMainCheckout(cwd);
+		const guess = guessMainCheckout(workDir);
 		const problems = guess ? checkGitPointers(guess) : [];
 		return problems.length > 0 ? { ok: false, refused: problems } : refuse("main checkout cannot be determined");
 	}
@@ -488,6 +563,9 @@ function execute(rawParams: unknown, { cwd, realGit, env }: WorktreeOptions): Wo
 		return refuse("main checkout cannot be determined");
 	}
 	const main = path.dirname(common);
+	if (params.repo !== undefined && !samePath(main, workDir)) {
+		return { ok: false, code: "repo-not-main-checkout", refused: [`${params.repo} is listed but is not a main checkout`] };
+	}
 	const top = realpath(lines[1]);
 
 	const pointerProblems = checkGitPointers(main);
@@ -521,7 +599,7 @@ function execute(rawParams: unknown, { cwd, realGit, env }: WorktreeOptions): Wo
 	};
 
 	if (params.action === "remove") {
-		const target = realpath(path.resolve(cwd, params.path));
+		const target = realpath(path.resolve(workDir, params.path));
 		if (!registered.has(target)) return refuse(`${target} is not a registered worktree`);
 		if (!owners.some((owner) => isInside(target, path.join(owner, ".worktrees")))) {
 			return refuse(`${target} is not under an allowed .worktrees folder`);
@@ -549,7 +627,7 @@ function execute(rawParams: unknown, { cwd, realGit, env }: WorktreeOptions): Wo
 	const sha = resolved.stdout.trim();
 
 	if (params.path.split(/[\\/]/).includes("..")) return refuse('path must not contain ".."');
-	const target = path.resolve(cwd, params.path);
+	const target = path.resolve(workDir, params.path);
 	const container = [...owners, ...registered]
 		.filter((owner) => isInside(target, owner))
 		.sort((a, b) => b.length - a.length)[0];

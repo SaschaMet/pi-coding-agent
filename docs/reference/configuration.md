@@ -421,6 +421,13 @@ An **overlay** is a private pi package — a repo holding the skills, agents and
 - **A link never creates a project key.** `/overlay link --project` refuses when no key matches the cwd, and when two nested keys match, and prints the entry to add by hand.
 - **It grants nothing else**: an overlay link grants no command and no edit path.
 
+### `~/.config/pi/audit/git-worktree.jsonl` — the git-worktree audit log
+
+- **Path**: `~/.config/pi/audit/git-worktree.jsonl` (per-machine), the same folder as the `run_outside_sandbox` audit; the test override `PI_RUN_OUTSIDE_AUDIT` moves it with that file.
+- **Who writes it**: the `git_worktree` tool — one JSON object per line for every call that names a `repo` (a worktree create or remove in another checkout the human marked `"reachable": true` in the agent policy file): `v`, `at`, `kind`, `worker`, `cwd`, `repo`, `action`, `path`, `branch`, `decision` (`created`, `removed`, `failed` or `refused`) and, for a refusal, `code` and `reason`.
+- **Fail closed**: an allowed call whose audit line cannot be written is refused before git runs; a refusal stays a refusal when its line cannot be written.
+- **What breaks**: nothing until the first such call — the file is created then; you rotate it by hand.
+
 ## The landing config: `~/.config/pi/land-pr.json`
 
 - **Path**: `~/.config/pi/land-pr.json` (per-machine). `PI_LAND_PR_CONFIG` overrides the path.
@@ -489,7 +496,7 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `CMUX_PI_HOOKS_DISABLED` | `notify.ts`, `tool-guards.ts`, `run-outside-sandbox.ts`, `cmux-orchestrate.ts`, `lib/sandbox-bash.ts`, `lib/cmux-escape.ts`, `lib/session-kind.ts` | `1` marks a cmux worker: silences desktop notifications, and the guards treat the session as unwatched (no `run_outside_sandbox` dialog — a delegation entry with `"subagents": true` or an agent approval covers it; `[CMUX-ESCAPE]` findings block instead of asking; `sandbox_grant` refuses; `cmux_orchestrate` allows only `signal` and `ping`) | unset |
 | `PI_AGENT_SPAWNED` | set by `lib/cmux-orchestrate.ts` (first in every `pane` command) and `run-outside-sandbox.ts` (on every outside child); read by `lib/session-kind.ts`, `lib/cmux-escape.ts` | `1` marks a process an agent tool started: the session fails the human proof, shows no dialog, and command text naming the marker is refused by `pane` and `run_outside_sandbox` | unset |
 | `PI_OUTSIDE_APPROVALS_DIR` | read by `lib/outside-approvals.ts` | Test-only override of the approval store folder (`~/.pi/agent/outside-approvals`); never widens anything; see [gates-and-guards.md](gates-and-guards.md) | unset |
-| `PI_AGENT_POLICY` | read by `lib/agent-policy.ts` | Test-only override of the agent policy file path (`~/.config/pi/agent-policy.json`); never widens anything; see [gates-and-guards.md](gates-and-guards.md) | unset |
+| `PI_AGENT_POLICY` | read by `lib/agent-policy.ts` | Test-only override of the agent policy file path (`~/.config/pi/agent-policy.json`); the parsed policy's readers include the `git_worktree` `repo` check and the `cmux_orchestrate` pi-pane boot-cwd check; never widens anything; see [gates-and-guards.md](gates-and-guards.md) | unset |
 | `PI_LAND_PR_CONFIG` | read by `land-pr.ts` | Override the landing config file path (`~/.config/pi/land-pr.json`) | `~/.config/pi/land-pr.json` |
 | `PI_LAND_PR_TIMEOUT_MS` | read by `land-pr.ts` | Test-only: the per-command timeout for `gh` and `git` calls, accepted only below the production default; never set it outside tests | unset (120 s) |
 | `CMUX_PI_LEAD` | `cmux-orchestrate.ts` | `1` marks a handsoff lead: set by the `boot` verb with `lead: true` next to `CMUX_PI_HOOKS_DISABLED=1`, it keeps the spawn verbs of `cmux_orchestrate` for that session; the workers the lead boots do not carry it | unset |
@@ -509,7 +516,7 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `PI_GUARD_CWD` | set by `bin/guard` for gh; read by `gh-guard-cli.ts` | Hands the caller's cwd to the checker (it starts in `/`) | unset |
 | `SMOKE_EXPECT_DRIFT` | read by `scripts/smoke.ts` (`npm run smoke -- --expect-drift`) | `1` downgrades extension-copy drift to a warning; see [gates-and-guards.md](gates-and-guards.md) | unset |
 | `PI_DELEGATIONS_DIR` | read by `run-outside-sandbox.ts` | Test-only override of the delegation folder (`~/.config/pi/delegations`); never widens anything; see [gates-and-guards.md](gates-and-guards.md) | unset |
-| `PI_RUN_OUTSIDE_AUDIT` | read by `run-outside-sandbox.ts` | Test-only override of the audit file path (`~/.config/pi/audit/run-outside-sandbox.jsonl`); see [gates-and-guards.md](gates-and-guards.md) | unset |
+| `PI_RUN_OUTSIDE_AUDIT` | read by `run-outside-sandbox.ts` and `auditFile()` in `lib/delegations.ts`; `lib/git-worktree.ts` places the git-worktree audit beside the file that function names | Test-only override of the audit file path (`~/.config/pi/audit/run-outside-sandbox.jsonl`); it moves the git-worktree audit file (`~/.config/pi/audit/git-worktree.jsonl`) with it; see [gates-and-guards.md](gates-and-guards.md) | unset |
 | `TMPDIR` | `lib/graphify-first.ts`, tool guards, write boundary | Temp-dir detection for allowed scratch writes | system temp |
 | `HOME` | `lib/extension-helpers.ts`, bin shims | Path resolution | — |
 | `PATH` | `sandbox-bash.ts` (git/nono discovery) | Binary discovery | — |
