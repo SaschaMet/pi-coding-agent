@@ -2826,6 +2826,45 @@ describe("cmux_orchestrate watch", () => {
             await runWithTimers(waiting);
         });
 
+        it("a watch replaced mid-slice reports the signal the replaced slice consumed, once", async () => {
+            const afterMs = 3_000;
+            // Only the replaced watch's wait-for can see the token: a later caller would time out on it.
+            const { s, armedAt, wakeup, sliceMs } = await armWatch({ codes: { "tok-w": [{ afterMs, code: 0 }, 1] } });
+            const second = await s.run({ verb: "watch", targets: [{ surface: "surface:6", token: "tok-w" }] });
+            expect(second.details.replaced).toBe(true);
+            await vi.advanceTimersByTimeAsync(afterMs);
+            expectWake(wakeup(), "signalled", "surface:6", "tok-w", Math.floor((Date.now() - armedAt) / 60_000));
+            // No second wait-for raced the slice, and the one-shot watch is gone.
+            expect(s.calls.filter((call) => call.args[0] === "wait-for" && call.args[1] === "tok-w")).toHaveLength(1);
+            const callsAfter = s.calls.length;
+            await vi.advanceTimersByTimeAsync(3 * sliceMs);
+            expect(s.calls).toHaveLength(callsAfter);
+            expect(wakeup()).toHaveLength(1);
+        });
+
+        it("a replaced slice's signal on a target the new watch does not name stays silent", async () => {
+            const afterMs = 3_000;
+            const { s, wakeup, sliceMs } = await armWatch({ codes: { "tok-w": [{ afterMs, code: 0 }], "tok-b": [1] } });
+            const second = await s.run({ verb: "watch", targets: [{ surface: "surface:6", token: "tok-b" }] });
+            expect(second.details.replaced).toBe(true);
+            await vi.advanceTimersByTimeAsync(afterMs + sliceMs);
+            expect(wakeup()).toEqual([]);
+            // The new watch runs its own slices.
+            expect(s.calls.filter((call) => call.args[0] === "wait-for" && call.args[1] === "tok-b").length).toBeGreaterThanOrEqual(1);
+        });
+
+        it("a foreground wait after a replacement takes the inherited slice over and returns signalled", async () => {
+            const afterMs = 3_000;
+            const { s, wakeup } = await armWatch({ codes: { "tok-w": [{ afterMs, code: 0 }, 1] } });
+            await s.run({ verb: "watch", targets: [{ surface: "surface:6", token: "tok-w" }] });
+            const waiting = s.run({ verb: "wait", surface: "surface:6", token: "tok-w", timeoutSeconds: 30 });
+            await vi.advanceTimersByTimeAsync(afterMs);
+            const outcome = await runWithTimers(waiting);
+            expect(outcome.result?.details.status).toBe("signalled");
+            expect(wakeup()).toEqual([]);
+            expect(s.calls.filter((call) => call.args[0] === "wait-for" && call.args[1] === "tok-w")).toHaveLength(1);
+        });
+
         it("a wait on another token leaves the watch alone, and the watch still wakes once", async () => {
             const { armedAt, wakeup, s } = await armWatch({ codes: { "tok-w": [1, 0] } });
             const waiting = s.run({ verb: "wait", surface: "surface:6", token: "tok-other", timeoutSeconds: 10 });

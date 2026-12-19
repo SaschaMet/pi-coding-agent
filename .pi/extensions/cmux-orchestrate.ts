@@ -868,6 +868,14 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
     }
 
     /**
+     * An in-flight slice settled within the wait-for exec timeout: the target it signalled, or undefined
+     * when it signalled nothing, threw, or outlived the bound. A thrown exec must not reject the taker.
+     */
+    async function settledSlice(slice: Promise<{ surface: string; token: string } | undefined>): Promise<{ surface: string; token: string } | undefined> {
+        return Promise.race([slice.catch(() => undefined), pause(WAIT_FOR_TIMEOUT_MS).then(() => undefined)]);
+    }
+
+    /**
      * A token signalled while a waiter ran is consumed, so two wait-for callers on one token
      * lose the done signal for the loser: a wait overlapping a live watch takes its in-flight
      * slice over instead of racing it. Returns the target that slice signalled when this wait
@@ -887,7 +895,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         const slice = live.inFlight;
         if (slice === undefined) return undefined;
         // A thrown exec must not reject the takeover, so the wait runs its own loop instead.
-        const handed = await Promise.race([slice.catch(() => undefined), pause(WAIT_FOR_TIMEOUT_MS).then(() => undefined)]);
+        const handed = await settledSlice(slice);
         if (handed !== undefined && targets.some((target) => target.surface === handed.surface && target.token === handed.token)) {
             return handed;
         }
@@ -954,6 +962,17 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             if (gone) fire("gone", gone.surface, gone.token);
         };
         try {
+            // The slice of the watch this one replaced is this watch's first in-flight slice, so a foreground
+            // wait or a second replacement finds it: its wait-for may consume a token nobody else reports.
+            const inherited = watch.inFlight;
+            if (inherited !== undefined) {
+                const handed = await settledSlice(inherited);
+                if (stopped()) return;
+                if (handed !== undefined && watch.targets.some((target) => target.surface === handed.surface && target.token === handed.token)) {
+                    fire("signalled", handed.surface, handed.token);
+                    return;
+                }
+            }
             for (const target of watch.targets) {
                 const read = await classify(target);
                 if (read === undefined) return;
@@ -1034,10 +1053,11 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             }
         }
         const deadlineMinutes = typeof params.deadlineMinutes === "number" ? params.deadlineMinutes : WATCH_DEFAULT_MINUTES;
-        if (activeWatch !== undefined) {
-            stopWatch(activeWatch);
+        const previous = activeWatch;
+        if (previous !== undefined) {
+            stopWatch(previous);
         }
-        const replaced = activeWatch !== undefined;
+        const replaced = previous !== undefined;
         const registeredAt = Date.now();
         const watch: WatchState = {
             targets,
@@ -1047,7 +1067,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             idleReads: new Map(),
             cancelled: false,
             timer: undefined,
-            inFlight: undefined,
+            inFlight: previous?.inFlight,
         };
         activeWatch = watch;
         void runWatchLoop(watch);

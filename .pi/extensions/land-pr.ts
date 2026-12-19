@@ -15,6 +15,7 @@ import {
 	configKey,
 	dialogMessage,
 	drift,
+	failureDetail,
 	hasChangelogLine,
 	hostCodeFiles,
 	isRecord,
@@ -150,7 +151,10 @@ function failedOutcome(result: RunResult, ctx: FlowContext, commandDisplay: stri
 	const timedOut = result.timedOut || (result.exitCode === null && ctx.totalTimedOut);
 	const why = timedOut ? "timed out" : `exited ${String(result.exitCode)}`;
 	const where = cwd === undefined ? "" : ` in ${cwd}`;
-	return { ok: false, stop: { code: "command-failed", message: `\`${commandDisplay}\` ${why}${where}.` }, output: outputOf(result), exitCode: result.exitCode, timedOut };
+	// The command's own first error line follows the sentence: the read phase shows this
+	// message and nothing else, so the cause must be in it.
+	const detail = failureDetail(result.stdout, result.stderr);
+	return { ok: false, stop: { code: "command-failed", message: `\`${commandDisplay}\` ${why}${where}.${detail ? ` ${detail}` : ""}` }, output: outputOf(result), exitCode: result.exitCode, timedOut };
 }
 
 // The tail both runners share: the audit line (a failed write refuses the
