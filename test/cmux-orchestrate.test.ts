@@ -3,9 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import cmuxOrchestrateExtension from "../.pi/extensions/cmux-orchestrate.ts";
-import { createdSurfaces } from "../.pi/extensions/cmux-orchestrate.ts";
+import { createdSurfaces, WAIT_FOR_TIMEOUT_MS } from "../.pi/extensions/cmux-orchestrate.ts";
 import * as cmuxOrchestrateExt from "../.pi/extensions/cmux-orchestrate.ts";
-import { ALLOW_ONCE, argvFor, bootInputProblem, buildBootLine, classifyScreen, DECLINE, insideCmux, paneTextProblem, screenShowsDialog, SURFACE_REF, textRisk, tokenProblem } from "../.pi/extensions/lib/cmux-orchestrate.ts";
+import { ALLOW_ONCE, argvFor, bootInputProblem, buildBootLine, classifyScreen, DECLINE, insideCmux, paneTextProblem, screenShowsDialog, SURFACE_REF, textRisk, tokenProblem, WATCH_DEFAULT_MINUTES, WATCH_HINT_LINE, WATCH_IDLE_SECONDS, WATCH_MAX_MINUTES, WATCH_PROBE_SECONDS, WATCH_SLICE_SECONDS, WATCH_TOKEN_MAX_LENGTH, watchWakeTemplate } from "../.pi/extensions/lib/cmux-orchestrate.ts";
 import * as cmuxOrchestrateLib from "../.pi/extensions/lib/cmux-orchestrate.ts";
 import { AGENT_SPAWNED_ENV, SUBAGENT_TAG } from "../.pi/extensions/lib/subagent-tag.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
@@ -52,7 +52,8 @@ type ExecCall = { command: string; args: string[] };
 type ExecResult = { stdout?: string; stderr?: string; code?: number };
 
 interface Setup {
-    exec?: (call: ExecCall) => ExecResult | undefined;
+    // A script may be async: a watchExec entry with afterMs holds the exec on a fake timer.
+    exec?: (call: ExecCall) => ExecResult | undefined | Promise<ExecResult | undefined>;
     hasUI?: boolean;
     env?: Record<string, string | undefined>;
     systemPrompt?: string;
@@ -68,7 +69,7 @@ function setup(options: Setup = {}) {
     pi.exec = vi.fn(async (command: string, args: string[] = [], _opts?: unknown) => {
         const call = { command, args };
         calls.push(call);
-        const scripted = options.exec?.(call);
+        const scripted = await options.exec?.(call);
         return { stdout: scripted?.stdout ?? "", stderr: scripted?.stderr ?? "", code: scripted?.code ?? 0, killed: false };
     });
     cmuxOrchestrateExtension(asExtensionAPI(pi));
@@ -143,7 +144,7 @@ describe("cmux_orchestrate registration", () => {
         expect(schema.additionalProperties).toBe(false);
         expect(schema.required).toEqual(["verb"]);
         const verbs = schema.properties.verb.anyOf.map((member: any) => member.const);
-        expect(verbs).toEqual(["ping", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "signal", "wait", "pane"]);
+        expect(verbs).toEqual(["ping", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "signal", "wait", "pane", "watch"]);
     });
 
     it("carries the boot alternative field in the flat schema, bounded to a role's option count", () => {
@@ -962,6 +963,7 @@ describe("cmux_orchestrate human gate (pane dialog, worker rule)", () => {
             ["send-key", { verb: "send-key", surface: "surface:6", key: "enter" }],
             ["close", { verb: "close", surface: "surface:6" }],
             ["wait", { verb: "wait", surface: "surface:6", token: "tok" }],
+            ["watch", { verb: "watch", targets: [{ surface: "surface:6", token: "tok" }] }],
         ];
         for (const [label, params] of refused) {
             const s = setup({ env: { CMUX_PI_HOOKS_DISABLED: "1" }, exec: (c) => (c.args[0] === "top" ? { stdout: table } : undefined) });
@@ -2398,6 +2400,485 @@ describe("cmux_orchestrate wait (10/30/60/90 s, 1-8 targets)", () => {
     });
 });
 
+describe("cmux_orchestrate watch", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    // Two slices plus one probe interval, all from the module's constants: a timer that fired
+    // inside that window would have sent its wake-up message.
+    const pastAnyTimer = async (): Promise<void> => {
+        await vi.advanceTimersByTimeAsync(
+            (2 * WATCH_SLICE_SECONDS + WATCH_PROBE_SECONDS) * 1000,
+        );
+    };
+
+    // wait-for per token by slice (exit codes, "throw" for a loop error, { afterMs, code } to
+    // hold the exec on a fake timer so a test can keep a slice in flight, or { afterMs, throw: true }
+    // to hold it and then throw), read-screen per surface by read, top by call. The last entry
+    // repeats. reset() zeroes the counters so the watch's registration read is read index 0 (boot
+    // reads the screen once first).
+    function watchExec(
+        script: {
+            codes?: Record<string, Array<number | "throw" | { afterMs: number; code: number } | { afterMs: number; throw: true }>>;
+            screens?: Record<string, string[]>;
+            tables?: Array<string | { code: number }>;
+        } = {},
+    ) {
+        const slices: Record<string, number> = {};
+        const reads: Record<string, number> = {};
+        let topIndex = 0;
+        return Object.assign(async (call: ExecCall): Promise<ExecResult | undefined> => {
+            const [verb] = call.args;
+            if (verb === "wait-for" && call.args[1] !== "-S") {
+                const token = call.args[1];
+                const slice = (slices[token] = (slices[token] ?? 0) + 1);
+                const entry = script.codes?.[token]?.[slice - 1] ?? script.codes?.[token]?.at(-1) ?? 1;
+                if (entry === "throw") throw new Error("scripted wait-for failure");
+                if (typeof entry === "object") {
+                    await new Promise<void>((resolve) => { setTimeout(resolve, entry.afterMs); });
+                    if ("throw" in entry) throw new Error("scripted wait-for failure");
+                    return { code: entry.code };
+                }
+                return { code: entry };
+            }
+            if (verb === "read-screen") {
+                const surface = call.args[call.args.indexOf("--surface") + 1] ?? "";
+                const read = (reads[surface] = (reads[surface] ?? 0) + 1);
+                return { stdout: script.screens?.[surface]?.[read - 1] ?? script.screens?.[surface]?.at(-1) ?? "Working…" };
+            }
+            if (verb === "top") {
+                const entry = script.tables?.[topIndex++] ?? script.tables?.at(-1) ?? KINDS_TABLE;
+                return typeof entry === "string" ? { stdout: entry } : { code: entry.code };
+            }
+            return { stdout: "" };
+        }, {
+            reset: (): void => {
+                for (const key of Object.keys(slices)) delete slices[key];
+                for (const key of Object.keys(reads)) delete reads[key];
+                topIndex = 0;
+            },
+        });
+    }
+
+    // Boots surface:6 on a human session so the session owns it, arms a watch on it, and
+    // returns the session, the armed result, the registration moment, a wake-up reader and
+    // the slice length. keepCounters leaves boot's exec indices in place, so the watch's
+    // registration reads are the ones right after boot's — needed when boot must not see
+    // what the registration read classifies: a dialog on the screen would make boot refuse,
+    // and a probe that fails only for the watch.
+    async function armWatch(
+        script: Parameters<typeof watchExec>[0] = {},
+        options: { deadlineMinutes?: number; keepCounters?: boolean } = {},
+    ) {
+        writeRoles();
+        const exec = watchExec(script);
+        const s = setup({ exec });
+        await runWithTimers(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        if (!options.keepCounters) exec.reset();
+        const armedAt = Date.now();
+        const armed = await s.run({
+            verb: "watch",
+            targets: [{ surface: "surface:6", token: "tok-w" }],
+            ...(options.deadlineMinutes === undefined ? {} : { deadlineMinutes: options.deadlineMinutes }),
+        });
+        await vi.advanceTimersByTimeAsync(1);
+        return {
+            s,
+            armed,
+            armedAt,
+            wakeup: () => s.pi.sentMessages,
+            sliceMs: WATCH_SLICE_SECONDS * 1000,
+        };
+    }
+
+    // The wake-up shape every event test asserts: one message, the custom type, the delivery
+    // options, and content exactly the lib template for (kind, surface, token, elapsedMin).
+    const expectWake = (
+        wakeup: Array<{ message: { customType: string; display: boolean; content: string }; options: unknown }>,
+        kind: string,
+        surface: string,
+        token: string,
+        elapsedMin: number,
+    ): string => {
+        expect(wakeup).toHaveLength(1);
+        const [sent] = wakeup;
+        expect(sent.message.customType).toBe("cmux-watch");
+        expect(sent.message.display).toBe(true);
+        expect(sent.options).toEqual({ deliverAs: "followUp", triggerTurn: true });
+        expect(sent.message.content).toBe(watchWakeTemplate(kind, surface, token, elapsedMin));
+        return sent.message.content;
+    };
+
+    const refusalCases: Array<[string, Setup, Record<string, unknown>, RegExp]> = [
+        ["worker session", { env: { CMUX_PI_HOOKS_DISABLED: "1" } }, { verb: "watch", targets: [{ surface: "surface:7", token: "tok" }] }, /SUBAGENT\.md/],
+        ["in-process subagent", { systemPrompt: '<active_agent name="research"> You are the research subagent.' }, { verb: "watch", targets: [{ surface: "surface:7", token: "tok" }] }, /in-process subagent/],
+        ["unowned surface", {}, { verb: "watch", targets: [{ surface: "surface:7", token: "tok" }] }, /owns/],
+        ["duplicate token", {}, { verb: "watch", targets: [{ surface: "surface:7", token: "tok" }, { surface: "surface:8", token: "tok" }] }, /duplicate/],
+        ["duplicate surface", {}, { verb: "watch", targets: [{ surface: "surface:7", token: "tok-a" }, { surface: "surface:7", token: "tok-b" }] }, /duplicate/],
+        ["token over the cap", {}, { verb: "watch", targets: [{ surface: "surface:7", token: "t".repeat(WATCH_TOKEN_MAX_LENGTH + 1) }] }, /refused/],
+        ["deadline below the minimum", {}, { verb: "watch", targets: [{ surface: "surface:7", token: "tok" }], deadlineMinutes: 0 }, /refused/],
+        ["deadline over the maximum", {}, { verb: "watch", targets: [{ surface: "surface:7", token: "tok" }], deadlineMinutes: WATCH_MAX_MINUTES + 1 }, /refused/],
+        ["non-integer deadline", {}, { verb: "watch", targets: [{ surface: "surface:7", token: "tok" }], deadlineMinutes: 12.5 }, /refused/],
+        ["zero targets", {}, { verb: "watch", targets: [] }, /refused/],
+        ["nine targets", {}, { verb: "watch", targets: Array.from({ length: 9 }, (_, index) => ({ surface: `surface:${6 + index}`, token: `tok-${index}` })) }, /refused/],
+        ["unknown field", {}, { verb: "watch", targets: [{ surface: "surface:7", token: "tok" }], bogus: true }, /refused/],
+    ];
+    // One it per case: setup writes options.env into process.env, which only the global
+    // afterEach restores, so cases sharing one it would inherit each other's env markers.
+    for (const [label, options, params, pattern] of refusalCases) {
+        it(`refuses before any exec or timer: ${label}`, async () => {
+            const s = setup(options);
+            await expect(s.run(params)).rejects.toThrow(pattern);
+            expect(s.calls).toEqual([]);
+            await pastAnyTimer();
+            expect(s.pi.sentMessages).toEqual([]);
+        });
+    }
+
+    it("a human session and a lead session arm a watch on a surface they own", async () => {
+        const { armed } = await armWatch();
+        expect(armed.details.status).toBe("armed");
+        expect(armed.details.replaced).toBe(false);
+        expect(armed.details.targets).toEqual([{ surface: "surface:6", token: "tok-w" }]);
+        expect(textOf(armed)).toContain("surface:6");
+        expect(textOf(armed)).toContain("tok-w");
+
+        const base = sendExec({ tables: [BOOT_SHELL_TABLE, KINDS_TABLE] });
+        const lead = setup({
+            env: { CMUX_PI_HOOKS_DISABLED: "1", CMUX_PI_LEAD: "1" },
+            exec: (c) => (c.args[0] === "new-split" ? { stdout: '{"surface_ref":"surface:7"}' } : base(c)),
+        });
+        await runWithTimers(lead.run({ verb: "split", direction: "right" }));
+        await runWithTimers(lead.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        const leadArmed = await lead.run({ verb: "watch", targets: [{ surface: "surface:7", token: "tok-l" }] });
+        expect(leadArmed.details.status).toBe("armed");
+        expect(leadArmed.details.replaced).toBe(false);
+        expect(textOf(leadArmed)).toContain("surface:7");
+        expect(textOf(leadArmed)).toContain("tok-l");
+    });
+
+    it("defaults the deadline to the named constant and honours a given one", async () => {
+        const { s, armed } = await armWatch();
+        expect(armed.details.deadlineMinutes).toBe(WATCH_DEFAULT_MINUTES);
+        const now = Date.now();
+        const given = await s.run({ verb: "watch", targets: [{ surface: "surface:6", token: "tok-w" }], deadlineMinutes: 5 });
+        expect(given.details.deadlineMinutes).toBe(5);
+        expect(textOf(given)).toContain(new Date(now + 5 * 60_000).toISOString());
+        // The boundary holds from both sides: a token exactly at the cap and a deadline exactly
+        // at the maximum are accepted, while the refusal table proves cap+1 and max+1 are not.
+        const boundary = await s.run({
+            verb: "watch",
+            targets: [{ surface: "surface:6", token: "t".repeat(WATCH_TOKEN_MAX_LENGTH) }],
+            deadlineMinutes: WATCH_MAX_MINUTES,
+        });
+        expect(boundary.details.status).toBe("armed");
+        expect(boundary.details.deadlineMinutes).toBe(WATCH_MAX_MINUTES);
+    });
+
+    it("a second watch replaces the first and says so", async () => {
+        const { s, armed: first } = await armWatch();
+        expect(first.details.replaced).toBe(false);
+        const second = await s.run({ verb: "watch", targets: [{ surface: "surface:6", token: "tok-b" }] });
+        expect(second.details.replaced).toBe(true);
+        expect(JSON.stringify(second.details.targets)).toContain("tok-b");
+    });
+
+    it("the boot, the send and the wait-timeout results carry the reminder line", async () => {
+        writeRoles();
+        const base = sendExec({ tables: [BOOT_SHELL_TABLE, KINDS_TABLE] });
+        const exec = (call: ExecCall): ExecResult | undefined =>
+            call.args[0] === "wait-for" ? { code: call.args[1] === "tok-done" ? 0 : 1 } : base(call);
+        const s = setup({ exec });
+        const boot = await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+        expect(boot.result ? textOf(boot.result) : "").toContain(WATCH_HINT_LINE);
+        const sent = await runWithTimers(s.run({ verb: "send", surface: "surface:7", text: "hello" }));
+        expect(sent.result ? textOf(sent.result) : "").toContain(WATCH_HINT_LINE);
+        const timedOut = await runWithTimers(s.run({ verb: "wait", surface: "surface:7", token: "tok-other", timeoutSeconds: 10 }));
+        expect(timedOut.result?.details.status).toBe("timeout");
+        expect(timedOut.result ? textOf(timedOut.result) : "").toContain(WATCH_HINT_LINE);
+        const signalled = await runWithTimers(s.run({ verb: "wait", surface: "surface:7", token: "tok-done" }));
+        expect(signalled.result?.details.status).toBe("signalled");
+        expect(signalled.result ? textOf(signalled.result) : "").not.toContain(WATCH_HINT_LINE);
+    });
+
+    it("the wake-up template names kind, surface, token and minutes", () => {
+        const template = watchWakeTemplate;
+        const text = template("signalled", "surface:6", "tok-w", 17);
+        expect(text).toContain("signalled");
+        expect(text).toContain("surface:6");
+        expect(text).toContain("tok-w");
+        expect(text).toContain("17");
+    });
+
+    describe("the watch loop", () => {
+
+        it("a wait-for exit 0 in the second slice wakes up signalled once", async () => {
+            const { s, armedAt, wakeup, sliceMs } = await armWatch({ codes: { "tok-w": [1, 0] } });
+            await vi.advanceTimersByTimeAsync(3 * sliceMs);
+            expectWake(wakeup(), "signalled", "surface:6", "tok-w", Math.floor((Date.now() - armedAt) / 60_000));
+            expect(s.calls.filter((call) => call.args[0] === "wait-for")).toHaveLength(2);
+        });
+
+        it("a dialog on the watched screen wakes up prompt once, without the dialog text", async () => {
+            const { armedAt, wakeup, sliceMs } = await armWatch({ screens: { "surface:6": ["> ready", approvalDialog("Allow write outside current directory?")] } });
+            await vi.advanceTimersByTimeAsync(2 * sliceMs);
+            expectWake(wakeup(), "prompt", "surface:6", "tok-w", Math.floor((Date.now() - armedAt) / 60_000));
+        });
+
+        it("a sandbox stop line on the watched screen wakes up sandbox-stop once", async () => {
+            const { armedAt, wakeup, sliceMs } = await armWatch({ screens: { "surface:6": ["> ready", "NEEDS_HUMAN: ask the human"] } });
+            await vi.advanceTimersByTimeAsync(2 * sliceMs);
+            expectWake(wakeup(), "sandbox-stop", "surface:6", "tok-w", Math.floor((Date.now() - armedAt) / 60_000));
+        });
+
+        it("an unchanged non-busy screen idles at the threshold, not before", async () => {
+            const { armedAt, wakeup, sliceMs } = await armWatch({ screens: { "surface:6": ["> ready"] } });
+            const idleSlices = Math.ceil(WATCH_IDLE_SECONDS / WATCH_SLICE_SECONDS);
+            await vi.advanceTimersByTimeAsync((idleSlices - 1) * sliceMs);
+            expect(wakeup()).toEqual([]);
+            await vi.advanceTimersByTimeAsync(2 * sliceMs);
+            expectWake(wakeup(), "idle", "surface:6", "tok-w", Math.floor((Date.now() - armedAt) / 60_000));
+        });
+
+        it("a busy screen or a changing screen never idles", async () => {
+            const idleSlices = Math.ceil(WATCH_IDLE_SECONDS / WATCH_SLICE_SECONDS);
+            const busy = await armWatch();
+            await vi.advanceTimersByTimeAsync((idleSlices + 2) * busy.sliceMs);
+            expect(busy.wakeup()).toEqual([]);
+
+            // A screen that changes on every read: every read differs from the previous one,
+            // so the idle count never grows.
+            const alternating = Array.from({ length: idleSlices + 3 }, (_, index) => (index % 2 === 0 ? "> ready" : "> working on it"));
+            const changing = await armWatch({ screens: { "surface:6": alternating } });
+            await vi.advanceTimersByTimeAsync((idleSlices + 2) * changing.sliceMs);
+            expect(changing.wakeup()).toEqual([]);
+        });
+
+        it("the deadline ends the watch with one message, and two targets still one", async () => {
+            const { armedAt, wakeup, sliceMs } = await armWatch({}, { deadlineMinutes: 1 });
+            await vi.advanceTimersByTimeAsync(60_000 + sliceMs);
+            expectWake(wakeup(), "deadline", "", "", Math.floor((Date.now() - armedAt) / 60_000));
+            await vi.advanceTimersByTimeAsync(2 * sliceMs);
+            expect(wakeup()).toHaveLength(1);
+
+            writeRoles();
+            const two = setup({ exec: watchExec({ tables: [BOOT_SHELL_TABLE] }) });
+            await runWithTimers(two.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+            await runWithTimers(two.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+            const twoArmedAt = Date.now();
+            await two.run({
+                verb: "watch",
+                targets: [{ surface: "surface:6", token: "tok-a" }, { surface: "surface:7", token: "tok-b" }],
+                deadlineMinutes: 1,
+            });
+            await vi.advanceTimersByTimeAsync(60_000 + WATCH_SLICE_SECONDS * 1000);
+            expectWake(two.pi.sentMessages, "deadline", "", "", Math.floor((Date.now() - twoArmedAt) / 60_000));
+        });
+
+        it("after the one wake-up no message and no exec follows", async () => {
+            const { s, wakeup, sliceMs } = await armWatch({ codes: { "tok-w": [0] } });
+            await vi.advanceTimersByTimeAsync(2 * sliceMs);
+            expect(wakeup()).toHaveLength(1);
+            const callsAfterEvent = s.calls.length;
+            await vi.advanceTimersByTimeAsync(3 * sliceMs);
+            expect(wakeup()).toHaveLength(1);
+            expect(s.calls).toHaveLength(callsAfterEvent);
+        });
+
+        it("a thrown wait-for ends the watch with one error message", async () => {
+            const { armedAt, wakeup, sliceMs } = await armWatch({ codes: { "tok-w": ["throw"] } });
+            await vi.advanceTimersByTimeAsync(2 * sliceMs);
+            expectWake(wakeup(), "error", "", "", Math.floor((Date.now() - armedAt) / 60_000));
+            await vi.advanceTimersByTimeAsync(2 * sliceMs);
+            expect(wakeup()).toHaveLength(1);
+        });
+
+        // A successful process table that lacks the watched surface: the gone check reads it, finds
+        // surface:6 absent and ends the watch. It still holds surface:7, so the probe itself
+        // succeeds — a table with no surfaces would be a failed probe, not a gone.
+        const GONE_TABLE = [["0", "0", "1", "process", "21", "surface:7", "node"]].map((row) => row.join("\t")).join("\n");
+
+
+        const registrationCases: Array<[string, string, string]> = [
+            ["a dialog", approvalDialog("Allow write outside current directory?"), "prompt"],
+            ["a sandbox stop line", "NEEDS_HUMAN: ask the human", "sandbox-stop"],
+        ];
+        for (const [label, screen, kind] of registrationCases) {
+            it(`${label} on the first screen read fires ${kind} at once, without a slice`, async () => {
+                // boot reads the screen first and must not see the event screen; the watch's
+                // registration read is the next one.
+                const { s, armedAt } = await armWatch({ screens: { "surface:6": ["> ready", screen] } }, { keepCounters: true });
+                expectWake(s.pi.sentMessages, kind, "surface:6", "tok-w", Math.floor((Date.now() - armedAt) / 60_000));
+                expect(s.calls.filter((call) => call.args[0] === "wait-for")).toHaveLength(0);
+            });
+        }
+
+        it("a blank first screen fires nothing and the loop still runs its first slice", async () => {
+            const { s, wakeup, sliceMs } = await armWatch({ screens: { "surface:6": [""] } });
+            expect(wakeup()).toEqual([]);
+            await vi.advanceTimersByTimeAsync(sliceMs);
+            expect(wakeup()).toEqual([]);
+            expect(s.calls.filter((call) => call.args[0] === "wait-for").length).toBeGreaterThanOrEqual(1);
+        });
+
+        it("a successful table that lacks the surface ends the watch with one gone", async () => {
+            const { wakeup, sliceMs, armedAt } = await armWatch({ tables: [KINDS_TABLE, GONE_TABLE] });
+            const probeMs = WATCH_PROBE_SECONDS * 1000;
+            await vi.advanceTimersByTimeAsync(probeMs - sliceMs);
+            expect(wakeup()).toEqual([]);
+            await vi.advanceTimersByTimeAsync(sliceMs);
+            expectWake(wakeup(), "gone", "surface:6", "tok-w", Math.floor((Date.now() - armedAt) / 60_000));
+        });
+
+        it("a failed probe ends nothing and a later signalled slice still wakes", async () => {
+            // boot's own probe must succeed so the surface is owned; the watch's probes then fail.
+            const { s, armedAt, sliceMs } = await armWatch({ tables: [KINDS_TABLE, { code: 1 }], codes: { "tok-w": [1, 1, 0] } }, { keepCounters: true });
+            await vi.advanceTimersByTimeAsync(2 * sliceMs);
+            expect(s.pi.sentMessages).toEqual([]);
+            await vi.advanceTimersByTimeAsync(sliceMs);
+            expectWake(s.pi.sentMessages, "signalled", "surface:6", "tok-w", Math.floor((Date.now() - armedAt) / 60_000));
+        });
+
+        it("the gone probe runs at most once per probe interval, far below one per slice", async () => {
+            writeRoles();
+            const exec = watchExec();
+            const s = setup({ exec });
+            await runWithTimers(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+            exec.reset();
+            const callsAfterBoot = s.calls.length;
+            await s.run({ verb: "watch", targets: [{ surface: "surface:6", token: "tok-w" }] });
+            await vi.advanceTimersByTimeAsync(1);
+            const probeMs = WATCH_PROBE_SECONDS * 1000;
+            await vi.advanceTimersByTimeAsync(2 * probeMs);
+            const topCalls = s.calls.slice(callsAfterBoot).filter((call) => call.args[0] === "top").length;
+            const probesThatFit = Math.floor((2 * probeMs) / probeMs);
+            expect(topCalls).toBe(1 + probesThatFit);
+            const sliceMs = WATCH_SLICE_SECONDS * 1000;
+            const slices = Math.floor((2 * probeMs) / sliceMs);
+            expect(topCalls).toBeLessThan(slices);
+        });
+
+        it("the gone check is read-only and prunes neither the registry nor the clocks", async () => {
+            const { wakeup, armedAt } = await armWatch({ tables: [KINDS_TABLE, GONE_TABLE] });
+            await vi.advanceTimersByTimeAsync(WATCH_PROBE_SECONDS * 1000);
+            expectWake(wakeup(), "gone", "surface:6", "tok-w", Math.floor((Date.now() - armedAt) / 60_000));
+            expect(openWorkers()?.has("surface:6")).toBe(true);
+            expect(surfaceClocksOf().has("surface:6")).toBe(true);
+        });
+
+        it("a second watch stops the first and runs the new token", async () => {
+            const { s, sliceMs } = await armWatch({ codes: { "tok-w": [1], "tok-b": [1] } });
+            const callsBeforeSecond = s.calls.length;
+            const second = await s.run({ verb: "watch", targets: [{ surface: "surface:6", token: "tok-b" }] });
+            expect(second.details.replaced).toBe(true);
+            await vi.advanceTimersByTimeAsync(2 * sliceMs);
+            const after = s.calls.slice(callsBeforeSecond);
+            expect(after.filter((call) => call.args[0] === "wait-for" && call.args[1] === "tok-w")).toHaveLength(0);
+            expect(after.filter((call) => call.args[0] === "wait-for" && call.args[1] === "tok-b").length).toBeGreaterThanOrEqual(1);
+        });
+    });
+
+    describe("watch, wait, close and the session", () => {
+        it("a foreground wait takes over the in-flight slice and returns signalled, and the cancelled watch sends nothing", async () => {
+            const afterMs = 3_000;
+            const { s } = await armWatch({ codes: { "tok-w": [{ afterMs, code: 0 }] } });
+            const waiting = s.run({ verb: "wait", surface: "surface:6", token: "tok-w", timeoutSeconds: 30 });
+            await vi.advanceTimersByTimeAsync(afterMs);
+            const outcome = await runWithTimers(waiting);
+            expect(outcome.result?.details.status).toBe("signalled");
+            const text = outcome.result ? textOf(outcome.result) : "";
+            expect(text).toContain("surface:6");
+            expect(text).toContain("tok-w");
+            expect(s.pi.sentMessages).toEqual([]);
+            expect(s.calls.filter((call) => call.args[0] === "wait-for" && call.args[1] === "tok-w")).toHaveLength(1);
+            // The taken-over watch is gone, so a watch armed now replaces nothing.
+            const next = await s.run({ verb: "watch", targets: [{ surface: "surface:6", token: "tok-w" }] });
+            expect(next.details.replaced).toBe(false);
+        });
+
+        it("a takeover whose in-flight slice throws sends nothing and the wait runs its own wait-for", async () => {
+            const afterMs = 3_000;
+            const { s } = await armWatch({ codes: { "tok-w": [{ afterMs, throw: true }] } });
+            const waiting = s.run({ verb: "wait", surface: "surface:6", token: "tok-w", timeoutSeconds: 30 });
+            // A rejecting takeover must not surface as an unhandled rejection when an assertion
+            // below fails before runWithTimers attaches its handler.
+            waiting.catch(() => undefined);
+            // Past the in-flight slice's throw and one more slice-length: the takeover must not
+            // reject the wait, and the wait must run its own wait-for (the second exec for tok-w).
+            await vi.advanceTimersByTimeAsync(2 * afterMs);
+            expect(s.pi.sentMessages).toEqual([]);
+            expect(s.calls.filter((call) => call.args[0] === "wait-for" && call.args[1] === "tok-w")).toHaveLength(2);
+            const outcome = await runWithTimers(waiting);
+            expect(outcome.message).toBeUndefined();
+        });
+
+        it("the hand-off await is bounded by the wait-for exec timeout, not by the slice", async () => {
+            const sliceMs = WATCH_SLICE_SECONDS * 1000;
+            const boundMs = WAIT_FOR_TIMEOUT_MS;
+            const { s } = await armWatch({ codes: { "tok-w": [{ afterMs: boundMs + 2 * sliceMs, code: 0 }] } });
+            const waiting = s.run({ verb: "wait", surface: "surface:6", token: "tok-w", timeoutSeconds: 30 });
+            await vi.advanceTimersByTimeAsync(sliceMs);
+            expect(s.calls.filter((call) => call.args[0] === "wait-for" && call.args[1] === "tok-w")).toHaveLength(1);
+            await vi.advanceTimersByTimeAsync(boundMs);
+            expect(s.calls.filter((call) => call.args[0] === "wait-for" && call.args[1] === "tok-w")).toHaveLength(2);
+            expect(s.pi.sentMessages).toEqual([]);
+            await runWithTimers(waiting);
+        });
+
+        it("a wait on another token leaves the watch alone, and the watch still wakes once", async () => {
+            const { armedAt, wakeup, s } = await armWatch({ codes: { "tok-w": [1, 0] } });
+            const waiting = s.run({ verb: "wait", surface: "surface:6", token: "tok-other", timeoutSeconds: 10 });
+            await vi.advanceTimersByTimeAsync(12_000);
+            const outcome = await runWithTimers(waiting, 1);
+            expect(outcome.result?.details.status).toBe("timeout");
+            await vi.advanceTimersByTimeAsync(4_000);
+            expectWake(wakeup(), "signalled", "surface:6", "tok-w", Math.floor((Date.now() - armedAt) / 60_000));
+        });
+
+        it("close removes the surface from the watch, and closing the last one ends it silently", async () => {
+            writeRoles();
+            const exec = watchExec({ tables: [BOOT_SHELL_TABLE], codes: { "tok-a": [1], "tok-b": [1] } });
+            const s = setup({ exec });
+            await runWithTimers(s.run({ verb: "boot", surface: "surface:6", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+            await runWithTimers(s.run({ verb: "boot", surface: "surface:7", agent: "pi", model: "zai/glm-5.3", thinking: "medium" }));
+            exec.reset();
+            await s.run({ verb: "watch", targets: [{ surface: "surface:6", token: "tok-a" }, { surface: "surface:7", token: "tok-b" }] });
+            await vi.advanceTimersByTimeAsync(1);
+            await s.run({ verb: "close", surface: "surface:7" });
+            const callsAfterFirstClose = s.calls.length;
+            const sliceMs = WATCH_SLICE_SECONDS * 1000;
+            await vi.advanceTimersByTimeAsync(sliceMs);
+            expect(s.pi.sentMessages).toEqual([]);
+            const afterFirstClose = s.calls.slice(callsAfterFirstClose);
+            expect(afterFirstClose.filter((call) => call.args[0] === "wait-for" && call.args[1] === "tok-a").length).toBeGreaterThanOrEqual(1);
+            expect(afterFirstClose.filter((call) => call.args[1] === "tok-b" || call.args.includes("surface:7"))).toEqual([]);
+            await s.run({ verb: "close", surface: "surface:6" });
+            const callsAfterLastClose = s.calls.length;
+            await vi.advanceTimersByTimeAsync(2 * sliceMs);
+            expect(s.pi.sentMessages).toEqual([]);
+            expect(s.calls).toHaveLength(callsAfterLastClose);
+        });
+
+        it("session_shutdown stops the watch: no message and no exec afterwards", async () => {
+            const { s, sliceMs } = await armWatch();
+            for (const handler of s.pi.handlers.get("session_shutdown") ?? []) handler({ reason: "new" }, s.ctx);
+            const callsAfterShutdown = s.calls.length;
+            await vi.advanceTimersByTimeAsync(3 * sliceMs);
+            expect(s.pi.sentMessages).toEqual([]);
+            expect(s.calls).toHaveLength(callsAfterShutdown);
+        });
+
+        it("a slice in flight when the session shuts down sends nothing", async () => {
+            const afterMs = 3_000;
+            const { s } = await armWatch({ codes: { "tok-w": [{ afterMs, code: 0 }] } });
+            for (const handler of s.pi.handlers.get("session_shutdown") ?? []) handler({ reason: "new" }, s.ctx);
+            await vi.advanceTimersByTimeAsync(afterMs + WATCH_SLICE_SECONDS * 1000);
+            expect(s.pi.sentMessages).toEqual([]);
+        });
+    });
+});
+
 describe("CMUX_PI_ROLE on the boot line", () => {
     beforeEach(() => {
         vi.useFakeTimers();
@@ -2656,7 +3137,7 @@ describe("subagentProblem", () => {
     });
 
     it("returns a non-empty reason for every other verb", () => {
-        const refused = ["signal", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "wait", "pane"];
+        const refused = ["signal", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "wait", "pane", "watch"];
         const subagentProblem = subagentProblemOf();
         for (const verb of refused) {
             const reason = subagentProblem(verb);
@@ -2683,6 +3164,7 @@ describe("cmux_orchestrate refuses in-process subagents", () => {
         ["send-key", { surface: "surface:9", key: "enter" }],
         ["close", { surface: "surface:9" }],
         ["wait", { surface: "surface:9", token: "t1" }],
+        ["watch", { targets: [{ surface: "surface:6", token: "tok" }] }],
         ["pane", { command: "echo hi", reason: "verify the pane" }],
     ];
 

@@ -59,7 +59,7 @@ describe("cmux-orchestration skill", () => {
     }
 
     it("writes every tool call with a known verb and literal surface refs", () => {
-        const verbs = ["ping", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "signal", "wait", "pane"];
+        const verbs = ["ping", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "signal", "wait", "pane", "watch"];
         const calls = toolCalls();
         expect(calls.length).toBeGreaterThan(12);
         for (const call of calls) {

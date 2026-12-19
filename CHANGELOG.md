@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-19
+- #163 — cmux_orchestrate: a watch verb that wakes the owner session once. One background watch per session for a wait that spans turns: 1-8 owned {surface, token} targets and an optional deadline (default 120 min, max 480); its own loop (15 s slices, a read-only probe once a minute, idle after 3 min) ends on the first event with exactly one wake-up message that carries no screen text. A foreground wait takes an overlapping watch over, close removes its surface, the watch dies with the session, and the boot, send and wait-timeout results carry one reminder line.
 - #162 — land_pr: gh repo view takes the repository as an argument. The repository lookup passed -R, a flag gh repo view does not have, so the real gh exited 1 and every landing stopped before the dialog with NEEDS_HUMAN; the repository is now the argument. The fake gh in the tool tests exits 1 on repo view with -R, like the real one, so the suite catches the old call.
 - #161 — cross-repo work: worktrees and panes in reachable projects. A project marked "reachable": true in the agent policy file lets a session in another repository add or remove worktrees under its .worktrees/ (git_worktree with repo; one audit line per call in ~/.config/pi/audit/git-worktree.jsonl) and boot a pi pane inside one; unlisted checkouts, subagents and other agent kinds stay refused. Ship the parser on every machine before adding the field.
 

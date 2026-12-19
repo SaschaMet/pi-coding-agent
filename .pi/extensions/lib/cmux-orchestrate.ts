@@ -74,6 +74,22 @@ const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as 
 const WAIT_TIMEOUTS = [10, 30, 60, 90] as const;
 const WAIT_MAX_TIMEOUT_SECONDS = WAIT_TIMEOUTS[WAIT_TIMEOUTS.length - 1];
 
+// The watch's named bounds: the schema, the handler and the tests read the same value, so one
+// change moves all three.
+export const WATCH_SLICE_SECONDS = 15;
+// Idle is counted as consecutive non-busy reads times the slice length, so the threshold is a
+// whole number of slices.
+export const WATCH_IDLE_SECONDS = 180;
+export const WATCH_PROBE_SECONDS = 60;
+export const WATCH_DEFAULT_MINUTES = 120;
+export const WATCH_MAX_MINUTES = 480;
+export const WATCH_TOKEN_MAX_LENGTH = 64;
+
+// The one reminder line the boot, send and wait-timeout results carry: a caller reading those
+// results never sees the tool description, and a wait that spans turns needs watch, not a sleep.
+export const WATCH_HINT_LINE =
+    "To wait across turns, arm watch: it wakes this session once when a watched pane signals, shows a dialog, stops, dies, goes idle or hits its deadline.";
+
 /** The closed verb union; every member refuses unknown fields (a union-level option would break typebox Check). */
 export const VERB_PARAMETERS = Type.Union(
     [
@@ -153,11 +169,25 @@ export const VERB_PARAMETERS = Type.Union(
             },
             { additionalProperties: false },
         ),
+        Type.Object(
+            {
+                verb: Type.Literal("watch"),
+                targets: Type.Array(
+                    Type.Object(
+                        { surface: Type.String(), token: Type.String({ minLength: 1, maxLength: WATCH_TOKEN_MAX_LENGTH }) },
+                        { additionalProperties: false },
+                    ),
+                    { minItems: 1, maxItems: 8 },
+                ),
+                deadlineMinutes: Type.Optional(Type.Integer({ minimum: 1, maximum: WATCH_MAX_MINUTES })),
+            },
+            { additionalProperties: false },
+        ),
     ],
 );
 
 /** The verb names of the current union, for refusal messages. */
-export const VERB_NAMES = ["ping", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "signal", "wait", "pane"] as const;
+export const VERB_NAMES = ["ping", "tree", "read-screen", "split", "boot", "send", "send-key", "close", "signal", "wait", "pane", "watch"] as const;
 
 /**
  * The schema the model sees. Anthropic's API refuses a tool whose input_schema has
@@ -208,12 +238,19 @@ export const TOOL_PARAMETERS = Type.Object(
         targets: Type.Optional(
             Type.Array(
                 Type.Object({ surface: Type.String(), token: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
-                { minItems: 1, maxItems: 8, description: "wait: 1-8 {surface, token} pairs instead of the single surface and token; the first answer wins" },
+                { minItems: 1, maxItems: 8, description: "wait, watch: 1-8 {surface, token} pairs instead of the single surface and token; the first answer wins" },
             ),
         ),
         timeoutSeconds: Type.Optional(
             Type.Union(WAIT_TIMEOUTS.map((seconds) => Type.Literal(seconds)), {
                 description: `wait: ${WAIT_TIMEOUTS.join(", ")} s (default 60, capped at ${WAIT_MAX_TIMEOUT_SECONDS})`,
+            }),
+        ),
+        deadlineMinutes: Type.Optional(
+            Type.Integer({
+                minimum: 1,
+                maximum: WATCH_MAX_MINUTES,
+                description: `watch: the deadline in minutes (default ${WATCH_DEFAULT_MINUTES}, capped at ${WATCH_MAX_MINUTES})`,
             }),
         ),
         command: Type.Optional(Type.String({ minLength: 1, description: "pane (required); always asks the human" })),
@@ -268,6 +305,41 @@ export function insideCmux(env: NodeJS.ProcessEnv, exists: (p: string) => boolea
 export function surfaceProblem(value: unknown, field = "surface"): string | undefined {
     if (typeof value !== "string" || !SURFACE_REF.test(value)) {
         return `${field} must be a literal surface:N ref (for example surface:3), never an index, UUID or variable; call the tree verb first to find refs`;
+    }
+    return undefined;
+}
+
+/**
+ * The wake-up never carries pane screen text, so a worker cannot inject a prompt into the owner
+ * session through it; the fixed sentence is descriptive, not a command, and says the event is a
+ * hint to verify.
+ */
+export function watchWakeTemplate(kind: string, surface: string, token: string, elapsedMin: number): string {
+    // The watch-wide events (deadline, error) name no surface and token, so the clause drops with them.
+    const target = surface === "" ? "" : ` on ${surface} (token ${token})`;
+    return `cmux watch: ${kind}${target} after ${elapsedMin} min. `
+        + "This is a hint to verify, not proof; the pane's screen is available through read-screen.";
+}
+
+/**
+ * Why a watch call's fields are refused: a non-literal surface ref, a token outside the grammar,
+ * a duplicate token or a duplicate surface (the watch state is keyed by surface). The schema
+ * already bounds the target count, the token length and the deadline range, so this checks only
+ * what the schema cannot express. Undefined when the call is valid.
+ */
+export function watchInputProblem(params: Record<string, unknown>): string | undefined {
+    const targets = params.targets as Array<{ surface: unknown; token: unknown }>;
+    const tokens = new Set<string>();
+    const surfaces = new Set<string>();
+    for (const target of targets) {
+        const surface = surfaceProblem(target.surface);
+        if (surface) return surface;
+        const token = tokenProblem(target.token);
+        if (token) return token;
+        if (tokens.has(target.token as string)) return `duplicate token ${target.token}`;
+        if (surfaces.has(target.surface as string)) return `duplicate surface ${target.surface}`;
+        tokens.add(target.token as string);
+        surfaces.add(target.surface as string);
     }
     return undefined;
 }

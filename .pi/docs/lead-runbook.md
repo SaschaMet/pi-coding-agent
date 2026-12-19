@@ -16,6 +16,10 @@ How a lead runs a delegated "fix everything" brief end to end: one spec, many st
 10. Write the step report, print `READY_TO_MERGE step<n> #<pr>`, signal. Stop work on this step: the merge is the orchestrator's, after the human's yes — the merge and the landing run in the human's session through the `land_pr` tool (one dialog: merge, fast-forward, sync, cleanup; see `docs/reference/gates-and-guards.md`, "Landing a pull request"). A wait on a human does not end your turn: go on with every other step that does not depend on it, needs no human, and is not held by an ask, wait or stop rule.
 11. After your pull request merged, unless the brief excludes it, clean up without asking (`.pi/SYSTEM.md`, standing approval (e)): its branch, local and remote, when the tip is the head that merged; its worktree when `git status` there is clean (never `--force`, never `rm -rf`); your files under `$TMPDIR` outside `$TMPDIR/pi-reports/`. When the human session landed the PR with `land_pr`, its cleanup step already removed the branch and worktree under its own conditions — check before removing anything by hand. Anything else destructive still asks, including a worktree that is not clean.
 
+## Waiting for workers
+
+A lead that waits across turns (a worker still running when the step's next action is due) arms `cmux_orchestrate watch` on its worker surfaces and tokens: one watch per lead, and the first event sends exactly one wake-up message — then re-arm if the wait continues. A wait inside one turn stays `wait`. The sleep rule is unchanged: a lead with open workers still cannot sleep over 90 s.
+
 ## Commands that need a dialog or another session
 
 | Command | Why it stops | Route |
