@@ -17,6 +17,7 @@ import {
 	drift,
 	hasChangelogLine,
 	hostCodeFiles,
+	isRecord,
 	isUnsafeConfigKey,
 	landingTimeouts,
 	mergeArgs,
@@ -84,6 +85,8 @@ const DECLINE_OPTION = "Decline";
 // One retry after a bounded pause when git reports an existing index lock.
 const INDEX_LOCK_RETRY_DELAY_MS = 1_000;
 const FAIL_CONCLUSIONS = ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"];
+// The pr view fields the read phase and both re-reads ask for.
+const PR_VIEW_JSON = "number,title,url,state,isDraft,mergeable,headRefOid,headRefName,headRepository,isCrossRepository,baseRefName,files,statusCheckRollup";
 
 // Everything a command needs: the two binaries, the per-call timeout, the total
 // and sync budgets, whether the total timer has fired, the combined abort
@@ -136,6 +139,11 @@ function audit(line: AuditLine): { ok: true } | { ok: false; stop: Stop } {
 	}
 }
 
+// The fields every audit line shares; v and the timestamp never differ.
+function auditLine(entry: Omit<AuditLine, "v" | "at">): AuditLine {
+	return { v: 1, at: new Date().toISOString(), ...entry };
+}
+
 // The failed outcome both runners share: the timed-out adjustment and the stop
 // text. runCmd names the folder, runShell does not.
 function failedOutcome(result: RunResult, ctx: FlowContext, commandDisplay: string, cwd?: string): CmdOutcome {
@@ -143,6 +151,16 @@ function failedOutcome(result: RunResult, ctx: FlowContext, commandDisplay: stri
 	const why = timedOut ? "timed out" : `exited ${String(result.exitCode)}`;
 	const where = cwd === undefined ? "" : ` in ${cwd}`;
 	return { ok: false, stop: { code: "command-failed", message: `\`${commandDisplay}\` ${why}${where}.` }, output: outputOf(result), exitCode: result.exitCode, timedOut };
+}
+
+// The tail both runners share: the audit line (a failed write refuses the
+// step), then the failure rule. runCmd's failures name the folder they ran
+// in; the shell commands' failures do not.
+function finishStep(result: RunResult, command: string, cwd: string, step: string, ctx: FlowContext, failureCwd?: string): CmdOutcome {
+	const line = audit(auditLine({ phase: "result", command, cwd, reason: `land_pr ${step}`, decision: "land", step, exitCode: result.exitCode, timedOut: result.timedOut }));
+	if (!line.ok) return { ok: false, stop: line.stop, output: "", exitCode: null, timedOut: false };
+	if (result.exitCode !== 0 || result.timedOut) return failedOutcome(result, ctx, command, failureCwd);
+	return { ok: true, result };
 }
 
 // The one place a gh or git command starts: it runs the argument list through
@@ -158,42 +176,14 @@ async function runCmd(kind: "gh" | "git", args: string[], cwd: string, step: str
 	for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) delete env[name];
 	if (kind === "git") env.GIT_CONFIG_NOSYSTEM = "1";
 	const result = await runArgv(binary, fullArgs, cwd, ctx.timeoutMs, ctx.signal, env);
-	const line = audit({
-		v: 1,
-		phase: "result",
-		at: new Date().toISOString(),
-		command: `${binary} ${fullArgs.join(" ")}`,
-		cwd,
-		reason: `land_pr ${step}`,
-		decision: "land",
-		step,
-		exitCode: result.exitCode,
-		timedOut: result.timedOut,
-	});
-	if (!line.ok) return { ok: false, stop: line.stop, output: "", exitCode: null, timedOut: false };
-	if (result.exitCode !== 0 || result.timedOut) return failedOutcome(result, ctx, `${binary} ${fullArgs.join(" ")}`, cwd);
-	return { ok: true, result };
+	return finishStep(result, `${binary} ${fullArgs.join(" ")}`, cwd, step, ctx, cwd);
 }
 
 // A configured shell command (the sync and the after-commands) runs through
 // runOutside, audited like every step. Only these are shell strings.
 async function runShell(command: string, cwd: string, step: string, ctx: FlowContext): Promise<CmdOutcome> {
 	const result = await runOutside(command, cwd, ctx.syncMs / 1000, ctx.signal, ctx.env);
-	const line = audit({
-		v: 1,
-		phase: "result",
-		at: new Date().toISOString(),
-		command,
-		cwd,
-		reason: `land_pr ${step}`,
-		decision: "land",
-		step,
-		exitCode: result.exitCode,
-		timedOut: result.timedOut,
-	});
-	if (!line.ok) return { ok: false, stop: line.stop, output: "", exitCode: null, timedOut: false };
-	if (result.exitCode !== 0 || result.timedOut) return failedOutcome(result, ctx, command);
-	return { ok: true, result };
+	return finishStep(result, command, cwd, step, ctx);
 }
 
 // --- defensive JSON parsing: a wrong shape is an unreadable fact, never a crash
@@ -206,10 +196,6 @@ function parseJson(text: string): Record<string, unknown> | undefined {
 		return undefined;
 	}
 	return isRecord(parsed) ? parsed : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function parseSyncLists(text: string): SyncLists | undefined {
@@ -379,9 +365,14 @@ function parseCommits(text: string): string[] {
 // A read-phase failure carries its outcome: a policy refusal (the PR, the repo or
 // the config must not be landed) is "refused"; a command that failed or a fact
 // that could not be read is "stopped".
-type ReadResult = { ok: true; facts: ReadFacts } | { ok: false; outcome: "refused" | "stopped"; stop: Stop };
-const refuse = (stop: Stop): ReadResult => ({ ok: false, outcome: "refused", stop });
-const halt = (stop: Stop): ReadResult => ({ ok: false, outcome: "stopped", stop });
+type ReadFailure = { ok: false; outcome: "refused" | "stopped"; stop: Stop };
+type ReadResult = { ok: true; facts: ReadFacts } | ReadFailure;
+const refuse = (stop: Stop): ReadFailure => ({ ok: false, outcome: "refused", stop });
+const halt = (stop: Stop): ReadFailure => ({ ok: false, outcome: "stopped", stop });
+
+// One part of the read phase: its facts, or the failure that ends the whole
+// phase (a part's failure is a read-phase failure as-is).
+type ReadPart<T> = { ok: true; value: T } | ReadFailure;
 
 // The tip of a ref: the commit it resolves to, "absent" when the ref does not
 // exist, undefined when the read failed. The read phase and the cleanup re-read
@@ -414,8 +405,8 @@ async function readWorktreeFacts(mainCheckout: string, sessionFolder: string, br
 	return { worktrees, prWorktree, list };
 }
 
-async function readPhase(prNumber: number, sessionFolder: string, ctx: FlowContext): Promise<ReadResult> {
-	// 1. The main checkout: the parent of the common dir when it is a real .git.
+// 1. The main checkout: the parent of the common dir when it is a real .git.
+async function resolveMainCheckout(sessionFolder: string, ctx: FlowContext): Promise<ReadPart<string>> {
 	const revParse = await runCmd("git", ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"], sessionFolder, "rev-parse", ctx);
 	if (!revParse.ok) return halt(revParse.stop);
 	const lines = revParse.result.stdout.replace(/\n$/, "").split("\n");
@@ -431,10 +422,13 @@ async function readPhase(prNumber: number, sessionFolder: string, ctx: FlowConte
 	} catch {
 		return refuse(unresolved);
 	}
-	const mainCheckout = path.dirname(commonDir);
+	return { ok: true, value: path.dirname(commonDir) };
+}
 
-	// 2. The local git config; the unsafe-key check runs now and alone, before any
-	// fetch and any gh call.
+// 2. The local git config; the unsafe-key check runs now and alone, before any
+// fetch and any gh call. 3. The origin URL resolves to the repository this
+// session lands.
+async function readOriginFacts(mainCheckout: string, ctx: FlowContext): Promise<ReadPart<{ localConfig: string[]; originRepo: string }>> {
 	const configList = await runCmd("git", ["config", "--local", "--list"], mainCheckout, "config", ctx);
 	if (!configList.ok) return halt(configList.stop);
 	const localConfig = configList.result.stdout.split("\n").filter(Boolean);
@@ -444,15 +438,16 @@ async function readPhase(prNumber: number, sessionFolder: string, ctx: FlowConte
 			return refuse({ code: "unsafe-git-config", message: `The local git configuration holds the key ${key}, which can run a program or rewrite a remote.` });
 		}
 	}
-
-	// 3. The origin URL resolves to the repository this session lands.
 	const originLine = localConfig.find((l) => configKey(l) === "remote.origin.url");
 	const originUrl = originLine === undefined ? undefined : originLine.slice(originLine.indexOf("=") + 1);
 	const originRepo = originUrl === undefined ? undefined : repoFromOriginUrl(originUrl);
 	if (originRepo === undefined) return halt({ code: "origin-repo-unreadable", message: `The origin URL ${originUrl ?? "is missing"} does not resolve to a GitHub repository.` });
+	return { ok: true, value: { localConfig, originRepo } };
+}
 
-	// 4. The base repository, its default branch and the squash fact. The origin
-	// must resolve to the very repository the answer describes, before any pr view.
+// 4. The base repository, its default branch and the squash fact. The origin
+// must resolve to the very repository the answer describes, before any pr view.
+async function readRepoFacts(originRepo: string, mainCheckout: string, ctx: FlowContext): Promise<ReadPart<{ nameWithOwner: string; defaultBranch: string; squashAllowed: boolean | undefined }>> {
 	const repoView = await runCmd("gh", ["repo", "view", "-R", originRepo, "--json", "nameWithOwner,defaultBranchRef,squashMergeAllowed"], mainCheckout, "repo view", ctx);
 	if (!repoView.ok) return halt(repoView.stop);
 	const repo = parseRepoView(repoView.result.stdout);
@@ -460,19 +455,29 @@ async function readPhase(prNumber: number, sessionFolder: string, ctx: FlowConte
 	if (repo.nameWithOwner !== originRepo) {
 		return refuse({ code: "origin-repo-mismatch", message: `origin resolves to ${originRepo}, the repository answer is ${repo.nameWithOwner}.` });
 	}
+	return { ok: true, value: repo };
+}
 
-	// 5. The pull request facts.
-	const prViewRun = await runCmd("gh", ["pr", "view", String(prNumber), "-R", originRepo, "--json", "number,title,url,state,isDraft,mergeable,headRefOid,headRefName,headRepository,isCrossRepository,baseRefName,files,statusCheckRollup"], mainCheckout, "pr view", ctx);
+// 5. The pull request facts; baseRepository and defaultBranch come from the repo view.
+async function readPr(prNumber: number, originRepo: string, repo: { nameWithOwner: string; defaultBranch: string }, mainCheckout: string, ctx: FlowContext): Promise<ReadPart<PrFacts>> {
+	const prViewRun = await runCmd("gh", ["pr", "view", String(prNumber), "-R", originRepo, "--json", PR_VIEW_JSON], mainCheckout, "pr view", ctx);
 	if (!prViewRun.ok) return halt(prViewRun.stop);
 	const prView = parsePrView(prViewRun.result.stdout);
 	if (prView === undefined) return halt({ code: "pr-view-unparsable", message: "The pull request answer could not be read." });
-	const pr: PrFacts = { ...prView, baseRepository: repo.nameWithOwner, defaultBranch: repo.defaultBranch };
+	return { ok: true, value: { ...prView, baseRepository: repo.nameWithOwner, defaultBranch: repo.defaultBranch } };
+}
 
-	// 6. Fetch so the checkout facts below are fresh.
+// The git-read checkout facts; the config-derived ones are filled in by readPhase.
+type GitCheckoutState = Pick<
+	CheckoutFacts,
+	"currentBranch" | "headIsAncestorOfOriginDefault" | "dirtyFiles" | "changelog" | "head" | "originDefaultTip" | "worktrees" | "localTip" | "remoteTip" | "pendingCommits"
+>;
+
+// 6. A fetch so the checkout facts below are fresh. 7. The checkout facts,
+// each with its command.
+async function readCheckoutState(mainCheckout: string, sessionFolder: string, pr: PrFacts, ctx: FlowContext): Promise<ReadPart<GitCheckoutState>> {
 	const fetch = await runCmd("git", ["fetch", "origin"], mainCheckout, "fetch", ctx);
 	if (!fetch.ok) return halt(fetch.stop);
-
-	// 7. The checkout facts, each with its command.
 	const headRun = await runCmd("git", ["rev-parse", "HEAD"], mainCheckout, "rev-parse HEAD", ctx);
 	if (!headRun.ok) return halt(headRun.stop);
 	const head = headRun.result.stdout.trim();
@@ -507,53 +512,73 @@ async function readPhase(prNumber: number, sessionFolder: string, ctx: FlowConte
 		if (!revList.ok) return halt(revList.stop);
 		pendingCommits = parseCommits(revList.result.stdout);
 	}
+	return { ok: true, value: { currentBranch, headIsAncestorOfOriginDefault, dirtyFiles, changelog, head, originDefaultTip, worktrees, localTip, remoteTip, pendingCommits } };
+}
+
+// 8. The config: the file named by PI_LAND_PR_CONFIG, else the default; a
+// missing file means no config.
+function readLandConfig(mainCheckout: string): ReadPart<LandConfig | undefined> {
+	const configPath = process.env.PI_LAND_PR_CONFIG?.trim() || path.join(os.homedir(), ".config", "pi", "land-pr.json");
+	if (!fs.existsSync(configPath)) return { ok: true, value: undefined };
+	let text: string;
+	try {
+		text = fs.readFileSync(configPath, "utf8");
+	} catch (error) {
+		return halt({ code: "config-unreadable", message: `${configPath}: ${errorMessage(error)}` });
+	}
+	const parsed = parseConfig(text, configPath, mainCheckout, os.homedir());
+	if (!parsed.ok) return refuse({ code: parsed.code, message: parsed.message });
+	return { ok: true, value: parsed.config };
+}
+
+// 9. The sync dry run, when a sync is configured and the PR changes no host code.
+async function readSyncLists(pr: PrFacts, config: LandConfig | undefined, mainCheckout: string, ctx: FlowContext): Promise<ReadPart<SyncLists | undefined>> {
+	if (config === undefined || hostCodeFiles(pr, config).length > 0) return { ok: true, value: undefined };
+	const dryRun = await runShell(config.sync.dryRun, mainCheckout, "sync dry run", ctx);
+	if (!dryRun.ok) return halt(dryRun.stop);
+	const lists = parseSyncLists(dryRun.result.stdout);
+	if (lists === undefined) return halt({ code: "sync-dry-run-unparsable", message: `\`${config.sync.dryRun}\` did not print one JSON object.` });
+	return { ok: true, value: lists };
+}
+
+// The read phase in order: the main checkout, the local config and origin, the
+// repository, the pull request, the checkout state, the config file, the sync
+// dry run. Each part returns its facts or the stop that ends the phase.
+async function readPhase(prNumber: number, sessionFolder: string, ctx: FlowContext): Promise<ReadResult> {
+	const main = await resolveMainCheckout(sessionFolder, ctx);
+	if (!main.ok) return main;
+	const mainCheckout = main.value;
+
+	const origin = await readOriginFacts(mainCheckout, ctx);
+	if (!origin.ok) return origin;
+	const { localConfig, originRepo } = origin.value;
+
+	const repo = await readRepoFacts(originRepo, mainCheckout, ctx);
+	if (!repo.ok) return repo;
+
+	const pr = await readPr(prNumber, originRepo, repo.value, mainCheckout, ctx);
+	if (!pr.ok) return pr;
+
+	const state = await readCheckoutState(mainCheckout, sessionFolder, pr.value, ctx);
+	if (!state.ok) return state;
 	if (!Array.isArray(policy.protectedBranches)) return halt({ code: "policy-unreadable", message: "The repository policy could not be read." });
 
-	// 8. The config: the file named by PI_LAND_PR_CONFIG, else the default; a
-	// missing file means no config.
-	const configPath = process.env.PI_LAND_PR_CONFIG?.trim() || path.join(os.homedir(), ".config", "pi", "land-pr.json");
-	let config: LandConfig | undefined;
-	if (fs.existsSync(configPath)) {
-		let text: string;
-		try {
-			text = fs.readFileSync(configPath, "utf8");
-		} catch (error) {
-			return halt({ code: "config-unreadable", message: `${configPath}: ${errorMessage(error)}` });
-		}
-		const parsed = parseConfig(text, configPath, mainCheckout, os.homedir());
-		if (!parsed.ok) return refuse({ code: parsed.code, message: parsed.message });
-		config = parsed.config;
-	}
+	const config = readLandConfig(mainCheckout);
+	if (!config.ok) return config;
 
-	// 9. The sync dry run, when a sync is configured and the PR changes no host code.
-	let sync: SyncLists | undefined;
-	if (config !== undefined && hostCodeFiles(pr, config).length === 0) {
-		const dryRun = await runShell(config.sync.dryRun, mainCheckout, "sync dry run", ctx);
-		if (!dryRun.ok) return halt(dryRun.stop);
-		const lists = parseSyncLists(dryRun.result.stdout);
-		if (lists === undefined) return halt({ code: "sync-dry-run-unparsable", message: `\`${config.sync.dryRun}\` did not print one JSON object.` });
-		sync = lists;
-	}
+	const sync = await readSyncLists(pr.value, config.value, mainCheckout, ctx);
+	if (!sync.ok) return sync;
 
 	const checkout: CheckoutFacts = {
 		mainCheckout,
 		originRepo,
 		localConfig,
-		squashAllowed: repo.squashAllowed,
+		squashAllowed: repo.value.squashAllowed,
 		protectedBranches: policy.protectedBranches,
-		currentBranch,
-		headIsAncestorOfOriginDefault,
-		dirtyFiles,
-		changelog,
-		head,
-		originDefaultTip,
-		worktrees,
 		sessionFolder: realPath(sessionFolder) ?? sessionFolder,
-		localTip,
-		remoteTip,
-		pendingCommits,
+		...state.value,
 	};
-	return { ok: true, facts: { pr, checkout, config, sync } };
+	return { ok: true, facts: { pr: pr.value, checkout, config: config.value, sync: sync.value } };
 }
 
 // --- the run phase: the plan's steps, then the cleanup items -----------------
@@ -589,7 +614,6 @@ const stepFailed = (run: { output: string; exitCode: number | null; timedOut: bo
 const stepStopped = (message: string): StepRun => ({ status: "not run", halt: true, note: message });
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-const PR_VIEW_JSON = "number,title,url,state,isDraft,mergeable,headRefOid,headRefName,headRepository,isCrossRepository,baseRefName,files,statusCheckRollup";
 
 // The merge --ff-only, with one retry after a bounded pause when git reports an
 // existing index lock.
@@ -602,14 +626,21 @@ async function runFfMerge(ref: string, cwd: string, ctx: FlowContext): Promise<C
 	return run;
 }
 
-// Re-read the PR and compare it with the shown plan; a changed head or any drift
+// The PR re-read the merge and the sync step share: the same pr view command,
+// the failed run, and the unreadable-answer stop.
+async function reReadPr(plan: LandPlan, ctx: FlowContext, cwd: string): Promise<{ ok: true; view: PrViewFacts } | { ok: false; run: StepRun }> {
+	const run = await runCmd("gh", ["pr", "view", String(plan.pr.number), "-R", plan.repo, "--json", PR_VIEW_JSON], cwd, "pr view", ctx);
+	if (!run.ok) return { ok: false, run: stepFailed(run) };
+	const view = parsePrView(run.result.stdout);
+	return view === undefined ? { ok: false, run: stepStopped("The pull request answer could not be read.") } : { ok: true, view };
+}
+
+// Compare the re-read with the shown plan; a changed head or any drift
 // is a stop that names the difference.
 async function reReadAndCheckDrift(plan: LandPlan, ctx: FlowContext, cwd: string): Promise<StepRun | undefined> {
-	const run = await runCmd("gh", ["pr", "view", String(plan.pr.number), "-R", plan.repo, "--json", PR_VIEW_JSON], cwd, "pr view", ctx);
-	if (!run.ok) return stepFailed(run);
-	const nowView = parsePrView(run.result.stdout);
-	if (nowView === undefined) return stepStopped("The pull request answer could not be read.");
-	const nowPlan: LandPlan = { ...plan, pr: { ...plan.pr, ...nowView, baseRepository: plan.pr.baseRepository, defaultBranch: plan.pr.defaultBranch } };
+	const reread = await reReadPr(plan, ctx, cwd);
+	if (!reread.ok) return reread.run;
+	const nowPlan: LandPlan = { ...plan, pr: { ...plan.pr, ...reread.view, baseRepository: plan.pr.baseRepository, defaultBranch: plan.pr.defaultBranch } };
 	// The ready step (present when the PR was a draft) marks the PR ready, so the
 	// draft flag it changes is expected, not drift: compare against the post-ready
 	// draft flag.
@@ -671,12 +702,10 @@ async function runSync(deps: RunDeps): Promise<StepRun> {
 	if (config === undefined) return stepDone();
 	const pr = plan.pr;
 	// The PR is read again: it must be MERGED with the same head.
-	const reRead = await runCmd("gh", ["pr", "view", String(pr.number), "-R", plan.repo, "--json", PR_VIEW_JSON], mainCheckout, "pr view", ctx);
-	if (!reRead.ok) return stepFailed(reRead);
-	const nowView = parsePrView(reRead.result.stdout);
-	if (nowView === undefined) return stepStopped("The pull request answer could not be read.");
-	if (nowView.state !== "MERGED") return stepStopped(`The pull request state is ${nowView.state}, not MERGED.`);
-	if (nowView.headRefOid !== pr.headRefOid) return stepStopped(`head commit changed: ${pr.headRefOid} -> ${nowView.headRefOid}`);
+	const reread = await reReadPr(plan, ctx, mainCheckout);
+	if (!reread.ok) return reread.run;
+	if (reread.view.state !== "MERGED") return stepStopped(`The pull request state is ${reread.view.state}, not MERGED.`);
+	if (reread.view.headRefOid !== pr.headRefOid) return stepStopped(`head commit changed: ${pr.headRefOid} -> ${reread.view.headRefOid}`);
 	// The dry run runs again, audited like every step.
 	const dryRun = await runShell(config.sync.dryRun, mainCheckout, "sync dry run", ctx);
 	if (!dryRun.ok) return stepFailed(dryRun);
@@ -767,10 +796,8 @@ async function runCleanup(deps: RunDeps): Promise<{ records: StepRecord[]; stop?
 function removeWorktree(item: CleanupItem, deps: RunDeps): StepRecord {
 	const { ctx, mainCheckout } = deps;
 	const command = `${ctx.git} worktree remove -- ${item.target}`;
-	const line = (exitCode: number | null): AuditLine => ({
-		v: 1,
+	const line = (exitCode: number | null): AuditLine => auditLine({
 		phase: "result",
-		at: new Date().toISOString(),
 		command,
 		cwd: mainCheckout,
 		reason: "land_pr worktree remove",
@@ -841,16 +868,14 @@ async function runPhase(deps: RunDeps, io: LandPrIo): Promise<LandPrResult> {
 	let halted = false;
 
 	// The attempt audit line: when it cannot be written, nothing runs.
-	const attempt = audit({
-		v: 1,
+	const attempt = audit(auditLine({
 		phase: "attempt",
-		at: new Date().toISOString(),
 		command: `land_pr ${plan.pr.number}`,
 		cwd: mainCheckout,
 		reason: sanitizeTitle(plan.pr.title),
 		decision: "land",
 		step: "attempt",
-	});
+	}));
 	if (!attempt.ok) {
 		return { outcome: "stopped", text: `${attempt.stop.message}; NEEDS_HUMAN`, steps: [] };
 	}
@@ -980,16 +1005,14 @@ export async function runLandPr(params: unknown, options: LandPrOptions, io: Lan
 		// The one dialog of the whole landing; the approving option is the first.
 		const choice = await io.select(dialogMessage(plan), [LAND_OPTION, DECLINE_OPTION]);
 		if (choice !== LAND_OPTION) {
-			const declined = audit({
-				v: 1,
+			const declined = audit(auditLine({
 				phase: "attempt",
-				at: new Date().toISOString(),
 				command: `land_pr ${prNumber}`,
 				cwd: checkout.mainCheckout ?? options.cwd,
 				reason: sanitizeTitle(pr.title),
 				decision: "declined",
 				step: "declined",
-			});
+			}));
 			// AC8 requires the declined line to exist: when it cannot be written,
 			// the outcome is a stop naming the audit file, not a silent decline.
 			if (!declined.ok) {

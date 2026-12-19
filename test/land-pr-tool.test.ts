@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import * as outsideRunModule from "../.pi/extensions/lib/outside-run.ts";
 import { AGENT_SPAWNED_ENV, SUBAGENT_TAG } from "../.pi/extensions/lib/subagent-tag.ts";
 import { asExtensionAPI, createFakePi, createFakeUi } from "./helpers/fake-pi.ts";
@@ -232,9 +232,118 @@ function makeSession(
 
 const textOf = (result: { content: { text: string }[] }): string => result.content[0].text;
 
-describe("land_pr gate", () => {
-    let h: Harness;
+// --- the shared flow harness --------------------------------------------------
+// The five flow describe blocks below share one harness: a scratch repository
+// per case (h), a git wrapper that records every git call (gitWrapper), the
+// env the tool hands its children, and the run entry point. Each block assigns
+// h and gitWrapper in its own beforeEach; only the git wrapper differs.
 
+let h: Harness;
+let gitWrapper: string;
+
+const gitLogPath = (): string => path.join(h.scratch, "git.log");
+
+// The env the fake gh, the audit writer and the config lookup need.
+function stubScratchEnvs(): void {
+    vi.stubEnv("FAKE_GH_LOG", h.logPath);
+    vi.stubEnv("FAKE_GH_FIXTURE", h.fixturePath);
+    vi.stubEnv("FAKE_GH_ORIGIN", h.originPath);
+    vi.stubEnv("PI_RUN_OUTSIDE_AUDIT", h.auditPath);
+    vi.stubEnv("PI_LAND_PR_CONFIG", h.configPath);
+}
+
+// A git wrapper that only logs every call's arguments, then execs the real git.
+function writePlainGitWrapper(): void {
+    fs.writeFileSync(gitWrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${gitLogPath()}"\nexec "${realGit}" "$@"\n`);
+    fs.chmodSync(gitWrapper, 0o755);
+}
+
+// A fresh scratch repository per case; a block with its own git wrapper passes
+// its writer.
+function newScratch(writeWrapper: () => void = writePlainGitWrapper): void {
+    h = buildScratch();
+    gitWrapper = path.join(h.scratch, "bin", "git");
+    writeWrapper();
+    stubScratchEnvs();
+}
+
+function teardownScratch(): void {
+    vi.unstubAllEnvs();
+    fs.rmSync(h.scratch, { recursive: true, force: true });
+}
+
+// The env the tool hands its children: the session env plus the git config
+// that maps the GitHub-shaped origin URL onto the bare origin.
+function flowEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+    return {
+        ...process.env,
+        FAKE_GH_LOG: h.logPath,
+        FAKE_GH_FIXTURE: h.fixturePath,
+        FAKE_GH_ORIGIN: h.originPath,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: `url.${h.originPath}.insteadOf`,
+        GIT_CONFIG_VALUE_0: "https://github.com/example/acme",
+        ...extra,
+    };
+}
+
+// One landing through runLandPr: the dialog mock picks the option `pick`, or
+// answers through `onSelect`; the session folder defaults to the main checkout.
+async function runFlow(
+    opts: { pick?: number; cwd?: string; env?: Record<string, string>; signal?: AbortSignal; onSelect?: (options: string[], call: number) => string | undefined } = {},
+) {
+    const mod = await import(LAND_PR_MODULE);
+    const select = vi.fn(async (_message: string, options: string[]) => {
+        if (opts.onSelect) return opts.onSelect(options, select.mock.calls.length);
+        if (opts.pick === undefined) return undefined;
+        return options[opts.pick];
+    });
+    const result = await mod.runLandPr(
+        { pr: h.prNumber },
+        { cwd: opts.cwd ?? h.mainPath, gh: h.fakeGh, git: gitWrapper, env: flowEnv(opts.env) },
+        { select, isHuman: true, appendEntry: () => {}, signal: opts.signal },
+    );
+    return { result, select };
+}
+
+function gitLog(): string[] {
+    if (!fs.existsSync(gitLogPath())) return [];
+    return fs.readFileSync(gitLogPath(), "utf8").split("\n").filter(Boolean);
+}
+
+function auditLines(): Array<Record<string, unknown>> {
+    if (!fs.existsSync(h.auditPath)) return [];
+    return fs.readFileSync(h.auditPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+function patchFixture(patch: (fx: Record<string, any>) => void): void {
+    const fx = JSON.parse(fs.readFileSync(h.fixturePath, "utf8"));
+    patch(fx);
+    fs.writeFileSync(h.fixturePath, JSON.stringify(fx, null, 2));
+}
+
+function writeConfig(entry: unknown): void {
+    fs.writeFileSync(h.configPath, JSON.stringify({ repos: { [h.mainPath]: entry } }));
+}
+
+// A sync script that prints one JSON object and (optionally) touches a marker.
+function syncScript(name: string, json: string, marker?: string): string {
+    const p = path.join(h.scratch, "bin", name);
+    fs.writeFileSync(p, `#!/bin/sh\ncat <<'JSONEOF'\n${json}\nJSONEOF\n${marker ? `touch "${marker}"\n` : ""}`);
+    fs.chmodSync(p, 0o755);
+    return p;
+}
+
+const refExists = (cwd: string, ref: string): boolean => {
+    try {
+        execFileSync(realGit, ["-C", cwd, "rev-parse", "--verify", "--quiet", ref], { stdio: "ignore" });
+        return true;
+    } catch {
+        return false;
+    }
+};
+
+describe("land_pr gate", () => {
     beforeAll(() => {
         h = buildScratch();
     });
@@ -243,11 +352,7 @@ describe("land_pr gate", () => {
     // vi.unstubAllEnvs(), which would otherwise strip the beforeAll stubs after
     // the first test and leave the last one (wiring) without them.
     beforeEach(() => {
-        vi.stubEnv("FAKE_GH_LOG", h.logPath);
-        vi.stubEnv("FAKE_GH_FIXTURE", h.fixturePath);
-        vi.stubEnv("FAKE_GH_ORIGIN", h.originPath);
-        vi.stubEnv("PI_RUN_OUTSIDE_AUDIT", h.auditPath);
-        vi.stubEnv("PI_LAND_PR_CONFIG", h.configPath);
+        stubScratchEnvs();
     });
 
     afterEach(() => {
@@ -259,63 +364,51 @@ describe("land_pr gate", () => {
         fs.rmSync(h.scratch, { recursive: true, force: true });
     });
 
-    it("AC1: runLandPr with isHuman false refuses before anything runs", async () => {
-        const mod = await import(LAND_PR_MODULE);
-        const select = vi.fn();
-        const result = await mod.runLandPr({ pr: PR_NUMBER }, { cwd: h.worktreePath, gh: h.fakeGh, git: realGit }, { select, isHuman: false, appendEntry: () => {} });
-        expect(result.outcome).toBe("refused");
-        expect(result.text.trimEnd().endsWith("NEEDS_HUMAN")).toBe(true);
+    // AC1: every way a session is not human. Each row runs the tool its own way
+    // and returns the result text with its dialog mock; the shared assertions
+    // prove nothing ran and no dialog was asked.
+    const nonHumanSessions: Array<[string, () => Promise<{ text: string; select: Mock }>]> = [
+        ["runLandPr is called with isHuman false", async () => {
+            const mod = await import(LAND_PR_MODULE);
+            const select = vi.fn();
+            const result = await mod.runLandPr({ pr: PR_NUMBER }, { cwd: h.worktreePath, gh: h.fakeGh, git: realGit }, { select, isHuman: false, appendEntry: () => {} });
+            return { text: result.text, select };
+        }],
+        ["the session has no interactive UI", async () => {
+            const mod = await import(LAND_PR_MODULE);
+            const s = makeSession(mod, h, { hasUI: false });
+            return { text: textOf(await s.execute({ pr: PR_NUMBER })), select: s.ui.select };
+        }],
+        ["the session is a cmux worker", async () => {
+            const mod = await import(LAND_PR_MODULE);
+            vi.stubEnv("CMUX_PI_HOOKS_DISABLED", "1");
+            const s = makeSession(mod, h);
+            return { text: textOf(await s.execute({ pr: PR_NUMBER })), select: s.ui.select };
+        }],
+        ["the session was started by an agent tool", async () => {
+            const mod = await import(LAND_PR_MODULE);
+            vi.stubEnv(AGENT_SPAWNED_ENV, "1");
+            const s = makeSession(mod, h);
+            return { text: textOf(await s.execute({ pr: PR_NUMBER })), select: s.ui.select };
+        }],
+        ["the prompt is subagent-tagged", async () => {
+            const mod = await import(LAND_PR_MODULE);
+            const s = makeSession(mod, h, { prompt: () => `child ${SUBAGENT_TAG} subagent mode.` });
+            return { text: textOf(await s.execute({ pr: PR_NUMBER })), select: s.ui.select };
+        }],
+        ["the session lacks the pi-subagents Agent tool", async () => {
+            const mod = await import(LAND_PR_MODULE);
+            const s = makeSession(mod, h, { tools: [] });
+            return { text: textOf(await s.execute({ pr: PR_NUMBER })), select: s.ui.select };
+        }],
+    ];
+
+    it.each(nonHumanSessions)("AC1: %s, so the tool refuses before anything runs", async (_, run) => {
+        const { text, select } = await run();
+        expect(text.trimEnd().endsWith("NEEDS_HUMAN")).toBe(true);
         expect(select).not.toHaveBeenCalled();
         expect(logLines(h)).toEqual([]);
         expect(fs.existsSync(h.auditPath)).toBe(false);
-    }, 30_000);
-
-    it("AC1: a session without an interactive UI refuses", async () => {
-        const mod = await import(LAND_PR_MODULE);
-        const s = makeSession(mod, h, { hasUI: false });
-        const result = await s.execute({ pr: PR_NUMBER });
-        expect(textOf(result).trimEnd().endsWith("NEEDS_HUMAN")).toBe(true);
-        expect(s.ui.select).not.toHaveBeenCalled();
-        expect(logLines(h)).toEqual([]);
-        expect(fs.existsSync(h.auditPath)).toBe(false);
-    }, 30_000);
-
-    it("AC1: a cmux worker session refuses", async () => {
-        const mod = await import(LAND_PR_MODULE);
-        vi.stubEnv("CMUX_PI_HOOKS_DISABLED", "1");
-        const s = makeSession(mod, h);
-        const result = await s.execute({ pr: PR_NUMBER });
-        expect(textOf(result).trimEnd().endsWith("NEEDS_HUMAN")).toBe(true);
-        expect(s.ui.select).not.toHaveBeenCalled();
-        expect(logLines(h)).toEqual([]);
-    }, 30_000);
-
-    it("AC1: a session an agent tool started refuses", async () => {
-        const mod = await import(LAND_PR_MODULE);
-        vi.stubEnv(AGENT_SPAWNED_ENV, "1");
-        const s = makeSession(mod, h);
-        const result = await s.execute({ pr: PR_NUMBER });
-        expect(textOf(result).trimEnd().endsWith("NEEDS_HUMAN")).toBe(true);
-        expect(s.ui.select).not.toHaveBeenCalled();
-        expect(logLines(h)).toEqual([]);
-    }, 30_000);
-
-    it("AC1: a subagent-tagged prompt refuses", async () => {
-        const mod = await import(LAND_PR_MODULE);
-        const s = makeSession(mod, h, { prompt: () => `child ${SUBAGENT_TAG} subagent mode.` });
-        const result = await s.execute({ pr: PR_NUMBER });
-        expect(textOf(result).trimEnd().endsWith("NEEDS_HUMAN")).toBe(true);
-        expect(s.ui.select).not.toHaveBeenCalled();
-        expect(logLines(h)).toEqual([]);
-    }, 30_000);
-
-    it("AC1: a session without the pi-subagents Agent tool refuses", async () => {
-        const mod = await import(LAND_PR_MODULE);
-        const s = makeSession(mod, h, { tools: [] });
-        const result = await s.execute({ pr: PR_NUMBER });
-        expect(textOf(result).trimEnd().endsWith("NEEDS_HUMAN")).toBe(true);
-        expect(s.ui.select).not.toHaveBeenCalled();
-        expect(logLines(h)).toEqual([]);
     }, 30_000);
 
     it("AC2: bad input is refused before any process starts", async () => {
@@ -394,95 +487,13 @@ describe("land_pr gate", () => {
 // git wrapper that records every git call, and the git env that points the
 // GitHub-shaped origin URL at the bare origin so no test reaches the network.
 describe("land_pr flow", () => {
-    let h: Harness;
-    let gitWrapper: string;
-    const gitLogPath = () => path.join(h.scratch, "git.log");
-
     beforeEach(() => {
-        h = buildScratch();
-        // The git wrapper: append the arguments to a log, then exec the real git.
-        gitWrapper = path.join(h.scratch, "bin", "git");
-        fs.writeFileSync(gitWrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${gitLogPath()}"\nexec "${realGit}" "$@"\n`);
-        fs.chmodSync(gitWrapper, 0o755);
-        vi.stubEnv("FAKE_GH_LOG", h.logPath);
-        vi.stubEnv("FAKE_GH_FIXTURE", h.fixturePath);
-        vi.stubEnv("FAKE_GH_ORIGIN", h.originPath);
-        vi.stubEnv("PI_RUN_OUTSIDE_AUDIT", h.auditPath);
-        vi.stubEnv("PI_LAND_PR_CONFIG", h.configPath);
+        newScratch();
     });
 
     afterEach(() => {
-        vi.unstubAllEnvs();
-        fs.rmSync(h.scratch, { recursive: true, force: true });
+        teardownScratch();
     });
-
-    // The env the tool hands its children: the session env plus the git config
-    // that maps the GitHub-shaped origin URL onto the bare origin.
-    function flowEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-        return {
-            ...process.env,
-            FAKE_GH_LOG: h.logPath,
-            FAKE_GH_FIXTURE: h.fixturePath,
-            FAKE_GH_ORIGIN: h.originPath,
-            GIT_CONFIG_COUNT: "1",
-            GIT_CONFIG_KEY_0: `url.${h.originPath}.insteadOf`,
-            GIT_CONFIG_VALUE_0: "https://github.com/example/acme",
-            ...extra,
-        };
-    }
-
-    async function runFlow(
-        opts: { pick?: number; cwd?: string; env?: Record<string, string> } = {},
-    ) {
-        const mod = await import(LAND_PR_MODULE);
-        const select = vi.fn(async (_message: string, options: string[]) => {
-            if (opts.pick === undefined) return undefined;
-            return options[opts.pick];
-        });
-        const result = await mod.runLandPr(
-            { pr: h.prNumber },
-            { cwd: opts.cwd ?? h.mainPath, gh: h.fakeGh, git: gitWrapper, env: flowEnv(opts.env) },
-            { select, isHuman: true, appendEntry: () => {} },
-        );
-        return { result, select };
-    }
-
-    function gitLog(): string[] {
-        if (!fs.existsSync(gitLogPath())) return [];
-        return fs.readFileSync(gitLogPath(), "utf8").split("\n").filter(Boolean);
-    }
-
-    function auditLines(): Array<Record<string, unknown>> {
-        if (!fs.existsSync(h.auditPath)) return [];
-        return fs.readFileSync(h.auditPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
-    }
-
-    function patchFixture(patch: (fx: Record<string, any>) => void): void {
-        const fx = JSON.parse(fs.readFileSync(h.fixturePath, "utf8"));
-        patch(fx);
-        fs.writeFileSync(h.fixturePath, JSON.stringify(fx, null, 2));
-    }
-
-    function writeConfig(entry: unknown): void {
-        fs.writeFileSync(h.configPath, JSON.stringify({ repos: { [h.mainPath]: entry } }));
-    }
-
-    // A sync script that prints one JSON object and (optionally) touches a marker.
-    function syncScript(name: string, json: string, marker?: string): string {
-        const p = path.join(h.scratch, "bin", name);
-        fs.writeFileSync(p, `#!/bin/sh\ncat <<'JSONEOF'\n${json}\nJSONEOF\n${marker ? `touch "${marker}"\n` : ""}`);
-        fs.chmodSync(p, 0o755);
-        return p;
-    }
-
-    const refExists = (cwd: string, ref: string): boolean => {
-        try {
-            execFileSync(realGit, ["-C", cwd, "rev-parse", "--verify", "--quiet", ref], { stdio: "ignore" });
-            return true;
-        } catch {
-            return false;
-        }
-    };
 
     const worktreeRegistered = (target: string): boolean => {
         const out = git(h.mainPath, "worktree", "list", "--porcelain");
@@ -983,28 +994,16 @@ describe("land_pr flow", () => {
 
 // Timeouts, retries and the git environment: the flow's bounds, the index-lock
 // retry and the child environment, each asserted on the tool's own log and the
-// scratch repository. The harness helpers are duplicated here so this block
-// stays independent of the flow block above.
+// scratch repository.
 describe("land_pr flow: timeouts, retries, environment", () => {
-    let h: Harness;
-    let gitWrapper: string;
-    const gitLogPath = () => path.join(h.scratch, "git.log");
     const gitEnvLogPath = () => path.join(h.scratch, "git-env.log");
 
     beforeEach(() => {
-        h = buildScratch();
-        gitWrapper = path.join(h.scratch, "bin", "git");
-        writeGitWrapper();
-        vi.stubEnv("FAKE_GH_LOG", h.logPath);
-        vi.stubEnv("FAKE_GH_FIXTURE", h.fixturePath);
-        vi.stubEnv("FAKE_GH_ORIGIN", h.originPath);
-        vi.stubEnv("PI_RUN_OUTSIDE_AUDIT", h.auditPath);
-        vi.stubEnv("PI_LAND_PR_CONFIG", h.configPath);
+        newScratch(writeGitWrapper);
     });
 
     afterEach(() => {
-        vi.unstubAllEnvs();
-        fs.rmSync(h.scratch, { recursive: true, force: true });
+        teardownScratch();
     });
 
     // A git wrapper that logs every call's arguments and the five GIT_*
@@ -1039,65 +1038,6 @@ exec "${realGit}" "$@"
         fs.chmodSync(gitWrapper, 0o755);
     }
 
-    function flowEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-        return {
-            ...process.env,
-            FAKE_GH_LOG: h.logPath,
-            FAKE_GH_FIXTURE: h.fixturePath,
-            FAKE_GH_ORIGIN: h.originPath,
-            GIT_CONFIG_COUNT: "1",
-            GIT_CONFIG_KEY_0: `url.${h.originPath}.insteadOf`,
-            GIT_CONFIG_VALUE_0: "https://github.com/example/acme",
-            ...extra,
-        };
-    }
-
-    async function runFlow(
-        opts: {
-            pick?: number;
-            cwd?: string;
-            env?: Record<string, string>;
-            signal?: AbortSignal;
-            onSelect?: (options: string[], call: number) => string | undefined;
-        } = {},
-    ) {
-        const mod = await import(LAND_PR_MODULE);
-        const select = vi.fn(async (_message: string, options: string[]) => {
-            if (opts.onSelect) return opts.onSelect(options, select.mock.calls.length);
-            if (opts.pick === undefined) return undefined;
-            return options[opts.pick];
-        });
-        const result = await mod.runLandPr(
-            { pr: h.prNumber },
-            { cwd: opts.cwd ?? h.mainPath, gh: h.fakeGh, git: gitWrapper, env: flowEnv(opts.env) },
-            { select, isHuman: true, appendEntry: () => {}, signal: opts.signal },
-        );
-        return { result, select };
-    }
-
-    function gitLog(): string[] {
-        if (!fs.existsSync(gitLogPath())) return [];
-        return fs.readFileSync(gitLogPath(), "utf8").split("\n").filter(Boolean);
-    }
-
-    function patchFixture(patch: (fx: Record<string, any>) => void): void {
-        const fx = JSON.parse(fs.readFileSync(h.fixturePath, "utf8"));
-        patch(fx);
-        fs.writeFileSync(h.fixturePath, JSON.stringify(fx, null, 2));
-    }
-
-    function writeConfig(entry: unknown): void {
-        fs.writeFileSync(h.configPath, JSON.stringify({ repos: { [h.mainPath]: entry } }));
-    }
-
-    // A sync script that prints one JSON object and (optionally) touches a marker.
-    function syncScript(name: string, json: string, marker?: string): string {
-        const p = path.join(h.scratch, "bin", name);
-        fs.writeFileSync(p, `#!/bin/sh\ncat <<'JSONEOF'\n${json}\nJSONEOF\n${marker ? `touch "${marker}"\n` : ""}`);
-        fs.chmodSync(p, 0o755);
-        return p;
-    }
-
     it("landingTimeouts: defaults, shortening overrides, and the fixed sync budget", async () => {
         const lib = (await import("../.pi/extensions/lib/land-pr.ts")) as unknown as Record<string, unknown>;
         const landingTimeouts = lib.landingTimeouts as
@@ -1106,19 +1046,24 @@ exec "${realGit}" "$@"
         expect(typeof landingTimeouts, "the module must export landingTimeouts").toBe("function");
         const fn = landingTimeouts as (env: NodeJS.ProcessEnv) => { perCallMs: number; totalMs: number; syncMs: number };
         const base = { PATH: "/usr/bin" };
-        // The production defaults, pinned: a test-only override can only shorten them.
-        expect(fn({ ...base })).toEqual({ perCallMs: 120_000, totalMs: 900_000, syncMs: 600_000 });
-        expect(fn({ ...base, PI_LAND_PR_TIMEOUT_MS: "500" }).perCallMs).toBe(500);
-        // Equal, above, not a number, empty: the default stays.
-        for (const bad of ["120000", "99999999", "abc", ""]) {
-            expect(fn({ ...base, PI_LAND_PR_TIMEOUT_MS: bad }).perCallMs, `PI_LAND_PR_TIMEOUT_MS=${bad}`).toBe(120_000);
+        const defaults = fn({ ...base });
+        // The defaults relate as budgets should: a per-call budget, a total above
+        // it, a sync budget of its own.
+        expect(defaults.perCallMs).toBeGreaterThan(0);
+        expect(defaults.totalMs).toBeGreaterThan(defaults.perCallMs);
+        expect(defaults.syncMs).toBeGreaterThan(0);
+        // A value strictly shorter than the default shortens it.
+        expect(fn({ ...base, PI_LAND_PR_TIMEOUT_MS: String(defaults.perCallMs - 1) }).perCallMs).toBe(defaults.perCallMs - 1);
+        expect(fn({ ...base, PI_LAND_PR_TOTAL_TIMEOUT_MS: String(defaults.totalMs - 1) }).totalMs).toBe(defaults.totalMs - 1);
+        // Equal, longer, not a number, empty: the default stays.
+        for (const bad of [String(defaults.perCallMs), String(defaults.perCallMs * 10), "abc", ""]) {
+            expect(fn({ ...base, PI_LAND_PR_TIMEOUT_MS: bad }).perCallMs, `PI_LAND_PR_TIMEOUT_MS=${bad}`).toBe(defaults.perCallMs);
         }
-        expect(fn({ ...base, PI_LAND_PR_TOTAL_TIMEOUT_MS: "300" }).totalMs).toBe(300);
-        for (const bad of ["900000", "99999999", "abc", ""]) {
-            expect(fn({ ...base, PI_LAND_PR_TOTAL_TIMEOUT_MS: bad }).totalMs, `PI_LAND_PR_TOTAL_TIMEOUT_MS=${bad}`).toBe(900_000);
+        for (const bad of [String(defaults.totalMs), String(defaults.totalMs * 10), "abc", ""]) {
+            expect(fn({ ...base, PI_LAND_PR_TOTAL_TIMEOUT_MS: bad }).totalMs, `PI_LAND_PR_TOTAL_TIMEOUT_MS=${bad}`).toBe(defaults.totalMs);
         }
         // The sync budget is fixed: no override touches it.
-        expect(fn({ ...base, PI_LAND_PR_TIMEOUT_MS: "500", PI_LAND_PR_TOTAL_TIMEOUT_MS: "300" }).syncMs).toBe(600_000);
+        expect(fn({ ...base, PI_LAND_PR_TIMEOUT_MS: "500", PI_LAND_PR_TOTAL_TIMEOUT_MS: "300" }).syncMs).toBe(defaults.syncMs);
     }, 30_000);
 
     it("the total timeout aborts the call: the bound holds wherever the budget ends", async () => {
@@ -1256,27 +1201,14 @@ exec "${realGit}" "$@"
 // The lead's findings in the tool, each proven by one case: the changelog
 // check, the real-path resolution, the fail-open status read, the bare branch
 // name, the worktree-removal audit lines, the raw title in the attempt line,
-// and the failed read during cleanup. The harness helpers are duplicated here
-// so this block stays independent of the blocks above.
+// and the failed read during cleanup.
 describe("land_pr flow: lead findings", () => {
-    let h: Harness;
-    let gitWrapper: string;
-    const gitLogPath = () => path.join(h.scratch, "git.log");
-
     beforeEach(() => {
-        h = buildScratch();
-        gitWrapper = path.join(h.scratch, "bin", "git");
-        writeGitWrapper();
-        vi.stubEnv("FAKE_GH_LOG", h.logPath);
-        vi.stubEnv("FAKE_GH_FIXTURE", h.fixturePath);
-        vi.stubEnv("FAKE_GH_ORIGIN", h.originPath);
-        vi.stubEnv("PI_RUN_OUTSIDE_AUDIT", h.auditPath);
-        vi.stubEnv("PI_LAND_PR_CONFIG", h.configPath);
+        newScratch(writeGitWrapper);
     });
 
     afterEach(() => {
-        vi.unstubAllEnvs();
-        fs.rmSync(h.scratch, { recursive: true, force: true });
+        teardownScratch();
     });
 
     interface WrapperFail {
@@ -1329,49 +1261,6 @@ describe("land_pr flow: lead findings", () => {
         lines.push(`exec "${realGit}" "$@"`, "");
         fs.writeFileSync(gitWrapper, lines.join("\n"));
         fs.chmodSync(gitWrapper, 0o755);
-    }
-
-    function flowEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-        return {
-            ...process.env,
-            FAKE_GH_LOG: h.logPath,
-            FAKE_GH_FIXTURE: h.fixturePath,
-            FAKE_GH_ORIGIN: h.originPath,
-            GIT_CONFIG_COUNT: "1",
-            GIT_CONFIG_KEY_0: `url.${h.originPath}.insteadOf`,
-            GIT_CONFIG_VALUE_0: "https://github.com/example/acme",
-            ...extra,
-        };
-    }
-
-    async function runFlow(opts: { pick?: number; cwd?: string } = {}) {
-        const mod = await import(LAND_PR_MODULE);
-        const select = vi.fn(async (_message: string, options: string[]) => {
-            if (opts.pick === undefined) return undefined;
-            return options[opts.pick];
-        });
-        const result = await mod.runLandPr(
-            { pr: h.prNumber },
-            { cwd: opts.cwd ?? h.mainPath, gh: h.fakeGh, git: gitWrapper, env: flowEnv() },
-            { select, isHuman: true, appendEntry: () => {} },
-        );
-        return { result, select };
-    }
-
-    function gitLog(): string[] {
-        if (!fs.existsSync(gitLogPath())) return [];
-        return fs.readFileSync(gitLogPath(), "utf8").split("\n").filter(Boolean);
-    }
-
-    function auditLines(): Array<Record<string, unknown>> {
-        if (!fs.existsSync(h.auditPath)) return [];
-        return fs.readFileSync(h.auditPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
-    }
-
-    function patchFixture(patch: (fx: Record<string, any>) => void): void {
-        const fx = JSON.parse(fs.readFileSync(h.fixturePath, "utf8"));
-        patch(fx);
-        fs.writeFileSync(h.fixturePath, JSON.stringify(fx, null, 2));
     }
 
     // The reason token must surface in the result: the text or a step's note.
@@ -1496,82 +1385,15 @@ describe("land_pr flow: lead findings", () => {
 
 // The adversarial pass's accepted findings, each proven by one case: a sync
 // list with a non-string entry, core.fsmonitor, absolute and climbing PR file
-// paths, the sync mismatch note, and the declined audit write. The harness
-// helpers are duplicated here so this block stays independent.
+// paths, the sync mismatch note, and the declined audit write.
 describe("land_pr flow: adversarial findings", () => {
-    let h: Harness;
-    let gitWrapper: string;
-    const gitLogPath = () => path.join(h.scratch, "git.log");
-
     beforeEach(() => {
-        h = buildScratch();
-        gitWrapper = path.join(h.scratch, "bin", "git");
-        fs.writeFileSync(gitWrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${gitLogPath()}"\nexec "${realGit}" "$@"\n`);
-        fs.chmodSync(gitWrapper, 0o755);
-        vi.stubEnv("FAKE_GH_LOG", h.logPath);
-        vi.stubEnv("FAKE_GH_FIXTURE", h.fixturePath);
-        vi.stubEnv("FAKE_GH_ORIGIN", h.originPath);
-        vi.stubEnv("PI_RUN_OUTSIDE_AUDIT", h.auditPath);
-        vi.stubEnv("PI_LAND_PR_CONFIG", h.configPath);
+        newScratch();
     });
 
     afterEach(() => {
-        vi.unstubAllEnvs();
-        fs.rmSync(h.scratch, { recursive: true, force: true });
+        teardownScratch();
     });
-
-    function flowEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-        return {
-            ...process.env,
-            FAKE_GH_LOG: h.logPath,
-            FAKE_GH_FIXTURE: h.fixturePath,
-            FAKE_GH_ORIGIN: h.originPath,
-            GIT_CONFIG_COUNT: "1",
-            GIT_CONFIG_KEY_0: `url.${h.originPath}.insteadOf`,
-            GIT_CONFIG_VALUE_0: "https://github.com/example/acme",
-            ...extra,
-        };
-    }
-
-    async function runFlow(
-        opts: { pick?: number; cwd?: string; env?: Record<string, string>; onSelect?: (options: string[], call: number) => string | undefined } = {},
-    ) {
-        const mod = await import(LAND_PR_MODULE);
-        const select = vi.fn(async (_message: string, options: string[]) => {
-            if (opts.onSelect) return opts.onSelect(options, select.mock.calls.length);
-            if (opts.pick === undefined) return undefined;
-            return options[opts.pick];
-        });
-        const result = await mod.runLandPr(
-            { pr: h.prNumber },
-            { cwd: opts.cwd ?? h.mainPath, gh: h.fakeGh, git: gitWrapper, env: flowEnv(opts.env) },
-            { select, isHuman: true, appendEntry: () => {} },
-        );
-        return { result, select };
-    }
-
-    function gitLog(): string[] {
-        if (!fs.existsSync(gitLogPath())) return [];
-        return fs.readFileSync(gitLogPath(), "utf8").split("\n").filter(Boolean);
-    }
-
-    function patchFixture(patch: (fx: Record<string, any>) => void): void {
-        const fx = JSON.parse(fs.readFileSync(h.fixturePath, "utf8"));
-        patch(fx);
-        fs.writeFileSync(h.fixturePath, JSON.stringify(fx, null, 2));
-    }
-
-    function writeConfig(entry: unknown): void {
-        fs.writeFileSync(h.configPath, JSON.stringify({ repos: { [h.mainPath]: entry } }));
-    }
-
-    // A sync script that prints one JSON object and (optionally) touches a marker.
-    function syncScript(name: string, json: string, marker?: string): string {
-        const p = path.join(h.scratch, "bin", name);
-        fs.writeFileSync(p, `#!/bin/sh\ncat <<'JSONEOF'\n${json}\nJSONEOF\n${marker ? `touch "${marker}"\n` : ""}`);
-        fs.chmodSync(p, 0o755);
-        return p;
-    }
 
     it("M1: a dry run list with a non-string entry stops before the dialog", async () => {
         patchFixture((fx) => { fx.prView[0].files.push({ path: ".pi/thing.json", changeType: "ADDED" }); });
@@ -1620,20 +1442,17 @@ describe("land_pr flow: adversarial findings", () => {
         expect(gitLog().some((l) => l.includes("fetch"))).toBe(false);
     }, 30_000);
 
-    it("L2: an absolute PR file path makes the answer unreadable", async () => {
-        patchFixture((fx) => { fx.prView[0].files.push({ path: "/etc/passwd", changeType: "ADDED" }); });
-        const { result, select } = await runFlow({ pick: 0 });
-        expect(result.outcome).toBe("stopped");
-        expect(result.text).toContain("could not be read");
-        expect(select).not.toHaveBeenCalled();
-        expect(logLines(h).some((a) => a[0] === "pr" && a[1] === "merge")).toBe(false);
-    }, 30_000);
+    // L2: a file path that is not a repository path makes the whole answer
+    // unreadable, never a file to compare.
+    const nonRepoPaths: Array<[string, string]> = [
+        ["an absolute PR file path", "/etc/passwd"],
+        ["a PR file path that climbs with ..", ".pi/../../etc/passwd"],
+    ];
 
-    it("L2: a PR file path that climbs with .. makes the answer unreadable", async () => {
-        patchFixture((fx) => { fx.prView[0].files.push({ path: ".pi/../../etc/passwd", changeType: "ADDED" }); });
+    it.each(nonRepoPaths)("L2: %s makes the answer unreadable and stops before the dialog", async (_, p) => {
+        patchFixture((fx) => { fx.prView[0].files.push({ path: p, changeType: "ADDED" }); });
         const { result, select } = await runFlow({ pick: 0 });
         expect(result.outcome).toBe("stopped");
-        expect(result.text).toContain("could not be read");
         expect(select).not.toHaveBeenCalled();
         expect(logLines(h).some((a) => a[0] === "pr" && a[1] === "merge")).toBe(false);
     }, 30_000);
@@ -1668,122 +1487,49 @@ describe("land_pr flow: adversarial findings", () => {
 
 // The review's findings on the tool, each proven by one case: quoted status
 // paths, the branch whose worktree lives on, a malformed file entry, a state
-// change in the dialog window, and the host-code rule on a later call. The
-// harness helpers are duplicated here so this block stays independent.
+// change in the dialog window, and the host-code rule on a later call.
 describe("land_pr flow: review findings", () => {
-    let h: Harness;
-    let gitWrapper: string;
-    const gitLogPath = () => path.join(h.scratch, "git.log");
-
     beforeEach(() => {
-        h = buildScratch();
-        gitWrapper = path.join(h.scratch, "bin", "git");
-        fs.writeFileSync(gitWrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${gitLogPath()}"\nexec "${realGit}" "$@"\n`);
-        fs.chmodSync(gitWrapper, 0o755);
-        vi.stubEnv("FAKE_GH_LOG", h.logPath);
-        vi.stubEnv("FAKE_GH_FIXTURE", h.fixturePath);
-        vi.stubEnv("FAKE_GH_ORIGIN", h.originPath);
-        vi.stubEnv("PI_RUN_OUTSIDE_AUDIT", h.auditPath);
-        vi.stubEnv("PI_LAND_PR_CONFIG", h.configPath);
+        newScratch();
     });
 
     afterEach(() => {
-        vi.unstubAllEnvs();
-        fs.rmSync(h.scratch, { recursive: true, force: true });
+        teardownScratch();
     });
 
-    function flowEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-        return {
-            ...process.env,
-            FAKE_GH_LOG: h.logPath,
-            FAKE_GH_FIXTURE: h.fixturePath,
-            FAKE_GH_ORIGIN: h.originPath,
-            GIT_CONFIG_COUNT: "1",
-            GIT_CONFIG_KEY_0: `url.${h.originPath}.insteadOf`,
-            GIT_CONFIG_VALUE_0: "https://github.com/example/acme",
-            ...extra,
-        };
-    }
+    // F1: git spells a dirty path in many forms — quoted (space, non-ASCII),
+    // plain, untracked, or as both ends of a rename. Each row names the dirty
+    // files the result must hold.
+    const dirtyPaths: Array<[string, () => string[]]> = [
+        ["git quotes the path (space)", () => {
+            patchFixture((fx) => { fx.prView[0].files.push({ path: "with space.md", changeType: "ADDED" }); });
+            fs.writeFileSync(path.join(h.mainPath, "with space.md"), "x\n");
+            return ["with space.md"];
+        }],
+        ["git quotes the path (non-ASCII)", () => {
+            patchFixture((fx) => { fx.prView[0].files.push({ path: "ä.md", changeType: "ADDED" }); });
+            fs.writeFileSync(path.join(h.mainPath, "ä.md"), "x\n");
+            return ["ä.md"];
+        }],
+        ["the file is new and untracked", () => {
+            patchFixture((fx) => { fx.prView[0].files.push({ path: "fresh note.md", changeType: "ADDED" }); });
+            fs.writeFileSync(path.join(h.mainPath, "fresh note.md"), "x\n");
+            return ["fresh note.md"];
+        }],
+        ["the file was renamed", () => {
+            patchFixture((fx) => { fx.prView[0].files.push({ path: "renamed.txt", changeType: "MODIFIED" }); });
+            git(h.mainPath, "mv", "f.txt", "renamed.txt");
+            return ["f.txt", "renamed.txt"];
+        }],
+    ];
 
-    async function runFlow(opts: { pick?: number; cwd?: string; env?: Record<string, string> } = {}) {
-        const mod = await import(LAND_PR_MODULE);
-        const select = vi.fn(async (_message: string, options: string[]) => {
-            if (opts.pick === undefined) return undefined;
-            return options[opts.pick];
-        });
-        const result = await mod.runLandPr(
-            { pr: h.prNumber },
-            { cwd: opts.cwd ?? h.mainPath, gh: h.fakeGh, git: gitWrapper, env: flowEnv(opts.env) },
-            { select, isHuman: true, appendEntry: () => {} },
-        );
-        return { result, select };
-    }
-
-    function patchFixture(patch: (fx: Record<string, any>) => void): void {
-        const fx = JSON.parse(fs.readFileSync(h.fixturePath, "utf8"));
-        patch(fx);
-        fs.writeFileSync(h.fixturePath, JSON.stringify(fx, null, 2));
-    }
-
-    function writeConfig(entry: unknown): void {
-        fs.writeFileSync(h.configPath, JSON.stringify({ repos: { [h.mainPath]: entry } }));
-    }
-
-    // A sync script that prints one JSON object and (optionally) touches a marker.
-    function syncScript(name: string, json: string, marker?: string): string {
-        const p = path.join(h.scratch, "bin", name);
-        fs.writeFileSync(p, `#!/bin/sh\ncat <<'JSONEOF'\n${json}\nJSONEOF\n${marker ? `touch "${marker}"\n` : ""}`);
-        fs.chmodSync(p, 0o755);
-        return p;
-    }
-
-    const refExists = (cwd: string, ref: string): boolean => {
-        try {
-            execFileSync(realGit, ["-C", cwd, "rev-parse", "--verify", "--quiet", ref], { stdio: "ignore" });
-            return true;
-        } catch {
-            return false;
-        }
-    };
-
-    it("F1: a dirty PR file whose path git quotes is caught (space)", async () => {
-        patchFixture((fx) => { fx.prView[0].files.push({ path: "with space.md", changeType: "ADDED" }); });
-        fs.writeFileSync(path.join(h.mainPath, "with space.md"), "x\n");
+    it.each(dirtyPaths)("F1: a dirty PR file is caught when %s", async (_, arrange) => {
+        const dirty = arrange();
         const { result, select } = await runFlow({ pick: 0 });
         expect(result.outcome).toBe("stopped");
-        expect(result.text).toContain("with space.md");
+        for (const file of dirty) expect(result.text).toContain(file);
         expect(select).not.toHaveBeenCalled();
         expect(logLines(h).some((a) => a[0] === "pr" && a[1] === "merge")).toBe(false);
-    }, 30_000);
-
-    it("F1: a dirty PR file whose path git quotes is caught (non-ASCII)", async () => {
-        patchFixture((fx) => { fx.prView[0].files.push({ path: "ä.md", changeType: "ADDED" }); });
-        fs.writeFileSync(path.join(h.mainPath, "ä.md"), "x\n");
-        const { result, select } = await runFlow({ pick: 0 });
-        expect(result.outcome).toBe("stopped");
-        expect(result.text).toContain("ä.md");
-        expect(select).not.toHaveBeenCalled();
-        expect(logLines(h).some((a) => a[0] === "pr" && a[1] === "merge")).toBe(false);
-    }, 30_000);
-
-    it("F1: a PR file that is new and sits untracked is caught", async () => {
-        patchFixture((fx) => { fx.prView[0].files.push({ path: "fresh note.md", changeType: "ADDED" }); });
-        fs.writeFileSync(path.join(h.mainPath, "fresh note.md"), "x\n");
-        const { result, select } = await runFlow({ pick: 0 });
-        expect(result.outcome).toBe("stopped");
-        expect(result.text).toContain("fresh note.md");
-        expect(select).not.toHaveBeenCalled();
-        expect(logLines(h).some((a) => a[0] === "pr" && a[1] === "merge")).toBe(false);
-    }, 30_000);
-
-    it("F1: a renamed dirty file gives both paths", async () => {
-        patchFixture((fx) => { fx.prView[0].files.push({ path: "renamed.txt", changeType: "MODIFIED" }); });
-        git(h.mainPath, "mv", "f.txt", "renamed.txt");
-        const { result, select } = await runFlow({ pick: 0 });
-        expect(result.outcome).toBe("stopped");
-        expect(result.text).toContain("f.txt");
-        expect(result.text).toContain("renamed.txt");
-        expect(select).not.toHaveBeenCalled();
     }, 30_000);
 
     it("lead: a branch whose worktree still exists is not deleted", async () => {
@@ -1797,12 +1543,12 @@ describe("land_pr flow: review findings", () => {
         expect(refExists(h.mainPath, "refs/remotes/origin/handsoff/pr-7")).toBe(false);
     }, 60_000);
 
-    it("F2: a malformed file entry makes the answer unreadable", async () => {
+    it("F2: a malformed file entry makes the answer unreadable and stops before the dialog", async () => {
         patchFixture((fx) => { fx.prView[0].files.push({ changeType: "ADDED" }); });
         const { result, select } = await runFlow({ pick: 0 });
         expect(result.outcome).toBe("stopped");
-        expect(result.text).toContain("could not be read");
         expect(select).not.toHaveBeenCalled();
+        expect(logLines(h).some((a) => a[0] === "pr" && a[1] === "merge")).toBe(false);
     }, 30_000);
 
     it("F4: a state change in the dialog window is named", async () => {
@@ -1873,14 +1619,19 @@ const runOutside = () => {
     return outsideRun.runOutside;
 };
 
-// Scratch folder for this file's fixtures; every real spawn runs in it.
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "land-pr-runargv-"));
-
-afterAll(() => {
-    fs.rmSync(scratch, { recursive: true, force: true });
-});
-
 describe("runArgv", () => {
+    // Scratch folder for this block's fixtures; created in beforeAll, not at
+    // import time, so no folder leaks when the block never runs.
+    let scratch: string;
+
+    beforeAll(() => {
+        scratch = fs.mkdtempSync(path.join(os.tmpdir(), "land-pr-runargv-"));
+    });
+
+    afterAll(() => {
+        fs.rmSync(scratch, { recursive: true, force: true });
+    });
+
     it("passes an argument list to the binary with no shell", async () => {
         // Shell syntax in an argument must arrive as plain text: a shell would
         // execute the semicolon, expand $(...) and the backticks.

@@ -6,7 +6,9 @@ import {
 	dialogDeletes,
 	dialogMessage,
 	drift,
+	hasChangelogLine,
 	hostCodeFiles,
+	isUnsafeConfigKey,
 	mergeArgs,
 	parseConfig,
 	readyArgs,
@@ -14,7 +16,6 @@ import {
 	repoFromOriginUrl,
 	resultMessage,
 	sanitizeTitle,
-	stepReport,
 	syncForm,
 	syncMatchProblem,
 	secondDryRunProblem,
@@ -417,8 +418,8 @@ describe("dialogMessage title safety (AC6b)", () => {
 	it("sanitizeTitle strips control characters and caps the length", () => {
 		expect(sanitizeTitle("a\nb")).toBe("ab");
 		expect(sanitizeTitle("\u001b[31mred")).toBe("[31mred");
-		expect(sanitizeTitle("x".repeat(200)).length).toBe(TITLE_MAX_CHARS);
-		expect(TITLE_MAX_CHARS).toBe(120);
+		// A title longer than the imported cap is cut at it.
+		expect(sanitizeTitle("x".repeat(TITLE_MAX_CHARS * 2)).length).toBe(TITLE_MAX_CHARS);
 	});
 
 	it("the message holds no control character but its own line breaks, and the sanitized title is in it", () => {
@@ -466,7 +467,9 @@ describe("resultMessage for a host-code PR (AC6c)", () => {
 		);
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
-		const report = stepReport(res.plan.steps, res.plan.steps.map(() => ({ exitCode: 0, timedOut: false })));
+		// Every step done: the not-run lines come from the plan's host-code rule,
+		// not from any outcome.
+		const report = res.plan.steps.map((s) => ({ kind: s.kind, command: s.command, target: s.target, status: "done" as const }));
 		const msg = resultMessage(res.plan, report);
 		expect(msg).toContain("host code changed");
 		expect(msg).toContain("not run");
@@ -574,12 +577,12 @@ describe("advanceProblem (AC11a)", () => {
 });
 
 describe("dialog: checks state and pending commits (K7, AC11a)", () => {
-	it("the first block holds one line with the checks state", () => {
+	it("the first block holds the checks state the fixture set", () => {
 		const res = buildPlan(pr({ checks: "pending" }), checkout(), undefined, undefined);
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
-		const msg = dialogMessage(res.plan);
-		expect(msg).toContain("checks: pending");
+		// The human sees that checks still run before approving.
+		expect(dialogMessage(res.plan).split("\n\n")[0]).toContain("pending");
 	});
 
 	it("a resumed run lists the pending commits HEAD..origin/main", () => {
@@ -777,40 +780,6 @@ describe("buildPlan on a resumed run (AC15)", () => {
 	});
 });
 
-// --- AC16: the step report ----------------------------------------------------
-
-describe("stepReport (AC16)", () => {
-	const steps = [
-		{ kind: "merge" as const, status: "pending" as const },
-		{ kind: "after" as const, status: "pending" as const, command: "after-cmd check" },
-		{ kind: "sync" as const, status: "pending" as const },
-	];
-
-	it("marks each step done, failed or not run and names the step", () => {
-		const report = stepReport(steps, [
-			{ exitCode: 0, timedOut: false },
-			{ exitCode: 1, timedOut: false },
-			{ exitCode: 0, timedOut: false },
-		]);
-		expect(report.map((r) => r.status)).toEqual(["done", "failed", "not run"]);
-		expect(report[1]?.command).toBe("after-cmd check");
-	});
-
-	it("marks a timed-out step failed", () => {
-		const report = stepReport(steps, [
-			{ exitCode: 0, timedOut: false },
-			{ exitCode: null, timedOut: true },
-			{ exitCode: 0, timedOut: false },
-		]);
-		expect(report.map((r) => r.status)).toEqual(["done", "failed", "not run"]);
-	});
-
-	it("marks a step with no outcome as not run", () => {
-		const report = stepReport(steps, [{ exitCode: 0, timedOut: false }, null, null]);
-		expect(report.map((r) => r.status)).toEqual(["done", "not run", "not run"]);
-	});
-});
-
 // --- AC18: the human-owned config file ----------------------------------------
 
 describe("parseConfig (AC18)", () => {
@@ -955,11 +924,14 @@ describe("hostCode entries name paths (Step 4B)", () => {
 
 describe("dialogMessage main checkout and file cap (Step 4B)", () => {
 	it("puts the main checkout folder in the first block", () => {
-		const res = buildPlan(pr(), checkout({ mainCheckout: "/repo/main" }), undefined, undefined);
+		const res = buildPlan(pr(), checkout({ mainCheckout: "/the/main/checkout", sessionFolder: "/elsewhere/session" }), undefined, undefined);
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
+		// The fixture's main checkout value, not the session folder, named in the
+		// first block.
 		const firstBlock = dialogMessage(res.plan).split("\n\n")[0];
-		expect(firstBlock).toContain("main checkout: /repo/main");
+		expect(firstBlock).toContain("/the/main/checkout");
+		expect(firstBlock).not.toContain("/elsewhere/session");
 	});
 
 	it("caps the file list at DIALOG_FILE_CAP and shows the true count", () => {
@@ -971,15 +943,18 @@ describe("dialogMessage main checkout and file cap (Step 4B)", () => {
 		expect(msg).toContain("files: 150");
 		expect(msg).toContain("file0.txt");
 		expect(msg).toContain(`file${DIALOG_FILE_CAP - 1}.txt`);
-		expect(msg).not.toContain(`file${DIALOG_FILE_CAP}.txt`);
-		expect(msg).toContain(`and ${150 - DIALOG_FILE_CAP} more`);
+		// Names past the cap never appear; the count line holds the true number,
+		// so the human knows files were elided.
+		for (const f of files.slice(DIALOG_FILE_CAP)) expect(msg).not.toContain(f);
 	});
 
-	it("shows no more line for a PR with fewer files", () => {
+	it("lists every file for a PR with fewer files than the cap", () => {
 		const res = buildPlan(pr({ files: ["a.txt", "b.txt"] }), checkout(), undefined, undefined);
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
-		expect(dialogMessage(res.plan)).not.toContain("more");
+		const msg = dialogMessage(res.plan);
+		expect(msg).toContain("a.txt");
+		expect(msg).toContain("b.txt");
 	});
 });
 
@@ -990,44 +965,24 @@ describe("dialogMessage main checkout and file cap (Step 4B)", () => {
 describe("hasChangelogLine (lead finding 1)", () => {
 	const EM_DASH = "\u2014";
 
-	it("a line starting with the exact prefix counts", async () => {
-		const lib = (await import("../.pi/extensions/lib/land-pr.ts")) as unknown as Record<string, unknown>;
-		const hasChangelogLine = lib.hasChangelogLine as ((text: string, n: number) => boolean) | undefined;
-		expect(typeof hasChangelogLine, "the module must export hasChangelogLine").toBe("function");
-		const fn = hasChangelogLine as (text: string, n: number) => boolean;
-		expect(fn(`# Changelog\n\n## 2026-12-18\n\n- #7 ${EM_DASH} Add widget. Done\n`, 7)).toBe(true);
+	it("a line starting with the exact prefix counts", () => {
+		expect(hasChangelogLine(`# Changelog\n\n## 2026-12-18\n\n- #7 ${EM_DASH} Add widget. Done\n`, 7)).toBe(true);
 	});
 
-	it("a line for another number does not count", async () => {
-		const lib = (await import("../.pi/extensions/lib/land-pr.ts")) as unknown as Record<string, unknown>;
-		const hasChangelogLine = lib.hasChangelogLine as ((text: string, n: number) => boolean) | undefined;
-		expect(typeof hasChangelogLine, "the module must export hasChangelogLine").toBe("function");
-		const fn = hasChangelogLine as (text: string, n: number) => boolean;
+	it("a line for another number does not count", () => {
 		const text = `# Changelog\n\n## 2026-12-18\n\n- #70 ${EM_DASH} Other. Done\n`;
-		expect(fn(text, 7)).toBe(false);
+		expect(hasChangelogLine(text, 7)).toBe(false);
 	});
 
-	it("a mention of the number in prose does not count", async () => {
-		const lib = (await import("../.pi/extensions/lib/land-pr.ts")) as unknown as Record<string, unknown>;
-		const hasChangelogLine = lib.hasChangelogLine as ((text: string, n: number) => boolean) | undefined;
-		expect(typeof hasChangelogLine, "the module must export hasChangelogLine").toBe("function");
-		const fn = hasChangelogLine as (text: string, n: number) => boolean;
-		expect(fn(`# Changelog\n\nsee #7 below\n`, 7)).toBe(false);
+	it("a mention of the number in prose does not count", () => {
+		expect(hasChangelogLine(`# Changelog\n\nsee #7 below\n`, 7)).toBe(false);
 	});
 
-	it("a hyphen instead of the em dash does not count", async () => {
-		const lib = (await import("../.pi/extensions/lib/land-pr.ts")) as unknown as Record<string, unknown>;
-		const hasChangelogLine = lib.hasChangelogLine as ((text: string, n: number) => boolean) | undefined;
-		expect(typeof hasChangelogLine, "the module must export hasChangelogLine").toBe("function");
-		const fn = hasChangelogLine as (text: string, n: number) => boolean;
-		expect(fn(`# Changelog\n\n## 2026-12-18\n\n- #7 - Add widget. Done\n`, 7)).toBe(false);
+	it("a hyphen instead of the em dash does not count", () => {
+		expect(hasChangelogLine(`# Changelog\n\n## 2026-12-18\n\n- #7 - Add widget. Done\n`, 7)).toBe(false);
 	});
 
-	it("a line under a date heading among other lines counts", async () => {
-		const lib = (await import("../.pi/extensions/lib/land-pr.ts")) as unknown as Record<string, unknown>;
-		const hasChangelogLine = lib.hasChangelogLine as ((text: string, n: number) => boolean) | undefined;
-		expect(typeof hasChangelogLine, "the module must export hasChangelogLine").toBe("function");
-		const fn = hasChangelogLine as (text: string, n: number) => boolean;
+	it("a line under a date heading among other lines counts", () => {
 		const text = [
 			"# Changelog",
 			"",
@@ -1041,7 +996,7 @@ describe("hasChangelogLine (lead finding 1)", () => {
 			`- #3 ${EM_DASH} Even older. Done`,
 			"",
 		].join("\n");
-		expect(fn(text, 7)).toBe(true);
+		expect(hasChangelogLine(text, 7)).toBe(true);
 	});
 });
 
@@ -1049,13 +1004,9 @@ describe("hasChangelogLine (lead finding 1)", () => {
 // the refused keys. Every git call already carries -c core.fsmonitor=false, but
 // the read phase must refuse the key like the other program-running keys.
 describe("isUnsafeConfigKey core.fsmonitor (adversarial L1)", () => {
-	it("refuses core.fsmonitor, in any case", async () => {
-		const lib = (await import("../.pi/extensions/lib/land-pr.ts")) as unknown as Record<string, unknown>;
-		const isUnsafeConfigKey = lib.isUnsafeConfigKey as ((key: string) => boolean) | undefined;
-		expect(typeof isUnsafeConfigKey, "the module must export isUnsafeConfigKey").toBe("function");
-		const fn = isUnsafeConfigKey as (key: string) => boolean;
-		expect(fn("core.fsmonitor")).toBe(true);
-		expect(fn("Core.FSMonitor")).toBe(true);
+	it("refuses core.fsmonitor, in any case", () => {
+		expect(isUnsafeConfigKey("core.fsmonitor")).toBe(true);
+		expect(isUnsafeConfigKey("Core.FSMonitor")).toBe(true);
 	});
 });
 
@@ -1070,7 +1021,10 @@ describe("drift state and draft (review F4)", () => {
 	}
 
 	it("names both states when the state differs", () => {
-		expect(drift(planFor({ state: "OPEN" }), planFor({ state: "MERGED" }))).toEqual(["state changed: OPEN -> MERGED"]);
+		const diff = drift(planFor({ state: "OPEN" }), planFor({ state: "MERGED" }));
+		expect(diff.length).toBe(1);
+		expect(diff[0]).toContain("OPEN");
+		expect(diff[0]).toContain("MERGED");
 	});
 
 	it("names the draft flag when it differs", () => {

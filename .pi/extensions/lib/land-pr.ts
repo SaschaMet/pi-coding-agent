@@ -553,7 +553,7 @@ export function parseConfig(text: string, filePath: string, mainCheckout: string
 	return { ok: true, config: entry === undefined ? undefined : (entry as LandConfig) };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -638,45 +638,12 @@ export function dialogMessage(plan: LandPlan): string {
 	return blocks.join("\n\n");
 }
 
-// --- AC16, AC6c: the report ----------------------------------------------------
-
-export interface StepOutcome {
-	exitCode: number | null;
-	timedOut: boolean;
-}
-
-export interface StepReportEntry {
-	kind: string;
-	command?: string;
-	target?: string;
-	status: "done" | "failed" | "not run";
-}
-
-// After a failed or timed-out step no later step is done.
-export function stepReport(steps: LandStep[], outcomes: Array<StepOutcome | null>): StepReportEntry[] {
-	const report: StepReportEntry[] = [];
-	let stopped = false;
-	for (let i = 0; i < steps.length; i++) {
-		const step = steps[i];
-		const outcome = outcomes[i] ?? null;
-		let status: StepReportEntry["status"];
-		if (stopped || outcome === null) {
-			status = "not run";
-		} else if (outcome.exitCode === 0 && !outcome.timedOut) {
-			status = "done";
-		} else {
-			status = "failed";
-			stopped = true;
-		}
-		report.push({ kind: step.kind, command: step.command, target: step.target, status });
-	}
-	return report;
-}
+// --- AC6c: the report ----------------------------------------------------
 
 // For a host-code PR the sync and the after commands are left to the human:
 // the result marks them not run because host code changed and prints the
 // configured commands.
-export function resultMessage(plan: LandPlan, report: StepReportEntry[]): string {
+export function resultMessage(plan: LandPlan, report: Array<{ kind: string; command?: string; target?: string; status: "done" | "failed" | "not run" }>): string {
 	const lines: string[] = [];
 	for (const entry of report) {
 		const name = entry.command ?? entry.target ?? "";
