@@ -27,6 +27,13 @@ import {
     textRisk,
     tokenProblem,
     withTimeTag,
+    WATCH_DEFAULT_MINUTES,
+    WATCH_HINT_LINE,
+    WATCH_IDLE_SECONDS,
+    WATCH_PROBE_SECONDS,
+    WATCH_SLICE_SECONDS,
+    watchInputProblem,
+    watchWakeTemplate,
     ALLOW_ONCE,
     DECLINE,
     TOOL_PARAMETERS,
@@ -66,7 +73,7 @@ const EXEC_TIMEOUT_MS = 10_000;
 const PROBE_TIMEOUT_MS = 3_000;
 const ROLE_TIMEOUT_MS = 5_000;
 // One wait-for slice waits up to 15 s; the exec timeout gives the CLI time to report.
-const WAIT_FOR_TIMEOUT_MS = 20_000;
+export const WAIT_FOR_TIMEOUT_MS = 20_000;
 const PROBE_ARGS = ["top", "--all", "--processes", "--format", "tsv"];
 // The send verify loop pauses before every screen read: the pane's TUI needs a moment to
 // move the pasted text out of the input box, and reading too soon reads the text back.
@@ -167,7 +174,7 @@ function waitResult(
             .map((other) => `target: ${other.surface} ${other.token}`),
     ];
     return {
-        content: [{ type: "text", text: lines.join("\n") + (tail ? `\n\n${tail}` : "") }],
+        content: [{ type: "text", text: lines.join("\n") + (tail ? `\n\n${tail}` : "") + (status === "timeout" ? `\n${WATCH_HINT_LINE}` : "") }],
         details: {
             verb: "wait",
             status,
@@ -414,6 +421,13 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             openWorkers().delete(params.surface as string);
             createdSurfaces().delete(params.surface as string);
             surfaceClocks().delete(params.surface as string);
+            if (activeWatch !== undefined) {
+                activeWatch.targets = activeWatch.targets.filter((target) => target.surface !== params.surface);
+                if (activeWatch.targets.length === 0) {
+                    stopWatch(activeWatch);
+                    activeWatch = undefined;
+                }
+            }
         }
         return result;
     }
@@ -569,7 +583,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             content: [
                 {
                     type: "text",
-                    text: `booted on ${params.surface}: ${line}\n${sendResult.content[0]?.text ?? ""}${enterResult.content[0]?.text ?? ""}`,
+                    text: `booted on ${params.surface}: ${line}\n${sendResult.content[0]?.text ?? ""}${enterResult.content[0]?.text ?? ""}\n${WATCH_HINT_LINE}`,
                 },
             ],
             details: { verb: "boot", line, sendArgv, enterArgv, exitCode: enterResult.details.exitCode },
@@ -642,7 +656,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         if ("refused" in built) throw new Error(`cmux_orchestrate refused: ${built.refused}`);
         const paste = await runCli("send", built.argv);
         const notDelivered = (message: string): CliToolResult => ({
-            content: [{ type: "text", text: `${paste.content[0]?.text ?? ""}\n${message}` }],
+            content: [{ type: "text", text: `${paste.content[0]?.text ?? ""}\n${message}\n${WATCH_HINT_LINE}` }],
             details: { ...paste.details, verb: "send", status: "not-delivered" },
         });
         if (paste.details.exitCode !== 0 || paste.details.killed === true) {
@@ -714,7 +728,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             return inputBoxState(screen, text);
         };
         const statusOf = (status: string, tail?: string): CliToolResult => ({
-            content: [{ type: "text", text: `status: ${status}${tail ? `\n\n${tail}` : ""}` }],
+            content: [{ type: "text", text: `status: ${status}${tail ? `\n\n${tail}` : ""}\n${WATCH_HINT_LINE}` }],
             details: { verb: "send", status, sendArgv, enterArgv, reads: reads.length, ...(tail !== undefined ? { screenTail: tail } : {}) },
         });
         for (let read = 0; read < VERIFY_READS; read++) {
@@ -765,6 +779,8 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         const targets = waitTargets(params);
         const statusOf = (status: string, answers: WaitAnswer | WaitAnswer[] | undefined, slices: number, tail?: string): CliToolResult =>
             waitResult(targets, status, answers, slices, tail);
+        const takeover = await takeOverWatchSlice(targets);
+        if (takeover !== undefined) return statusOf("signalled", takeover, 0);
         let waited = 0;
         let slices = 0;
         const idleReads = new Map<string, number>();
@@ -824,6 +840,230 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
         return statusOf("timeout", undefined, slices);
     }
 
+    // One watch per session. The state lives in this closure, never on globalThis, so a second
+    // session in the same process gets its own watch and cannot replace the first.
+    interface WatchState {
+        targets: Array<{ surface: string; token: string }>;
+        registeredAt: number;
+        deadlineAt: number;
+        lastScreens: Map<string, string>;
+        idleReads: Map<string, number>;
+        cancelled: boolean;
+        timer: ReturnType<typeof setTimeout> | undefined;
+        inFlight: Promise<{ surface: string; token: string } | undefined> | undefined;
+    }
+    let activeWatch: WatchState | undefined;
+    /**
+     * Cancelling a watch: the flag ends the loop at its next stop check. Clearing the timer
+     * does not wake a loop parked in a slice pause — the pause never resolves, so the loop
+     * never resumes (no further exec, no message); the parked closure is garbage once nothing
+     * references the watch.
+     */
+    function stopWatch(watch: WatchState): void {
+        watch.cancelled = true;
+        if (watch.timer !== undefined) {
+            clearTimeout(watch.timer);
+            watch.timer = undefined;
+        }
+    }
+
+    /**
+     * A token signalled while a waiter ran is consumed, so two wait-for callers on one token
+     * lose the done signal for the loser: a wait overlapping a live watch takes its in-flight
+     * slice over instead of racing it. Returns the target that slice signalled when this wait
+     * takes it over, and undefined when no live watch overlaps these targets.
+     */
+    async function takeOverWatchSlice(targets: Array<{ surface: string; token: string }>): Promise<WaitAnswer | undefined> {
+        const live = activeWatch;
+        if (live === undefined || live.cancelled) return undefined;
+        const overlap = targets.some((target) =>
+            live.targets.some((watched) => watched.surface === target.surface && watched.token === target.token),
+        );
+        if (!overlap) return undefined;
+        stopWatch(live);
+        // The foreground wait took this watch's in-flight slice: drop the watch so it sends
+        // nothing and the next watch call claims no replacement.
+        activeWatch = undefined;
+        const slice = live.inFlight;
+        if (slice === undefined) return undefined;
+        // A thrown exec must not reject the takeover, so the wait runs its own loop instead.
+        const handed = await Promise.race([slice.catch(() => undefined), pause(WAIT_FOR_TIMEOUT_MS).then(() => undefined)]);
+        if (handed !== undefined && targets.some((target) => target.surface === handed.surface && target.token === handed.token)) {
+            return handed;
+        }
+        return undefined;
+    }
+
+    // The shutdown drops the watch: this drop is the alive guard, so a shut-down session
+    // receives nothing.
+    pi.on("session_shutdown", () => {
+        if (activeWatch !== undefined) {
+            stopWatch(activeWatch);
+            activeWatch = undefined;
+        }
+    });
+
+    // A thrown exec ends the watch with one error rather than a silent death.
+    async function runWatchLoop(watch: WatchState): Promise<void> {
+        // The one wake-up: the watch is gone first so a second event cannot send, then the message.
+        // A send into a gone session throws; the catch only drops the watch, never the host.
+        const fire = (kind: string, surface: string, token: string): void => {
+            if (activeWatch !== watch) return;
+            activeWatch = undefined;
+            const elapsedMin = Math.floor((Date.now() - watch.registeredAt) / 60_000);
+            try {
+                pi.sendMessage(
+                    { customType: "cmux-watch", display: true, content: watchWakeTemplate(kind, surface, token, elapsedMin) },
+                    { deliverAs: "followUp", triggerTurn: true },
+                );
+            } catch {
+                // a send into a gone session throws; dropping the watch is the safe outcome
+            }
+        };
+        // A replaced or cancelled watch stops silently: no further exec and no wake-up.
+        const stopped = (): boolean => activeWatch !== watch || watch.cancelled;
+        // The registration pass and the per-slice pass share this read-and-fire; undefined means
+        // the watch stopped or fired, so the caller returns.
+        const classify = async (target: { surface: string; token: string }) => {
+            const screen = await readScreen(target.surface);
+            if (stopped()) return undefined;
+            const status = classifyScreen(screen);
+            if (status === "prompt") {
+                fire("prompt", target.surface, target.token);
+                return undefined;
+            }
+            if (status === "sandbox-stop") {
+                fire("sandbox-stop", target.surface, target.token);
+                return undefined;
+            }
+            return { screen, status };
+        };
+        // The gone check is read-only: a background timer must not change what the foreground
+        // verbs and the sleep guard see mid-turn, so it parses the table and prunes nothing.
+        const goneCheck = async (): Promise<void> => {
+            const probe = await probeWithRetry(
+                async () => {
+                    const result = await exec("cmux", PROBE_ARGS, PROBE_TIMEOUT_MS);
+                    return { stdout: result.stdout, stderr: result.stderr, code: result.code, killed: result.killed };
+                },
+                pause,
+            );
+            if (probe.failed) return;
+            const kinds = parseProcessTable(probe.stdout);
+            const gone = watch.targets.find((target) => !kinds.has(target.surface));
+            if (gone) fire("gone", gone.surface, gone.token);
+        };
+        try {
+            for (const target of watch.targets) {
+                const read = await classify(target);
+                if (read === undefined) return;
+                watch.lastScreens.set(target.surface, read.screen);
+            }
+            let lastProbeAt = Date.now();
+            await goneCheck();
+            while (true) {
+                if (stopped()) return;
+                if (Date.now() >= watch.deadlineAt) {
+                    fire("deadline", "", "");
+                    return;
+                }
+                if (Date.now() - lastProbeAt >= WATCH_PROBE_SECONDS * 1000) {
+                    lastProbeAt = Date.now();
+                    await goneCheck();
+                    if (stopped()) return;
+                }
+                const sliceStart = Date.now();
+                // Every target's wait-for runs together; a thrown exec ends the watch with one error.
+                // The slice promise lives on the watch so a foreground wait on the same token can
+                // take its result over: a signalled token is consumed, and a second wait-for loses it.
+                const sliceTargets = watch.targets;
+                const slice = Promise.all(
+                    sliceTargets.map(async (target) => {
+                        const run = await exec("cmux", ["wait-for", target.token, "--timeout", String(WATCH_SLICE_SECONDS)], WAIT_FOR_TIMEOUT_MS);
+                        return run.killed ? 1 : run.code;
+                    }),
+                ).then((codes) => {
+                    const signalled = sliceTargets.filter((_target, index) => codes[index] === 0);
+                    return signalled.length > 0 ? signalled[0] : undefined;
+                });
+                watch.inFlight = slice;
+                const signalled = await slice;
+                if (stopped()) return;
+                if (signalled !== undefined) {
+                    fire("signalled", signalled.surface, signalled.token);
+                    return;
+                }
+                // The slice spends its whole length even when the execs return early, so a failing
+                // wait-for cannot bunch the reads into a hot loop.
+                const remaining = WATCH_SLICE_SECONDS * 1000 - (Date.now() - sliceStart);
+                if (remaining > 0) {
+                    await new Promise<void>((resolve) => {
+                        const timer = setTimeout(resolve, remaining);
+                        watch.timer = timer;
+                        timer.unref?.();
+                    });
+                }
+                if (stopped()) return;
+                for (const target of watch.targets) {
+                    const read = await classify(target);
+                    if (read === undefined) return;
+                    const previous = watch.lastScreens.get(target.surface);
+                    watch.lastScreens.set(target.surface, read.screen);
+                    const busy = readIsBusy(read.status, previous, read.screen);
+                    const idle = busy ? 0 : (watch.idleReads.get(target.surface) ?? 0) + 1;
+                    watch.idleReads.set(target.surface, idle);
+                    if (idle * WATCH_SLICE_SECONDS >= WATCH_IDLE_SECONDS) {
+                        fire("idle", target.surface, target.token);
+                        return;
+                    }
+                }
+            }
+        } catch {
+            // The error wake-up carries no error text: CLI output and screen text never reach the owner.
+            fire("error", "", "");
+        }
+    }
+
+    async function watchVerb(params: VerbParams): Promise<CliToolResult> {
+        const problem = watchInputProblem(params);
+        if (problem) throw new Error(`cmux_orchestrate refused: ${problem}`);
+        const targets = params.targets as Array<{ surface: string; token: string }>;
+        for (const target of targets) {
+            if (!ownsSurface(target.surface)) {
+                throw new Error(`cmux_orchestrate refused: watch only watches surfaces this session owns; ${target.surface} is not one`);
+            }
+        }
+        const deadlineMinutes = typeof params.deadlineMinutes === "number" ? params.deadlineMinutes : WATCH_DEFAULT_MINUTES;
+        if (activeWatch !== undefined) {
+            stopWatch(activeWatch);
+        }
+        const replaced = activeWatch !== undefined;
+        const registeredAt = Date.now();
+        const watch: WatchState = {
+            targets,
+            registeredAt,
+            deadlineAt: registeredAt + deadlineMinutes * 60_000,
+            lastScreens: new Map(),
+            idleReads: new Map(),
+            cancelled: false,
+            timer: undefined,
+            inFlight: undefined,
+        };
+        activeWatch = watch;
+        void runWatchLoop(watch);
+        const lines = [
+            "status: armed",
+            ...targets.map((target) => `target: ${target.surface} ${target.token}`),
+            `deadlineMinutes: ${deadlineMinutes}`,
+            `endsAt: ${new Date(watch.deadlineAt).toISOString()}`,
+        ];
+        if (replaced) lines.push("replaced the earlier watch");
+        return {
+            content: [{ type: "text", text: lines.join("\n") }],
+            details: { verb: "watch", status: "armed", replaced, deadlineMinutes, targets },
+        };
+    }
+
     /** The only shell-command verb, and the only dialog: a human sees the exact line before it runs. */
     async function paneVerb(params: VerbParams, ctx: ExtensionContext): Promise<CliToolResult> {
         // pane asks a human to approve the command, and an agent-started session shows no
@@ -876,7 +1116,8 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             + "Runs in the pi process, outside the bash sandbox, with a closed verb set. Sandboxed bash cannot reach the cmux socket. "
             + "send pastes the text and presses Enter itself, then verifies the pane's input box emptied (status submitted, unsent or unverified). "
             + "send appends the [time: …] tag itself from the clock boot starts and budgetSeconds resets, and close forces by default on a pane this session owns. "
-            + "wait takes 10, 30, 60 or 90 s (default 60, capped at 90), can watch up to 8 surfaces at once, and returns the first answer.",
+            + "wait takes 10, 30, 60 or 90 s (default 60, capped at 90), can watch up to 8 surfaces at once, and returns the first answer. "
+            + "watch arms one background watch per session on surfaces this session owns and wakes the session once on the first event; use it for a wait that spans turns, while wait is for a short wait inside one turn.",
         parameters: TOOL_PARAMETERS,
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
             const problem = paramsProblem(params);
@@ -901,6 +1142,7 @@ export default function cmuxOrchestrateExtension(pi: ExtensionAPI): void {
             if (verb === "send") return await sendVerb(params as VerbParams, ctx);
             if (verb === "split") return await splitVerb(params as VerbParams);
             if (verb === "wait") return await waitVerb(params as VerbParams, signal);
+            if (verb === "watch") return await watchVerb(params as VerbParams);
             if (verb === "close") return await closeVerb(params as VerbParams);
             if (verb === "read-screen") return await readScreenVerb(params as VerbParams);
             if (verb === "pane") return await paneVerb(params as VerbParams, ctx);
