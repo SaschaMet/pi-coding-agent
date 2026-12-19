@@ -103,7 +103,10 @@ const CLAUDE_MD_FILENAME = "CLAUDE.md";
 
 export function copySystemMdToClaudeMd(
 	projectRoot: string,
-	{ dryRun = false }: SyncOptions = {},
+	{
+		dryRun = false,
+		report = console.log,
+	}: { dryRun?: boolean; report?: (line: string) => void } = {},
 ): boolean | "skipped" {
 	const sourcePath = path.join(projectRoot, SYSTEM_MD_RELATIVE_PATH);
 	if (!fs.existsSync(sourcePath)) return false;
@@ -121,7 +124,7 @@ export function copySystemMdToClaudeMd(
 		} catch (error) {
 			// A dry run must still print its lists from inside the sandbox; a push fails closed.
 			if (!dryRun) throw error;
-			console.log(`${targetPath}: unreadable here, its comparison is skipped; rerun the dry run outside the sandbox before a push.`);
+			report(`${targetPath}: unreadable here, its comparison is skipped; rerun the dry run outside the sandbox before a push.`);
 			return "skipped";
 		}
 		wouldCopy = !sourceBuf.equals(targetBuf);
@@ -136,16 +139,16 @@ export function copySystemMdToClaudeMd(
 
 function parseArgs(
 	argv: string[],
-): { mode: Mode; dryRun: boolean; allowDelete: boolean } {
+): { mode: Mode; dryRun: boolean; allowDelete: boolean; json: boolean } {
 	const usage =
-		"Usage: tsx scripts/sync-pi-config.ts <pull|push> [--dry-run] [--allow-delete]";
+		"Usage: tsx scripts/sync-pi-config.ts <pull|push> [--dry-run] [--allow-delete] [--json]";
 	const mode = argv[2] as Mode | undefined;
 	if (!mode || (mode !== "pull" && mode !== "push")) {
 		throw new Error(usage);
 	}
 	const extra = argv.slice(3);
 	for (const arg of extra) {
-		if (arg !== "--dry-run" && arg !== "--allow-delete") {
+		if (arg !== "--dry-run" && arg !== "--allow-delete" && arg !== "--json") {
 			throw new Error(usage);
 		}
 	}
@@ -157,6 +160,7 @@ function parseArgs(
 		mode,
 		dryRun: extra.includes("--dry-run"),
 		allowDelete: extra.includes("--allow-delete"),
+		json: extra.includes("--json"),
 	};
 }
 
@@ -727,10 +731,17 @@ export async function checkSecurityPolicy(localPiDir: string): Promise<void> {
 }
 
 export async function main(): Promise<void> {
-	const { mode, dryRun, allowDelete } = parseArgs(process.argv);
+	const { mode, dryRun, allowDelete, json } = parseArgs(process.argv);
 	const projectRoot = process.cwd();
 	const localPiDir = path.join(projectRoot, ".pi");
 	const globalAgentDir = resolveGlobalAgentDir();
+
+	// With --json, stdout carries exactly one JSON object; every other line goes to
+	// stderr so the caller still sees the notices. Without the flag, nothing moves.
+	const out = (line: string): void => {
+		if (json) console.error(line);
+		else console.log(line);
+	};
 
 	if (!fs.existsSync(localPiDir)) {
 		throw new Error(`Local .pi directory not found: ${localPiDir}`);
@@ -745,9 +756,9 @@ export async function main(): Promise<void> {
 		// Folder pruning removes local files too, so it counts as a delete for this gate.
 		const pending = preview.deleted.length + preview.directoriesRemoved.length;
 		if (pending > 0) {
-			console.log(`\nPush would delete ${pending} file(s) or folder(s):`);
-			for (const file of preview.deleted) console.log(`  - ${file}`);
-			for (const dir of preview.directoriesRemoved) console.log(`  - ${dir}/ (folder)`);
+			out(`\nPush would delete ${pending} file(s) or folder(s):`);
+			for (const file of preview.deleted) out(`  - ${file}`);
+			for (const dir of preview.directoriesRemoved) out(`  - ${dir}/ (folder)`);
 			throw new Error(
 				"push would delete files or folders; rerun with --allow-delete, or preview with --dry-run",
 			);
@@ -756,47 +767,59 @@ export async function main(): Promise<void> {
 
 	if (!dryRun) ensureDir(globalAgentDir);
 
-	console.log(
+	out(
 		`Sync start: mode=${mode}${dryRun ? " dryRun" : ""} local=${localPiDir} global=${globalAgentDir}`,
 	);
-	if (dryRun) console.log("DRY RUN: nothing written");
+	if (dryRun) out("DRY RUN: nothing written");
 	const result = syncManagedPiDirectory(mode, localPiDir, globalAgentDir, { dryRun });
 
 	// A pull only rewrites the repo copy, so only a push highlights what it makes live.
-	if (mode === "push") {
-		const security = protectedConfigChanges(result, globalAgentDir);
-		if (security.length > 0) {
-			console.log(
-				`Protected config changes (${security.length}) — review before they go live:`,
-			);
-			for (const file of security) console.log(`  - ${file}`);
-		}
+	const protectedChanges =
+		mode === "push" ? protectedConfigChanges(result, globalAgentDir) : [];
+	if (protectedChanges.length > 0) {
+		out(
+			`Protected config changes (${protectedChanges.length}) — review before they go live:`,
+		);
+		for (const file of protectedChanges) out(`  - ${file}`);
 	}
 
-	console.log(`Mode: ${mode}`);
-	console.log(`Local: ${localPiDir}`);
-	console.log(`Global: ${globalAgentDir}`);
+	if (json) {
+		console.log(
+			JSON.stringify({
+				mode,
+				dryRun,
+				updated: result.updated,
+				deleted: result.deleted,
+				directoriesRemoved: result.directoriesRemoved,
+				protectedChanges,
+			}),
+		);
+	}
+
+	out(`Mode: ${mode}`);
+	out(`Local: ${localPiDir}`);
+	out(`Global: ${globalAgentDir}`);
 
 	if (result.directoriesRemoved.length > 0) {
-		console.log(
+		out(
 			`\n${dryRun ? "Would delete" : "Directories removed"} folders (${result.directoriesRemoved.length}):`,
 		);
 		for (const dir of result.directoriesRemoved) {
-			console.log(`  - ${dir}`);
+			out(`  - ${dir}`);
 		}
 	}
 
 	if (result.updated.length > 0) {
-		console.log(`\n${dryRun ? "Would update" : "Updated"} files (${result.updated.length}):`);
+		out(`\n${dryRun ? "Would update" : "Updated"} files (${result.updated.length}):`);
 		for (const file of result.updated) {
-			console.log(`  - ${file}`);
+			out(`  - ${file}`);
 		}
 	}
 
 	if (result.deleted.length > 0) {
-		console.log(`\n${dryRun ? "Would delete" : "Deleted"} files (${result.deleted.length}):`);
+		out(`\n${dryRun ? "Would delete" : "Deleted"} files (${result.deleted.length}):`);
 		for (const file of result.deleted) {
-			console.log(`  - ${file}`);
+			out(`  - ${file}`);
 		}
 	}
 
@@ -805,18 +828,18 @@ export async function main(): Promise<void> {
 		result.updated.length === 0 &&
 		result.deleted.length === 0
 	) {
-		console.log("No changes.");
+		out("No changes.");
 	}
 
-	const claudeCopy = copySystemMdToClaudeMd(projectRoot, { dryRun });
+	const claudeCopy = copySystemMdToClaudeMd(projectRoot, { dryRun, report: out });
 	if (claudeCopy === "skipped") {
 		// The unreadable-target notice already named the file.
 	} else if (claudeCopy) {
-		console.log(
+		out(
 			`${dryRun ? "Would copy" : "Copied"} SYSTEM.md -> ${resolveClaudeConfigDir()}/${CLAUDE_MD_FILENAME}`,
 		);
 	} else {
-		console.log("SYSTEM.md -> CLAUDE.md: no changes.");
+		out("SYSTEM.md -> CLAUDE.md: no changes.");
 	}
 }
 

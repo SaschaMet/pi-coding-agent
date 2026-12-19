@@ -13,6 +13,8 @@ The repo is the source of truth; the machine runs a copy:
 
 A push mirrors and deletes: it removes global files the repo lacks (it stops first and prints the list until you rerun with `--allow-delete`; run `--dry-run` to preview). It copies file modes (an executable stays executable), checks the security policy first, and copies `.pi/SYSTEM.md` to `~/.claude/CLAUDE.md`. A pull mirrors the global tree into the repo and deletes repo-only files, but it keeps local-only extension files, every ledgered skill folder, and the audit ledger itself. Neither direction deletes `mcp.json` as target-only (it merges instead), and neither direction syncs `crashes.json` (pi's own crash log: a push must not delete it, a pull must not import it). pi's self-managed `install/` and `bin/pi` are one-sided: a push never copies, overwrites, deletes, or lists the global copies — deleting either removes the running pi; a pull imports nothing from the global install and deletes a repo-side twin like any other target-only file. Push details, exclusions, and the security-policy check: [scripts/sync-pi-config.md](../../scripts/sync-pi-config.md).
 
+Both directions take `--json` (dry run and real run): the sync prints one JSON object on stdout — `mode`, `dryRun`, `updated`, `deleted`, `directoriesRemoved`, `protectedChanges` — instead of the text report, so a caller can compare runs exactly; errors still exit 1 with the message on stderr. The `land_pr` tool uses it to compare the shown lists with the real sync run.
+
 Files that never sync either direction (`EXCLUDED_TOP_LEVEL_PATHS` in `scripts/sync-pi-config.ts`, per-machine because they hold credentials, machine-local paths, or runtime state):
 
 | Top-level path in `~/.pi/agent` | Why it is per-machine |
@@ -419,6 +421,21 @@ An **overlay** is a private pi package — a repo holding the skills, agents and
 - **A link never creates a project key.** `/overlay link --project` refuses when no key matches the cwd, and when two nested keys match, and prints the entry to add by hand.
 - **It grants nothing else**: an overlay link grants no command and no edit path.
 
+## The landing config: `~/.config/pi/land-pr.json`
+
+- **Path**: `~/.config/pi/land-pr.json` (per-machine). `PI_LAND_PR_CONFIG` overrides the path.
+- **Who writes it**: you, by hand. It is human-owned and outside every repository, so a repository cannot give itself commands: a `landPr` key in a repo's own files has no effect.
+- **Purpose**: the commands the `land_pr` tool runs after its merge approval — the config sync and the after-commands — plus the extra host-code paths. A repository without an entry lands with merge, fast-forward and cleanup only.
+- **Schema** — strict; an unknown key or a wrong type refuses the file. Keyed by the main checkout folder (`~` allowed):
+
+```json
+{ "repos": { "<folder>": { "sync": { "dryRun": "<command>", "run": "<command>", "runWithDeletes": "<command>", "watch": "<folder>" }, "after": ["<command>"], "hostCode": ["<path>"] } } }
+```
+
+  `sync` needs all four strings; `after` and `hostCode` are optional. The sync's three commands are shell commands shown verbatim in the dialog; their reports come from the sync script's `--json` flag (one JSON object on stdout: `mode`, `dryRun`, `updated`, `deleted`, `directoriesRemoved`, `protectedChanges`; errors still exit 1 with the message on stderr). `watch` names the folder the sync mirrors (`.pi`); a PR file `<watch>/x` maps to the sync path `x`.
+- **Example**: `examples/machine-config/land-pr.json`.
+- **What breaks**: nothing until a landing — without the file, `land_pr` merges, fast-forwards and cleans up only.
+
 ## Other per-machine state (never synced)
 
 | Path | What it is |
@@ -473,6 +490,8 @@ Every `process.env.X` the repo's own code reads or sets (`src/`, `scripts/`, `.p
 | `PI_AGENT_SPAWNED` | set by `lib/cmux-orchestrate.ts` (first in every `pane` command) and `run-outside-sandbox.ts` (on every outside child); read by `lib/session-kind.ts`, `lib/cmux-escape.ts` | `1` marks a process an agent tool started: the session fails the human proof, shows no dialog, and command text naming the marker is refused by `pane` and `run_outside_sandbox` | unset |
 | `PI_OUTSIDE_APPROVALS_DIR` | read by `lib/outside-approvals.ts` | Test-only override of the approval store folder (`~/.pi/agent/outside-approvals`); never widens anything; see [gates-and-guards.md](gates-and-guards.md) | unset |
 | `PI_AGENT_POLICY` | read by `lib/agent-policy.ts` | Test-only override of the agent policy file path (`~/.config/pi/agent-policy.json`); never widens anything; see [gates-and-guards.md](gates-and-guards.md) | unset |
+| `PI_LAND_PR_CONFIG` | read by `land-pr.ts` | Override the landing config file path (`~/.config/pi/land-pr.json`) | `~/.config/pi/land-pr.json` |
+| `PI_LAND_PR_TIMEOUT_MS` | read by `land-pr.ts` | Test-only: the per-command timeout for `gh` and `git` calls, accepted only below the production default; never set it outside tests | unset (120 s) |
 | `CMUX_PI_LEAD` | `cmux-orchestrate.ts` | `1` marks a handsoff lead: set by the `boot` verb with `lead: true` next to `CMUX_PI_HOOKS_DISABLED=1`, it keeps the spawn verbs of `cmux_orchestrate` for that session; the workers the lead boots do not carry it | unset |
 | `CMUX_PI_ROLE` | `lib/cmux-orchestrate.ts` (writes it on the boot line), `cmux-status.ts` (reads it), `subagent-rules-injection.ts` (reads it) | set by `cmux_orchestrate` `boot` with `modelRole` on a `pi` pane; names the role in the worker's tab title (`<role> · <subject>`) and, when the role has its own `systemPrompt`, selects that prompt for the worker. No permission, model or tool decision reads it, and a value that is not a well-formed role name is ignored | unset |
 | `WT_DEPS_DISABLE` | `wt-deps.ts` | `1` disables worktree node_modules linking | unset |

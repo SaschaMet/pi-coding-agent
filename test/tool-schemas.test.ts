@@ -6,6 +6,7 @@ import cmuxOrchestrateExtension from "../.pi/extensions/cmux-orchestrate.ts";
 import cmuxStatusExtension from "../.pi/extensions/cmux-status.ts";
 import { createHindsightPersonal } from "../.pi/extensions/hindsight-personal.ts";
 import { createHindsightRepo } from "../.pi/extensions/hindsight-repo.ts";
+import landPrExtension from "../.pi/extensions/land-pr.ts";
 import runOutsideSandboxExtension from "../.pi/extensions/run-outside-sandbox.ts";
 import sandboxBashExtension from "../.pi/extensions/sandbox-bash.ts";
 import { asExtensionAPI, createFakePi } from "./helpers/fake-pi.ts";
@@ -111,6 +112,7 @@ const REGISTRARS: Array<{ file: string; load: (pi: Fake) => Promise<void> | void
     },
     { file: "hindsight-personal.ts", load: (pi) => createHindsightPersonal(personalConfig())(asExtensionAPI(pi)) },
     { file: "hindsight-repo.ts", load: (pi) => createHindsightRepo(fakeRuntime(), () => optedInRepo())(asExtensionAPI(pi)) },
+    { file: "land-pr.ts", load: (pi) => landPrExtension(asExtensionAPI(pi)) },
     { file: "run-outside-sandbox.ts", load: (pi) => runOutsideSandboxExtension(asExtensionAPI(pi)) },
     { file: "sandbox-bash.ts", load: (pi) => sandboxBashExtension(asExtensionAPI(pi)) },
 ];

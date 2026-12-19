@@ -1,0 +1,8 @@
+{
+  "repos": {
+    "~/Projects/<org>/<repo>": {
+      "sync": { "dryRun": "npm run -s pi:sync-global -- --dry-run --json", "run": "npm run -s pi:sync-global -- --json", "runWithDeletes": "npm run -s pi:sync-global -- --allow-delete --json", "watch": ".pi" },
+      "after": ["npm run -s pi:package-patches -- check"]
+    }
+  }
+}

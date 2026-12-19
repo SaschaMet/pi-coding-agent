@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-18
+- #160 — land_pr: one approval lands a pull request. A new tool lands one pull request of the session's own repository after one human dialog: squash merge pinned to the shown head commit, fast-forward of the main checkout, the configured sync and after-commands from the human-owned ~/.config/pi/land-pr.json, and cleanup of the branch and worktree; human sessions only, an agent session is refused. The host-run helpers move to lib/outside-run.ts with a new runArgv (an argument list, no shell), and the sync script gains --json.
 - #159 — Push rule: judge the checkout the push runs in. The protected-branch rule reads the branch of the checkout git would push from (-C, --git-dir, GIT_DIR=, an earlier cd) instead of the session folder's, in all three callers; a checkout it cannot resolve is refused
 - #158 — Subagent rules: factory driver exception. A factory driver pane may start the factory's SubagentWorkflow for the one run folder its task names; it spawns nothing else.
 - #157 — Single switch --no-sandbox, and agent approvals. Danger mode and the mandate mode removed; --no-sandbox counts only in a human session after one startup question; agent-started sessions carry a spawn marker, show no dialogs and cannot press Enter on one; new approve_outside tool for audited single-use approvals; approving option first in dialogs
