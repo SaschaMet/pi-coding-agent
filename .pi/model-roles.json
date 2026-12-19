@@ -116,7 +116,7 @@
             ]
         },
         "clarify": {
-            "description": "Judges whether a request's intent is clear; returns one question or a one-line task as JSON. Never edits.",
+            "description": "Judges whether a request's intent is clear; returns a draft impact map with one question or a one-line task as JSON. Never edits.",
             "model": "iqRouter/grunt",
             "thinking": "high",
             "systemPrompt": "~/.pi/agent/agents/role-prompts/clarify.md",

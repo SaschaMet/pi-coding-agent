@@ -1,5 +1,5 @@
 ---
-description: Clarify role. Judges whether a request's intent is clear and returns one question or a one-line task as JSON; never edits. Model, thinking and prompt come from the clarify role in the roles file.
+description: Clarify role. Judges whether a request's intent is clear; returns a draft impact map with one question or a one-line task as JSON; never edits. Model, thinking and prompt come from the clarify role in the roles file.
 display_name: clarify
 color: magenta
 tools: read, ext:subagent-rules-injection

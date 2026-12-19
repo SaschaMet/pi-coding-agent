@@ -897,13 +897,13 @@
       "key": "project-skills:create-spec",
       "name": "create-spec",
       "locationKind": "project-skills",
-      "treeSha256": "768e4f221b81e4c71d490eee89678c2cd4393fa2b976fe4b5be5a202b21eca78",
+      "treeSha256": "716aae5961d77b1505d9385290675abbe0a660ba0345bf42259a78a8a6390baa",
       "verdict": "PASS",
-      "auditedAt": "2026-12-14T15:14:23.989Z",
+      "auditedAt": "2026-12-19T15:19:36.488Z",
       "source": "local",
       "commit": null,
       "approvedBy": "human-dialog",
-      "riskTier": "L2"
+      "checkedBy": "static-check"
     },
     {
       "key": "project-skills:deslop",

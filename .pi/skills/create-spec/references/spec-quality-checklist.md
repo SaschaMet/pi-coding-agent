@@ -37,6 +37,7 @@ Use this gate before finalizing a spec.
 
 ## 1. Intent
 
+- [ ] Section 1 links `impact-map.md` when it sits in the folder.
 - [ ] Intent states both what changes and why.
 - [ ] Business/user outcome is explicit.
 
@@ -83,7 +84,7 @@ Use this gate before finalizing a spec.
 - [ ] Changed flows are itemized with impact notes.
 - [ ] Blast radius identifies direct and transitive dependents.
 - [ ] New dependencies are listed with fallback behavior.
-- [ ] Visuals are archify diagram references (`<doc>.assets/<id>.<type>.json`) or tables. No Mermaid blocks.
+- [ ] Visuals are diagram-design HTML references (`<doc>.assets/<id>.html`) or tables. No Mermaid blocks, except the map's own fence in `impact-map.md`.
 - [ ] Every diagram reference points to an existing file in `<doc>.assets/`.
 - [ ] Section omitted for Small specs.
 

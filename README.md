@@ -46,6 +46,7 @@ cd pi-coding-agent
 | [`docs/reference/implementation-workflow.md`](docs/reference/implementation-workflow.md) | Editing checklist for agent sessions |
 | [`docs/reference/startup-perf.md`](docs/reference/startup-perf.md) | Current weights (`npm run weigh`) and startup performance notes |
 | [`.pi/docs/debug-extension-guide.md`](.pi/docs/debug-extension-guide.md) | The `/debug`, `/fix-attempt`, `/trace` workflow |
+| [`.pi/docs/impact-map.md`](.pi/docs/impact-map.md) | The impact map file that Coding-workflow step 0 (Clarify) writes and opens |
 | [`scripts/sync-pi-config.md`](scripts/sync-pi-config.md) | Sync usage, exclusions, and the security-guard install commands |
 | [`Headroom-Readme.md`](Headroom-Readme.md) | How the noheadroom/Headroom compression stack works |
 | [`noheadroom.README.md`](noheadroom.README.md) | Five known Headroom failure modes and their fixes |
@@ -204,7 +205,7 @@ pisync() {
 - `review`: review subagent with fresh context; model and thinking come from the review role in the roles file
 - `implementation`: mutating subagent for planned implementation; model and thinking come from the implementation role in the roles file
 - `adversarial`: read-only code-quality critic for the Attack step and diff reviews; model and thinking come from the adversarial role in the roles file
-- `clarify`: read-only judge for Coding-workflow step 0 (Clarify): returns one question or a one-line task as JSON; runs on the clarify role's own prompt file (`.pi/agents/role-prompts/clarify.md`); `/clarify [request]` runs it by hand
+- `clarify`: read-only judge for Coding-workflow step 0 (Clarify): returns a draft impact map with one question or a one-line task as JSON; runs on the clarify role's own prompt file (`.pi/agents/role-prompts/clarify.md`); `/clarify [request]` runs it by hand. Step 0 then walks the map and opens it as `.pi/docs/impact-map.md` defines
 
 ## Delegation
 
