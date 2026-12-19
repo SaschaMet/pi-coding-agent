@@ -3,6 +3,7 @@
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
 ## 2026-12-19
+- #162 — land_pr: gh repo view takes the repository as an argument. The repository lookup passed -R, a flag gh repo view does not have, so the real gh exited 1 and every landing stopped before the dialog with NEEDS_HUMAN; the repository is now the argument. The fake gh in the tool tests exits 1 on repo view with -R, like the real one, so the suite catches the old call.
 - #161 — cross-repo work: worktrees and panes in reachable projects. A project marked "reachable": true in the agent policy file lets a session in another repository add or remove worktrees under its .worktrees/ (git_worktree with repo; one audit line per call in ~/.config/pi/audit/git-worktree.jsonl) and boot a pi pane inside one; unlisted checkouts, subagents and other agent kinds stay refused. Ship the parser on every machine before adding the field.
 
 ## 2026-12-18

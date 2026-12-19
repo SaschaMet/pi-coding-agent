@@ -53,6 +53,8 @@ const FAKE_GH_LINES = [
     "const sleepMap = fixture.sleep || {};",
     'for (const key of Object.keys(sleepMap)) { if (joined.startsWith(key)) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, sleepMap[key]); } }',
     "const out = (obj) => { process.stdout.write(JSON.stringify(obj)); process.exit(0); };",
+    // The real gh names the repository as an argument for `repo view` and has no `-R` flag.
+    'if (joined.startsWith("repo view") && argv.includes("-R")) { process.stderr.write("fake gh: unknown flag: -R\\n"); process.exit(1); }',
     'if (joined.startsWith("repo view")) out(fixture.repo);',
     'if (joined.startsWith("pr view")) {',
     '  const lines = fs.readFileSync(logPath, "utf8").split("\\n").filter(Boolean);',
