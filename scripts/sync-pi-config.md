@@ -135,6 +135,10 @@ Mirror semantics apply: a `push` deletes skill-library files that exist only glo
 
 Exception: a `pull` keeps local-only folders under `skill-library/` or `skills/` that the audit ledger covers, and it keeps `skill-audit/ledger.json` itself — a missing ledger blocks every skill, so a pull never deletes it. A corrupt ledger aborts the sync before anything is copied or deleted. `skill-import.json` at the top level is per-machine config (it holds an absolute repo path) and never syncs. Files under `skill-audit/linked/` on the global side are the agent-dir ledgers of linked local packages — only `/skill-import` after its human dialog writes them, so neither direction copies, overwrites, or deletes them, and a push dry run never lists them. pi's self-managed install (`install/` and the `bin/pi` launcher) is one-sided: a push keeps the global copy untouched and never lists it under `Would delete`; a pull copies none of it into the repo, and a repo-side twin is deleted like any other target-only file; pruning keeps empty dirs under `install/` (staging between releases).
 
+## Extension Leftovers a Push Deletes
+
+A `push` deletes a leftover file under the global `extensions/` directory only when the repo's git history shows this branch once tracked and later deleted that exact path and the working tree still holds that extension directory — a file the history never held (a plugin, another branch) and files inside a directory the repo dropped whole stay, as does everything when git cannot answer (no git binary, not a repository, timeout, or output over the cap) — and that delete shows in `--dry-run` under `Would delete files` and waits for `--allow-delete` like any other delete.
+
 ## Extension Directory Pruning
 
 When syncing, extension directories under `extensions/` that exist in both global and local are pruned from the local copy — **but only if the global extension is marked as managed**.

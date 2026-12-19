@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	syncManagedPiDirectory,
 	copySystemMdToClaudeMd,
@@ -1946,6 +1946,101 @@ describe("sync-pi-config", () => {
 		});
 	});
 
+});
+
+// A push deletes a global extension file only when this branch once tracked that exact path, later
+// deleted it, and the working tree still holds the extension directory. The deletion cases are the
+// rule; the keep cases pin the boundary it must not cross: a file the history never held, a directory
+// dropped whole, a folder without git.
+describe("push deletes extension files the repository history removed", () => {
+	let localPiDir: string;
+	let globalAgentDir: string;
+	beforeEach(() => {
+		({ localPiDir, globalAgentDir } = setupRoots("pi-sync-ext-history-"));
+	});
+	afterEach(() => {
+		cleanupTmpRoots();
+	});
+
+	const git = (cwd: string, ...args: string[]) => {
+		const res = spawnSync(
+			"git",
+			["-c", "user.name=pi-test", "-c", "user.email=pi-test@example.invalid", ...args],
+			{ cwd, encoding: "utf8", timeout: 60_000 },
+		);
+		expect(res.status).toBe(0);
+	};
+
+	// Commit 1 adds four files under extensions/; commit 2 deletes lib/old.ts, renames lib/a.ts
+	// to lib/b.ts and drops old/ whole, so lib/ survives the working tree and old/ does not.
+	const addHistory = () => {
+		const repoRoot = path.dirname(localPiDir);
+		const write = (rel: string) => {
+			const full = path.join(repoRoot, ".pi", "extensions", rel);
+			fs.mkdirSync(path.dirname(full), { recursive: true });
+			fs.writeFileSync(full, "// fixture\n", "utf8");
+		};
+		write("lib/kept.ts");
+		write("lib/old.ts");
+		write("lib/a.ts");
+		write("old/one.ts");
+		git(repoRoot, "init", "-q", "-b", "main");
+		git(repoRoot, "add", "-A");
+		git(repoRoot, "commit", "-q", "-m", "one");
+		git(repoRoot, "rm", "-q", ".pi/extensions/lib/old.ts");
+		git(repoRoot, "rm", "-q", ".pi/extensions/old/one.ts");
+		git(repoRoot, "mv", ".pi/extensions/lib/a.ts", ".pi/extensions/lib/b.ts");
+		git(repoRoot, "commit", "-q", "-m", "two");
+	};
+
+	const writeGlobal = (rel: string) => {
+		const full = path.join(globalAgentDir, "extensions", rel);
+		fs.mkdirSync(path.dirname(full), { recursive: true });
+		fs.writeFileSync(full, "// global\n", "utf8");
+	};
+	const deletedSlashes = (result: { deleted: string[] }) =>
+		result.deleted.map((rel) => rel.split(path.sep).join("/"));
+
+	it("deletes an extension file the repository history deleted", { timeout: 120_000 }, () => {
+		addHistory();
+		writeGlobal("lib/old.ts");
+		const dry = syncManagedPiDirectory("push", localPiDir, globalAgentDir, { dryRun: true });
+		expect(deletedSlashes(dry)).toEqual(["extensions/lib/old.ts"]);
+		expect(fs.existsSync(path.join(globalAgentDir, "extensions", "lib", "old.ts"))).toBe(true);
+		const real = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(deletedSlashes(real)).toEqual(["extensions/lib/old.ts"]);
+		expect(fs.existsSync(path.join(globalAgentDir, "extensions", "lib", "old.ts"))).toBe(false);
+	});
+	it("keeps an extension file the history never contained", { timeout: 120_000 }, () => {
+		addHistory();
+		writeGlobal("lib/foreign.ts");
+		writeGlobal("lib/old.ts");
+		const result = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		// The repo-deleted sibling lib/old.ts is proven deleted by the first test.
+		expect(deletedSlashes(result)).not.toContain("extensions/lib/foreign.ts");
+		expect(fs.existsSync(path.join(globalAgentDir, "extensions", "lib", "foreign.ts"))).toBe(true);
+	});
+	it("keeps every extension file and does not fail when the source is not a git repository", { timeout: 120_000 }, () => {
+		writeGlobal("lib/stray.ts");
+		const result = syncManagedPiDirectory("push", localPiDir, globalAgentDir);
+		expect(result.deleted).toEqual([]);
+		expect(fs.existsSync(path.join(globalAgentDir, "extensions", "lib", "stray.ts"))).toBe(true);
+	});
+	it("deletes the old path of a rename and keeps the new path", { timeout: 120_000 }, () => {
+		addHistory();
+		writeGlobal("lib/a.ts");
+		writeGlobal("lib/b.ts");
+		const dry = syncManagedPiDirectory("push", localPiDir, globalAgentDir, { dryRun: true });
+		expect(deletedSlashes(dry)).toEqual(["extensions/lib/a.ts"]);
+	});
+	it("keeps a file whose whole extension directory the repository dropped", { timeout: 120_000 }, () => {
+		addHistory();
+		writeGlobal("old/one.ts");
+		// addHistory asserts every git step succeeds, so this keep is the dropped directory, not a silent git failure.
+		const dry = syncManagedPiDirectory("push", localPiDir, globalAgentDir, { dryRun: true });
+		expect(deletedSlashes(dry)).not.toContain("extensions/old/one.ts");
+		expect(fs.existsSync(path.join(globalAgentDir, "extensions", "old", "one.ts"))).toBe(true);
+	});
 });
 
 describe("sync --json", () => {
