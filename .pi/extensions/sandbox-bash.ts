@@ -17,8 +17,15 @@ import {
 import type * as AllowlistModule from "../security/git-write-allowlist.ts";
 import { isShadowedProjectCopy } from "./lib/extension-helpers.ts";
 import { isSubagentContext } from "./lib/delegations.ts";
+import { loadAgentPolicy, reachableRoots } from "./lib/agent-policy.ts";
 import { setUnguarded, shouldStandDown, UNGUARDED_NO, UNGUARDED_QUESTION, UNGUARDED_YES } from "./lib/unguarded.ts";
-import { runGitWorktree } from "./lib/git-worktree.ts";
+import {
+	appendGitWorktreeAudit,
+	gitWorktreeAuditFile,
+	runGitWorktree,
+	type GitWorktreeAuditLine,
+	type WorktreeResult,
+} from "./lib/git-worktree.ts";
 import { startRunner, type Runner } from "./lib/sandbox-runner.ts";
 import {
 	buildSessionProfile,
@@ -259,6 +266,42 @@ function loadAllowlist(): Promise<AllowlistModule.WriteAllowlist> {
 	return import(new URL("../security/git-write-allowlist.ts", import.meta.url).href)
 		.then((m: typeof AllowlistModule) => m.readAllowlist(os.userInfo().homedir))
 		.catch(() => ({ ok: false as const, reason: "git-write-allowlist.ts could not be loaded" }));
+}
+
+// One audit line per git_worktree call that names a repo: the decision, the identity fields,
+// and the reason on refusals. A refusal whose line cannot be written stays a refusal; after
+// git ran, a missing line must not read as a clean success.
+function auditGitWorktreeCall(
+	ctx: { cwd: string },
+	params: { action: "add" | "remove"; path: string; branch?: string },
+	repo: string,
+	result: WorktreeResult,
+): void {
+	const decision = result.refused ? "refused" : result.ok ? (params.action === "add" ? "created" : "removed") : "failed";
+	const line: GitWorktreeAuditLine = {
+		v: 1,
+		at: new Date().toISOString(),
+		// A subagent is refused before any audit work, so only a session or a cmux worker reaches here.
+		kind: process.env.CMUX_PI_HOOKS_DISABLED === "1" ? "cmux-worker" : "session",
+		cwd: ctx.cwd,
+		repo,
+		action: params.action,
+		path: params.path,
+		decision,
+	};
+	const worker = process.env.CMUX_SURFACE_ID?.trim();
+	if (worker) line.worker = worker;
+	if (params.branch !== undefined) line.branch = params.branch;
+	if (decision === "refused") {
+		line.code = result.code ?? "other";
+		line.reason = (result.refused?.[0] ?? "").slice(0, 400);
+	} else if (decision === "failed") {
+		line.exitCode = result.exitCode;
+		line.reason = (result.stderr ?? "").split("\n")[0].slice(0, 400);
+	}
+	if (!appendGitWorktreeAudit(line) && decision !== "refused") {
+		throw new Error(`git_worktree: git ran (${params.action} ${params.path}, exit ${result.exitCode ?? 0}) but the audit line could not be written (NEEDS_HUMAN)`);
+	}
 }
 
 export default function sandboxBashExtension(pi: ExtensionAPI): void {
@@ -530,13 +573,14 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 		label: "git worktree (trusted)",
 		executionMode: "sequential",
 		description:
-			"Create or remove a git worktree under a checkout's .worktrees/ folder on a handsoff/, hill-climb/ or factory/ branch. Use it because bash cannot write git pointer files in the sandbox. add links node_modules and .pi/npm from the main checkout so typecheck and tests run there, and copies graphify-out/graph.json so graphify query works; remove unlinks those links first and links them again when git refuses the remove.",
+			"Create or remove a git worktree under a checkout's .worktrees/ folder on a handsoff/, hill-climb/ or factory/ branch. Use it because bash cannot write git pointer files in the sandbox. add links node_modules and .pi/npm from the main checkout so typecheck and tests run there, and copies graphify-out/graph.json so graphify query works; remove unlinks those links first and links them again when git refuses the remove. repo names the main checkout of another project the human marked \"reachable\": true in the agent policy file; every lookup then runs in that checkout, paths resolve inside its .worktrees/ folder, and every call with repo writes one line to the audit file git-worktree.jsonl.",
 		parameters: Type.Object(
 			{
 				action: Type.Union([Type.Literal("add"), Type.Literal("remove")]),
 				path: Type.String(),
 				branch: Type.Optional(Type.String()),
 				base: Type.Optional(Type.String()),
+				repo: Type.Optional(Type.String()),
 			},
 			{ additionalProperties: false },
 		),
@@ -548,7 +592,18 @@ export default function sandboxBashExtension(pi: ExtensionAPI): void {
 			}
 			const realGit = findBinary("git", process.env.PATH ?? "", writableRoots(ctx.cwd));
 			if (!realGit) throw new Error("git_worktree: git not found on PATH outside writable folders");
-			const result = runGitWorktree(params, { cwd: ctx.cwd, realGit });
+			// Audit before git: a call that names repo must leave one line, so an unwritable audit refuses it first.
+			if (params.repo !== undefined && !appendGitWorktreeAudit()) {
+				throw new Error(`git_worktree refused: the audit file ${gitWorktreeAuditFile()} cannot be written; nothing ran (NEEDS_HUMAN)`);
+			}
+			// Without repo the policy is not loaded at all; a failed load lists nothing, so the call is refused.
+			const loaded = params.repo !== undefined ? loadAgentPolicy() : undefined;
+			const result = runGitWorktree(params, {
+				cwd: ctx.cwd,
+				realGit,
+				reachableRoots: loaded?.ok ? reachableRoots(loaded.policy) : [],
+			});
+			if (params.repo !== undefined) auditGitWorktreeCall(ctx, params, params.repo, result);
 			if (result.refused) throw new Error(`git_worktree refused:\n${result.refused.join("\n")}`);
 			if (!result.ok) {
 				// A refused remove puts the links back; without these lines the agent reads the worktree as broken.

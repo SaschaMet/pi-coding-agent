@@ -849,3 +849,63 @@ describe("agent-policy library", () => {
         });
     });
 });
+
+describe("reachable project field and reachableRoots", () => {
+    // Three real project folders under the temp home: one marked reachable,
+    // one marked not, one without the field. The parser stores real paths as
+    // keys, so every comparison goes through realpathSync.
+    let reachableFolder: string;
+    let unreachableFolder: string;
+    let plainFolder: string;
+
+    beforeEach(() => {
+        const makeFolder = (name: string): string => {
+            const dir = path.join(home, "Projects", name);
+            fs.mkdirSync(dir, { mode: 0o700, recursive: true });
+            return fs.realpathSync(dir);
+        };
+        reachableFolder = makeFolder("reach-yes");
+        unreachableFolder = makeFolder("reach-no");
+        plainFolder = makeFolder("reach-plain");
+    });
+
+    afterEach(() => {
+        for (const name of ["reach-yes", "reach-no", "reach-plain"]) {
+            fs.rmSync(path.join(home, "Projects", name), { recursive: true, force: true });
+        }
+    });
+
+    const parseProjects = (projects: Record<string, unknown>) =>
+        agentPolicy.parseAgentPolicy(JSON.stringify({ version: 1, projects }), { home, agentDir });
+
+    it("accepts reachable: true and reachable: false and keeps each value on the parsed project", () => {
+        const parsed = parseProjects({
+            "~/Projects/reach-yes": { reachable: true },
+            "~/Projects/reach-no": { reachable: false },
+        });
+        expect(parsed.ok).toBe(true);
+        if (!parsed.ok) throw new Error(parsed.reason);
+        expect(parsed.policy.projects[reachableFolder].reachable).toBe(true);
+        expect(parsed.policy.projects[unreachableFolder].reachable).toBe(false);
+    });
+
+    it("fails the file closed when reachable is not a boolean", () => {
+        // The same rule subagents follows: a non-boolean value fails the whole
+        // file, never just the one project.
+        const parsed = parseProjects({ "~/Projects/reach-yes": { reachable: "yes" } });
+        expect(parsed.ok).toBe(false);
+    });
+
+    it("reachableRoots lists only the projects marked reachable", () => {
+        const parsed = parseProjects({
+            "~/Projects/reach-yes": { reachable: true },
+            "~/Projects/reach-no": { reachable: false },
+            "~/Projects/reach-plain": {},
+        });
+        expect(parsed.ok).toBe(true);
+        if (!parsed.ok) throw new Error(parsed.reason);
+        // A project without the field is still valid, and not reachable.
+        expect(parsed.policy.projects[plainFolder]).toBeDefined();
+        expect(agentPolicy.reachableRoots(parsed.policy)).toEqual([reachableFolder]);
+    });
+});

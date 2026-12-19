@@ -2,6 +2,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { vi } from "vitest";
+import * as delegations from "../../.pi/extensions/lib/delegations.ts";
+import { systemTempRoots } from "../../.pi/extensions/lib/extension-helpers.ts";
 import { runGitWorktree } from "../../.pi/extensions/lib/git-worktree.ts";
 
 export const realGit = execFileSync("/usr/bin/which", ["git"], { encoding: "utf8" }).trim();
@@ -20,24 +23,39 @@ export function tmpDir(prefix: string): string {
 	return fs.mkdtempSync(path.join(scratch, prefix));
 }
 
-export function run(params: any, cwd: string = main, extra: { realGit?: string; env?: NodeJS.ProcessEnv } = {}) {
-	return runGitWorktree(params, { cwd, realGit: extra.realGit ?? realGit, env: extra.env });
+export function run(
+	params: any,
+	cwd: string = main,
+	extra: { realGit?: string; env?: NodeJS.ProcessEnv; reachableRoots?: readonly string[] } = {},
+) {
+	return runGitWorktree(params, {
+		cwd,
+		realGit: extra.realGit ?? realGit,
+		env: extra.env,
+		reachableRoots: extra.reachableRoots,
+	});
 }
 
 export function add(target: string, branch: string, cwd: string = main) {
 	return run({ action: "add", path: target, branch, base: "HEAD" }, cwd);
 }
 
+// A committed repository at folder: a tracked file, one init commit. makeMainRepo builds the
+// session's repo with it; the cross-repo cases build a second project with it too.
+export function makeRepo(folder: string): void {
+	fs.mkdirSync(folder);
+	git(folder, "init", "-q", "-b", "main");
+	fs.writeFileSync(path.join(folder, "f.txt"), "x\n");
+	git(folder, "add", "f.txt");
+	// Identity is inlined into the commit instead of two `git config` spawns; nothing else in
+	// these tests commits, and seedSharedDirs inlines it for its own commit.
+	git(folder, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init");
+}
+
 export function makeMainRepo(): void {
 	scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gwt-")));
 	main = path.join(scratch, "main");
-	fs.mkdirSync(main);
-	git(main, "init", "-q", "-b", "main");
-	fs.writeFileSync(path.join(main, "f.txt"), "x\n");
-	git(main, "add", "f.txt");
-	// Identity is inlined into the commit instead of two `git config` spawns; nothing else in
-	// these tests commits, and seedSharedDirs inlines it for its own commit.
-	git(main, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init");
+	makeRepo(main);
 }
 
 export function removeScratch(): void {
@@ -64,4 +82,40 @@ export function seedGraph(): void {
 	// graphify-out is ignored in the real repo, so the graph needs no gitignore or commit here.
 	fs.mkdirSync(path.join(main, "graphify-out"));
 	fs.writeFileSync(path.join(main, "graphify-out", "graph.json"), graphBytes);
+}
+
+/** A policy fixture the loader accepts as human-owned. The parser needs project keys inside the
+ *  real home, so the folder sits under the home's .pi-sandbox; the loader's writable-root list is
+ *  spied down to the temp roots so that folder does not count as agent-writable. */
+export interface PolicyFixture {
+	/** The 0700 fixture folder under the home's .pi-sandbox. */
+	base: string;
+	/** The policy file inside it; `PI_AGENT_POLICY` points at it. */
+	file: string;
+	/** Writes `{ version: 1, projects }` and sets the exact mode the loader checks (chmod, not the mode option). */
+	write(projects: Record<string, unknown>): void;
+	/** Restores `PI_AGENT_POLICY` and the spied list. The caller removes `base`. */
+	restore(): void;
+}
+
+export function policyFixture(): PolicyFixture {
+	fs.mkdirSync(path.join(os.homedir(), ".pi-sandbox"), { recursive: true });
+	const base = fs.mkdtempSync(path.join(os.homedir(), ".pi-sandbox", "gwt-policy-"));
+	const file = path.join(base, "agent-policy.json");
+	const previousPolicy = process.env.PI_AGENT_POLICY;
+	process.env.PI_AGENT_POLICY = file;
+	vi.spyOn(delegations, "agentWritableRoots").mockReturnValue([...systemTempRoots()]);
+	return {
+		base,
+		file,
+		write(projects: Record<string, unknown>): void {
+			fs.writeFileSync(file, `${JSON.stringify({ version: 1, projects })}\n`, { mode: 0o600 });
+			fs.chmodSync(file, 0o600);
+		},
+		restore(): void {
+			vi.restoreAllMocks();
+			if (previousPolicy === undefined) delete process.env.PI_AGENT_POLICY;
+			else process.env.PI_AGENT_POLICY = previousPolicy;
+		},
+	};
 }

@@ -2,6 +2,9 @@
 
 Notable changes to this repository, newest first. Every PR adds one entry under the date it merged.
 
+## 2026-12-19
+- #161 — cross-repo work: worktrees and panes in reachable projects. A project marked "reachable": true in the agent policy file lets a session in another repository add or remove worktrees under its .worktrees/ (git_worktree with repo; one audit line per call in ~/.config/pi/audit/git-worktree.jsonl) and boot a pi pane inside one; unlisted checkouts, subagents and other agent kinds stay refused. Ship the parser on every machine before adding the field.
+
 ## 2026-12-18
 - #160 — land_pr: one approval lands a pull request. A new tool lands one pull request of the session's own repository after one human dialog: squash merge pinned to the shown head commit, fast-forward of the main checkout, the configured sync and after-commands from the human-owned ~/.config/pi/land-pr.json, and cleanup of the branch and worktree; human sessions only, an agent session is refused. The host-run helpers move to lib/outside-run.ts with a new runArgv (an argument list, no shell), and the sync script gains --json.
 - #159 — Push rule: judge the checkout the push runs in. The protected-branch rule reads the branch of the checkout git would push from (-C, --git-dir, GIT_DIR=, an earlier cd) instead of the session folder's, in all three callers; a checkout it cannot resolve is refused
