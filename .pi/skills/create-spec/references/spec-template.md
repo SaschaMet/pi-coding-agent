@@ -59,7 +59,7 @@ of lists — changes what the guard allows, with no compile error. Change the pa
 > Diff preview: one `diff` block per file per step, real path in a `@@ path` line, up to 3 context lines, at most 40 lines per file. Past 40 lines, show the key hunks and list the rest in one line. No preview needs a one-line reason. The preview is a sketch; the acceptance criteria stay the contract.
 > Caption each diff in one line: `Step N — path — what changes`.
 > Diagrams (Medium+: before/after flow; Small: only when a flow changes) are diagram-design HTML files, embedded by a line that holds only an image reference. No Mermaid
-> blocks. File rule: `<doc>.assets/<id>.html`,
+> blocks, except the map's own fence inside `impact-map.md`. File rule: `<doc>.assets/<id>.html`,
 > a self-contained HTML file with inline SVG written with the `diagram-design` skill
 > (`.pi/skill-library` in this repo, `~/.pi/agent/skill-library` globally). No diagram needed → use the Changed Flows table in 6.1.
 
@@ -82,6 +82,7 @@ Step 1 — `path/to/file` — {what changes}
 
 ## 1. Intent
 One paragraph for what changes and why now.
+When `impact-map.md` sits in this folder (step 0 wrote it), add one line, `Impact map: impact-map.md`, and carry each `open` node the walk left into Open Questions with the assumption it stands on. Keep the folder name step 0 chose.
 
 ## 2. Scope
 
