@@ -448,7 +448,8 @@ async function readOriginFacts(mainCheckout: string, ctx: FlowContext): Promise<
 // 4. The base repository, its default branch and the squash fact. The origin
 // must resolve to the very repository the answer describes, before any pr view.
 async function readRepoFacts(originRepo: string, mainCheckout: string, ctx: FlowContext): Promise<ReadPart<{ nameWithOwner: string; defaultBranch: string; squashAllowed: boolean | undefined }>> {
-	const repoView = await runCmd("gh", ["repo", "view", "-R", originRepo, "--json", "nameWithOwner,defaultBranchRef,squashMergeAllowed"], mainCheckout, "repo view", ctx);
+	// gh repo view names the repository as a positional argument and has no -R flag, unlike the pr commands.
+	const repoView = await runCmd("gh", ["repo", "view", originRepo, "--json", "nameWithOwner,defaultBranchRef,squashMergeAllowed"], mainCheckout, "repo view", ctx);
 	if (!repoView.ok) return halt(repoView.stop);
 	const repo = parseRepoView(repoView.result.stdout);
 	if (repo === undefined) return halt({ code: "repo-view-unparsable", message: "The repository answer could not be read." });
