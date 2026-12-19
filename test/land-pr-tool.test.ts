@@ -921,6 +921,17 @@ describe("land_pr flow", () => {
         expect(select).not.toHaveBeenCalled();
     }, 30_000);
 
+    it("AC16a: a failed read-phase command's own error line reaches the result, alone", async () => {
+        const cause = "fake gh: the login has expired";
+        patchFixture((fx) => { fx.fail = { "repo view": { code: 1, stderr: `${cause}\nfake gh: a detail line\n` } }; });
+        const { result, select } = await runFlow({ pick: 0 });
+        expect(result.outcome).toBe("stopped");
+        expect(result.text).toContain(cause);
+        expect(result.text).not.toContain("a detail line");
+        expect(result.text.trimEnd().endsWith("NEEDS_HUMAN")).toBe(true);
+        expect(select).not.toHaveBeenCalled();
+    }, 30_000);
+
     it("AC17: the audit file holds the attempt line before the run and one land line per step", async () => {
         patchFixture((fx) => { fx.prView[0].files.push({ path: ".pi/thing.json", changeType: "ADDED" }); });
         const lists = JSON.stringify({ updated: ["thing.json"], deleted: [], directoriesRemoved: [], protectedChanges: [] });

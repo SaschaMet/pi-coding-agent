@@ -11,6 +11,9 @@ export const TITLE_MAX_CHARS = 120;
 // named in the first block.
 export const DIALOG_FILE_CAP = 100;
 
+// The most of a failed command's own error one stop names: a gh or git error line fits.
+export const FAILED_OUTPUT_MAX_CHARS = 200;
+
 // The landing timeouts. The production defaults are pinned; a test-only
 // override can only shorten them. The sync budget is fixed: no override touches
 // it. The module stays pure: the caller passes the environment.
@@ -122,6 +125,13 @@ export function stripControl(text: string): string {
 
 export function sanitizeTitle(title: string): string {
 	return stripControl(title).slice(0, TITLE_MAX_CHARS);
+}
+
+// The cause a failed command names in its stop: its first stderr line, else its first stdout
+// line (a script may print its reason to stdout), on one line and stripped of control characters.
+export function failureDetail(stdout: string, stderr: string): string {
+	const source = stderr.trim() === "" ? stdout : stderr;
+	return stripControl(source.trim().split("\n")[0]).trim().slice(0, FAILED_OUTPUT_MAX_CHARS);
 }
 
 // --- AC4: the changelog line --------------------------------------------------

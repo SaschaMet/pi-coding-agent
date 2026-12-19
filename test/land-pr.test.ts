@@ -6,6 +6,8 @@ import {
 	dialogDeletes,
 	dialogMessage,
 	drift,
+	FAILED_OUTPUT_MAX_CHARS,
+	failureDetail,
 	hasChangelogLine,
 	hostCodeFiles,
 	isUnsafeConfigKey,
@@ -997,6 +999,20 @@ describe("hasChangelogLine (lead finding 1)", () => {
 			"",
 		].join("\n");
 		expect(hasChangelogLine(text, 7)).toBe(true);
+	});
+});
+
+describe("failureDetail", () => {
+	it("failureDetail: the first stderr line, else the first stdout line, cut to the named limit", () => {
+		// The first line only, so a command's later output never reaches the stop.
+		expect(failureDetail("out one\nout two", "err one\nerr two")).toBe("err one");
+		// A blank stderr falls back to stdout: a script may print its reason there.
+		expect(failureDetail("out one\nout two", " \n")).toBe("out one");
+		// A carriage return or an escape character in the line is dropped: rendered, it could
+		// overwrite the NEEDS_HUMAN suffix that follows the stop.
+		expect(failureDetail("", "fatal: a\rb\u001bc")).toBe("fatal: abc");
+		expect(failureDetail("", "")).toBe("");
+		expect(failureDetail("", "x".repeat(FAILED_OUTPUT_MAX_CHARS + 20))).toHaveLength(FAILED_OUTPUT_MAX_CHARS);
 	});
 });
 
